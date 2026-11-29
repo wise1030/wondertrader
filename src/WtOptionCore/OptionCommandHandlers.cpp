@@ -73,6 +73,13 @@ void OptionCommandHandlers::registerAll(CommandBus& bus, Hooks hooks)
             return false;
         }
     });
+    // Batch 3 (§D-3): PARAMRESET,<key> — drop the hot override, re-push the
+    // config default (the symmetric undo of SETPARAM).
+    bus.registerCommand("PARAMRESET", [this](const auto& args, std::string& err) {
+        if (args.size() < 2) { err = "PARAMRESET needs <key[:expiry]>"; return false; }
+        if (!m_hooks.resetHotParam) { err = "not initialized"; return false; }
+        return m_hooks.resetHotParam(args[1], err);
+    });
     // P3: single-code quote mode (UI double-click pos toggle).
     bus.registerCommand("QMODES", [this](const auto& args, std::string& err) {
         if (args.size() < 3) { err = "QMODES needs code,mode"; return false; }

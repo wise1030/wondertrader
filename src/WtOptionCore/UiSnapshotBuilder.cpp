@@ -513,6 +513,24 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
         w.EndObject();
     }
     w.EndArray();
+    // Batch 3 (§E): config baseline for diff badges + last-modification
+    // stamps ("finally know WHICH operator value is live").
+    w.key("defaults"); w.StartObject();
+    for (const auto& kv : v.pDefaults) {
+        w.key(kv.first.c_str());
+        w.Double(kv.second);
+    }
+    w.EndObject();
+    w.key("meta"); w.StartObject();
+    for (const auto& kv : v.pMeta) {
+        w.key(kv.first.c_str());
+        w.StartObject();
+        w.key("v"); w.Double(kv.second.v);
+        w.key("ts"); w.Int64(kv.second.ts);
+        w.key("by"); w.String(kv.second.by.c_str());
+        w.EndObject();
+    }
+    w.EndObject();
     w.EndObject();
 
     w.EndObject();

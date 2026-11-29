@@ -31,6 +31,7 @@ public:
     /// member + applyHotParams otherwise). Only truly hot-effective keys are
     /// accepted (5 alpha weights + max_tps).
     using SetHotParamFn = std::function<bool(const std::string& key, double value, std::string& err)>;
+    using ResetHotParamFn = std::function<bool(const std::string& key, std::string& err)>;   // batch 3
     /// P3: single-code quote mode (UI double-click pos toggle).
     using SetQModeOneFn = std::function<bool(const std::string& code, const std::string& mode, std::string& err)>;
     /// P3: cancel every live order (UI Cancel All).
@@ -44,6 +45,7 @@ public:
         CancelAllFn cancelAll;
         CancelOneFn cancelOne;
         SetHotParamFn setHotParam;
+        ResetHotParamFn resetHotParam;   // batch 3 (§D-3): PARAMRESET
         SetQModeOneFn setQModeOne;
         CancelAllLiveFn cancelAllLive;
     };
@@ -56,6 +58,13 @@ public:
     bool setHotParam(const std::string& key, double value, std::string& err) {
         if (!m_hooks.setHotParam) { err = "handler not wired"; return false; }
         return m_hooks.setHotParam(key, value, err);
+    }
+
+    /// Batch 3 (§D-3): PARAMRESET,<key> — drop one hot override, re-push the
+    /// config default.  Exposed for the replay/UI layer the same way.
+    bool resetHotParam(const std::string& key, std::string& err) {
+        if (!m_hooks.resetHotParam) { err = "handler not wired"; return false; }
+        return m_hooks.resetHotParam(key, err);
     }
 
 private:

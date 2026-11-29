@@ -4671,7 +4671,9 @@ void HftOptionStrategy::buildParamRegistry()
             },
             [this, mp, mm](uint32_t) {
                 return this->_hot.*mp ? *(this->_hot.*mp) : this->*mm;
-            }});
+            },
+            nullptr,   // erase: global overrides are not PARAMRESET-able
+            [this, mm](uint32_t) { return this->*mm; }});   // config baseline
     };
     // Alpha weights are intentionally NOT in the UI hot-param panel (既定要求:
     // alpha 权重不进面板). Their config-time defaults still flow through
@@ -4696,7 +4698,9 @@ void HftOptionStrategy::buildParamRegistry()
             const int32_t t = static_cast<int32_t>(v);
             if (_hot.max_tps) *_hot.max_tps = t; else _maxTPS = t;
         },
-        [this](uint32_t) { return static_cast<double>(hotVal(_hot.max_tps, _maxTPS)); }});
+        [this](uint32_t) { return static_cast<double>(hotVal(_hot.max_tps, _maxTPS)); },
+        nullptr,
+        [this](uint32_t) { return static_cast<double>(_maxTPS); }});
 
     // Per-expiry keys ("base:YYYYMM") — stored in maps; applyHotParams
     // merges them with the config defaults before pushing to the pricer.
@@ -4708,6 +4712,11 @@ void HftOptionStrategy::buildParamRegistry()
             [this, &m, cfgVal](uint32_t exp) {
                 auto it = m.find(exp);
                 if (it != m.end()) return it->second;
+                auto ec = _expiryConfigs.find(exp);
+                return ec != _expiryConfigs.end() ? cfgVal(ec->second) : 0.0;
+            },
+            [this, &m](uint32_t exp) { m.erase(exp); },   // batch 3: PARAMRESET
+            [this, cfgVal](uint32_t exp) {
                 auto ec = _expiryConfigs.find(exp);
                 return ec != _expiryConfigs.end() ? cfgVal(ec->second) : 0.0;
             }});
@@ -4747,6 +4756,55 @@ void HftOptionStrategy::buildParamRegistry()
           [](const ExpiryConfig& e) { return e.enable_auto_close ? 1.0 : 0.0; });
 }
 
+// ============================================================================
+// Batch 3 (§C3): per-product ranges from config — mk/mkExp keep code-level
+// defaults; `param_ranges` overrides them at startup so switching products
+// (cu -> au/IO ...) never needs a code change.  Forms: base -> [lo,hi]
+// array or {min,max} object.  Unknown bases warn (typo shield) and are
+// ignored; schema + SETPARAM clamp pick the override up automatically.
+// ============================================================================
+void HftOptionStrategy::applyParamRangesFromConfig()
+{
+    WTSVariant* pr = cfgPtr_ ? cfgPtr_->get("param_ranges") : nullptr;
+    if (!pr || !pr->isObject()) return;
+    for (const auto& baseName : pr->memberNames()) {
+        const std::string base = baseName;
+        WTSVariant* rng = pr->get(baseName.c_str());
+        if (!rng) continue;
+        double lo = 0, hi = 0;
+        bool ok = false;
+        if (rng->type() == wtp::WTSVariant::VT_Array && rng->size() == 2) {
+            lo = rng->get(static_cast<uint32_t>(0))->asDouble();
+            hi = rng->get(static_cast<uint32_t>(1))->asDouble();
+            ok = true;
+        } else if (rng->type() == wtp::WTSVariant::VT_Object
+                   && rng->has("min") && rng->has("max")) {
+            lo = rng->getDouble("min");
+            hi = rng->getDouble("max");
+            ok = true;
+        }
+        if (!ok || !(hi >= lo)) {
+            WTSLogger::log_by_cat("strategy", LL_WARN,
+                "param_ranges: '{}' malformed (need [lo,hi] or {{min,max}} with hi>=lo) — ignored",
+                base);
+            continue;
+        }
+        bool matched = false;
+        for (auto& d : _paramRegistry) {
+            if (d.base != base) continue;
+            d.min = lo;
+            d.max = hi;
+            matched = true;
+        }
+        if (matched)
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "param_ranges: {} = [{}, {}]", base, lo, hi);
+        else
+            WTSLogger::log_by_cat("strategy", LL_WARN,
+                "param_ranges: unknown param '{}' — ignored", base);
+    }
+}
+
 const HftOptionStrategy::ParamDesc* HftOptionStrategy::findParamDesc(
     const std::string& key, uint32_t& exp) const
 {
@@ -4769,6 +4827,16 @@ const HftOptionStrategy::ParamDesc* HftOptionStrategy::findParamDesc(
 
 void HftOptionStrategy::appendParamAudit(const std::string& key, double oldV, double newV)
 {
+    // Batch 3 (§E): size-capped rotation — param_audit.log.1 keeps the
+    // previous generation (single generation is enough for an operator-
+    // action trail; the SETPARAM cadence is seconds apart at most).
+    std::error_code fsEc;
+    if (std::filesystem::exists("generated/param_audit.log", fsEc)) {
+        const auto sz = std::filesystem::file_size("generated/param_audit.log", fsEc);
+        if (!fsEc && sz > 5 * 1024 * 1024)
+            std::filesystem::rename("generated/param_audit.log",
+                "generated/param_audit.log.1", fsEc);
+    }
     std::ofstream out("generated/param_audit.log", std::ios::app);
     if (!out.is_open()) return;
     const std::time_t t = std::time(nullptr);
@@ -4873,82 +4941,103 @@ void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
 }
 
 // ============================================================================
+// Batch 3 (§D-3): PARAMRESET,<key> — the symmetric undo of SETPARAM.  Drops
+// the hot override (map erase + json key drop) and re-pushes the config
+// default through applyHotParams.  v3 持久语义下的配套恢复动作：没有它，
+// 一个 config 等值的热调键会永远遮蔽 config（改 config 无效）。
+// ============================================================================
+bool HftOptionStrategy::resetHotParam(const std::string& key, std::string& err)
+{
+    uint32_t exp = 0;
+    const ParamDesc* d = findParamDesc(key, exp);
+    if (!d) { err = "key not hot-adjustable: " + key; return false; }
+    if (!d->perExpiry || !d->erase) {
+        // Global keys: the baseline (fallback member) is restored at restart
+        // anyway; without a PARAMRESET channel they simply keep the tuned
+        // value — documented in the plan §D-3.
+        err = "PARAMRESET supports per-expiry keys only (globals follow config at restart)";
+        return false;
+    }
+    const double oldV = d->read(exp);
+    d->erase(exp);
+    _hotStamps.erase(key);
+    _hotUpdatePending.store(true, std::memory_order_release);
+    const double newV = d->read(exp);   // config default (hot map entry gone)
+    if (d->persist) writeHotParams();   // key already erased from _hotStamps
+    appendParamAudit("RESET:" + key, oldV, newV);
+    WTSLogger::log_by_cat("strategy", LL_INFO,
+        "PARAMRESET: {} {} -> {} (config default)", key, oldV, newV);
+    if (!_replayingHotParams)
+        pushUiAlert(0, fmt::format("PARAMRESET {}: {} -> {} (config default)",
+            key, oldV, newV));
+    return true;
+}
+
+// ============================================================================
 // P1 batch-5.4: hot-param persistence (see header comment).
+// Batch 3 (§D-3/§E): the file is now v2 ({"v","ts","by"} per key, decode
+// tolerates v1 bare numbers) — every persisted value carries WHERE/WHEN it
+// was set, and PARAMRESET can drop a single key from the full rewrite.
 // ============================================================================
 void HftOptionStrategy::persistHotParam(const std::string& key, double value) {
     // P1: the registry's persist flag replaces the handwritten whitelist.
     uint32_t exp = 0;
     const ParamDesc* d = findParamDesc(key, exp);
     if (!d || !d->persist) return;
-    writeHotParams(&key, value);
+    // Replay fills _hotStamps from the file itself (preserving the original
+    // ts/by) and deliberately does NOT rewrite the disk copy here — the file
+    // converts to v2 on the next explicit SETPARAM or session normalization.
+    if (_replayingHotParams) return;
+    _hotStamps[key] = {value, static_cast<int64_t>(std::time(nullptr)), "ui"};
+    writeHotParams();
 }
 
-void HftOptionStrategy::writeHotParams(const std::string* updateKey, double updateValue) {
-    // Full-file rewrite: SETPARAM is an operator action (seconds apart at
-    // most), not a hot-path event. Session normalization uses the same path
-    // so expired keys and tdate cannot diverge between the two writers.
+void HftOptionStrategy::writeHotParams(bool dropKey, const std::string& dropKeyName) {
+    // Full-file rewrite from _hotStamps (adopted from disk at replay):
+    // SETPARAM is an operator action (seconds apart at most), not a hot-path
+    // event. Session normalization uses the same path so expired keys and
+    // tdate cannot diverge between the two writers.
     const std::string path = "generated/hot_params.json";
-    std::map<std::string, double> params;
-    bool validExistingFile = false;
-    {
-        std::ifstream in(path);
-        if (in.is_open()) {
-            std::stringstream ss; ss << in.rdbuf();
-            rapidjson::Document d;
-            if (!d.Parse(ss.str().c_str()).HasParseError() && d.IsObject()
-                && d.HasMember("params") && d["params"].IsObject()) {
-                validExistingFile = true;
-                for (auto it = d["params"].MemberBegin(); it != d["params"].MemberEnd(); ++it) {
-                    if (!it->value.IsNumber()) continue;
-                    // B2 (2026-11-25): don't carry expired per-expiry keys
-                    // (e.g. targ_delta:202612) forward on rewrite.
-                    const std::string k = it->name.GetString();
-                    const auto colon = k.find(':');
-                    if (colon != std::string::npos
-                        && isExpiredExpiryMonth(k.substr(colon + 1))) continue;
-                    params[k] = it->value.GetDouble();
-                }
-            }
-        }
+    if (dropKey) _hotStamps.erase(dropKeyName);
+    if (_hotStamps.empty()) {
+        // Keep the P1 recovery rule: a session-boundary cleanup must not
+        // create a new file, nor replace a malformed/foreign file with an
+        // empty one. Dropping the LAST key intentionally rewrites to an
+        // empty params object (explicit operator action).
+        if (!dropKey) return;
     }
-    // A session-boundary cleanup must not create a new file, nor replace a
-    // malformed/foreign file with an empty one. Explicit SETPARAM retains the
-    // legacy recovery behavior and may recreate it.
-    if (!updateKey && !validExistingFile) return;
-    if (updateKey) params[*updateKey] = updateValue;
-
-    rapidjson::StringBuffer sb;
-    rapidjson::Writer<rapidjson::StringBuffer> w(sb);
-    w.StartObject();
-    w.Key("tdate"); w.Uint(_curSessionDate);
-    w.Key("params"); w.StartObject();
-    for (const auto& [k, v] : params) { w.Key(k.c_str()); w.Double(v); }
-    w.EndObject();
-    w.EndObject();
+    const std::string text = wt_option::hotparam::encodeHotParams(_curSessionDate, _hotStamps);
     std::ofstream out(path, std::ios::trunc);
-    if (out.is_open()) out << sb.GetString();
+    if (out.is_open()) out << text;
 }
 
 void HftOptionStrategy::persistHotParamsForSession() {
-    writeHotParams(nullptr, 0.0);
+    // Batch 3: session normalization — stamp carried-over values "session"
+    // so the UI can tell "still live from yesterday's tune" apart from a
+    // fresh in-day SETPARAM, then rewrite tdate + prune expired keys.
+    for (auto& [k, s] : _hotStamps) {
+        s.ts = static_cast<int64_t>(std::time(nullptr));
+        s.by = "session";
+    }
+    writeHotParams();
 }
 
 size_t HftOptionStrategy::replayHotParams() {
     std::ifstream in("generated/hot_params.json");
     if (!in.is_open()) return 0;
     std::stringstream ss; ss << in.rdbuf();
-    rapidjson::Document d;
-    if (d.Parse(ss.str().c_str()).HasParseError() || !d.IsObject()
-        || !d.HasMember("params") || !d["params"].IsObject()) return 0;
+    // Batch 3 (§E): decode via HotParamStore — v1 bare numbers and v2
+    // {"v","ts","by"} objects both feed the replay; the file's stamps are
+    // adopted into _hotStamps so provenance (ts/by) survives restarts.
+    auto f = wt_option::hotparam::decodeHotParams(ss.str());
+    if (!f.ok) return 0;
 
     // The setHotParam hook writes the member when the shm pointer is not yet
     // bound — replay BEFORE sync_param (:751) so the member value becomes the
     // framework-registered default.  registerCommands runs in that window.
     size_t applied = 0;
     _replayingHotParams = true;   // P2: suppress alert toasts during replay
-    for (auto it = d["params"].MemberBegin(); it != d["params"].MemberEnd(); ++it) {
-        if (!it->value.IsNumber()) continue;
-        const std::string key = it->name.GetString();
+    for (auto& [key, stamp] : f.params) {
         // B2 (2026-11-25): prune expired per-expiry keys on replay so stale
         // months (e.g. targ_delta:202612) never replay into the hot maps.
         const auto colon = key.find(':');
@@ -4957,6 +5046,8 @@ size_t HftOptionStrategy::replayHotParams() {
                 "hot-param replay: expired key dropped: {}", key);
             continue;
         }
+        _hotStamps[key] = stamp;   // batch 3: adopt provenance BEFORE the set
+        const double value = stamp.v;
         uint32_t exp = 0;
         const ParamDesc* pd = findParamDesc(key, exp);
         if (!pd || !pd->persist) continue;
@@ -4968,13 +5059,15 @@ size_t HftOptionStrategy::replayHotParams() {
                 key, key.c_str());
         std::string err;
         // _cmdHandlers exposes the same hooks the UI SETPARAM uses.
-        if (_cmdHandlers.setHotParam(key, it->value.GetDouble(), err)) {
+        if (_cmdHandlers.setHotParam(key, value, err)) {
             WTSLogger::log_by_cat("strategy", LL_INFO,
-                "hot-param replayed from disk: {} = {}", key, it->value.GetDouble());
+                "hot-param replayed from disk: {} = {}", key, value);
             ++applied;
         } else {
+            // Roll the stamp back out — the value is NOT live.
+            _hotStamps.erase(key);
             WTSLogger::log_by_cat("strategy", LL_WARN,
-                "hot-param replay FAILED: {} = {} ({})", key, it->value.GetDouble(), err);
+                "hot-param replay FAILED: {} = {} ({})", key, value, err);
         }
     }
     _replayingHotParams = false;
@@ -5019,6 +5112,7 @@ bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
 void HftOptionStrategy::registerCommands()
 {
     buildParamRegistry();   // P1: registry before the replay at the tail
+    applyParamRangesFromConfig();   // batch 3 (§C3): config range overrides
     wt_option::OptionCommandHandlers::Hooks hooks;
     hooks.setState = [this](wt_option::TradingStateType t, const std::string& reason) {
         setState(t, reason);
@@ -5064,8 +5158,7 @@ void HftOptionStrategy::registerCommands()
     // Audit 11-23 (P1): hot writes route through the ParamRegistry — one
     // table drives validation, routing, persistence, the snapshot
     // values/schema echo and the audit trail.  See buildParamRegistry().
-    hooks.setHotParam = [this](const std::string& key, double value, std::string& err) -> bool {
-        if (!std::isfinite(value)) { err = "value not finite"; return false; }
+    hooks.setHotParam = [this](const std::string& key, double value, std::string& err) -> bool {        if (!std::isfinite(value)) { err = "value not finite"; return false; }
         uint32_t exp = 0;
         const ParamDesc* d = findParamDesc(key, exp);
         if (!d) {
@@ -5133,11 +5226,25 @@ void HftOptionStrategy::registerCommands()
         appendParamAudit(key, oldValue, value);
         // P2: explicit UI回显 — toast via the existing alert frame (startup
         // replay stays silent to avoid a burst of stale notifications).
-        if (!_replayingHotParams)
-            pushUiAlert(0, fmt::format("SETPARAM {}: {} -> {}", key, oldValue, value));
+        if (!_replayingHotParams) {
+            // C4 (batch 3, plan §C4): coarse impact estimate in the echo —
+            // spread params in FUTURES ticks (口径约定见方案 §B).
+            std::string impact;
+            if (d->perExpiry && exp != 0
+                && (d->base == "sprd_fwd" || d->base == "sprd_fut")) {
+                const double tick = futuresPriceTick(exp);
+                if (tick > 0)
+                    impact = fmt::format(" [={:.2f} fut ticks]", value / tick);
+            }
+            pushUiAlert(0, fmt::format("SETPARAM {}: {} -> {}{}",
+                key, oldValue, value, impact));
+        }
         return true;
     };
     // P3: single-code quote mode — same CTG entry the grid-wide hook uses.
+    hooks.resetHotParam = [this](const std::string& key, std::string& err) -> bool {
+        return resetHotParam(key, err);
+    };
     hooks.setQModeOne = [this](const std::string& code, const std::string& mode,
                                std::string& err) -> bool {
         if (!_otg || !_ctg || !_grid) { err = "not initialized"; return false; }
@@ -5832,6 +5939,23 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
         if (!pd.perExpiry) continue;
         v.pSchema.push_back({pd.base, pd.min, pd.max, pd.perExpiry, pd.expField});
     }
+    // Batch 3 (§E): config baselines (diff badge) + provenance stamps
+    // ("which operator value is live, since when, via which channel").
+    // Per-expiry defaults use the "base:expiry" compound key for every
+    // configured expiry the UI can select.
+    for (const auto& pd : _paramRegistry) {
+        if (!pd.defaultRead) continue;
+        if (!pd.perExpiry) {
+            v.pDefaults[pd.base] = pd.defaultRead(0);
+            continue;
+        }
+        for (const auto& [exp, _] : _expiryConfigs) {
+            const std::string fullKey = pd.base + ":" + std::to_string(exp);
+            v.pDefaults[fullKey] = pd.defaultRead(exp);
+        }
+    }
+    for (const auto& [k, s] : _hotStamps)
+        v.pMeta[k] = s;
 }
 
 void HftOptionStrategy::collectUiFills(std::vector<wt_option::UiFillView>& out)

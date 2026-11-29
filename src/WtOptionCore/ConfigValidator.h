@@ -152,7 +152,8 @@ public:
             // Generic walk: WTSVariant::memberNames() is available in this tree.
             // Skip sections whose keys are intentionally free-form (signal /
             // scanner plugin config) to avoid false positives.
-            const bool dynamic_section = (path == "signals" || path == "scanners");
+            const bool dynamic_section = (path == "signals" || path == "scanners"
+                || path == "param_ranges");   // batch 3 (§C3): keys are param base names
             for (const auto& name : cfg->memberNames()) {
                 if (sit != sch.end() && !dynamic_section && sit->second.count(name) == 0) {
                     WTSLogger::log_by_cat("strategy", LL_WARN,

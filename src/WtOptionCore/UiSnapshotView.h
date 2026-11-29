@@ -19,6 +19,8 @@
 #include <utility>
 #include <vector>
 
+#include "HotParamStore.h"   // batch 3: HotParamStamp for the params meta echo
+
 namespace wt_option {
 
 // ---------------------------------------------------------------------------
@@ -238,6 +240,10 @@ struct UiSnapshotView
     bool hasParams = false;
     std::map<std::string, double> pValues;
     std::vector<ParamSchemaEntry> pSchema;
+    // Batch 3 (§E): per-key config baseline (diff badge: value != default)
+    // and last-modification stamp (ts unix sec, by "ui"/"session").
+    std::map<std::string, double> pDefaults;
+    std::map<std::string, hotparam::HotParamStamp> pMeta;
 };
 
 // ---------------------------------------------------------------------------

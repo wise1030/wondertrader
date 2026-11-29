@@ -191,6 +191,10 @@ export interface Snapshot {
       perExpiry: boolean;
       expField?: string;   // per-expiry echo field on ExpiryView (targDelta/...)
     }[];
+    // Batch 3 (§E): config baselines for diff badges ("base" for globals,
+    // "base:expiry" for per-expiry keys) + provenance stamps.
+    defaults?: Record<string, number>;
+    meta?: Record<string, { v: number; ts: number; by: string }>;
   } | null;
 }
 

@@ -216,6 +216,13 @@ bool translateCommand(const std::string& line, const std::string& verb,
         wire = fmt::format("SETPARAM,{},{}", key, numStr(value));
         return true;
     }
+    if (verb == "reset_param")   // batch 3 (§D-3): PARAMRESET — drop one hot override
+    {
+        std::string key;
+        if (!strField("key", key)) { err = "reset_param needs key"; return false; }
+        wire = fmt::format("PARAMRESET,{}", key);
+        return true;
+    }
     err = "unsupported command: " + verb;
     return false;
 }

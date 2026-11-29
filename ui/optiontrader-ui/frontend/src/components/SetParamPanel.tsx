@@ -19,6 +19,13 @@ interface RowInst {
   exp: Expiry | null;
 }
 
+// C2 (batch 3, hot-params-alignment-plan §C): narrowing a spread param by
+// more than NARROW_RATIO is a two-tap action (11-27: 0.15→0.05 put the ATM
+// half-spread at ~1.8 option ticks and helped ignite the repricing storm —
+// tightening must stay a conscious act).
+const NARROW_KEYS = new Set(['sprd_fwd', 'sprd_atmvol']);
+const NARROW_RATIO = 0.7;
+
 // P1 (audit 11-23): rows render from the registry schema the backend
 // publishes (snapshot.params.schema).  Layout audit 11-23: TWO tables side
 // by side — globals (never change) and the SELECTED month's per-expiry
@@ -27,9 +34,12 @@ interface RowInst {
 export const SetParamPanel: React.FC<{ selectedExpiry: number | null }> = ({ selectedExpiry }) => {
   const { snapshot, readonly, sendCommand, connectionStatus } = useData();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [narrowArm, setNarrowArm] = useState<Record<string, boolean>>({});
 
   const params = snapshot?.params ?? null;
   const values = params?.values ?? null;
+  const defaults = params?.defaults ?? null;
+  const meta = params?.meta ?? null;
   const connected = connectionStatus === 'connected';
 
   const selExpiry = snapshot?.expiries.find(e => e.expiry === selectedExpiry) ?? null;
@@ -72,9 +82,12 @@ export const SetParamPanel: React.FC<{ selectedExpiry: number | null }> = ({ sel
       }
       return dirty ? next : d;
     });
+    // C2: an armed narrow-confirm dies with the echo — the value either
+    // got applied or changed externally; never carry an armed state across.
+    setNarrowArm(() => ({}));
   }, [values, instances]);
 
-  const apply = (r: RowInst) => {
+  const doApply = (r: RowInst) => {
     const draft = drafts[r.fullKey];
     const v = parseFloat(draft ?? '');
     if (!isFinite(v)) return;
@@ -82,16 +95,52 @@ export const SetParamPanel: React.FC<{ selectedExpiry: number | null }> = ({ sel
     const ok = sendCommand(JSON.stringify({ cmd: 'set_param', key: r.fullKey, value: v, cmdSeq: Date.now() % 100000 }));
     if (!ok) return;
     setDrafts(d => { const n = { ...d }; delete n[r.fullKey]; return n; });
+    setNarrowArm(a => { const n = { ...a }; delete n[r.fullKey]; return n; });
+  };
+
+  const apply = (r: RowInst) => {
+    const cur = values ? r.def.get(values, r.exp) : null;
+    const v = parseFloat(drafts[r.fullKey] ?? '');
+    // C2: spread-class narrowing >30% needs the two-tap confirm.
+    if (NARROW_KEYS.has(r.def.base) && cur != null && isFinite(v) && v < cur * NARROW_RATIO) {
+      if (!narrowArm[r.fullKey]) {
+        setNarrowArm(a => ({ ...a, [r.fullKey]: true }));
+        return;
+      }
+    }
+    doApply(r);
+  };
+
+  const resetDefault = (r: RowInst) => {
+    if (!connected || r.exp === null) return;   // PARAMRESET is per-expiry only
+    const ok = sendCommand(JSON.stringify({ cmd: 'reset_param', key: r.fullKey, cmdSeq: Date.now() % 100000 }));
+    if (!ok) return;
+    setDrafts(d => { const n = { ...d }; delete n[r.fullKey]; return n; });
+    setNarrowArm(a => { const n = { ...a }; delete n[r.fullKey]; return n; });
   };
 
   const renderRow = (r: RowInst) => {
     const cur = values ? r.def.get(values, r.exp) : null;
     const draft = drafts[r.fullKey];
+    // Batch 3 (§E): diff badge vs the config baseline + provenance in the
+    // row title ("which operator value is live, since when, via what").
+    const dflt = defaults ? defaults[r.fullKey] : undefined;
+    const offDefault = dflt != null && cur != null && Math.abs(cur - dflt) > 1e-12;
+    const stamp = meta?.[r.fullKey];
+    const stampTxt = stamp?.ts
+      ? ` ${stamp.by || 'ui'}@${new Date(stamp.ts * 1000).toLocaleTimeString()}`
+      : '';
     // Audit 11-23: current value and editor share ONE cell — the input's
     // placeholder shows the live value; typing reveals a commit button.
+    const armed = !!narrowArm[r.fullKey];
     return (
-      <tr key={r.fullKey} title={`key=${r.fullKey} current=${cur ?? '?'} range=[${r.def.min},${r.def.max}]`}>
-        <td className="border border-gray-200 px-1 text-gray-600 font-mono whitespace-nowrap">{r.def.label}</td>
+      <tr key={r.fullKey} title={`key=${r.fullKey} current=${cur ?? '?'} range=[${r.def.min},${r.def.max}]${offDefault ? ` default=${dflt}` : ''}${stampTxt}`}>
+        <td className="border border-gray-200 px-1 text-gray-600 font-mono whitespace-nowrap">
+          {r.def.label}
+          {offDefault && (
+            <span className="ml-1 px-0.5 rounded bg-amber-100 text-amber-700 text-[9px]" title={`config default = ${dflt}`}>≠cfg</span>
+          )}
+        </td>
         <td className="border border-gray-200 px-1">
           <div className="flex items-center gap-1">
             <input
@@ -107,11 +156,26 @@ export const SetParamPanel: React.FC<{ selectedExpiry: number | null }> = ({ sel
             />
             {draft != null && draft !== '' && (
               <button
-                className={`px-1.5 py-0.5 rounded text-white text-[10px] ${readonly || !connected ? 'bg-gray-300 cursor-not-allowed' : 'bg-blue-600 hover:bg-blue-500'}`}
+                className={`px-1.5 py-0.5 rounded text-white text-[10px] ${readonly || !connected ? 'bg-gray-300 cursor-not-allowed'
+                  : armed ? 'bg-orange-500 hover:bg-orange-400' : 'bg-blue-600 hover:bg-blue-500'}`}
                 disabled={readonly || !connected}
                 onClick={() => apply(r)}
+                title={armed ? 'narrowing >30% — tap again to confirm' : undefined}
               >
-                set
+                {armed ? 'confirm' : 'set'}
+              </button>
+            )}
+            {/* Batch 3 (§D-3): restore the config default (PARAMRESET).
+                Per-expiry rows only; shown whenever the live value differs
+                from the baseline — the symmetric undo of set. */}
+            {r.exp !== null && offDefault && (
+              <button
+                className={`px-1 py-0.5 rounded text-[10px] border ${readonly || !connected ? 'text-gray-300 border-gray-200 cursor-not-allowed' : 'text-gray-500 border-gray-300 hover:bg-gray-100'}`}
+                disabled={readonly || !connected}
+                onClick={() => resetDefault(r)}
+                title={`PARAMRESET — restore config default (${dflt})`}
+              >
+                ↺
               </button>
             )}
           </div>

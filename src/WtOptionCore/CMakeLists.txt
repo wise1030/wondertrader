@@ -324,6 +324,11 @@ target_link_libraries(test_expiry_hotpush PRIVATE WtOptionCore WtCore WTSTools W
 target_include_directories(test_expiry_hotpush PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_expiry_hotpush COMMAND test_expiry_hotpush)
 
+# Test: batch-3 hot_params.json v2 codec (HotParamStore.h, header-only)
+add_executable(test_hotparam_store tests/test_hotparam_store.cpp)
+target_include_directories(test_hotparam_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_hotparam_store COMMAND test_hotparam_store)
+
 # Test: Phase 2 command handlers
 add_executable(test_command_handlers tests/test_command_handlers.cpp)
 target_link_libraries(test_command_handlers PRIVATE WtOptionCore WtCore WTSTools WTSUtils)

@@ -8,6 +8,7 @@
 #pragma once
 
 #include "HftStrategyDefs.h"
+#include "HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
 #include "IHftStraCtx.h"
 #include "WTSVariant.hpp"
 #include "WTSSessionInfo.hpp"
@@ -688,7 +689,10 @@ private:
     void persistHotParam(const std::string& key, double value);
     // Rewrite the existing persistence file after the session date is known.
     // A null updateKey means normalization only (no parameter value changes).
-    void writeHotParams(const std::string* updateKey, double updateValue);
+    /// Batch 3: full-file rewrite from _hotStamps (v2 format).  Expired
+    /// per-expiry keys are pruned; a session-boundary call must not create
+    /// a new file from an empty stamp set (preserves the P1 recovery rule).
+    void writeHotParams(bool dropKey = false, const std::string& dropKeyName = "");
     void persistHotParamsForSession();
 
     // ------------------------------------------------------------------
@@ -705,10 +709,27 @@ private:
         const char* expField = nullptr;  // per-expiry echo field (targDelta/...)
         std::function<void(uint32_t exp, double)> write;  // global: exp ignored
         std::function<double(uint32_t exp)> read;         // effective value
+        // Batch 3 (§D-3/§E): drop the hot override for one expiry (hot map
+        // erase, fallback to the config default) and the config baseline
+        // itself (snapshot defaults for the UI diff badge).  erase is null
+        // for global keys (their baseline lives in the fallback member).
+        std::function<void(uint32_t exp)> erase;
+        std::function<double(uint32_t exp)> defaultRead;
     };
     std::vector<ParamDesc> _paramRegistry;
     bool _replayingHotParams = false;    // P2: suppress alert toasts on replay
+    /// Batch 3 (§D-3/§E): provenance of every persisted hot value — fed to
+    /// the snapshot meta echo and serialized into hot_params.json v2
+    /// ({"v","ts","by"}; decode tolerates v1 bare numbers).
+    std::map<std::string, wt_option::hotparam::HotParamStamp> _hotStamps;
     void buildParamRegistry();
+    /// Batch 3 (§C3): override mk/mkExp [lo,hi] from config `param_ranges`
+    /// (object of base -> [lo,hi] | {min,max}) — per-product ranges without
+    /// code changes.  Unknown keys warn and are ignored.
+    void applyParamRangesFromConfig();
+    /// Batch 3 (§D-3): drop one hot override and re-push the config default
+    /// (PARAMRESET,<key>).  Refuses global keys (baseline == restart default).
+    bool resetHotParam(const std::string& key, std::string& err);
     const ParamDesc* findParamDesc(const std::string& key, uint32_t& exp) const;
     void appendParamAudit(const std::string& key, double oldV, double newV);
     size_t replayHotParams();   // returns number of params applied
