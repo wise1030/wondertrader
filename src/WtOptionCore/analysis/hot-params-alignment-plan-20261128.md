@@ -146,6 +146,25 @@ v2 曾论证的 D1 时序问题（replay 时 `_curSessionDate==0` 会破坏盘�
 5. 启动后核验：replay 逐键日志无残留键、"PARAMS HOT UPDATE"后的生效值、
    UI 面板与 erc 实际值一致。
 
+**批次 1 部署记录（2026-11-29 22:23，生产 129.211.5.54）**：
+
+- so md5 `1e0a106d`（新批次 1 构建，备份 `libWtOptionCore.so.bak-20261129-batch1` =
+  45ce5277 义务合规版）；config/hot_params.json 同名 `.bak-20261129-batch1` 备份；
+- hot_params.json 清理：`sprd_fwd:202701`、`sprd_atmvol:202701` 移除，保留 4 键
+  （sticky_base / targ_vega:202701 / trade_shock_ticks / volcurve_weight），
+  replay 日志核对一致（"4 params restored"）；
+- 止血项落地（option OQM）：`wait_for_cancels: false`、`cancel_max_retries: 1`、
+  `cancel_ack_timeout_ms: 5000`——future OQM 未动（最小变更面，可归因）；
+- **canary 功能验证**（nc 直发 wire）：`SETPARAM sprd_fwd:202701 = 5` →
+  被接受（新 clamp [0,50] 生效，旧 [0,1] 会拒绝）+ 触发 C1 告警
+  `"sprd_fwd = 5 is below 1 futures tick (10)"`（tick 正确取自 hedge comminfo）
+  + 回显 `(was 10)`（config 10.0 已进 erc）→ 设回 10 无告警（无告警路径 ✓）；
+- 遗留：canary 在 hot_params.json 留下 `sprd_fwd:202701=10.0`（与 config 等值的
+  良性覆盖，v3 持久语义下无害；批次 3 PARAMRESET 上线后可清）；
+- 日志观察项：`enableExpiry` 行仍显示硬编码默认（sprd_fwd=0.01）——其调用先于
+  `setExpirySpread` 推送 config 值，日志位置具误导性，批次 2 修复 EXPIRYENABLE
+  重推缺口时一并调整。
+
 ## G. 明确不做
 
 - alpha 权重热调（既定要求）；
