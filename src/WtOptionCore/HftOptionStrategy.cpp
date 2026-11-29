@@ -4723,7 +4723,12 @@ void HftOptionStrategy::buildParamRegistry()
           [](const ExpiryConfig& e) { return e.targ_delta; });
     mkExp("targ_vega", -5000, 5000, "targVega", _hotTargVega,
           [](const ExpiryConfig& e) { return e.targ_vega; });
-    mkExp("sprd_fwd", 0, 1, "sprdFwd", _hotSprdFwd,
+    // B1 (2026-11-28): [0,1] was dimensionally wrong for cu — sprd_fwd is
+    // the forward's actual bid/ask spread in yuan (cu futures tick = 10), so
+    // the correct value was unreachable while a meaningless 1.0 was legal
+    // (the 11-27 14:14 tune hit exactly this ceiling).  Sub-tick values are
+    // still legal but warned by the C1 sanity guardrail in setHotParam.
+    mkExp("sprd_fwd", 0, 50, "sprdFwd", _hotSprdFwd,
           [](const ExpiryConfig& e) { return e.sprd_fwd; });
     mkExp("sprd_atmvol", 0, 1, "sprdAtmvol", _hotSprdAtmvol,
           [](const ExpiryConfig& e) { return e.sprd_atmvol; });
@@ -4759,6 +4764,57 @@ void HftOptionStrategy::appendParamAudit(const std::string& key, double oldV, do
     char buf[32] = {0};
     std::strftime(buf, sizeof buf, "%F %T", std::localtime(&t));
     out << buf << "," << key << "," << oldV << "," << newV << "\n";
+}
+
+// ============================================================================
+// C1 (2026-11-28): dimensional sanity guardrails for spread-like hot params
+// (hot-params-alignment-plan-20261128.md §C).  Warn-only: the value still
+// applies — operator intent wins, we just make the dimensional consequence
+// visible at set time.  The pure decision (unit-tested) lives in
+// quote_risk::sprdHotParamSanity; here we only gather ctx-aware inputs and
+// format the message.  Hard-reject cases (max_qsize < min_quote_qty,
+// obligation conflict) arrive with the batch-2 hot params.
+// ============================================================================
+double HftOptionStrategy::futuresPriceTick(uint32_t exp) const
+{
+    auto it = _expiryConfigs.find(exp);
+    if (it == _expiryConfigs.end() || !_ctx) return 0.0;
+    const std::string& hc = it->second.hedgeCode;
+    const std::string& code = !hc.empty() ? hc : it->second.underlyingCode;
+    if (code.empty()) return 0.0;
+    auto ci = CodeHelper::extractStdCode(code.c_str(), nullptr);
+    std::string prodKey = fmt::format("{}.{}", ci._exchg, ci._product);
+    WTSCommodityInfo* cinfo = _ctx->stra_get_comminfo(prodKey.c_str());
+    return cinfo ? cinfo->getPriceTick() : 0.0;
+}
+
+std::string HftOptionStrategy::hotParamSanityMsg(const ParamDesc& d,
+    uint32_t exp, double value) const
+{
+    if (!d.perExpiry || exp == 0) return "";
+    if (d.base != "sprd_fwd" && d.base != "sprd_atmvol") return "";
+    auto it = _expiryConfigs.find(exp);
+    double cfgDefault = 0.0, futTick = 0.0;
+    if (it != _expiryConfigs.end()) {
+        cfgDefault = (d.base == "sprd_fwd") ? it->second.sprd_fwd
+                                            : it->second.sprd_atmvol;
+    }
+    if (d.base == "sprd_fwd")
+        futTick = futuresPriceTick(exp);
+    const auto s = wt_option::quote_risk::sprdHotParamSanity(d.base, value, cfgDefault, futTick);
+    switch (s) {
+    case wt_option::quote_risk::SprdSanity::SPRD_FWD_SUB_TICK:
+        return fmt::format("sprd_fwd = {} is below 1 futures tick ({}) — "
+            "core_spread delta term and rp_delta(=sprd_fwd/2) are dead; "
+            "semantic is the forward's ACTUAL bid/ask spread in yuan",
+            value, futTick);
+    case wt_option::quote_risk::SprdSanity::SPRD_ATMVOL_NARROW:
+        return fmt::format("sprd_atmvol = {} is >50% below config default "
+            "({}) — tight quotes raise repricing/fill churn in trends",
+            value, cfgDefault);
+    default:
+        return "";
+    }
 }
 
 // ============================================================================
@@ -4996,11 +5052,26 @@ void HftOptionStrategy::registerCommands()
             err = fmt::format("{} out of range [{},{}]", key, d->min, d->max);
             return false;
         }
+        // C1 (hot-params-alignment-plan §C, 2026-11-28): dimensional sanity
+        // warning — warn-only, the value still applies below.  Replay is
+        // exempt here: persisted values were operator-approved when set,
+        // ctx/tick lookups may be unbound during startup, and toasts are
+        // suppressed anyway — replay only range-clamps.
+        if (!_replayingHotParams) {
+            const std::string warn = hotParamSanityMsg(*d, exp, value);
+            if (!warn.empty()) {
+                WTSLogger::log_by_cat("strategy", LL_WARN,
+                    "hot-param sanity: {}", warn);
+                pushUiAlert(0, "hot-param sanity: " + warn);
+            }
+        }
         const double oldValue = d->read(exp);
         d->write(exp, value);
         _hotUpdatePending.store(true, std::memory_order_release);
         WTSLogger::log_by_cat("strategy", LL_INFO,
-            "UI SETPARAM: {} = {} (was {})", key, value, oldValue);
+            "{}: {} = {} (was {})",
+            _replayingHotParams ? "hot-param replay" : "UI SETPARAM",
+            key, value, oldValue);
         if (d->persist) persistHotParam(key, value);   // P1 batch-5.4
         appendParamAudit(key, oldValue, value);
         // P2: explicit UI回显 — toast via the existing alert frame (startup

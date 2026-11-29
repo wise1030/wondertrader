@@ -17,11 +17,15 @@
  *                   `return false`).
  * stickyScaleFor  — sticky band downweight under risk pressure: 1.0 while
  *                   maxRisk ≤ 0.5, linearly down to 0.0 at maxRisk ≥ 1.0.
+ * sprdHotParamSanity — C1 dimensional sanity guardrail for spread-like hot
+ *                   params (analysis/hot-params-alignment-plan-20261128.md §C):
+ *                   warn-only, the value still applies.
  */
 #pragma once
 
 #include <algorithm>
 #include <cmath>
+#include <string>
 
 namespace wt_option {
 
@@ -143,6 +147,43 @@ inline double escalateBlackout(double secSinceLastTrigger, double curBlackout,
     if (secSinceLastTrigger <= curBlackout)
         return clampd(curBlackout * 2.0, base, maxBlackout);
     return base;
+}
+
+// ---- C1 hot-param dimensional sanity (hot-params-alignment-plan §C) ----
+
+// Warning kinds for spread-like hot params. Warn-only by design: operator
+// intent wins, we just make the dimensional consequence visible at set time.
+// Batch-2 extension point: obligation-conflict HARD rejects
+// (max_qsize < min_quote_qty) will be a separate rejected-returning check.
+enum class SprdSanity : int {
+    OK = 0,
+    SPRD_FWD_SUB_TICK = 1,   // below 1 futures tick — delta term / rp_delta dead
+    SPRD_ATMVOL_NARROW = 2,  // >50% below config default — churn risk in trends
+};
+
+// Decision core for the C1 guardrail. Inputs the caller (strategy) gathers:
+//   futTick    — futures-side price tick of the expiry's hedge commodity
+//                (0 = unknown → check passes; replay / early-startup path).
+//   cfgDefault — the expiry's config baseline for this param (0 = unknown).
+// Checks:
+//   - sprd_fwd < 1 futures tick: the semantic is the forward's ACTUAL
+//     bid/ask spread in yuan (000300 sample: 0.10; cu: ~10 = 1 tick).
+//     Below one tick both the core_spread delta term (δ²·s_f²) and
+//     rp_delta (= 0.5·sprd_fwd) collapse — 11-27's config 0.02 vs cu
+//     tick 10 was exactly this trap.
+//   - sprd_atmvol < 50% of the config default: heavy tightening was the
+//     other half of the 11-27 storm setup (0.15 → 0.05 ⇒ ATM half-spread
+//     ≈ 1.8 option ticks); flag it so tightening stays a conscious act.
+inline SprdSanity sprdHotParamSanity(const std::string& base, double value,
+                                     double cfgDefault, double futTick) {
+    if (base == "sprd_fwd") {
+        if (futTick > 0 && value < futTick)
+            return SprdSanity::SPRD_FWD_SUB_TICK;
+    } else if (base == "sprd_atmvol") {
+        if (cfgDefault > 0 && value < cfgDefault * 0.5)
+            return SprdSanity::SPRD_ATMVOL_NARROW;
+    }
+    return SprdSanity::OK;
 }
 
 } // namespace quote_risk

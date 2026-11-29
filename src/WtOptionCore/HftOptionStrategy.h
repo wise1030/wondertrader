@@ -701,6 +701,17 @@ private:
     void appendParamAudit(const std::string& key, double oldV, double newV);
     size_t replayHotParams();   // returns number of params applied
 
+    // C1 (2026-11-28, hot-params-alignment-plan §C): dimensional sanity
+    // warning for spread-like hot params — warn-only (value still applies),
+    // empty string = sane.  The pure decision lives in
+    // quote_risk::sprdHotParamSanity (unit-tested); this gathers ctx-aware
+    // inputs (config default, futures tick) and formats the message.
+    // Replay path is exempt at the call site (see setHotParam).
+    std::string hotParamSanityMsg(const ParamDesc& d, uint32_t exp, double value) const;
+    /// Futures-side price tick for an expiry (hedge, else underlying
+    /// commodity).  0 = unknown (no ctx / unconfigured) — sanity passes.
+    double futuresPriceTick(uint32_t exp) const;
+
     /// P1 follow-up: runtime per-expiry quoting on/off (hot command
     /// EXPIRYENABLE,<expiry>,<on|off>).  Hot-off stages cancels for the
     /// expiry's live quotes; hot-on re-runs the initial per-expiry pricer

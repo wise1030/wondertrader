@@ -314,6 +314,10 @@ target_link_libraries(test_hedge_coordinator PRIVATE WtOptionCore WtCore WTSTool
 target_include_directories(test_hedge_coordinator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_hedge_coordinator COMMAND test_hedge_coordinator)
 
+# Test: C1 hot-param dimensional sanity guardrail (header-only, hot-params-alignment-plan §C)
+add_executable(test_hotparam_sanity tests/test_hotparam_sanity.cpp)
+add_test(NAME test_hotparam_sanity COMMAND test_hotparam_sanity)
+
 # Test: Phase 2 command handlers
 add_executable(test_command_handlers tests/test_command_handlers.cpp)
 target_link_libraries(test_command_handlers PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
