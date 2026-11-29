@@ -318,6 +318,12 @@ add_test(NAME test_hedge_coordinator COMMAND test_hedge_coordinator)
 add_executable(test_hotparam_sanity tests/test_hotparam_sanity.cpp)
 add_test(NAME test_hotparam_sanity COMMAND test_hotparam_sanity)
 
+# Test: batch-2 expiry hot-push contract (P0-1 no-clobber, find-only setters)
+add_executable(test_expiry_hotpush tests/test_expiry_hotpush.cpp)
+target_link_libraries(test_expiry_hotpush PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
+target_include_directories(test_expiry_hotpush PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_expiry_hotpush COMMAND test_expiry_hotpush)
+
 # Test: Phase 2 command handlers
 add_executable(test_command_handlers tests/test_command_handlers.cpp)
 target_link_libraries(test_command_handlers PRIVATE WtOptionCore WtCore WTSTools WTSUtils)

@@ -423,7 +423,10 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
                 // explicit value overrides here.
                 e->has("min_strikes_for_synthetic") ? static_cast<int>(e->getInt32("min_strikes_for_synthetic")) : -1,
                 // 2026-11-27: obligation floor (per-side minimum quote size)
-                e->has("min_quote_qty") ? static_cast<int32_t>(e->getInt32("min_quote_qty")) : 1
+                e->has("min_quote_qty") ? static_cast<int32_t>(e->getInt32("min_quote_qty")) : 1,
+                // 2026-11-29 batch 2: futures-leg spread (B2 — de-hardcode
+                // the 100.0 that lived in enableExpiry/lazy-init)
+                e->has("sprd_fut") ? e->getDouble("sprd_fut") : 100.0
             };
             // B14: Parse secondary hedge codes
             if (e->has("secondaryHedgeCodes")) {
@@ -1488,22 +1491,12 @@ void HftOptionStrategy::setupPricer()
 
         // Configure expiry risk from _expiryConfigs
         for (const auto& [exp, ec] : _expiryConfigs) {
-            if (ec.enable) {
-                _compositePricer->enableExpiry(exp, ec.delta_min, ec.delta_max);
-                _compositePricer->setMaxPosQty(exp, ec.max_qsize, ec.max_pos_stk, ec.max_pos_opt);
-                _compositePricer->setMinQuoteQty(exp, ec.min_quote_qty);
-                _compositePricer->setExpiryCloseParams(exp, ec.enable_auto_close,
-                    static_cast<int32_t>(ec.close_pos_thresh));
-            }
-            // P1 batch-5.2: greek targets feed the risk-shift normalization
-            // (delta/vega buckets skew quotes toward the target book).
-            _compositePricer->setExpiryTargets(exp, ec.targ_delta, ec.targ_vega);
-            // Audit 11-23: the per-expiry spread params were loaded into
-            // _expiryConfigs but NEVER pushed to the pricer (enableExpiry
-            // only carries the delta band), so config sprd_* was dead while
-            // the hot key path worked.  Push them at init; the hot keys can
-            // still override afterwards.
-            _compositePricer->setExpirySpread(exp, ec.sprd_fwd, ec.sprd_atmvol, ec.sprd_corr);
+            // Batch 2 (hot-params-alignment-plan §A/P0-1): ONE canonical
+            // hot-aware push (config baseline at init — the hot maps are
+            // empty until replay re-pushes through applyHotParams).  This
+            // replaces the five individual setters whose divergent paths let
+            // EXPIRYENABLE on reset operator-tuned sprd values (11-27 P0-1).
+            pushExpiryHotAware(exp, ec.enable);
             if (ec.volcurve_weight >= 0.0)
                 _compositePricer->setGvvWeightPerExpiry(exp, ec.volcurve_weight);
         }
@@ -4734,6 +4727,24 @@ void HftOptionStrategy::buildParamRegistry()
           [](const ExpiryConfig& e) { return e.sprd_atmvol; });
     mkExp("sprd_corr", -1, 1, "sprdCorr", _hotSprdCorr,
           [](const ExpiryConfig& e) { return e.sprd_corr; });
+    // Batch 2 (hot-params-alignment-plan §A): quoting/obligation params —
+    // quantbox GUI parity (delta band, position caps, futures spread,
+    // auto-close).  max_qsize carries the C1 obligation hard-reject in
+    // setHotParam (never below min_quote_qty).
+    mkExp("delta_min", 0, 0.5, "deltaMin", _hotDeltaMin,
+          [](const ExpiryConfig& e) { return e.delta_min; });
+    mkExp("delta_max", 0.5, 1, "deltaMax", _hotDeltaMax,
+          [](const ExpiryConfig& e) { return e.delta_max; });
+    mkExp("max_qsize", 1, 10, "maxQsize", _hotMaxQsize,
+          [](const ExpiryConfig& e) { return e.max_qsize; });
+    mkExp("max_pos_stk", 0, 500, "maxPosStk", _hotMaxPosStk,
+          [](const ExpiryConfig& e) { return e.max_pos_stk; });
+    mkExp("max_pos_opt", 0, 500, "maxPosOpt", _hotMaxPosOpt,
+          [](const ExpiryConfig& e) { return e.max_pos_opt; });
+    mkExp("sprd_fut", 0, 100, "sprdFut", _hotSprdFut,
+          [](const ExpiryConfig& e) { return e.sprd_fut; });
+    mkExp("enable_auto_close", 0, 1, "autoClose", _hotAutoClose,
+          [](const ExpiryConfig& e) { return e.enable_auto_close ? 1.0 : 0.0; });
 }
 
 const HftOptionStrategy::ParamDesc* HftOptionStrategy::findParamDesc(
@@ -4815,6 +4826,50 @@ std::string HftOptionStrategy::hotParamSanityMsg(const ParamDesc& d,
     default:
         return "";
     }
+}
+
+// ============================================================================
+// Batch 2 (hot-params-alignment-plan-20261128.md §A/P0-1): the single
+// canonical per-expiry push.  Startup (setupPricer), EXPIRYENABLE on and
+// applyHotParams all share this path — no toggle can diverge and silently
+// reset tuned values (the 11-27 P0-1 bug: off→on reset hot sprd_* to the
+// enableExpiry hardcodes while the UI echo kept showing them).
+// ============================================================================
+void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
+{
+    if (!_compositePricer) return;
+    auto ecIt = _expiryConfigs.find(exp);
+    if (ecIt == _expiryConfigs.end()) return;
+    const ExpiryConfig& ec = ecIt->second;
+    auto hget = [](const std::map<uint32_t, double>& m, uint32_t e, double def) {
+        auto it = m.find(e);
+        return it != m.end() ? it->second : def;
+    };
+
+    const double targD   = hget(_hotTargDelta, exp, ec.targ_delta);
+    const double targV   = hget(_hotTargVega, exp, ec.targ_vega);
+    const double sprdFwd = hget(_hotSprdFwd, exp, ec.sprd_fwd);
+    const double sprdAtm = hget(_hotSprdAtmvol, exp, ec.sprd_atmvol);
+    const double sprdCorr = hget(_hotSprdCorr, exp, ec.sprd_corr);
+    const double sprdFut = hget(_hotSprdFut, exp, ec.sprd_fut);
+    const double dMin    = hget(_hotDeltaMin, exp, ec.delta_min);
+    const double dMax    = hget(_hotDeltaMax, exp, ec.delta_max);
+    const int32_t qsize  = static_cast<int32_t>(hget(_hotMaxQsize, exp, ec.max_qsize));
+    const int32_t posStk = static_cast<int32_t>(hget(_hotMaxPosStk, exp, ec.max_pos_stk));
+    const int32_t posOpt = static_cast<int32_t>(hget(_hotMaxPosOpt, exp, ec.max_pos_opt));
+    const bool autoClose = hget(_hotAutoClose, exp, ec.enable_auto_close ? 1.0 : 0.0) != 0.0;
+
+    if (enableIt)
+        _compositePricer->enableExpiry(exp, dMin, dMax);   // creates the erc when cold
+    else
+        _compositePricer->setDeltaBand(exp, dMin, dMax);   // find-only, no materialize
+    _compositePricer->setExpirySpread(exp, sprdFwd, sprdAtm, sprdCorr);
+    _compositePricer->setSprdFut(exp, sprdFut);
+    _compositePricer->setMaxPosQty(exp, qsize, posStk, posOpt);
+    _compositePricer->setMinQuoteQty(exp, ec.min_quote_qty);   // obligation floor: config-only
+    _compositePricer->setExpiryCloseParams(exp, autoClose,
+        static_cast<int32_t>(ec.close_pos_thresh));
+    _compositePricer->setExpiryTargets(exp, targD, targV);
 }
 
 // ============================================================================
@@ -4946,25 +5001,11 @@ bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
     if (!_compositePricer) return false;
 
     if (enable) {
-        // Full initial configuration (mirrors the setupPricer loop) — a
-        // cold expiry has no erc entry yet.
-        _compositePricer->enableExpiry(exp, ec.delta_min, ec.delta_max);
-        _compositePricer->setMaxPosQty(exp, ec.max_qsize, ec.max_pos_stk, ec.max_pos_opt);
-        _compositePricer->setMinQuoteQty(exp, ec.min_quote_qty);
-        _compositePricer->setExpiryCloseParams(exp, ec.enable_auto_close,
-            static_cast<int32_t>(ec.close_pos_thresh));
-        // Audit 11-23: replay merged with the hot maps (hot value wins) —
-        // a quoting toggle must not silently reset operator-tuned targets.
-        const double td = _hotTargDelta.count(exp) ? _hotTargDelta[exp] : ec.targ_delta;
-        const double tv = _hotTargVega.count(exp) ? _hotTargVega[exp] : ec.targ_vega;
-        _compositePricer->setExpiryTargets(exp, td, tv);
-        // Audit 11-23 (P0): volcurve_weight is NOT re-applied here.  It has
-        // a live hot channel now (SETPARAM volcurve_weight), and replaying
-        // the config snapshot on a quoting toggle would silently overwrite
-        // the operator's runtime tuning (also pinning this month to a
-        // per-expiry override that shadows the global hot value forever).
-        // Config-level per-expiry weights are applied once at init
-        // (setupPricer loop); runtime state owns the value afterwards.
+        // Batch 2 (P0-1): one canonical hot-aware push — a quoting toggle
+        // must not silently reset operator-tuned values (the old path called
+        // enableExpiry with config values, whose unconditional sprd reset
+        // wiped hot sprd_* while the UI echo kept showing them).
+        pushExpiryHotAware(exp, /*enableIt=*/true);
     } else {
         _compositePricer->setExpiryEnabled(exp, false);
     }
@@ -5063,6 +5104,22 @@ void HftOptionStrategy::registerCommands()
                 WTSLogger::log_by_cat("strategy", LL_WARN,
                     "hot-param sanity: {}", warn);
                 pushUiAlert(0, "hot-param sanity: " + warn);
+            }
+            // C1 hard reject (batch 2, plan §C): the ONE hard-reject case —
+            // quote size may never drop below the obligation floor.
+            // (Replay-exempt: persisted values were operator-approved when
+            // set, under the same rule.)
+            if (d->base == "max_qsize") {
+                auto ecIt = _expiryConfigs.find(exp);
+                if (ecIt != _expiryConfigs.end()
+                    && value < ecIt->second.min_quote_qty) {
+                    err = fmt::format("max_qsize {} < min_quote_qty {} "
+                        "(obligation floor) — rejected",
+                        value, ecIt->second.min_quote_qty);
+                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                        "hot-param reject: {} — {}", key, err);
+                    return false;
+                }
             }
         }
         const double oldValue = d->read(exp);
@@ -5468,34 +5525,26 @@ void HftOptionStrategy::applyHotParams()
         // Audit 11-23: per-expiry hot params (targ_*/sprd_*:<exp>).  Merge
         // each key with its config default so a single-key hot set never
         // clobbers the sibling parameter's current effective value.
+        // Audit 11-23 (batch-2 refactor): ONE canonical hot-aware push per
+        // expiry that owns any per-expiry hot key.  Merge semantics inside
+        // pushExpiryHotAware: hot map wins, config default fallback — a
+        // single-key set never clobbers the sibling parameters.
         {
             std::set<uint32_t> exps;
             for (const auto& [e, _] : _hotTargDelta) exps.insert(e);
             for (const auto& [e, _] : _hotTargVega) exps.insert(e);
-            for (uint32_t e : exps) {
-                const auto ec = _expiryConfigs.find(e);
-                const double d = _hotTargDelta.count(e) ? _hotTargDelta[e]
-                    : (ec != _expiryConfigs.end() ? ec->second.targ_delta : 0.0);
-                const double v = _hotTargVega.count(e) ? _hotTargVega[e]
-                    : (ec != _expiryConfigs.end() ? ec->second.targ_vega : 0.0);
-                _compositePricer->setExpiryTargets(e, d, v);
-            }
-        }
-        {
-            std::set<uint32_t> exps;
             for (const auto& [e, _] : _hotSprdFwd) exps.insert(e);
             for (const auto& [e, _] : _hotSprdAtmvol) exps.insert(e);
             for (const auto& [e, _] : _hotSprdCorr) exps.insert(e);
-            for (uint32_t e : exps) {
-                const auto ec = _expiryConfigs.find(e);
-                const double f = _hotSprdFwd.count(e) ? _hotSprdFwd[e]
-                    : (ec != _expiryConfigs.end() ? ec->second.sprd_fwd : 0.01);
-                const double a = _hotSprdAtmvol.count(e) ? _hotSprdAtmvol[e]
-                    : (ec != _expiryConfigs.end() ? ec->second.sprd_atmvol : 0.1);
-                const double c = _hotSprdCorr.count(e) ? _hotSprdCorr[e]
-                    : (ec != _expiryConfigs.end() ? ec->second.sprd_corr : 0.0);
-                _compositePricer->setExpirySpread(e, f, a, c);
-            }
+            for (const auto& [e, _] : _hotSprdFut) exps.insert(e);
+            for (const auto& [e, _] : _hotDeltaMin) exps.insert(e);
+            for (const auto& [e, _] : _hotDeltaMax) exps.insert(e);
+            for (const auto& [e, _] : _hotMaxQsize) exps.insert(e);
+            for (const auto& [e, _] : _hotMaxPosStk) exps.insert(e);
+            for (const auto& [e, _] : _hotMaxPosOpt) exps.insert(e);
+            for (const auto& [e, _] : _hotAutoClose) exps.insert(e);
+            for (uint32_t e : exps)
+                pushExpiryHotAware(e, /*enableIt=*/false);
         }
         WTSLogger::log_by_cat("strategy", LL_INFO,
             "  alpha weights: vega={} frontfut={} delta={} atmsig={} rollema={} | volcurve_weight={}"
@@ -5719,6 +5768,19 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
                 const double sc = _hotSprdCorr.count(kv.first)
                     ? _hotSprdCorr[kv.first] : ecIt->second.sprd_corr;
                 ev.hasSprd = true; ev.sprdFwd = sf; ev.sprdAtmvol = sav; ev.sprdCorr = sc;
+                // Batch 2: quoting/obligation echo (hot-wins over config) —
+                // the SetParamPanel reads these via the schema expField.
+                auto hEcho = [&](const std::map<uint32_t, double>& m, double def) {
+                    auto hm = m.find(kv.first);
+                    return hm != m.end() ? hm->second : def;
+                };
+                ev.deltaMin = hEcho(_hotDeltaMin, ecIt->second.delta_min);
+                ev.deltaMax = hEcho(_hotDeltaMax, ecIt->second.delta_max);
+                ev.maxQsize = static_cast<int32_t>(hEcho(_hotMaxQsize, ecIt->second.max_qsize));
+                ev.maxPosStk = static_cast<int32_t>(hEcho(_hotMaxPosStk, ecIt->second.max_pos_stk));
+                ev.maxPosOpt = static_cast<int32_t>(hEcho(_hotMaxPosOpt, ecIt->second.max_pos_opt));
+                ev.sprdFut = hEcho(_hotSprdFut, ecIt->second.sprd_fut);
+                ev.autoClose = hEcho(_hotAutoClose, ecIt->second.enable_auto_close ? 1.0 : 0.0);
             }
             v.expiries.push_back(std::move(ev));
         }

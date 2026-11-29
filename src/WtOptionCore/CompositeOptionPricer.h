@@ -453,6 +453,30 @@ public:
         }
     }
 
+    /// Batch 2 (hot-params-alignment-plan §A/P0-1): narrow hot-push setters.
+    /// Find-only (never create an erc entry — creation belongs to
+    /// enableExpiry / the pricer lazy-init); setDeltaBand deliberately does
+    /// NOT touch sprd_* (the old enableExpiry reuse clobbered them).
+    void setDeltaBand(uint32_t exp, double deltaMin, double deltaMax) {
+        auto it = m_mapExpiryRiskConfig.find(exp);
+        if (it != m_mapExpiryRiskConfig.end()) {
+            it->second.delta_min = deltaMin;
+            it->second.delta_max = deltaMax;
+        }
+    }
+    void setSprdFut(uint32_t exp, double sprdFut) {
+        auto it = m_mapExpiryRiskConfig.find(exp);
+        if (it != m_mapExpiryRiskConfig.end())
+            it->second.sprd_fut = sprdFut;
+    }
+
+    /// Batch 2: read-back of an expiry's effective risk config (diagnostics
+    /// + regression tests for the hot-push paths).  nullptr = no entry.
+    const ExpiryRiskConfig* findExpiryRiskConfig(uint32_t exp) const {
+        auto it = m_mapExpiryRiskConfig.find(exp);
+        return it != m_mapExpiryRiskConfig.end() ? &it->second : nullptr;
+    }
+
     // Signal management
     void setAlphaSignals(std::vector<IAlphaSignal::Ptr> sigs) { m_alphaSignals = std::move(sigs); }
     void setRiskSignals(std::vector<IRiskSignal::Ptr> sigs) { m_riskSignals = std::move(sigs); }

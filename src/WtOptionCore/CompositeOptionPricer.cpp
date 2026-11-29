@@ -167,36 +167,53 @@ CompositeOptionPricer::~CompositeOptionPricer() {
 }
 
 void CompositeOptionPricer::enableExpiry(uint32_t exp, double deltaMin, double deltaMax) {
-    auto& erc = m_mapExpiryRiskConfig[exp];
+    // Batch 2 (P0-1, hot-params-alignment-plan §A): stock sprd defaults are
+    // applied ONLY when this call CREATES the erc entry (cold expiry).  The
+    // old unconditional reset silently clobbered operator-tuned values on
+    // EXPIRYENABLE off→on (sprd_fwd 1→0.01 while the UI echo still showed
+    // the hot value).  Creation ownership: enableExpiry (here) or the pricer
+    // lazy-init — every other setter is find-only.
+    auto ret = m_mapExpiryRiskConfig.try_emplace(exp);
+    auto& erc = ret.first->second;
     erc.enable = true;
     erc.delta_min = deltaMin;
     erc.delta_max = deltaMax;
-    // Default spread parameters (same as ExpiryRiskConfig::init)
-    erc.sprd_fut = 100.0;
-    erc.sprd_fwd = 0.01;
-    erc.sprd_atmvol = 0.1;
-    erc.sprd_corr = 0.0;
+    if (ret.second) {   // newly created cold expiry → stock defaults
+        erc.sprd_fut = 100.0;
+        erc.sprd_fwd = 0.01;
+        erc.sprd_atmvol = 0.1;
+        erc.sprd_corr = 0.0;
+    }
     WTSLogger::log_by_cat("strategy", LL_INFO,
-        "CompositeOptionPricer::enableExpiry {} enable={} delta=[{},{}] sprd_fwd={} sprd_atmvol={}",
-        exp, erc.enable, erc.delta_min, erc.delta_max, erc.sprd_fwd, erc.sprd_atmvol);
+        "CompositeOptionPricer::enableExpiry {} enable={} delta=[{},{}] sprd_fwd={} sprd_atmvol={}{}",
+        exp, erc.enable, erc.delta_min, erc.delta_max, erc.sprd_fwd, erc.sprd_atmvol,
+        ret.second ? " (cold defaults)" : " (preserved)");
 }
 
 void CompositeOptionPricer::setMaxPosQty(uint32_t exp, int32_t maxQsize, int32_t maxPosStk, int32_t maxPosOpt) {
-    auto& erc = m_mapExpiryRiskConfig[exp];
-    erc.max_qsize = maxQsize;
-    erc.max_pos_stk = maxPosStk;
-    erc.max_pos_opt = maxPosOpt;
+    // Batch 2: find-only — creation belongs to enableExpiry / lazy-init
+    // (operator[] here used to materialize zero-filled erc entries for
+    // disabled expiries and let enableExpiry's reset path clobber them).
+    auto it = m_mapExpiryRiskConfig.find(exp);
+    if (it != m_mapExpiryRiskConfig.end()) {
+        it->second.max_qsize = maxQsize;
+        it->second.max_pos_stk = maxPosStk;
+        it->second.max_pos_opt = maxPosOpt;
+    }
 }
 
 void CompositeOptionPricer::setMinQuoteQty(uint32_t exp, int32_t qty) {
-    auto& erc = m_mapExpiryRiskConfig[exp];
-    erc.min_quote_qty = std::max(1, qty);
+    auto it = m_mapExpiryRiskConfig.find(exp);
+    if (it != m_mapExpiryRiskConfig.end())
+        it->second.min_quote_qty = std::max(1, qty);
 }
 
 void CompositeOptionPricer::setExpiryCloseParams(uint32_t exp, bool autoClose, int32_t closeThresh) {
-    auto& erc = m_mapExpiryRiskConfig[exp];
-    erc.enable_auto_close = autoClose;
-    erc.close_pos_thresh = closeThresh;
+    auto it = m_mapExpiryRiskConfig.find(exp);
+    if (it != m_mapExpiryRiskConfig.end()) {
+        it->second.enable_auto_close = autoClose;
+        it->second.close_pos_thresh = closeThresh;
+    }
 }
 
 // ============================================================================

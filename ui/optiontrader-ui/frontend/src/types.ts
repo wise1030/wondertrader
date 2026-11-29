@@ -78,6 +78,15 @@ export interface ExpiryView {
   sprdFwd?: number | null;
   sprdAtmvol?: number | null;
   sprdCorr?: number | null;
+  // Batch 2: quoting/obligation echo (hot-wins over config; SetParamPanel
+  // reads these via the schema expField)
+  deltaMin?: number | null;
+  deltaMax?: number | null;
+  maxQsize?: number | null;
+  maxPosStk?: number | null;
+  maxPosOpt?: number | null;
+  sprdFut?: number | null;
+  autoClose?: number | null;
 }
 
 export interface StateView {

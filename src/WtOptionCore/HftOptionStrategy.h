@@ -274,6 +274,11 @@ private:
         /// the aggregate initializer in HftOptionStrategy.cpp follows the
         /// declaration order.
         int32_t min_quote_qty = 1;
+        /// 2026-11-29 batch 2 (hot-params-alignment-plan §B2): futures-leg
+        /// bid/ask spread in yuan feeding core_spread's delta term + the
+        /// future-markup quote.  Replaces the enableExpiry/lazy-init 100.0
+        /// hardcode; quantbox per-expiry sprd_fut parity.  LAST member.
+        double sprd_fut = 100.0;
     };
     std::map<uint32_t, ExpiryConfig> _expiryConfigs;
     std::set<std::string> _hedgeCodes;  // distinct hedge codes (excluding underlying)
@@ -370,6 +375,13 @@ private:
     // quantbox 逐月 GUI 参数对齐).  Applied to the pricer in applyHotParams.
     std::map<uint32_t, double> _hotTargDelta, _hotTargVega;
     std::map<uint32_t, double> _hotSprdFwd, _hotSprdAtmvol, _hotSprdCorr;
+    // Batch 2 (hot-params-alignment-plan §A): quoting/obligation params —
+    // quantbox GUI parity.  int-typed values ride double maps (registry
+    // stores doubles; cast at the push site).
+    std::map<uint32_t, double> _hotDeltaMin, _hotDeltaMax;
+    std::map<uint32_t, double> _hotMaxQsize, _hotMaxPosStk, _hotMaxPosOpt;
+    std::map<uint32_t, double> _hotSprdFut;
+    std::map<uint32_t, double> _hotAutoClose;   // 0/1
     std::unordered_map<std::string, wt_option::PositionOffsetMgrPtr> _positionOffsets; // Per-contract offset managers
     wt_option::QuoteStatistics _quoteStats;                          // Quote statistics (session-level)
     // P1 batch-3.2: per-expiry fill-intensity estimator (AS decay fit) —
@@ -700,6 +712,14 @@ private:
     const ParamDesc* findParamDesc(const std::string& key, uint32_t& exp) const;
     void appendParamAudit(const std::string& key, double oldV, double newV);
     size_t replayHotParams();   // returns number of params applied
+
+    /// Batch 2 (hot-params-alignment-plan §A/P0-1): the single canonical
+    /// per-expiry push.  Every value merges the hot map (operator state)
+    /// over the config default, so startup, EXPIRYENABLE on and hot updates
+    /// share one path and no toggle can silently reset tuned values.
+    /// enableIt=true additionally creates/enables the erc entry (cold
+    /// expiry); with false the push is find-only (no erc materialization).
+    void pushExpiryHotAware(uint32_t exp, bool enableIt);
 
     // C1 (2026-11-28, hot-params-alignment-plan §C): dimensional sanity
     // warning for spread-like hot params — warn-only (value still applies),

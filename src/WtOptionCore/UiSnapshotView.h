@@ -104,6 +104,13 @@ struct UiExpiryView
     // Audit 11-23: hot-adjustable spread params echo (SETPARAM sprd_*:<exp>).
     bool hasSprd = false;
     double sprdFwd = 0, sprdAtmvol = 0, sprdCorr = 0;
+    // Batch 2: quoting/obligation echo (SETPARAM delta_*/max_*/sprd_fut/
+    // enable_auto_close:<exp>) — hot-wins over config, read by the
+    // SetParamPanel via the schema expField.
+    double deltaMin = 0, deltaMax = 0;
+    int32_t maxQsize = 0, maxPosStk = 0, maxPosOpt = 0;
+    double sprdFut = 0;
+    int32_t autoClose = 0;
 
     bool hasUnd = false;
     std::string undCode;
