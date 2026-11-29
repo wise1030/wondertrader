@@ -165,6 +165,25 @@ v2 曾论证的 D1 时序问题（replay 时 `_curSessionDate==0` 会破坏盘�
   `setExpirySpread` 推送 config 值，日志位置具误导性，批次 2 修复 EXPIRYENABLE
   重推缺口时一并调整。
 
+**批次 2 部署记录（2026-11-29 22:43，生产 129.211.5.54）**：
+
+- so md5 `b116ebd8`（批次 2 构建，备份 `libWtOptionCore.so.bak-20261129-batch2` =
+  1e0a106d 批次 1 版）；config 无变更（sprd_fut 默认 100 = 现状行为）；进程 517809；
+- 启动日志确认新语义：`enableExpiry 202701 ... (cold defaults)`；replay 5 键一致；
+- **canary 序列全过**（nc 直发 wire，日志实证）：
+  | 动作 | 结果 |
+  |---|---|
+  | `SETPARAM max_qsize:202701,0` | 被 range [1,10] 拒绝（lo=1 与 min_quote_qty=1 重合，义务硬拒绝待协议数值确认后实战验证） |
+  | `SETPARAM delta_min:202701,0.2` | 接受，`(was 0.1)` ✓ |
+  | `EXPIRYENABLE 202701 off→on` | ok ✓ |
+  | `SETPARAM delta_min:202701,0.2`（再验） | **`(was 0.2)`——热调在报价切换后保持，P0-1 修复实证**（旧代码此处显示 was 0.1） |
+  | `SETPARAM sprd_fut:202701,50 → 100` | `(was 100)` / `(was 50)` ✓ B2 热调通道通 |
+  | `SETPARAM max_qsize:202701,2 → 1` | ✓ |
+  | `SETPARAM enable_auto_close:202701,1 → 0` | ✓ |
+- 结束状态：全部热调值设回 config 等值；hot_params.json 含 canary 留下的 4 个
+  良性覆盖键（delta_min=0.1 / max_qsize=1 / sprd_fut=100 / enable_auto_close=0，
+  与 config 等值行为无差异，批次 3 PARAMRESET 上线后可清）；日志 0 错误。
+
 ## G. 明确不做
 
 - alpha 权重热调（既定要求）；
