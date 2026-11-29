@@ -184,6 +184,23 @@ v2 曾论证的 D1 时序问题（replay 时 `_curSessionDate==0` 会破坏盘�
   良性覆盖键（delta_min=0.1 / max_qsize=1 / sprd_fut=100 / enable_auto_close=0，
   与 config 等值行为无差异，批次 3 PARAMRESET 上线后可清）；日志 0 错误。
 
+**批次 3 部署记录（2026-11-29 23:06，生产 129.211.5.54）**：
+
+- so md5 `de82f9e2`（批次 3 构建，备份 `libWtOptionCore.so.bak-20261129-batch3` =
+  b116ebd8 批次 2 版）；config 无变更（param_ranges 段暂不配——代码级默认即 cu
+  校准值，通道留待换品种时实战启用）；进程 523752；
+- **canary 实证**：
+  - `PARAMRESET` ×5（delta_min/max_qsize/sprd_fut/enable_auto_close/sprd_fwd）
+    全部 ok——热调键删除、回落 config 默认、批次 1/2 canary 遗留覆盖键清零；
+  - hot_params.json **已转 v2 格式**：剩余 4 键全部带溯源戳
+    （`{"v":0.5,"ts":...,"by":"session"}`）——重启后 by=session 即"昨日热调仍在生效"
+    的可视化标志；
+  - `param_audit.log`：`RESET:` 前缀 + SETPARAM 流水完整；
+  - C1 护栏回归正常（sprd_fwd=5 sub-tick 告警仍触发，tick=10 数据源与 C4 共用）；
+- 验证边界：C4 的 toast 预估文本为连接期瞬时帧（nc 回抓不到），其换算数据源
+  （futuresPriceTick）已被 C1 告警实证，UI 实际查看留待下一交易日；C2/C3 为
+  UI/配置通道，留待实战（param_ranges 段配置后即生效）。
+
 ## G. 明确不做
 
 - alpha 权重热调（既定要求）；
