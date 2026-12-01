@@ -207,8 +207,12 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
 > 日志复核（含对初判的修正）后记录。
 >
 > **修复状态（12-01 夜间批次 `0bf787d5`）**：L1-L4 已全部实施并通过
-> ctest 12/12 + test_replay_benchmark（合计 13/13）；部署待定。⑪ 中间层
-> 硬对冲与 ⑬ targ_vega PARAMRESET 仍待运营决策。
+> ctest 12/12 + test_replay_benchmark（合计 13/13）。**已部署生产**
+> （12-02 00:04，`hft/libWtOptionCore.so` md5 `a6312466`，备份
+> `bak-20261202-pre-fix2`=旧版 `7675af46`，PID 1380355；config 未动
+> md5 `96f3b4ba`）。部署后验证：UNKNOWN key 警告消失（L4）、
+> `PnL split` 日志出现（L3）；L1/L2a 的观察点待日盘有成交/撤单后核。
+> ⑪ 中间层硬对冲与 ⑬ targ_vega PARAMRESET 仍待运营决策。
 
 ### L1. 对冲 fire 价未 tick 对齐 → 交易所连续拒单（P0，环境无关）
 - **实证**：13:34:12/16 `DeltaHedger fired: SHFE.cu.2701 BUY 10@92435`（mid 价），
