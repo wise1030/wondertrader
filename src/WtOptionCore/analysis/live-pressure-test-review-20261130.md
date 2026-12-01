@@ -158,7 +158,7 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
 | 7 | ⑩ 永久拒绝分类 no-retry | P1/P2 | 小 |
 | 8 | ⑪ 中间层硬对冲（设计专项）+ ⑫ 注释修正 + P3 | P2/P3 | 中 |
 | 9 | **L1 对冲 fire 价 tick 对齐**（12-01 追加） | P0，环境无关 | 小 |
-| 10 | **L2 TTL 撤单纳入 canCancel 闸**（12-01 追加） | P1，合规 | 小 |
+| 10 | **L2 TTL 撤单纳入 canCancel 闸 + OQM 计数跨重启继承核查**（12-01 追加） | P1，合规 | 小 |
 | 11 | **L3 PnL 双口径对齐（同快照）+ diag 移 ungated + PnlLimit 每批评估**（12-01 追加） | P1，PnlLimit 依赖 | 中 |
 | 12 | **L4 ConfigValidator 白名单补两键**（12-01 追加） | P3 | 小 |
 
@@ -168,7 +168,9 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
   （watchdog/sweep）、`:618-670`（onOrderRejected）、`:762-782`（resetCounters）；
   `HftOptionStrategy.cpp:2237-2330`（pnl mark/组合 PnL/PnlLimit 喂值）、`:2290`
   （PnL chain diag）、`:2147`（ungated 风控调用）、`:4270`（checkRiskLimitsEx）、
-  `:2745-2761/:2875-2881`（onTerminal 双路径）、`:3447`（channel_ready reset）、
+  `:2745-2761/:2875-2881`（onTerminal 双路径）、`:3509-3518`（channel_ready
+  guard-only reset；日志文案仍写 counters reset）、`OptionTradingGrid.cpp:470-484`
+  （resetGuards）、
   `:3809-3825`（on_entrust message）、`:3995-3996`（报价下单路径）、`:4176-4181`
   （executeCancel）、`:5552-5590`（bail arm）；`OptionHedgeCoordinator.cpp:158/:205-232`；
   `CompositeOptionPricer.cpp:1489/:1556/:1340`；`TraderAdapter.cpp:525/:794-875/:1608-1616
@@ -187,12 +189,22 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
 - 快照：09:25 / 09:51 / 12:55 UiBridge snapshot（pnl/greeks/risk/orders——其中 09:25
   pnl -36.8 万与 PnlLimit 0 BREACH 矛盾，是 ⑤ 的核心线索）。
 
-## 7. 12-01 修复部署后复核：新发现遗留项（午后 13:28-14:35 新代码实证）
+## 7. 12-01 修复部署后复核：新发现遗留项（重点 13:28-15:00 新代码，含晨间对照）
 
 > 来源：修复批次（`7b224863`/`faf98d57`）部署后的生产复核（仅分析）。
-> 午后核心指标全绿——(50)/stuck/sweep/拒单/hedge streak 全 0、batch p95 63us、
-> 平仓转换 589 次全成功——修复方向正确、无引入性回归。同时暴露以下**既有缺陷**
-> （非本次修复引入），经逐项源码+日志复核（含对初判的修正）后记录。
+> 13:28 重启后至 15:00 收盘：`(50)`/cancel-ack stuck/OQM watchdog sweep/
+> hedge reject streak 全 0，entrust 拒单 0，期权成交 132 笔（另期货对冲 18 笔），
+> batch p95 中位 63us，平仓转换 589 次全成功——修复方向正确、核心指标无回归。
+> 仍有 54 条 `order-not-found fill`（旧单或已被清理订单的迟到成交，未逐单
+> 归因）与 10 条“已全成交或已撤销”撤单竞争错误，属待归因边界。
+> **收盘对账**：OQM 归属的午后成交为 C.92000 29 + P.92000 49 = 78 笔（期权），
+> 期货对冲 18 笔；trade 日志期权 132 笔、期货 18 笔，差额 54 笔恰为
+> order-not-found 条数——即未归属的迟到成交（旧单/清理后成交），不是重复计数。
+> 同日对照（13:28 前后，日志条数）：`(50)` 167→0、cancel-ack stuck 1363→0、
+> sweep issued 1364→1
+> （午后仅 13:28:07 恢复期引擎级 1 次，OQM watchdog 为 0）、hedge
+> reject-streak 326→0。同时暴露以下**既有缺陷**（非本次修复引入），经逐项源码+
+> 日志复核（含对初判的修正）后记录。
 
 ### L1. 对冲 fire 价未 tick 对齐 → 交易所连续拒单（P0，环境无关）
 - **实证**：13:34:12/16 `DeltaHedger fired: SHFE.cu.2701 BUY 10@92435`（mid 价），
@@ -226,28 +238,45 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
   （腿 netDelta）与 arm 用的组合 pfDelta 口径不同，这一点成立。
 
 ### L2. TTL 撤单无 canCancel 闸（P1，既有盲区，④ 未覆盖）
-- **实证**：午后 C.92000 `cancel soft warn` 的 cancels 从 400 连续爬升至 554（CSV
-  终值 549），穿过 470 硬闸；soft warn（≥400）13:52-14:32 持续。
-- **机制**：`OptionQuoteManager.cpp:95-110` 的 TTL 撤单（`time_in_force_ms` **默认
-  45000 启用**，config 未显式设置该键）**不查 `canCancel()`**——改价主路径
-  （:402）有闸，TTL 路径无闸；④ 的发送即计数让它计入 numCancel 但不拦截。
+- **实证（三次复核修正）**：13:28 进程重启后新 OQM 计数从 0 起算
+  （13:28:07 日志明示 C.92000 `cancels=0`；`channel_ready` 只 `resetGuards()`，
+  见下），C.92000 的 cancels 于 13:52:07 达 soft warn 400，15:00 CSV 终值
+  **609**；P.92000 同步爬升至 **590**——**两个**近月平值合约均穿过 470
+  硬闸，soft warn 持续到 14:59:18。这是午后单时段计数，不是含早盘的累计值。
+  11-30 的 P.86000（684）是确认时计数让 in-flight ack 穿闸（④ 已修）；
+  本次是发送即计数下的 TTL 路径绕过 canCancel，两者机制不同。CSV 同时显示
+  C.92000 newOrders=636 > cancels=609：订单仍在周转，不是单纯清理存量。
+  **注意**：HftOptionStrategy.cpp:3518 的日志文案仍写 “OQM counters reset”，
+  但 ④c 之后实际只调 `OptionTradingGrid::onChannelReady()` → `resetGuards()`
+  （OptionTradingGrid.cpp:470-484），跨重连保留日计数；本次为进程重启，
+  新对象天然从 0 起算。且全天日志**没有任何** “OQM counters restored”
+  （`restoreCountersFrom` 未触发/未生效），即 13:28 没有继承早盘计数——
+  609 是在**新预算**上再次穿闸，而非同一预算累计；restore 失效原因待查，
+  修复 TTL 闸时应一并核查。
+- **机制**：`OptionQuoteManager.cpp:95-107` 的 TTL 撤单（`time_in_force_ms`
+  **默认 45000 启用**，config 未显式设置该键）**不查 `canCancel()`**——改价
+  主路径（:397/:465）有闸，TTL 路径无闸；④ 的发送即计数让它计入 numCancel
+  但不拦截。
   闸值 = `max_cancels_allowed 500 - cancel_buffer 30 = 470`（`getTrueMaxCancels`
-  :726）。`sendCancelAll` 也按设计绕闸（:992 注释），但今日 sweep=0，故今日
-  穿闸仅 TTL 一条路径。
+  :726）。`sendCancelAll` 也按设计绕闸（:992 注释），但午后 OQM watchdog
+  sweep=0（13:28:07 那次是恢复期的引擎级 `stra_cancel_all`，不在报价循环内），
+  故穿闸仅 TTL 一条路径。
 - **修复方向**：TTL 撤单前加 `canCancel()` 检查（与改价路径一致）。
 
 ### L3. PnL 双口径不一致 → PnlLimit 硬熔断未触发（P1，⑤ 未竟）
-- **实证**：13:32:47 `RiskLimitsEx max_loss_per_day BREACH (value=-124800)`——⑤
-  修复后日亏检查**首次复活**（对照 11-30 的 -36.8 万 0 触发）；但 `PnlLimit
-  BREACH`=0、`PnL chain diag`=0、报价继续（14:31 仍 enabled=true）。
+- **实证**：12-01 共 3 次 `RiskLimitsEx ... max_loss_per_day BREACH`：
+  10:32:45 `-105320`、10:33:21 `-108180`（09:14 启动的构建）、13:32:47
+  `-124800`（13:28 新构建）。三次都**未阻止报价**（14:31 仍 enabled=true）；
+  新构建下 `PnlLimit BREACH`=0、`PnL chain diag`=0。对照 11-30 的 -36.8 万
+  0 触发，日亏检查本身已恢复，但 PnlLimit 仍未成为可靠硬熔断。
 - **机制（三次复核修正）**：不能再说"同源"。两条链路虽然都调
   `PnlTracker::getCurPnl()`（含已实现+未实现），但：
   1. **采样时刻不同**：`checkRiskLimitsEx` 在 ungated 区每 tick 执行
      （HftOptionStrategy.cpp:2147 调用，:4270 实现），读的是**本 tick 打点前**
      的 tracker；`portfolioPnl` 在 `enabled&&marketFresh` 块内先 `onPriceUpdate`
-     再求和（:2237-2330），是本 tick 打点后的值。13:32 刚重启（13:28 启动、
-     13:31 channel ready），tracker 按 preClose 播种，首 tick 的 pre-mark 值
-     与打点后值可能显著不同。
+     再求和（:2237-2330），是本 tick 打点后的值。13:28 启动、13:30:11 恢复
+     完成，13:32:47 距恢复仅 2.5 分钟，tracker 仍可能保留 preClose/上一 tick
+     的 mark；**本 tick 打点前**的值与打点后值可能显著不同。
   2. **集合不同**：`pnlToday` 只遍历 `_positionBook.view()`（:4278），
      `portfolioPnl` 遍历 `_otg` 全部 UTD + `_grid` 全部期权（:2245/:2260）；
      前者以持仓簿代码集为准（清簿后可能漏掉已平仓合约的已实现 PnL），后者
