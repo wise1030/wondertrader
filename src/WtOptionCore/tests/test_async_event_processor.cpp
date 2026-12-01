@@ -232,7 +232,7 @@ void test_control_events_survive_full_queue() {
     std::atomic<uint32_t> channelCount{0}, entrustCount{0};
     AsyncCallbacks cbs;
     cbs.on_channel = [&](bool) { channelCount.fetch_add(1); };
-    cbs.on_entrust = [&](uint32_t, bool) { entrustCount.fetch_add(1); };
+    cbs.on_entrust = [&](uint32_t, bool, bool) { entrustCount.fetch_add(1); };
     proc.setCallbacks(cbs);
 
     // Fill the bounded trader queue with the worker STOPPED: trade events
@@ -245,7 +245,7 @@ void test_control_events_survive_full_queue() {
 
     // Control events still accepted at max depth (worker not running yet).
     ASSERT_TRUE(proc.push_trader(OptionAsyncEventProcessor::AsyncEvent::make_channel(false)));
-    ASSERT_TRUE(proc.push_trader(OptionAsyncEventProcessor::AsyncEvent::make_entrust(77, false)));
+    ASSERT_TRUE(proc.push_trader(OptionAsyncEventProcessor::AsyncEvent::make_entrust(77, false, false)));
     ASSERT_TRUE(proc.push_trader(OptionAsyncEventProcessor::AsyncEvent::make_session(20260605, true)));
 
     // Now drain: worker processes everything FIFO.

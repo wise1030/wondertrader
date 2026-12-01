@@ -84,7 +84,7 @@ struct AsyncCallbacks {
     std::function<void(bool isReady)> on_channel;
     // P1-1: entrust failure has no terminal on_order — worker must clear the
     // OQM order state (and hedge/combo latches) on its own thread.
-    std::function<void(uint32_t localid, bool success)> on_entrust;
+    std::function<void(uint32_t localid, bool success, bool permanent)> on_entrust;
     std::function<void()> on_batch_complete;
 };
 
@@ -118,7 +118,7 @@ public:
     /// a lost channel_lost / entrust-reject silently corrupts trading state.
     bool enqueue_channel(bool isReady);
     // P1-1: entrust failure (trader thread) — worker clears OQM phantom order.
-    bool enqueue_entrust(uint32_t localid, bool success);
+    bool enqueue_entrust(uint32_t localid, bool success, bool permanent = false);
     /// Reliable worker wakeup for hot control commands.  Unlike MD ticks this
     /// event must not be coalesced or dropped; it only drives on_batch_complete.
     void enqueue_control();
@@ -150,7 +150,7 @@ public:
         struct { bool isBegin; uint32_t tdate; } session;
         struct { bool isLong; double prevol; double preavail; double newvol; double newavail; } position;
         struct { bool isReady; } channel;
-        struct { uint32_t localid; bool success; } entrust;
+        struct { uint32_t localid; bool success; bool permanent; } entrust;
         char code[32];
 
         AsyncEvent() : type(Custom), optId(UINT32_MAX) { code[0] = '\0'; }
@@ -171,7 +171,7 @@ public:
                                     double prevol, double preavail,
                                     double newvol, double newavail);
     static AsyncEvent make_channel(bool isReady);
-        static AsyncEvent make_entrust(uint32_t localid, bool success);
+        static AsyncEvent make_entrust(uint32_t localid, bool success, bool permanent);
         static AsyncEvent make_control();
     };
 

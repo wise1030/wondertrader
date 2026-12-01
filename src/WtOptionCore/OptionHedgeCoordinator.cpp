@@ -82,7 +82,7 @@ bool OptionHedgeCoordinator::fireLeg(int legIdx, const std::string& code,
             if (id != 0) {
                 // delta this order will add once filled (sign included)
                 const double tgt = (d.isBuy ? 1.0 : -1.0) * d.qty * m_cfg.deltaPerLot;
-                m_inflight.emplace(id, InflightRec{legIdx, tgt});
+                m_inflight.emplace(id, InflightRec{legIdx, tgt, nowSec});
                 insertedAny = true;
             }
         }
@@ -104,6 +104,7 @@ size_t OptionHedgeCoordinator::checkMulti(double nowSec,
                                           const ExpDeltaFn& expDeltaFn,
                                           const ExpDeltaFn& portfolioNetFn)
 {
+    expireInflight(nowSec);   // ⑧: lost terminals must not latch a leg forever
     if (m_legs.empty())
         return check(nowSec, portfolioNetFn(0)) ? 1 : 0;
 
@@ -153,6 +154,7 @@ bool OptionHedgeCoordinator::check(const DeltaHedgeExecutor::Config& cfg,
                                    double priceOverride)
 {
     if (!m_send || !m_price || m_code.empty()) return false;
+    expireInflight(nowSec);   // ⑧: lost terminals must not latch a leg forever
     {
         std::lock_guard<std::mutex> lk(m_mtx);
         if (!m_inflight.empty()) return false;   // one batch at a time
@@ -186,7 +188,7 @@ bool OptionHedgeCoordinator::check(const DeltaHedgeExecutor::Config& cfg,
         std::lock_guard<std::mutex> lk(m_mtx);
         for (uint32_t id : ids) {
             if (id != 0) {
-                m_inflight.emplace(id, InflightRec{-1, 0.0});
+                m_inflight.emplace(id, InflightRec{-1, 0.0, nowSec});
                 insertedAny = true;
             }
         }
@@ -232,6 +234,32 @@ bool OptionHedgeCoordinator::hasInflight() const
 {
     std::lock_guard<std::mutex> lk(m_mtx);
     return !m_inflight.empty();
+}
+
+// ============================================================================
+// expireInflight — ⑧ (live-pressure-test): the check()/checkMulti gates
+// return silently while any in-flight entry exists, so a hedge order whose
+// terminal report is lost (SimNow drops ~50% of acks) would block its leg
+// for the whole session. Drop entries older than the configured timeout and
+// surface the event through the coordinator log.
+// ============================================================================
+void OptionHedgeCoordinator::expireInflight(double nowSec)
+{
+    if (m_inflightTimeoutSec <= 0) return;
+    std::lock_guard<std::mutex> lk(m_mtx);
+    for (auto it = m_inflight.begin(); it != m_inflight.end();) {
+        const double age = nowSec - it->second.sentSec;
+        if (age > m_inflightTimeoutSec) {
+            if (m_log) {
+                m_log("DeltaHedger: in-flight id=" + std::to_string(it->first) +
+                      " expired after " + std::to_string((long long)age) +
+                      "s — clearing latch (terminal lost?)");
+            }
+            it = m_inflight.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 std::vector<uint32_t> OptionHedgeCoordinator::inflightIds() const

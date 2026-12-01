@@ -590,6 +590,7 @@ private:
     uint32_t _redOrdersSinceFill = 0;    // reducing orders since last reducing fill
     uint32_t _redRejectsSinceFill = 0;   // rejected subset of the above
     double _redFailAlertLastSec = -1e9;  // last operator alert for the failed channel
+    double _pnlDiagLastSec = -1e9;       // ⑤: last PnL-chain reconciliation diag (60s rate limit)
     bool _panicCheckerEnable = true;     // v4.1 P2: fill-price checker panic switch
     bool _fifoPnlMode = false;                  // B5
 

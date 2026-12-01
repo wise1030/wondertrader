@@ -152,8 +152,8 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
         om->setCancelOrderFn([this](uint32_t localid) {
             return m_orderGateway->cancelOrder(localid);
         });
-        om->setCancelAllFn([this, code]() {
-            m_orderGateway->cancelAll(code);
+        om->setCancelAllFn([this, code]() -> uint32_t {
+            return m_orderGateway->cancelAll(code);
         });
     }
     // B23 fix: wire the clock — TTL / min_intra_update / reject-retry timing
@@ -409,8 +409,8 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
         futOm->setCancelOrderFn([this](uint32_t localid) {
             return m_orderGateway->cancelOrder(localid);
         });
-        futOm->setCancelAllFn([this, hedgeCode]() {
-            m_orderGateway->cancelAll(hedgeCode);
+        futOm->setCancelAllFn([this, hedgeCode]() -> uint32_t {
+            return m_orderGateway->cancelAll(hedgeCode);
         });
     }
     // B23 fix: wire the clock for the future OQM as well
@@ -461,6 +461,24 @@ void OptionTradingGrid::onSessionBegin()
         auto otd = od->getTradingData();
         if (otd && otd->getQuoteManager())
             otd->getQuoteManager()->resetCounters();
+    }
+}
+
+// ============================================================================
+// onChannelReady - ④c: guard-only reset on mid-session reconnect
+// ============================================================================
+void OptionTradingGrid::onChannelReady()
+{
+    for (auto& pair : m_tblUnderlyingTradingData) {
+        auto utd = pair.second;
+        if (utd && utd->getQuoteManager())
+            utd->getQuoteManager()->resetGuards();
+    }
+    for (const auto& od : m_spGrid->getAllOptions()) {
+        if (!od) continue;
+        auto otd = od->getTradingData();
+        if (otd && otd->getQuoteManager())
+            otd->getQuoteManager()->resetGuards();
     }
 }
 

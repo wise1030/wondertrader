@@ -122,11 +122,12 @@ OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::mak
     return ev;
 }
 
-OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::make_entrust(uint32_t localid, bool success) {
+OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::make_entrust(uint32_t localid, bool success, bool permanent) {
     AsyncEvent ev;
     ev.type = Entrust;
     ev.entrust.localid = localid;
     ev.entrust.success = success;
+    ev.entrust.permanent = permanent;
     return ev;
 }
 
@@ -349,9 +350,9 @@ void OptionAsyncEventProcessor::enqueue_position(const char* stdCode, bool isLon
     enqueue_trader_event(AsyncEvent::make_position(stdCode, isLong, prevol, preavail, newvol, newavail));
 }
 
-bool OptionAsyncEventProcessor::enqueue_entrust(uint32_t localid, bool success)
+bool OptionAsyncEventProcessor::enqueue_entrust(uint32_t localid, bool success, bool permanent)
 {
-    return enqueue_trader_event(AsyncEvent::make_entrust(localid, success));
+    return enqueue_trader_event(AsyncEvent::make_entrust(localid, success, permanent));
 }
 
 bool OptionAsyncEventProcessor::enqueue_channel(bool isReady)
@@ -539,7 +540,7 @@ void OptionAsyncEventProcessor::dispatchEvents(std::vector<AsyncEvent>& events)
                                                      ev->order.isCanceled);
                     break;
                 case AsyncEvent::Entrust:
-                    if (_cbs.on_entrust) _cbs.on_entrust(ev->entrust.localid, ev->entrust.success);
+                    if (_cbs.on_entrust) _cbs.on_entrust(ev->entrust.localid, ev->entrust.success, ev->entrust.permanent);
                     break;
                 default: break;
             }

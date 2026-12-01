@@ -50,6 +50,10 @@ public:
         // Cancel-ack watchdog: a lost cancel callback must not freeze a side forever.
         double cancel_ack_timeout_ms = 2000;   // 0 = disabled
         uint32_t cancel_max_retries = 3;       // re-sends before declaring stuck
+        // ③ (live-pressure-test): swept orders are kept presumed-dead for fill
+        // attribution instead of being forgotten; purge them after this TTL.
+        // 0 = keep until a terminal callback arrives.
+        double presumed_dead_ttl_sec = 10.0;
 
         // --- 撤单限制 (三层) ---
         int32_t max_cancels_allowed = 0;      // hard limit (0=unlimited)
@@ -143,7 +147,9 @@ public:
     /// Injectable cancel endpoints.  Production routes these through the same
     /// strategy gateway as new orders.
     using CancelOrderFn = std::function<bool(uint32_t localid)>;
-    using CancelAllFn = std::function<void()>;
+    /// 2026-12-01 (live-pressure-test ④): returns cancels actually issued —
+    /// the sweep path bypasses canCancel(), so OQM counts what was sent.
+    using CancelAllFn = std::function<uint32_t()>;
     void setCancelOrderFn(CancelOrderFn fn) { m_cancelOrder = std::move(fn); }
     void setCancelAllFn(CancelAllFn fn) { m_cancelAll = std::move(fn); }
 
@@ -162,6 +168,14 @@ public:
     /// MUST be called at each session begin — otherwise MaxCancel /
     /// MaxNewOrders / hard_flat_after_n_fills eventually lock all quoting.
     void resetCounters();
+    /// ④c (live-pressure-test): channel-ready guard-only reset — re-arms the
+    /// REJECT-ONLY latch / retry pacing WITHOUT touching the per-DAY counters
+    /// (exchange cancel cap is per trading day).
+    void resetGuards();
+    /// ⑩ (live-pressure-test): a permanent entrust reject (position/funds
+    /// insufficiency) exhausts the retry budget immediately — re-sending the
+    /// same quote only feeds the reject storm.
+    void notePermanentReject();
 
     /// C5: append one CSV line with this contract's lifetime counters.
     /// Called at session end for exchange-report reconciliation.
@@ -195,6 +209,9 @@ public:
         m_numReject = rejects; m_numLateFills = lateFills;
     }
     bool isHardFlatMode() const { return m_hardFlatMode; }
+    /// ③ (live-pressure-test): swept-but-unconfirmed orders kept in the book
+    /// for fill attribution — test/ops introspection.
+    size_t presumedDeadCount() const;
     /// P1 batch-4.4: first tier of the reject ladder (reject-only entered).
     bool isRejectOnlyMode() const { return m_rejectOnlyMode; }
     /// True when cancel retries exhausted without a terminal callback; new
@@ -205,18 +222,23 @@ public:
 
     void setGetTimeFn(GetTimeFn fn) { m_getTime = std::move(fn); }
 
+    // --- Send/cancel seams (public: driven by OTD and the 11-30 fix tests) ---
+    int32_t cancelSide(bool isBuy);   // returns cancels actually sent this call (B22a)
+    uint32_t sendCancelAll();
+    bool canCancel() const;           // cancel throttle: day-cap gate (moved public, was private)
+    void scanCancelTimeouts(double now);  // cancel watchdog + ③ presumed-dead purge
+    int32_t getMissingPriceLevelSize(double price, uint32_t desiredSize, bool isBuy) const;
+    void trackOrder(bool isBuy, double px, uint32_t sz, uint32_t localid);  // B21
+
 private:
     // --- Send via WT API ---
     std::pair<uint32_t, uint32_t> sendQuote(double bidP, uint32_t bidQ,
                                               double askP, uint32_t askQ);
     uint32_t sendSingle(bool isBuy, double price, uint32_t qty);  // A4
     bool sendCancelById(uint32_t localid);
-    void scanCancelTimeouts(double now);
-    void sendCancelAll();
     void applyOffsetGuard(uint32_t& qty, bool isBuy);             // A1 guard
 
     // --- Cancel helpers ---
-    int32_t cancelSide(bool isBuy);   // returns cancels actually sent this call (B22a)
     void cancelByPrice(bool isBuy, double price);
     void rebuildOrderMarketTracker();
 
@@ -228,15 +250,12 @@ private:
     OrderIssuedFn m_orderIssued;       // production registration hook
 
     // --- Incremental diffing ---
-    int32_t getMissingPriceLevelSize(double price, uint32_t desiredSize, bool isBuy) const;
     int32_t updateSide(bool isBuy, const PriceSize& desired);   // txns issued this call
-    void trackOrder(bool isBuy, double px, uint32_t sz, uint32_t localid);  // B21
 
     // --- STP ---
     bool is_crossed(double bidP, double askP) const;
 
     // --- Cancel throttle ---
-    bool canCancel() const;
     bool isCancelSoftWarn() const;
 
     // --- Per-contract order state ---
@@ -255,6 +274,11 @@ private:
         double issueTime = 0;
         bool acknowledged = false;  // B24: set on first exchange ack
         Phase phase = Phase::New;   // C4: explicit lifecycle phase
+        // ③ (live-pressure-test): swept-but-unconfirmed order. Kept in the
+        // book so late fills keep their attribution, EXCLUDED from live-size
+        // math so quoting resumes immediately, purged after the TTL.
+        bool presumedDead = false;
+        double presumedDeadTime = 0;
 
         static const char* phaseName(Phase p) {
             switch (p) {

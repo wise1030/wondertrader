@@ -26,7 +26,11 @@ public:
     using SubmitOrderFn = std::function<std::vector<uint32_t>(
         const std::string& code, bool isBuy, double price, uint32_t qty)>;
     using CancelOrderFn = std::function<bool(uint32_t localid)>;
-    using CancelAllFn = std::function<void(const std::string& code)>;
+    /// 2026-12-01 (live-pressure-test ④): returns the number of cancel
+    /// requests actually issued, so the OQM day mirror can count SEND-time
+    /// volume — the sweep path bypasses the OQM canCancel() gate entirely
+    /// and confirm-time counting let contracts blow past the daily cap.
+    using CancelAllFn = std::function<uint32_t(const std::string& code)>;
 
     struct Handlers {
         SubmitQuoteFn submitQuote;
@@ -62,8 +66,8 @@ public:
         return m_handlers.cancelOrder(localid);
     }
 
-    void cancelAll(const std::string& code) const {
-        if (m_handlers.cancelAll) m_handlers.cancelAll(code);
+    uint32_t cancelAll(const std::string& code) const {
+        return m_handlers.cancelAll ? m_handlers.cancelAll(code) : 0;
     }
 
 private:

@@ -508,7 +508,7 @@ int32_t OptionQuoteManager::getMissingPriceLevelSize(
     const auto& orders = isBuy ? m_bidOrders : m_askOrders;
     uint32_t currentSize = 0;
     for (const auto& o : orders) {
-        if (o.active && !o.cancelPending &&
+        if (o.active && !o.cancelPending && !o.presumedDead &&
             std::abs(o.price - price) < 1e-6) {
             currentSize += (o.qty - o.filled);
         }
@@ -542,7 +542,11 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
                 o.cancelRetry = 0;
                 o.cancelSentTime = 0;
                 o.phase = OrderState::Phase::Dead;   // C4
-                if (isCanceled) m_numCancel++;
+                o.presumedDead = false;
+                // ④ (live-pressure-test): day cancel counting moved to
+                // send-time (sendCancelById / sendCancelAll) — the exchange
+                // counts requests, and confirm-time counting under-counted
+                // whenever acks were delayed or lost.
             } else if (o.cancelPending) {
                 o.phase = OrderState::Phase::CancelPending;  // C4
             }
@@ -691,6 +695,12 @@ void OptionQuoteManager::onFill(uint32_t localid, bool isLong,
     for (auto& o : orders) {
         if (o.localid == localid) {
             o.filled += fill_qty;
+            // ③: a fill proves the swept order is alive (or was) — the
+            // remaining size is real live size again.
+            if (o.presumedDead) {
+                o.presumedDead = false;
+                o.presumedDeadTime = 0;
+            }
             break;
         }
     }
@@ -785,6 +795,47 @@ void OptionQuoteManager::resetCounters() {
 }
 
 // ============================================================================
+// resetGuards — ④c: channel-ready guard-only reset (analysis/
+// live-pressure-test-review-20261130.md ④). The 11-24 REJECT-ONLY lock fix
+// put a FULL counter reset on channel_ready, which also zeroed the per-day
+// exchange-cancel mirror on every mid-session reconnect (10:16 let P.86000
+// reach 684 vs the 470 gate). Re-arm the run-state guards, keep the day.
+// ============================================================================
+void OptionQuoteManager::resetGuards() {
+    m_rejectOnlyMode = false;
+    m_rejectOnlyLogged = false;
+    m_rejectRetryCount = 0;
+    m_retryPending = false;
+    m_cancelStuck = false;
+    WTSLogger::log_by_cat("strategy", LL_INFO,
+        "OQM: {} guards reset (channel ready) — day counters kept (cancels={}, newOrders={})",
+        m_code, m_numCancel, m_numNewOrders);
+}
+
+// ============================================================================
+// notePermanentReject — ⑩: position/funds insufficiency (CTP 50/31…) is
+// permanent for the rejected order; burning retries on it stretched
+// REJECT-ONLY and fed the reject storm (269 OQM retries on 11-30).
+// ============================================================================
+void OptionQuoteManager::notePermanentReject() {
+    if (m_rejectRetryCount < m_rejectMaxRetries || m_retryPending) {
+        m_rejectRetryCount = m_rejectMaxRetries;
+        m_retryPending = false;
+        WTSLogger::log_by_cat("strategy", LL_WARN,
+            "OQM: {} permanent reject — retry budget exhausted, no re-send", m_code);
+    }
+}
+
+size_t OptionQuoteManager::presumedDeadCount() const {
+    size_t n = 0;
+    for (const auto& o : m_bidOrders)
+        if (o.presumedDead) ++n;
+    for (const auto& o : m_askOrders)
+        if (o.presumedDead) ++n;
+    return n;
+}
+
+// ============================================================================
 // Private helpers
 // ============================================================================
 
@@ -849,11 +900,33 @@ void OptionQuoteManager::dumpCountersCsv(const std::string& path) const
 
 bool OptionQuoteManager::sendCancelById(uint32_t localid) {
     if (!m_cancelOrder) return false;
-    return m_cancelOrder(localid);
+    const bool sent = m_cancelOrder(localid);
+    if (sent) {
+        // ④ (live-pressure-test): count on SEND — the exchange counts
+        // requests. Confirm-time counting let in-flight acks jump past the
+        // daily cap (P.86000 hit 684 vs the 470 gate on 11-30).
+        m_numCancel++;
+    }
+    return sent;
 }
 
 void OptionQuoteManager::scanCancelTimeouts(double now)
 {
+    // ③ presumed-dead purge FIRST: swept orders kept for fill attribution
+    // expire even when the cancel watchdog itself is disabled.
+    if (m_cfg.presumed_dead_ttl_sec > 0) {
+        for (auto* orders : {&m_bidOrders, &m_askOrders}) {
+            for (auto it = orders->begin(); it != orders->end();) {
+                if (it->presumedDead &&
+                    now - it->presumedDeadTime > m_cfg.presumed_dead_ttl_sec) {
+                    it = orders->erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
     if (m_cfg.cancel_ack_timeout_ms <= 0) return;
 
     const double timeout = m_cfg.cancel_ack_timeout_ms / 1000.0;
@@ -896,20 +969,44 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
     if (!any_pending) m_cancelStuck = false;
 }
 
-void OptionQuoteManager::sendCancelAll() {
-    if (!m_cancelAll) return;
-    m_cancelAll();
-    m_bidOrders.clear();
-    m_askOrders.clear();
+uint32_t OptionQuoteManager::sendCancelAll() {
+    if (!m_cancelAll) return 0;
+    // ③ presumed-dead: do NOT forget swept orders — mark them so late fills
+    // keep their attribution and stuck terminals still resolve, while the
+    // live-size math excludes them so quoting resumes immediately. Purged by
+    // presumed_dead_ttl_sec in scanCancelTimeouts.
+    const double now = m_getTime ? m_getTime() : 0;
+    uint32_t marked = 0;
+    for (auto* orders : {&m_bidOrders, &m_askOrders}) {
+        for (auto& o : *orders) {
+            if (o.active && !o.presumedDead) {
+                o.presumedDead = true;
+                o.presumedDeadTime = now;
+                o.cancelPending = false;
+                o.cancelRetry = 0;
+                o.cancelSentTime = 0;
+                ++marked;
+            }
+        }
+    }
+    // ④: the sweep is an engine-level cancel that bypasses canCancel() —
+    // count what actually went out (fall back to the marked book size if the
+    // gateway cannot report).
+    const uint32_t sent = m_cancelAll();
+    m_numCancel += (sent > 0) ? sent : marked;
     m_orderMarketTracker.clear();
     m_cancelStuck = false;
+    WTSLogger::log_by_cat("strategy", LL_WARN,
+        "OQM: {} cancelAll sweep issued, {} orders presumed-dead, cancels sent {} (day total {})",
+        m_code, marked, sent, m_numCancel);
+    return sent;
 }
 
 int32_t OptionQuoteManager::cancelSide(bool isBuy) {
     auto& orders = isBuy ? m_bidOrders : m_askOrders;
     int32_t sent = 0;  // B22a: count cancels issued THIS call
     for (auto& o : orders) {
-        if (o.active && !o.cancelPending) {
+        if (o.active && !o.cancelPending && !o.presumedDead) {
             if (canCancel()) {
                 sendCancelById(o.localid);
                 o.cancelPending = true;
@@ -923,7 +1020,7 @@ int32_t OptionQuoteManager::cancelSide(bool isBuy) {
 void OptionQuoteManager::cancelByPrice(bool isBuy, double price) {
     auto& orders = isBuy ? m_bidOrders : m_askOrders;
     for (auto& o : orders) {
-        if (o.active && !o.cancelPending &&
+        if (o.active && !o.cancelPending && !o.presumedDead &&
             std::abs(o.price - price) < 1e-6) {
             if (canCancel()) {
                 sendCancelById(o.localid);
@@ -940,7 +1037,7 @@ void OptionQuoteManager::rebuildOrderMarketTracker() {
     double bestBidPx = -1;
     uint32_t bestBidRem = 0;
     for (const auto& o : m_bidOrders) {
-        if (o.active && o.filled < o.qty) {
+        if (o.active && !o.presumedDead && o.filled < o.qty) {
             uint32_t rem = o.qty - o.filled;
             if (o.price > bestBidPx) {
                 bestBidPx = o.price;
@@ -956,7 +1053,7 @@ void OptionQuoteManager::rebuildOrderMarketTracker() {
     double bestAskPx = 1e18;
     uint32_t bestAskRem = 0;
     for (const auto& o : m_askOrders) {
-        if (o.active && o.filled < o.qty) {
+        if (o.active && !o.presumedDead && o.filled < o.qty) {
             uint32_t rem = o.qty - o.filled;
             if (o.price < bestAskPx) {
                 bestAskPx = o.price;

@@ -314,6 +314,13 @@ target_link_libraries(test_hedge_coordinator PRIVATE WtOptionCore WtCore WTSTool
 target_include_directories(test_hedge_coordinator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_hedge_coordinator COMMAND test_hedge_coordinator)
 
+# Test: 11-30 live-pressure-test fixes (presumed-dead sweep / send-time cancel
+# counting / resetGuards / permanent-reject classification / inflight expiry)
+add_executable(test_live_pressure_fixes tests/test_live_pressure_fixes.cpp)
+target_link_libraries(test_live_pressure_fixes PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
+target_include_directories(test_live_pressure_fixes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_live_pressure_fixes COMMAND test_live_pressure_fixes)
+
 # Test: C1 hot-param dimensional sanity guardrail (header-only, hot-params-alignment-plan §C)
 add_executable(test_hotparam_sanity tests/test_hotparam_sanity.cpp)
 add_test(NAME test_hotparam_sanity COMMAND test_hotparam_sanity)

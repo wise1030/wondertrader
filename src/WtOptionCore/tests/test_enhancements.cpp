@@ -1056,7 +1056,7 @@ void test_p0_1_disabled_cancels_hedge() {
             qm->onOrderStatusChange(id, it->second.first, it->second.second, 0, 0.0, true);
         return true;
     };
-    handlers.cancelAll = [](const std::string&) {};
+    handlers.cancelAll = [](const std::string&) -> uint32_t { return 0; };
     otg->setOrderGateway(std::make_shared<OrderGateway>(handlers));
 
     auto ed = std::make_shared<ExpiryData>(202612, "TEST");
@@ -1692,7 +1692,7 @@ void test_otg_gateway_senders() {
             cancelSent.push_back(localid);
             return true;
         },
-        [](const std::string&) {}
+        [](const std::string&) -> uint32_t { return 0; }
     });
     otg->setOrderGateway(gateway);
     otg->setOrderIssuedFn([&](const std::string&, bool, double,

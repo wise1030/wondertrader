@@ -116,6 +116,12 @@ public:
 
     /// B07: reset all OQM lifetime counters (call on session begin)
     void onSessionBegin();
+    /// 2026-12-01 (live-pressure-test ④c): channel-ready re-arms the OQM
+    /// run-state guards (REJECT-ONLY latch, retry pacing) WITHOUT zeroing the
+    /// per-DAY counters — the exchange cancel cap is per trading day and a
+    /// mid-session reconnect must not grant a fresh allowance (10:16 reset
+    /// let P.86000 reach 684 vs the 470 gate on 11-30).
+    void onChannelReady();
     /// C5: dump all OQM lifetime counters to CSV (call on session end)
     void dumpCountersCsv(const std::string& path) const;
 

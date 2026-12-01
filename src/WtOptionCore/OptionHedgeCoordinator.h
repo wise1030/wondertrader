@@ -68,6 +68,11 @@ public:
     }
     /// Multi-leg check: every leg whose |net delta| breaches the threshold is
     /// rebalanced independently; the shared leg (if configured) hedges
+    /// the remainder — exclusive and shared tiers never double-hedge.
+    /// ⑧ (live-pressure-test): in-flight latch expiry — a hedge order whose
+    /// terminal report is lost must not block the leg forever.
+    /// 0 = disabled (legacy); recommended 2-3x the worst gateway roundtrip.
+    void setInflightTimeout(double sec) { m_inflightTimeoutSec = sec; }
     /// portfolioNetDelta MINUS the target delta of exclusive legs' in-flight
     /// orders, so the two tiers never double-hedge the same gap.
     /// Returns the number of legs that fired.
@@ -105,9 +110,13 @@ public:
     double lastFireTime() const { return m_lastFire; }
 
 private:
-    struct InflightRec { int legIdx; double targetDelta; };  // legIdx -1 = shared
+    struct InflightRec { int legIdx; double targetDelta; double sentSec = 0; };  // legIdx -1 = shared
     bool fireLeg(int legIdx, const std::string& code, double netDelta,
                  double nowSec, double priceOverride = 0);
+    /// ⑧: drop in-flight latches older than m_inflightTimeoutSec so a lost
+    /// terminal report cannot silence a leg for the rest of the session.
+    /// Caller (check/checkMulti) holds no lock; this takes m_mtx itself.
+    void expireInflight(double nowSec);
 
     DeltaHedgeExecutor::Config m_cfg;
     // v3 risk-tier: armed bail-out threshold + operator target (0 = legacy).
@@ -122,6 +131,7 @@ private:
     std::unordered_map<uint32_t, InflightRec> m_inflight;
     double m_lastFire = -1e9;
     int m_rejectStreak = 0;   // consecutive entrust rejects (backoff input)
+    double m_inflightTimeoutSec = 0;   // ⑧: 0 = disabled (legacy)
 
     // P1 multi-leg state
     std::vector<Leg> m_legs;

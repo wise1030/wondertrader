@@ -263,6 +263,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             optionOqmCfg.wait_for_cancels = optOm->has("wait_for_cancels") ? optOm->getBoolean("wait_for_cancels") : false;
             optionOqmCfg.cancel_ack_timeout_ms = optOm->has("cancel_ack_timeout_ms") ? optOm->getDouble("cancel_ack_timeout_ms") : 2000;
             optionOqmCfg.cancel_max_retries = optOm->has("cancel_max_retries") ? optOm->getUInt32("cancel_max_retries") : 3;
+            optionOqmCfg.presumed_dead_ttl_sec = optOm->has("presumed_dead_ttl_sec") ? optOm->getDouble("presumed_dead_ttl_sec") : 10.0;
             optionOqmCfg.max_cancels_allowed = optOm->has("max_cancels_allowed") ? optOm->getInt32("max_cancels_allowed") : 0;
             optionOqmCfg.hard_flat_after_n_fills = optOm->has("hard_flat_after_n_fills") ? optOm->getInt32("hard_flat_after_n_fills") : 0;
             // P0 fix (2026-11-24): reject-latch release window (see Config).
@@ -308,6 +309,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             futureOqmCfg.wait_for_cancels = futOm->has("wait_for_cancels") ? futOm->getBoolean("wait_for_cancels") : false;
             futureOqmCfg.cancel_ack_timeout_ms = futOm->has("cancel_ack_timeout_ms") ? futOm->getDouble("cancel_ack_timeout_ms") : 2000;
             futureOqmCfg.cancel_max_retries = futOm->has("cancel_max_retries") ? futOm->getUInt32("cancel_max_retries") : 3;
+            futureOqmCfg.presumed_dead_ttl_sec = futOm->has("presumed_dead_ttl_sec") ? futOm->getDouble("presumed_dead_ttl_sec") : 10.0;
             // P0 fix (2026-11-24): reject-latch release window (see Config).
             futureOqmCfg.reject_release_sec = futOm->has("reject_release_sec") ? futOm->getDouble("reject_release_sec") : 300.0;
             std::string qs = futOm->has("quote_style") ? futOm->getCString("quote_style") : "paired";
@@ -550,6 +552,11 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             // analysis/panic-source-evaluation-failstreak.md).
             _panicFailStreakSec = dh->has("panic_fail_streak_sec") ? dh->getDouble("panic_fail_streak_sec") : 120.0;
             _panicFailRate      = dh->has("panic_fail_rate") ? dh->getDouble("panic_fail_rate") : 0.8;
+            // ⑧ (live-pressure-test): hedge in-flight latch expiry — a hedge
+            // order whose terminal report is lost must not silence its leg
+            // for the rest of the session. 0 = legacy (no expiry).
+            _hedgeCoord.setInflightTimeout(dh->has("inflight_timeout_sec")
+                ? dh->getDouble("inflight_timeout_sec") : 15.0);
             // delta_per_lot must be explicit (or derivable from the hedge contract
             // multiplier); defaulting to 1.0 would over-hedge by the multiplier.
             // Legacy migration: old configs used `minHedgeQty` with the same
@@ -1154,8 +1161,8 @@ void HftOptionStrategy::setupPricer()
             [this](uint32_t localid) -> bool {
                 return executeCancel(localid);
             },
-            [this](const std::string& code) {
-                executeCancel(code);
+            [this](const std::string& code) -> uint32_t {
+                return executeCancel(code);
             }
         });
     _otg->setOrderGateway(_orderGateway);
@@ -2238,7 +2245,12 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
                     auto utd = pair.second;
                     if (!utd) continue;
-                    if (utd->isActive() && utd->getBid() > 0 && utd->getAsk() > 0)
+                    // ⑤ (live-pressure-test): mark whenever the hedge leg
+                    // holds a position — the isActive() gate froze carried
+                    // futures PnL exactly like the option-leg bug fixed
+                    // on 11-27 (same family, futures side was missed).
+                    if ((utd->isActive() || _positionBook.net(pair.first) != 0) &&
+                        utd->getBid() > 0 && utd->getAsk() > 0)
                         utd->getPnlTracker()->onPriceUpdate(utd->getBid(), utd->getAsk());
                     portfolioPnl += utd->getPnlTracker()->getCurPnl();
                 }
@@ -2269,6 +2281,32 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     _attrPub->collectOption(od->getCode(), otd.get(), od.get());
             }
             _dirtyOptions.clear();
+
+            // ⑤ diag (live-pressure-test): PnL chain reconciliation, 60s rate
+            // limited. On 11-30 the UI showed a -368k portfolio loss while
+            // PnlLimit never breached — surface the divergence components
+            // (stale marks) so the source is visible without a UI.
+            if (_otg && now - _pnlDiagLastSec >= 60.0 &&
+                std::fabs(portfolioPnl) > _riskLimitsEx.maxLossPerDay * 0.8) {
+                _pnlDiagLastSec = now;
+                size_t staleUtd = 0, staleOpt = 0;
+                for (const auto& kv : _otg->getAllUnderlyingTradingData()) {
+                    if (!kv.second) continue;
+                    if (kv.second->getPnlTracker()->getPosition() != 0 &&
+                        !(kv.second->getBid() > 0 && kv.second->getAsk() > 0))
+                        ++staleUtd;
+                }
+                for (const auto& od2 : _grid->getAllOptions()) {
+                    if (!od2 || !od2->getTradingData()) continue;
+                    const auto& pt = od2->getTradingData()->getPnlTracker();
+                    if (pt && pt->getPosition() != 0 &&
+                        !(od2->getBid() > 0 && od2->getAsk() > 0))
+                        ++staleOpt;
+                }
+                WTSLogger::log_by_cat("strategy", LL_WARN,
+                    "PnL chain diag: portfolioPnl={:.0f} (PnlLimit gate {:.0f}) staleUnderlyingPos={} staleOptionPos={}",
+                    portfolioPnl, _riskLimitsEx.maxLossPerDay, staleUtd, staleOpt);
+            }
 
             // Scanner grid-level dispatch
             _scanCoord.dispatchTick(_grid.get());
@@ -2492,7 +2530,14 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // v4 P1b: a reducing-direction fill proves the reducing channel works
         // — resets the fail-streak gate (exposure may still be over limit,
         // but the channel to fix it is alive, so no Panic).
-        if (_risk) {
+        // ⑦ (live-pressure-test): only DELIBERATE reduce orders (Hedge/Scanner
+        // tags) count. Ghost MM fills on stale prices reset the anchor too and
+        // suppressed the REDUCING CHANNEL FAILED alert for the whole day.
+        const auto* fillRec = _orderRegistry.get(localid);
+        const bool deliberateReduceTag = fillRec &&
+            (fillRec->tag == wt_option::OrderTag::Hedge ||
+             fillRec->tag == wt_option::OrderTag::Scanner);
+        if (_risk && deliberateReduceTag) {
             const double pd = _risk->getPortfolioDelta();
             const auto pg = _risk->getPositionGreeks();
             const double pv = pg ? pg->vega() : 0.0;
@@ -2822,11 +2867,18 @@ void HftOptionStrategy::setupAsyncCallbacks()
     // here — otherwise the phantom order blocks its price level forever
     // (getMissingPriceLevelSize sees live size => missing==0 => never re-sent)
     // and the reject-retry mechanism never triggers.
-    cbs.on_entrust = [this](uint32_t localid, bool success) {
+    cbs.on_entrust = [this](uint32_t localid, bool success, bool permanent) {
         if (success) return;
         // A rejected hedge order must not leave the in-flight latch stuck;
         // Reject drives the coordinator's exponential fire backoff.
-        _hedgeCoord.onTerminal(localid, wt_option::OptionHedgeCoordinator::TermAction::Reject);
+        // ⑥ (live-pressure-test): ONLY hedge-tagged orders drive the backoff —
+        // the entrust-failure path had no tag filter, so every OQM option-quote
+        // reject drove the hedge reject streak to 461 on 11-30 (cap 32x).
+        if (const auto* rec = _orderRegistry.get(localid);
+            rec && rec->tag == wt_option::OrderTag::Hedge)
+            _hedgeCoord.onTerminal(localid, wt_option::OptionHedgeCoordinator::TermAction::Reject);
+        else
+            _hedgeCoord.onTerminal(localid, wt_option::OptionHedgeCoordinator::TermAction::Ignore);
         // Bridge the double report: the terminal on_order(canceled) that
         // follows an insert-reject would otherwise clear the backoff streak
         // right after this call incremented it (audit 11-20 night).
@@ -2851,7 +2903,10 @@ void HftOptionStrategy::setupAsyncCallbacks()
 
         // v4 P1b: a rejected reducing-direction order feeds the fail-streak
         // gate (reducing channel failing while exposure sits over limit).
-        if (const auto* rec = _orderRegistry.get(localid); rec && _risk) {
+        // ⑦: same deliberate-tag gate as the fill/order anchors.
+        if (const auto* rec = _orderRegistry.get(localid); rec && _risk &&
+            (rec->tag == wt_option::OrderTag::Hedge ||
+             rec->tag == wt_option::OrderTag::Scanner)) {
             const double pd = _risk->getPortfolioDelta();
             const auto pg = _risk->getPositionGreeks();
             const double pv = pg ? pg->vega() : 0.0;
@@ -2864,13 +2919,16 @@ void HftOptionStrategy::setupAsyncCallbacks()
             combo->legOrderTerminal(localid, true);
         // Clear the phantom order in whichever OQM owns it (option or future).
         bool cleared = false;
+        wt_option::OptionQuoteManager* rejectOwner = nullptr;
         if (_grid) {
             for (const auto& od : _grid->getAllOptions()) {
                 if (!od) continue;
                 auto otd = od->getTradingData();
                 if (otd && otd->getQuoteManager() &&
                     otd->getQuoteManager()->onOrderRejected(localid)) {
-                    cleared = true; break;
+                    cleared = true;
+                    rejectOwner = otd->getQuoteManager().get();
+                    break;
                 }
             }
         }
@@ -2879,10 +2937,17 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 auto utd = pair.second;
                 if (utd && utd->getQuoteManager() &&
                     utd->getQuoteManager()->onOrderRejected(localid)) {
-                    cleared = true; break;
+                    cleared = true;
+                    rejectOwner = utd->getQuoteManager().get();
+                    break;
                 }
             }
         }
+        // ⑩ (live-pressure-test): permanent reject exhausts the retry budget
+        // of the OWNING manager only — re-sending a position/funds-insufficient
+        // quote just feeds the storm.
+        if (permanent && rejectOwner)
+            rejectOwner->notePermanentReject();
         if (!cleared) {
             WTSLogger::log_by_cat("strategy", LL_DEBUG,
                 "entrust failure for unowned localid={} (manual/hot order?)", localid);
@@ -3441,8 +3506,11 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // same reset HERE, when the OTDs exist, and reset the guards so
             // a restart re-baselines them from the next broker snapshot
             // (reset, NOT reconcile — see the session-begin hook).
+            // ④c (2026-12-01, live-pressure-test): guards ONLY — the per-DAY
+            // exchange-cancel mirror must survive a reconnect (10:16 reset
+            // granted a fresh 500 and P.86000 reached 684).
             if (_otg)
-                _otg->onSessionBegin();
+                _otg->onChannelReady();
             for (auto& [gcode, guard] : _positionGuards)
                 if (guard) guard->reset();
             _forbiddenBackoff.clear();   // recovery re-probes every code
@@ -3814,12 +3882,23 @@ void HftOptionStrategy::on_entrust(uint32_t localid, bool bSuccess, const char* 
     // order itself.  Success needs no action (same as before).
     if (!bSuccess) {
         if (!_initialized) return;
+        // ⑩ (live-pressure-test): position/funds insufficiency is PERMANENT
+        // for the rejected order — re-sending the same quote only feeds the
+        // reject storm (269 OQM retries on 11-30, mostly against CTP(50)).
+        // Match the CTP error CODE (ASCII, GBK-safe) instead of the text.
+        // 50 = close-today position short, 51 = close-yesterday short,
+        // 31 = insufficient funds.
+        const bool permanent = message &&
+            (strstr(message, "(50)") != nullptr ||
+             strstr(message, "(51)") != nullptr ||
+             strstr(message, "(31)") != nullptr);
         WTSLogger::log_by_cat("strategy", LL_WARN,
-            "HftOptionStrategy entrust rejected: id={} msg={}", localid, message);
+            "HftOptionStrategy entrust rejected: id={} msg={} permanent={}",
+            localid, message, permanent);
         // D: a lost reject cleanup leaves a phantom order in the OQM (its
         // price level never re-quotes) — log at error; the registry record is
         // still marked rejected below only when the event is delivered.
-        if (_async && !_async->enqueue_entrust(localid, false))
+        if (_async && !_async->enqueue_entrust(localid, false, permanent))
             WTSLogger::log_by_cat("strategy", LL_ERROR,
                 "entrust-reject event LOST (async processor not running): id={}", localid);
     }
@@ -4005,7 +4084,9 @@ OrderIDs HftOptionStrategy::executeOrderIds(const std::string& code, bool isBuy,
     }
 
     // v4 P1b: count reducing-direction order flow (fail-streak gate input).
-    if (_risk) {
+    // ⑦ (live-pressure-test): only deliberate tags — MM quote flow must not
+    // mask a dead reducing channel.
+    if (_risk && (tag == wt_option::OrderTag::Hedge || tag == wt_option::OrderTag::Scanner)) {
         const double pd = _risk->getPortfolioDelta();
         const auto pg = _risk->getPositionGreeks();
         const double pv = pg ? pg->vega() : 0.0;
