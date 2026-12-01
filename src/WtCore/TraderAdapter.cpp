@@ -1517,6 +1517,10 @@ uint32_t TraderAdapter::closeLong(const char* stdCode, double price, double qty,
 
 	uint32_t ret = doEntrust(entrust);
 	entrust->release();
+	// ② (live-pressure-test) reserve-on-place: shrink the closeable qty the
+	// moment the close leaves, not on the first order push.
+	if (ret != 0)
+		reserveClose(stdCode, true, isToday, qty, ret);
 	return ret;
 }
 
@@ -1535,9 +1539,75 @@ uint32_t TraderAdapter::closeShort(const char* stdCode, double price, double qty
 
 	uint32_t ret = doEntrust(entrust);
 	entrust->release();
+	// ② (live-pressure-test) reserve-on-place, mirror of closeLong.
+	if (ret != 0)
+		reserveClose(stdCode, false, isToday, qty, ret);
 	return ret;
 }
 
+
+// ============================================================================
+// ② (live-pressure-test) closeable-qty reservation — analysis/
+// live-pressure-test-review-20261130.md ②. The AT_Close rules capped the
+// close by s_newavail/s_preavail, but that qty only shrank on the FIRST
+// order push; wait_for_cancels=false lets the OQM fire several quote closes
+// on the same position inside that window, over-drawing closeable qty and
+// triggering CTP(50) storms (117 unique rejects on 11-30). Reserve at
+// placement, restore on entrust-failure / first-push-cancel; fills consume.
+// ============================================================================
+void TraderAdapter::reserveClose(const char* stdCode, bool isLong, bool isToday, double qty, uint32_t localid)
+{
+	PosItem& pItem = _positions[stdCode];
+	CloseReserve r;
+	r.code = stdCode;
+	r.isLong = isLong;
+	r.isToday = isToday;
+
+	double left = qty;
+	double& newAvail = isLong ? pItem.l_newavail : pItem.s_newavail;
+	double& preAvail = isLong ? pItem.l_preavail : pItem.s_preavail;
+	if (isToday)
+	{
+		r.qtyNew = min(newAvail, left);
+		newAvail -= r.qtyNew;
+	}
+	else
+	{
+		// mirror the push-time cascade: pre first, spill to new
+		r.qtyPre = min(preAvail, left);
+		preAvail -= r.qtyPre;
+		left -= r.qtyPre;
+		if (left > 0)
+		{
+			r.qtyNew = min(newAvail, left);
+			newAvail -= r.qtyNew;
+		}
+	}
+
+	if (localid != 0)
+		_closeReserved[localid] = r;
+}
+
+void TraderAdapter::restoreCloseReservation(uint32_t localid)
+{
+	auto it = _closeReserved.find(localid);
+	if (it == _closeReserved.end())
+		return;
+
+	const CloseReserve& r = it->second;
+	PosItem& pItem = _positions[r.code.c_str()];
+	if (r.isLong)
+	{
+		pItem.l_newavail += r.qtyNew;
+		pItem.l_preavail += r.qtyPre;
+	}
+	else
+	{
+		pItem.s_newavail += r.qtyNew;
+		pItem.s_preavail += r.qtyPre;
+	}
+	_closeReserved.erase(it);
+}
 
 #pragma region "ITraderSpi接口"
 void TraderAdapter::handleEvent(WTSTraderEvent e, int32_t ec)
@@ -1635,6 +1705,10 @@ void TraderAdapter::onRspEntrust(WTSEntrust* entrust, WTSError *err)
 			userTag += _order_pattern.size() + 1;
 			uint32_t localid = strtoul(userTag, NULL, 10);
 
+			// ② (live-pressure-test): the order never reached the exchange —
+			// hand its placement-time reservation back.
+			restoreCloseReservation(localid);
+
 			for(auto sink : _sinks)
 				sink->on_entrust(localid, stdCode.c_str(), false, err->getMessage());
 
@@ -1729,6 +1803,10 @@ void TraderAdapter::onRspPosition(const WTSArray* ayPositions)
 		}
 	}
 
+	// ② (live-pressure-test): the broker snapshot is authoritative (its
+	// availability already excludes frozen pending closes) — drop stale
+	// reservations so later cancel add-backs don't inflate the book.
+	_closeReserved.clear();
 	WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,"[{}] Position data updated", _id.c_str());
 
 	if (_state == AS_LOGINED)
@@ -2073,7 +2151,34 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 				double qty = orderInfo->getVolume();
 
 				PosItem& pItem = _positions[stdCode];
-				if (isLong)	//平多
+
+				// ② (live-pressure-test): reserve-on-place already shrank the
+				// closeable qty when this order left — skip the push-time
+				// decrement and consume (or hand back) the reservation.
+				uint32_t reservedLid = 0;
+				bool wasReserved = false;
+				{
+					const char* ut = orderInfo->getUserTag();
+					if (ut && StrUtil::startsWith(ut, _order_pattern.c_str(), true))
+					{
+						reservedLid = strtoul(const_cast<char*>(ut) + _order_pattern.size() + 1, NULL, 10);
+						wasReserved = _closeReserved.find(reservedLid) != _closeReserved.end();
+					}
+				}
+				if (wasReserved)
+				{
+					if (orderInfo->getOrderState() == WOS_Canceled)
+					{
+						// first push already terminal — hand the reserved qty back
+						restoreCloseReservation(reservedLid);
+					}
+					else
+					{
+						_closeReserved.erase(reservedLid);   // consume
+					}
+					printPosition(stdCode.c_str(), pItem);
+				}
+				else if (isLong)	//平多
 				{
 					if (isToday)
 					{
@@ -2124,6 +2229,16 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 		}
 		else if (orderInfo->getOrderState() == WOS_Canceled && orderInfo->getOffsetType() != WOT_OPEN)
 		{
+			// ② (live-pressure-test): consume any placement-time reservation —
+			// the legacy add-back below already restores the qty.
+			{
+				const char* ut = orderInfo->getUserTag();
+				if (ut && StrUtil::startsWith(ut, _order_pattern.c_str(), true))
+				{
+					const uint32_t lid = strtoul(const_cast<char*>(ut) + _order_pattern.size() + 1, NULL, 10);
+					_closeReserved.erase(lid);
+				}
+			}
 			//如果订单不是第一次推送, 且撤销了, 则要更新可平量
 			//const char* code = orderInfo->getCode();
 			bool isLong = (orderInfo->getDirection() == WDT_LONG);

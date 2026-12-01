@@ -247,6 +247,23 @@ private:
 
 	wt_hashmap<std::string, PosItem> _positions;
 
+	// ② (live-pressure-test) closeable-qty reservations: decrement at order
+	// placement (reserve-on-place), restore on entrust-failure / first-push
+	// cancel; the first order push skips already-reserved ids. Cleared on
+	// broker position snapshots (authoritative availability).
+	struct CloseReserve
+	{
+		std::string	code;
+		bool		isLong = false;
+		bool		isToday = false;
+		double		qtyPre = 0;
+		double		qtyNew = 0;
+	};
+	wt_hashmap<uint32_t, CloseReserve>	_closeReserved;
+
+	void reserveClose(const char* stdCode, bool isLong, bool isToday, double qty, uint32_t localid);
+	void restoreCloseReservation(uint32_t localid);
+
 	SpinMutex	_mtx_orders;
 	OrderMap*	_orders;
 	wt_hashset<std::string> _orderids;	//主要用于标记有没有处理过该订单
