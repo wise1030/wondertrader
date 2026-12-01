@@ -70,7 +70,8 @@ public:
                           "cancel_buffer","cancel_soft_max","reject_max_new_orders",
                           "reject_release_sec",
                           "min_intra_update_period_ms","cautious_flipping","scale_factor",
-                          "enable_ioc","right_flag" } },
+                          "enable_ioc","right_flag",
+                          "presumed_dead_ttl_sec" } },   // ③ (live-pressure-test): L4 audit 12-01
             { "orderManager.future", { "max_side_orders","max_position","time_in_force_ms",
                           "enable_quote_api","avoid_trade","check_potential_position",
                           "quote_style","enable_offset_guard","wait_for_cancels",
@@ -98,7 +99,8 @@ public:
                                "cooldown_sec","delta_per_lot","minHedgeQty",
                                "flatten_lead_seconds","flatten_aggr_ticks",
                                "bail_pgn","bail_threshold_delta",
-                               "panic_fail_streak_sec","panic_fail_rate" } },
+                               "panic_fail_streak_sec","panic_fail_rate",
+                               "inflight_timeout_sec" } },   // ⑧ (live-pressure-test): L4 audit 12-01
             { "expiries[]", { "expiry","enable","underlyingCode","hedgeCode","secondaryHedgeCodes",
                               "delta_min","delta_max","sprd_fwd","sprd_atmvol","sprd_corr",
                               "max_pos_fut","max_pos_stk","max_pos_opt","max_qsize",

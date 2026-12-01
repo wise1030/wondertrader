@@ -28,6 +28,25 @@ void OptionHedgeCoordinator::setDeltaPerLot(double v)
     m_cfg.deltaPerLot = v;
 }
 
+// L1 (live-pressure-test-review 12-01): the quote fn returns a raw mid that
+// can sit on a half tick (SHFE.cu.2701 mid 92435 vs tick 10 — exchange
+// rejected the bail-out hedge twice and the risk disposal stalled 6s until
+// the mid drifted onto a tick). Round AWAY from the mid in the order
+// direction: a BUY pays the up-tick, a SELL the down-tick, so alignment
+// never turns a hedge into a passive order that misses. An already-aligned
+// price (e.g. the close-flatten ask+N*tick) passes through unchanged. The
+// 1e-6 slop absorbs float noise around an exact tick on ~1e5 prices.
+double OptionHedgeCoordinator::alignPx(const std::string& code, double px,
+                                       bool isBuy) const
+{
+    if (!m_tickSize || !(px > 0)) return px;
+    const double tick = m_tickSize(code);
+    if (!(tick > 0)) return px;
+    const double rounded = isBuy ? std::ceil(px / tick - 1e-6) * tick
+                                 : std::floor(px / tick + 1e-6) * tick;
+    return rounded > 0 ? rounded : px;
+}
+
 bool OptionHedgeCoordinator::check(double nowSec, double portfolioDelta)
 {
     return check(m_cfg, nowSec, portfolioDelta, 0);
@@ -69,7 +88,8 @@ bool OptionHedgeCoordinator::fireLeg(int legIdx, const std::string& code,
         // defensively if a legacy config still sets one.
     }
 
-    const double px = (priceOverride > 0) ? priceOverride : m_price(code);
+    double px = (priceOverride > 0) ? priceOverride : m_price(code);
+    px = alignPx(code, px, d.isBuy);   // L1: never send a half-tick hedge price
     if (!(px > 0)) return false;
 
     const std::vector<uint32_t> ids = m_send(code, d.isBuy, px, d.qty);
@@ -177,7 +197,8 @@ bool OptionHedgeCoordinator::check(const DeltaHedgeExecutor::Config& cfg,
                                                  nowSec, m_lastFire);
     if (!d.fire) return false;
 
-    const double px = (priceOverride > 0) ? priceOverride : m_price(m_code);
+    const double px = alignPx(m_code,
+        (priceOverride > 0) ? priceOverride : m_price(m_code), d.isBuy);
     if (!(px > 0)) return false;
 
     const std::vector<uint32_t> ids = m_send(m_code, d.isBuy, px, d.qty);

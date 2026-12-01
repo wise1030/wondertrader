@@ -6,8 +6,13 @@
 //     fill re-activates, TTL purges)
 //   ⑩ permanent reject exhausts the retry budget
 //   ⑧ hedge in-flight latch expiry
+//   L2 TTL cancel gated by canCancel (12-01: C/P .92000 hit 609/590 vs the
+//     470 gate via the ungated TTL loop)
+//   L3 PnlLimit per-batch latch (idempotent onBatchEnd callable outside the
+//     pricer compute pass)
 #include "../OptionQuoteManager.h"
 #include "../OptionHedgeCoordinator.h"
+#include "../Signals/RiskSignals.h"
 #include <iostream>
 #include <cstdlib>
 
@@ -165,6 +170,62 @@ int main()
         // t=106: age 6s > 5s — latch expired, leg fires again.
         ASSERT_TRUE(hc.check(106.0, 150.0));
         ASSERT_EQ(sent, 2);
+    }
+
+    // ---------------------------------------------------------------
+    // L2: TTL cancel gated by canCancel — the 12-01 hole where ATM strikes
+    // cycled "send → TTL-cancel" straight through the daily gate (C/P
+    // .92000 → 609/590 vs the 470 hard gate).
+    // ---------------------------------------------------------------
+    {
+        OptionQuoteManager::Config cfg;
+        cfg.time_in_force_ms = 1000;      // 1s TTL
+        cfg.max_cancels_allowed = 1;      // trueMax = 1
+        cfg.cancel_buffer = 0;
+        OptionQuoteManager oqm("T5", cfg);
+        oqm.setActive(true);
+
+        double now = 0;
+        oqm.setGetTimeFn([&]() { return now; });
+        uint32_t cancelsSent = 0;
+        oqm.setCancelOrderFn([&](uint32_t) { ++cancelsSent; return true; });
+
+        oqm.trackOrder(true, 100.0, 1, 1);   // issueTime stamped at t=0
+        ASSERT_EQ(oqm.cancelSide(true), 1);  // burn the budget on the requote path
+        ASSERT_EQ(oqm.getNumCancel(), 1);
+        ASSERT_TRUE(!oqm.canCancel());
+
+        oqm.trackOrder(true, 101.0, 1, 2);   // fresh order, will age past TTL
+        now = 2.0;                           // 2s > 1s TTL
+        MultiMarket desired;                 // empty: TTL pass, then gated diff
+        oqm.updateOrders(desired, false);
+        ASSERT_EQ(cancelsSent, 1);           // TTL send blocked by the gate
+        ASSERT_EQ(oqm.getNumCancel(), 1);    // and NOT counted
+
+        oqm.resetCounters();                 // session begin frees the gate
+        ASSERT_TRUE(oqm.canCancel());
+        oqm.updateOrders(desired, false);
+        ASSERT_EQ(cancelsSent, 2);           // TTL cancel now flows again
+    }
+
+    // ---------------------------------------------------------------
+    // L3: PnlLimit latch is idempotent and callable outside the pricer
+    // compute pass — the strategy now evaluates it every gated batch.
+    // ---------------------------------------------------------------
+    {
+        PnlLimitSignal sig;
+        ASSERT_TRUE(sig.init(nullptr));      // defaults: max_daily_loss=100000
+        sig.setPortfolioPnl(-50000.0);
+        sig.onBatchEnd();
+        ASSERT_TRUE(sig.getAction() != RiskAction::Panic);
+
+        sig.setPortfolioPnl(-150000.0);
+        sig.onBatchEnd();
+        sig.onBatchEnd();                    // idempotent re-evaluation
+        ASSERT_TRUE(sig.getAction() == RiskAction::Panic);
+
+        sig.reset();                         // B20: latch cleared per session
+        ASSERT_TRUE(sig.getAction() == RiskAction::None);
     }
 
     std::cout << "  PASS" << std::endl;

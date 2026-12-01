@@ -52,6 +52,50 @@ int main()
     hc.onTerminal(101);
     ASSERT_TRUE(!hc.check(200.0, 5.0));
 
+    // ---------------------------------------------------------------
+    // L1 (live-pressure-test-review 12-01): fire price aligned to the
+    // instrument tick, away from the mid in the order direction. SHFE
+    // rejected the raw mid (92435 vs tick 10) and the bail-out disposal
+    // stalled 6s+ until the mid drifted onto a tick.
+    // ---------------------------------------------------------------
+    {
+        DeltaHedgeExecutor::Config cfg2;
+        cfg2.thresholdDelta = 10.0;
+        cfg2.maxOrderSize = 5;
+        cfg2.cooldownSec = 0.0;
+
+        double mid = 92435.0;                 // half tick (tick = 10)
+        double sentPx = 0.0;
+        bool sentBuy = false;
+        uint32_t nid = 500;
+        OptionHedgeCoordinator hc2;
+        hc2.configure(cfg2, 300.0, "cu",
+            [&](const std::string&, bool isBuy, double px, uint32_t) {
+                sentBuy = isBuy; sentPx = px;
+                return std::vector<uint32_t>{nid++};
+            },
+            [&](const std::string&) { return mid; });
+        hc2.setTickSizeFn([](const std::string&) { return 10.0; });
+
+        // BUY: negative excess fires; half-tick mid rounds UP.
+        ASSERT_TRUE(hc2.check(0.0, -150.0));
+        ASSERT_TRUE(sentBuy);
+        ASSERT_EQ(sentPx, 92440.0);
+
+        // SELL: positive excess; half-tick mid rounds DOWN.
+        hc2.onTerminal(nid - 1);
+        ASSERT_TRUE(hc2.check(1.0, 150.0));
+        ASSERT_TRUE(!sentBuy);
+        ASSERT_EQ(sentPx, 92430.0);
+        hc2.onTerminal(nid - 1);
+
+        // An already-aligned mid must not move.
+        mid = 92440.0;
+        ASSERT_TRUE(hc2.check(2.0, -150.0));
+        ASSERT_EQ(sentPx, 92440.0);
+        hc2.onTerminal(nid - 1);
+    }
+
     std::cout << "  PASS" << std::endl;
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

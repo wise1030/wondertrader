@@ -719,6 +719,15 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         [](const std::string& msg) {
             WTSLogger::log_by_cat("strategy", LL_INFO, "{}", msg);
         });
+    // L1 (live-pressure-test-review 12-01): the coordinator must never send a
+    // half-tick fire price — SHFE rejects it and the bail-out disposal
+    // stalls (cu mid 92435 vs tick 10, two rejects on 13:34). The
+    // close-flatten path already aligns via utd->getTickSize(); this covers
+    // the bail-out / multi-leg paths that quote the raw mid.
+    _hedgeCoord.setTickSizeFn([this](const std::string& code) -> double {
+        auto utd = _otg ? _otg->getUnderlyingTradingData(code) : nullptr;
+        return utd ? utd->getTickSize() : 0.0;
+    });
     _ctx = ctx;
     WTSLogger::log_by_cat("strategy", LL_INFO, "HftOptionStrategy[{}] on_init", id());
 
@@ -2319,11 +2328,22 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 }
             }
 
-            // Feed PnlLimitSignal with portfolio PnL
+            // Feed PnlLimitSignal with portfolio PnL. L3 (live-pressure-test
+            // -review 12-01): the feed used to be evaluated only inside the
+            // pricer's computeValues → checkRiskSignals, which is debounced
+            // by shouldCompute — a loss spike between compute passes floated
+            // past PnlLimit for up to a whole compute interval. Evaluate the
+            // latch HERE, every gated batch; onBatchEnd is an idempotent
+            // Panic latch, and the next checkRiskSignals consumes it via
+            // getAction() as before.
             if (_compositePricer) {
                 for (auto& sig : _compositePricer->getRiskSignals()) {
                     auto pnlSig = std::dynamic_pointer_cast<wt_option::PnlLimitSignal>(sig);
-                    if (pnlSig) pnlSig->setPortfolioPnl(portfolioPnl);
+                    if (pnlSig) {
+                        pnlSig->setPortfolioPnl(portfolioPnl);
+                        if (pnlSig->isEnabled())
+                            pnlSig->onBatchEnd();
+                    }
                 }
             }
 
@@ -3517,6 +3537,27 @@ void HftOptionStrategy::setupAsyncCallbacks()
             WTSLogger::log_by_cat("strategy", LL_INFO,
                 "channel_ready: OQM counters reset, {} position guards reset",
                 _positionGuards.size());
+            // L2b (live-pressure-test-review 12-01): the session-begin
+            // restoreCountersFrom is a silent no-op on a mid-day restart —
+            // OTDs/OQMs are created only after channel_ready (chain load),
+            // so the session-begin loop found zero managers and returned 0
+            // without logging (no "OQM counters restored" all day on 12-01,
+            // while C/P .92000 restarted from a fresh 500 budget and
+            // re-crossed the 470 gate at 609/590). Restore HERE instead, on
+            // the FIRST ready event, when the managers exist. Once per
+            // process: ④c keeps counters across reconnects, and re-restoring
+            // a ≤300s-stale CSV would clobber live counts on every
+            // reconnect.
+            if (_otg && !_oqmCountersRestored && _curSessionDate != 0) {
+                _oqmCountersRestored = true;
+                const std::string oqmPath = fmt::format(
+                    "outputs_option/oqm_counters_{}.csv", _curSessionDate);
+                const size_t n = _otg->restoreCountersFrom(oqmPath);
+                if (n > 0)
+                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                        "OQM counters restored from {} ({} codes, same-day restart)",
+                        oqmPath, n);
+            }
         } else {
             WTSLogger::log_by_cat("strategy", LL_WARN, "channel_lost (worker)");
             _tstate.channelReady = false;
@@ -4282,6 +4323,37 @@ void HftOptionStrategy::checkRiskLimitsEx()
             if (utd) { pnlToday += utd->getPnlTracker()->getCurPnl(); continue; }
             auto otd = _otg->getTradingData(pcode);
             if (otd) { pnlToday += otd->getPnlTracker()->getCurPnl(); }
+        }
+    }
+
+    // L3 (live-pressure-test-review 12-01): same-source companion total over
+    // the FULL OTG set (all UTD + all options, no mark update), read at the
+    // same pre-mark instant as pnlToday. The gated portfolioPnl differs from
+    // this only by mark timing (it marks before summing), while pnlToday
+    // differs by SET (position book codes vs everything). On 12-01 13:32 the
+    // two worlds diverged by ≥44.8k (book pnlToday -124.8k vs full
+    // portfolioPnl within ±80k) — RiskLimitsEx breached while PnlLimit never
+    // did, and the ⑤ diag could not see it because it only prints
+    // portfolioPnl. Log both sides by side at a fixed low rate; which set is
+    // the "true" daily PnL stays an open reconciliation question — do NOT
+    // switch the risk check source without that answer.
+    double fullPnl = 0;
+    if (_otg && _grid) {
+        for (const auto& kv : _otg->getAllUnderlyingTradingData())
+            if (kv.second) fullPnl += kv.second->getPnlTracker()->getCurPnl();
+        for (const auto& od : _grid->getAllOptions()) {
+            if (!od || !od->getTradingData()) continue;
+            fullPnl += od->getTradingData()->getPnlTracker()->getCurPnl();
+        }
+    }
+    if (_grid) {
+        const double nowSplit = _timeService.nowSeconds(_ctx);
+        if (nowSplit - _pnlSplitLastSec >= 60.0) {
+            _pnlSplitLastSec = nowSplit;
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "PnL split (pre-mark): book(pnlToday)={:.0f} full(OTG+grid)={:.0f} "
+                "diff={:.0f} — RiskLimitsEx eats the book set",
+                pnlToday, fullPnl, pnlToday - fullPnl);
         }
     }
 

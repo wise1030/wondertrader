@@ -308,6 +308,7 @@ private:
     bool m_hardFlatMode = false;
     bool m_rejectOnlyMode = false;   // P1 batch-4.4
     bool m_rejectOnlyLogged = false;
+    bool m_ttlGateLogged = false;    // L2 (live-pressure-test): one-shot warn when the canCancel gate blocks a TTL cancel
     bool m_cancelStuck = false;
     double m_lastCancelStuckLog = 0;
 

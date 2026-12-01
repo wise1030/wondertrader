@@ -36,6 +36,12 @@ public:
                                                        bool isBuy, double price,
                                                        uint32_t qty)>;
     using PriceFn = std::function<double(const std::string& code)>;
+    /// L1 (live-pressure-test-review 12-01): instrument price unit (tick).
+    /// The quote fn returns a raw mid that can sit on a half tick — SHFE
+    /// rejects non-multiples ("价格非最小单位的倍数"), which stalled the
+    /// bail-out hedge for 6s+ (cu tick 10, mid 92435). Optional: unset =
+    /// no rounding (legacy behaviour, keeps existing tests valid).
+    using TickFn = std::function<double(const std::string& code)>;
     using LogFn = std::function<void(const std::string& message)>;
     /// P1: per-expiry net-delta source (option + exclusive legs), and the
     /// portfolio net delta for the shared residual leg.
@@ -73,6 +79,8 @@ public:
     /// terminal report is lost must not block the leg forever.
     /// 0 = disabled (legacy); recommended 2-3x the worst gateway roundtrip.
     void setInflightTimeout(double sec) { m_inflightTimeoutSec = sec; }
+    /// L1: tick-size source for direction-aware fire-price alignment.
+    void setTickSizeFn(TickFn fn) { m_tickSize = std::move(fn); }
     /// portfolioNetDelta MINUS the target delta of exclusive legs' in-flight
     /// orders, so the two tiers never double-hedge the same gap.
     /// Returns the number of legs that fired.
@@ -113,6 +121,10 @@ private:
     struct InflightRec { int legIdx; double targetDelta; double sentSec = 0; };  // legIdx -1 = shared
     bool fireLeg(int legIdx, const std::string& code, double netDelta,
                  double nowSec, double priceOverride = 0);
+    /// L1: align a fire price to the instrument tick, AWAY from the mid in
+    /// the order direction (buy pays the up-tick, sell the down-tick) so the
+    /// exchange never rejects a half-tick mid again. No-op when no tick fn.
+    double alignPx(const std::string& code, double px, bool isBuy) const;
     /// ⑧: drop in-flight latches older than m_inflightTimeoutSec so a lost
     /// terminal report cannot silence a leg for the rest of the session.
     /// Caller (check/checkMulti) holds no lock; this takes m_mtx itself.
@@ -125,6 +137,7 @@ private:
     std::string m_code;
     SendFn m_send;
     PriceFn m_price;
+    TickFn m_tickSize;   // L1: optional; unset = no fire-price alignment
     LogFn m_log;
 
     mutable std::mutex m_mtx;

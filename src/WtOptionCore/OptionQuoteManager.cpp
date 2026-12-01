@@ -100,6 +100,27 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
             auto& orders = i == 0 ? m_bidOrders : m_askOrders;
             for (auto& o : orders) {
                 if (o.active && !o.cancelPending && (nowTtl - o.issueTime) > ttl) {
+                    // L2 (live-pressure-test-review 12-01): the TTL expiry was
+                    // the one cancel path that never consulted canCancel() —
+                    // the requote paths gate (cancelSide :369), this loop did
+                    // not, so ATM strikes kept cycling "send → TTL-cancel"
+                    // straight through the daily gate (C/P .92000 hit 609/590
+                    // vs the 470 hard gate on 12-01 afternoon, on a fresh
+                    // post-restart budget). Gate here like every other path:
+                    // the order simply rests one more cycle — the same
+                    // freshness-for-compliance tradeoff the gated requote
+                    // path already makes. Warn once per session so the freeze
+                    // is visible in the log.
+                    if (!canCancel()) {
+                        if (!m_ttlGateLogged) {
+                            m_ttlGateLogged = true;
+                            WTSLogger::log_by_cat("strategy", LL_WARN,
+                                "OQM: {} TTL cancel blocked by canCancel gate "
+                                "(numCancel={} >= trueMax={}) — order left resting",
+                                m_code, m_numCancel, getTrueMaxCancels());
+                        }
+                        continue;
+                    }
                     sendCancelById(o.localid);
                     o.cancelPending = true;
                     ++ttlTxns;
@@ -790,6 +811,7 @@ void OptionQuoteManager::resetCounters() {
     m_rejectOnlyLogged = false;
     m_rejectRetryCount = 0;
     m_retryPending = false;
+    m_ttlGateLogged = false;   // L2: re-arm the one-shot TTL gate warn per session
     WTSLogger::log_by_cat("strategy", LL_INFO,
         "OQM: {} counters reset (session begin)", m_code);
 }
