@@ -6,6 +6,8 @@
 > 初判 16 项中 13 项属实、3 项修正；二次复核再修正 1 项误报（①）、1 项定性（⑦）、
 > 1 项语义误解（⑫）、1 项方向（⑬），并补齐 ⑤ 的第三机制（sweep 绕闸）。
 > 仅分析与清单。计数口径一律以**唯一订单 id** 计（原始日志行数在括号内）。
+> **2026-12-01 追加**：修复批次（`7b224863`/`faf98d57`）部署后生产复核，新增 §7
+> 遗留项 L1-L4（午后新代码实证，全部既有缺陷，非修复引入）。
 
 ## 1. 事件时间线（2026-11-30，生产 129.211.5.54）
 
@@ -155,6 +157,10 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
 | 6 | ⑧ in-flight 超时（配 ⑪） | P1 | 小 |
 | 7 | ⑩ 永久拒绝分类 no-retry | P1/P2 | 小 |
 | 8 | ⑪ 中间层硬对冲（设计专项）+ ⑫ 注释修正 + P3 | P2/P3 | 中 |
+| 9 | **L1 对冲 fire 价 tick 对齐**（12-01 追加） | P0，环境无关 | 小 |
+| 10 | **L2 TTL 撤单纳入 canCancel 闸**（12-01 追加） | P1，合规 | 小 |
+| 11 | **L3 PnL 双口径对齐 + diag 移 ungated 区**（12-01 追加） | P1，PnlLimit 依赖 | 中 |
+| 12 | **L4 ConfigValidator 白名单补两键**（12-01 追加） | P3 | 小 |
 
 ## 6. 证据索引
 
@@ -179,3 +185,55 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
   （(50)×20 唯一/72 条）；
 - 快照：09:25 / 09:51 / 12:55 UiBridge snapshot（pnl/greeks/risk/orders——其中 09:25
   pnl -36.8 万与 PnlLimit 0 BREACH 矛盾，是 ⑤ 的核心线索）。
+
+## 7. 12-01 修复部署后复核：新发现遗留项（午后 13:28-14:35 新代码实证）
+
+> 来源：修复批次（`7b224863`/`faf98d57`）部署后的生产复核（仅分析）。
+> 午后核心指标全绿——(50)/stuck/sweep/拒单/hedge streak 全 0、batch p95 63us、
+> 平仓转换 589 次全成功——修复方向正确、无引入性回归。同时暴露以下**既有缺陷**
+> （非本次修复引入），经逐项源码+日志复核（含对初判的修正）后记录。
+
+### L1. 对冲 fire 价未 tick 对齐 → 交易所连续拒单（P0，环境无关）
+- **实证**：13:34:12/16 `DeltaHedger fired: BUY 10@92435`（mid 价），连续 2 次被
+  SHFE 拒 `价格非最小单位的倍数`（cu tick=10，92435 非整数倍）；13:34:18 mid 变为
+  92440（对齐）才成交（`trade: BUY 1@92440 + BUY 9@92440`）。
+- **机制**：fire 价 = `m_price(code)` = `utd->getMid()`（HftOptionStrategy.cpp:705-710），
+  DeltaHedgeExecutor/OptionHedgeCoordinator 全程**无 tick round**（grep 无
+  tickSize/roundToTick）。
+- **后果**：bail-out 触发时若 mid 未对齐，对冲单被拒、延误风险处置（本次靠 mid
+  6s 后自己跳到对齐价才成交；若 mid 持续半 tick 偏移将一直拒）。
+- **修复方向**：fire 价按合约 tickSize 取整（买向上/卖向下）。
+- **复核修正记录**：初判"shared/exclusive 双腿对同一净敞口重复 fire"经订单生命周期
+  复核为**误判**——:12/:16/:18 是同一腿（leg0）被拒后重试，inflight 闩锁正常
+  （拒绝终态清除 → cooldown 后重 fire）；arm/fire 决策本身正确（组合 pfDelta≈-884
+  含期货腿 -155，超 arm 800 触发并自限）。次要观测项：fired 日志的
+  `delta_excess`（腿 netDelta -728）与 arm 用的组合 pfDelta（-884）口径不同。
+
+### L2. TTL 撤单无 canCancel 闸（P1，既有盲区，④ 未覆盖）
+- **实证**：午后 C.92000 `cancel soft warn` 的 cancels 从 400 连续爬升至 554（CSV
+  终值 549），穿过 470 硬闸；soft warn（≥400）13:52-14:32 持续。
+- **机制**：`OptionQuoteManager.cpp:103` 的 TTL 撤单（`time_in_force_ms` **默认
+  45000 启用**，config 未显式设置该键）**不查 `canCancel()`**——改价主路径
+  （:402/:471）有闸，TTL 路径无闸；④ 的发送即计数让它计入 numCancel 但不拦截。
+- **修复方向**：TTL 撤单前加 `canCancel()` 检查（与改价路径一致）。
+
+### L3. PnL 双口径不一致 → PnlLimit 硬熔断未触发（P1，⑤ 未竟）
+- **实证**：13:32:47 `RiskLimitsEx max_loss_per_day BREACH (value=-124800)`——⑤
+  修复后日亏检查**首次复活**（对照 11-30 的 -36.8 万 0 触发）；但 `PnlLimit
+  BREACH`=0、`PnL chain diag`=0、报价继续（14:31 仍 enabled=true）。
+- **机制**：`checkRiskLimitsEx` 的 pnlToday（ungated，:2140）与 compute loop 的
+  portfolioPnl（enabled&&marketFresh 块内，:2237）同源（tracker curPnl 求和，
+  OTD 单实例已确认）但遍历集合/批次不同，精确根因待查；**且 ⑤ 新加的 diag 与
+  portfolioPnl 同块**（阈值 0.8×maxLoss）——块不执行或值未达阈时无法观测，
+  属 diag 位置设计失误。
+- **修复方向**：diag 移到 ungated 区并直接并排打印 portfolioPnl 与 pnlToday；
+  对齐两口径后 PnlLimit 才能作为硬熔断依赖。
+
+### L4. ConfigValidator 白名单未同步新键（P3，警告噪音）
+- **实证**：每次启动各 1 条 UNKNOWN key 警告（4 次启动 ×2 键）：
+  `presumed_dead_ttl_sec`（orderManager.option）、`inflight_timeout_sec`
+  （delta_hedge）。
+- **机制**：两键的加载代码均生效（功能正常），但 `ConfigValidator.h` 白名单
+  （:69/:77/:97）未收录 → 启动警告。**复核更正**：初报漏掉了
+  inflight_timeout_sec 的 4 条 delta_hedge 段警告。
+- **修复方向**：白名单补两键。
