@@ -267,23 +267,29 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
   再谈硬熔断。diag 移出 gated 块，阈值改为"两口径之差"。
 
 ### L4. ConfigValidator 白名单未同步新键（P3，警告噪音）
-- **实证**：每次策略初始化 2 条 UNKNOWN key 警告（两键各 1 条）；12-01 日志共
-  5 次初始化 → 每键 5 条、合计 10 条：`presumed_dead_ttl_sec`
-  （orderManager.option）、`inflight_timeout_sec`（delta_hedge）。
+- **实证**：12-01 日志中两条 UNKNOWN key 警告成对出现 5 次（每键 5 条、合计
+  10 条）：`presumed_dead_ttl_sec`（orderManager.option）、
+  `inflight_timeout_sec`（delta_hedge）。
 - **机制**：两键的加载代码均生效（HftOptionStrategy.cpp:266/:312/:558，功能正常），
   但 `ConfigValidator.h` 白名单的 `orderManager.option` 列表（:69-78）缺
   `presumed_dead_ttl_sec`、`delta_hedge` 列表（:97-103）缺
   `inflight_timeout_sec` → 启动警告。**复核更正**：初报按"4 次启动"计，实际日志
-  为 5 次初始化；且初报漏掉了 inflight_timeout_sec 一侧的 5 条 delta_hedge 段警告。
+  为 5 对；且初报漏掉了 inflight_timeout_sec 一侧的 5 条 delta_hedge 段警告。
 - **修复方向**：白名单补两键。
 
 ### 附：14:59 收盘平 delta 序列与 PositionGuard 快照滞后（次生观测，未立 L 编号）
-- 14:59:01-14:59:17 `DeltaHedger fired` 18 次，全部 `SHFE.cu.2701 BUY`，
-  `delta_excess` -766.77 → -19.79，每次 10 手（末次 4 手），共约 150 手；
+- 14:59:01-14:59:17 `DeltaHedger fired` 16 次，全部 `SHFE.cu.2701 BUY`，
+  `delta_excess` -766.77 → -19.79，15 次 10 手 + 末次 4 手，合计 154 手；
   与 13:34 的 bail-out 不同，这批日志带 `backoff=2^0`，走的是 close-phase
-  flatten（target=0，半手死区），目的是把期权腿的净 delta 对冲掉，不是重复 fire。
-- 期间 `PositionGuard` 的内部仓位从 -1 递增到 +133，而券商快照仍为 -1，
-  14:59:31 `CTG::tradingStopMidDay` 前交易被禁用，14:59:35 快照追平后恢复。
-  这是"内部成交先到、券商快照后到"的已知滞后，不是新的 fire 缺陷；但快速序列
-  会把 diff 放大到 134 手，若发生在 14:55 前可能阻断平 delta，建议后续给
-  PositionGuard 加 fill 在途窗口（或按订单在途量折算 broker 预期）。
+  flatten（target=0，半手死区），目的是把期权腿的净 delta 对冲掉，是连续
+  下单而非同一 stale delta 上的无意义重复。
+- 但 14:59:07 相邻两笔的 `delta_excess` 只差 0.73（-668.49 / -667.76）：
+  前一笔成交回报已到，`_risk` 的期货腿 delta 还没刷新就再次 fire。多腿
+  `checkMulti` 会用 in-flight `targetDelta` 扣减残差，单腿 `check()` 没有；
+  这批最终收敛到 -19.8 并停止，未反向超调，但快速行情下有超调风险，建议
+  单腿路径同样扣减 in-flight，或在 fill 后先 `_risk->update()` 再判。
+- 期间 `PositionGuard` 内部仓位从 -11 递增到 +133，券商快照在 14:59:07-14:59:17
+  仍停在 -1（diff 最大 134）；14:59:31 收盘 stop 触发
+  （`CTG::tradingStopMidDay`），14:59:35 快照追平。若该滞后发生在 14:55 前
+  可能阻断平 delta，建议给 PositionGuard 加 fill 在途窗口（或按在途量折算
+  broker 预期）。
