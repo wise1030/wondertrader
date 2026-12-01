@@ -205,6 +205,10 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
 > （午后仅 13:28:07 恢复期引擎级 1 次，OQM watchdog 为 0）、hedge
 > reject-streak 326→0。同时暴露以下**既有缺陷**（非本次修复引入），经逐项源码+
 > 日志复核（含对初判的修正）后记录。
+>
+> **修复状态（12-01 夜间批次 `0bf787d5`）**：L1-L4 已全部实施并通过
+> ctest 12/12 + test_replay_benchmark（合计 13/13）；部署待定。⑪ 中间层
+> 硬对冲与 ⑬ targ_vega PARAMRESET 仍待运营决策。
 
 ### L1. 对冲 fire 价未 tick 对齐 → 交易所连续拒单（P0，环境无关）
 - **实证**：13:34:12/16 `DeltaHedger fired: SHFE.cu.2701 BUY 10@92435`（mid 价），
@@ -222,6 +226,9 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
   13:34:21 还触发 `PositionGuard DISCREPANCY: internal=-21 broker=-31`，交易
   禁用 12s（13:34:33 恢复）；经纪商快照滞后于内部成交，属次生观测。
 - **修复方向**：fire 价按合约 tickSize 取整（买向上/卖向下）。
+  **已实施（`0bf787d5`）**：`OptionHedgeCoordinator::alignPx` 按方向取整，
+  check()（close-flatten/priceOverride）与 fireLeg()（bail-out/多腿）统一
+  覆盖；tick 从 `utd->getTickSize()` 注入（`setTickSizeFn`）。
 - **复核修正记录**：初判"shared/exclusive 双腿对同一净敞口重复 fire"经订单生命周期
   复核为**误判**——`shared_hedge_codes` 未配置（config 无该键，全部
   `registerHedgeInstrument ... shared=false`），不存在 shared 腿；:12/:16/:18 是
@@ -262,6 +269,9 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
   sweep=0（13:28:07 那次是恢复期的引擎级 `stra_cancel_all`，不在报价循环内），
   故穿闸仅 TTL 一条路径。
 - **修复方向**：TTL 撤单前加 `canCancel()` 检查（与改价路径一致）。
+  **已实施（`0bf787d5`）**：TTL 循环查 `canCancel()`，拦截时一次性 warn
+  （`m_ttlGateLogged`，随 session reset 重挂）；restore 失效根因=挂点错误，
+  已迁到 channel_ready 首次触发（每进程一次，避免重连覆盖活跃计数）。
 
 ### L3. PnL 双口径不一致 → PnlLimit 硬熔断未触发（P1，⑤ 未竟）
 - **实证**：12-01 共 3 次 `RiskLimitsEx ... max_loss_per_day BREACH`：
@@ -294,6 +304,12 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
 - **修复方向**：先在 ungated 区用同一份打点后快照同时算 pnlToday 与
   portfolioPnl，并排打印；PnlLimit 改为每批评估（或直接吃 pnlToday），
   再谈硬熔断。diag 移出 gated 块，阈值改为"两口径之差"。
+  **已实施（`0bf787d5`，取保守子集）**：ungated 区同一 pre-mark 快照计算
+  full(OTG+grid) 对照值，60s 限频并排打印 book/full/diff；PnlLimit 每个
+  gated batch 评估（`onBatchEnd` 幂等闩锁，下一个 compute 消化）。
+  **取数集合维持 book 口径不变**——13:32 的 44.8k 分叉到底哪边是真实日亏
+  尚无定论，直接换源或取 min 都可能引入误熔断，待 PnL split 日志积累
+  数据后再定。diag 迁移未做（等 split 日志稳定后一并处理）。
 
 ### L4. ConfigValidator 白名单未同步新键（P3，警告噪音）
 - **实证**：12-01 日志中两条 UNKNOWN key 警告成对出现 5 次（每键 5 条、合计
@@ -304,7 +320,7 @@ pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**
   `presumed_dead_ttl_sec`、`delta_hedge` 列表（:97-103）缺
   `inflight_timeout_sec` → 启动警告。**复核更正**：初报按"4 次启动"计，实际日志
   为 5 对；且初报漏掉了 inflight_timeout_sec 一侧的 5 条 delta_hedge 段警告。
-- **修复方向**：白名单补两键。
+- **修复方向**：白名单补两键。**已实施（`0bf787d5`）**。
 
 ### 附：14:59 收盘平 delta 序列与 PositionGuard 快照滞后（次生观测，未立 L 编号）
 - 14:59:01-14:59:17 `DeltaHedger fired` 16 次，全部 `SHFE.cu.2701 BUY`，
