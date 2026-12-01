@@ -1,142 +1,181 @@
-# 11-30 首个交易日压力测试：事件复盘与问题清单（复核修正版）
+# 11-30 首个交易日压力测试：事件复盘与问题清单（三轮复核定稿）
 
 > 背景：热参数批次 1-3（`33cd62ea`/`ce84a8c3`/`4eebe6dc`）部署后的首个交易日。
 > cu 开盘 +4% 趋势（89000→92590），SimNow 仿真环境。
-> 本文经**源码 + 上周日志双重复核**修正——初判 16 项中 13 项属实、3 项原判有误
-> （① 的机制、④ 的根因、⑯ 的细节，见 §3 修正记录），修正后新增 2 个环境无关
-> P0。复核过程同时推翻了两个 grep 假阴性（GBK 编码）。
-> 仅分析与清单，未动代码。
+> 本文经**三轮复核**（初判 → 源码+上周日志复核 → 二次复核补丁，2026-12-01 定稿）：
+> 初判 16 项中 13 项属实、3 项修正；二次复核再修正 1 项误报（①）、1 项定性（⑦）、
+> 1 项语义误解（⑫）、1 项方向（⑬），并补齐 ⑤ 的第三机制（sweep 绕闸）。
+> 仅分析与清单。计数口径一律以**唯一订单 id** 计（原始日志行数在括号内）。
 
 ## 1. 事件时间线（2026-11-30，生产 129.211.5.54）
 
 ```
 09:00  开盘 +4% 趋势，改价爆炸（全天 ordersSent 20136 / cancels 17717 / fills 2436）
-09:05  首条 CTP:平今仓位不足(50)——报价/减仓通道开始失效（全天 353 次）
-09:16  OQM stuck 峰值 82/min → 回落；ghost 多层累积（live 峰值 674，max 40 层）
-09:25  vega -40051（限 1 万，4 倍）、pfDelta +299.5（限 40，7.5 倍）、pnl -36.8 万
+09:05  首条 CTP:平今仓位不足(50)——全天 117 笔唯一拒绝（原始日志 353 条），18 个合约
+09:16  OQM cancel-ack 大面积丢失；sendCancelAll sweep 全天累计 1867 次
+09:25  vega -40051（限 1 万，4.0 倍）、pfDelta +299.5（组合 delta 限 1000 的 0.3 倍；
+       severity 4.44 由 vega 驱动）、UI pnl -36.8 万（⚠ 与 PnlLimit 0 BREACH 矛盾，见 ⑧）
 09:31  交易通道断开（CTP 8193 对端断开）→ 自动 Disabled
-10:08  手动重启（686530）：登录成功、v2 replay 4 键 ✓、但查询链慢响应
-10:16  channel_ready 自愈 + Recovery sweep 清 ghost + OQM 计数重置
-10:30-11:30  第二节：stuck 646 次、(50) 295 次、成交 642 笔——问题模式重演
-11:29  正常 session_stop 进入午休
-12:55  午休快照：pnl +27.2 万、pfDelta -254.3、vega +11108、live 252（max 16）
+10:08  手动重启（686530）：登录成功、v2 replay 4 键 ✓；无 OQM counters restore 日志
+10:16  channel_ready 自愈 + Recovery sweep + OQM 日计数清零（155 持仓守卫重置）
+10:30-11:30  第二节：问题模式重演（(50) 继续、sweep 继续）
+11:29  正常 session_stop 进入午休（13:30 session_resume 不清计数，已验证 :1697-1704）
+12:55  午休快照：pnl +27.2 万、pfDelta -254.3、vega +11108、live 252
 ```
 
-pnl 从 -36.8 万到 +27.2 万的 ±60 万级摆动 = 巨大方向性敞口（±300 手级 delta）
-在行情中的被动暴露——**不是策略盈利能力**。
+pnl ±60 万级摆动 = 巨大方向性敞口在行情中的被动暴露——**不是策略盈利能力**。
+期货腿全天 0 成交（short 31 手为 11-27 结转，07:01 快照即 31）。
 
-## 2. 问题清单（复核修正版）
+## 2. 问题清单（三轮复核定稿）
 
 ### P0——环境无关，真实 CTP 同样触发
 
-#### ① bail-out 对冲层口径错位，全天 disarm（复核后升为首位）
-- **现象**：期货对冲全天 0 成交（`trade: SHFE.cu.2701` 0 条）、short 31 手不变、
-  pfDelta +299.5→-254.3 的反转全部来自期权 ghost 成交；
-- **根因**（源码+config 实证）：v3 bail-out 的 arm 条件 `|pgnD| ≥ bail_pgn(0.8)`，
-  `pgnD = pfDelta / riskTolDelta()`，`riskTolDelta() = risk_prem_opt`（生产 config
-  `risk_prem_opt: 1000`，CompositeOptionPricer.cpp:1340）→ **arm 需 pfDelta ≥ 800
-  （= maxDelta 40 的 20 倍 breach）**。今日峰值 ~300-550，pgnD 仅 0.3-0.55 →
-  全天 disarm（threshold=1e12，OptionHedgeCoordinator.cpp:59）；
-- 代码注释声称 "|pgn_d| ≥ 1.0 coincides with RiskLimitsEx breach"——在
-  risk_prem_opt=1000 / maxDelta=40 配置下**不成立**（两个 delta 口径脱节）；
-- **修复方向**：统一口径——bail 归一化改用 maxDelta（或与 RiskLimitsEx 同源），
-  或按 maxDelta 重标定 risk_prem_opt。
+#### ① ActionPolicy 平仓规则劫持做市报价 → (50) 卡死报价通道
+- **现象**：`CTP:平今仓位不足(50)` 全天 117 笔唯一拒绝（353 条日志；11-27 已有 20 笔/72 条，
+  iconv -cf GB18030 重查，UTF-8 grep 因 GBK 假阴性为 0）。**87 笔 `closetoday short`
+  （= 买侧报价被转平空）、31 笔 `closetoday long`（= 卖侧转平多）**——两侧都受影响，
+  买侧占 3/4。每条拒绝后紧跟 `OQM reject retry (entrust)`，全天 269 次重试。
+- **机制**（源码+日志双重实证）：`actpolicy.yaml default 组 = [close, open]`——报价单经
+  `stra_buy/stra_sell`（HftOptionStrategy.cpp:3995，flag=0）进入 TraderAdapter 规则引擎，
+  有对手持仓时被先解释为平仓（`action` 串语义已从 TraderAdapter.cpp:1608-1616 钉死：
+  direction 存的是**被平持仓方向**，`closeShort` 置 WDT_SHORT=买平空）。日志直接序列：
+  `Selling X → Signal of selling X triggered: Closing new long`。全天 `Closing new long`
+  4208 条 / `Closing short` 1132 条。
+- **触发器**：本地可平量虚高（见 ③）时平今超发 → (50) → 该合约对应一侧报价中断 →
+  义务双边在场受损 + 风险倾斜失效。18 个合约受影响（义务影响未按合约量化）。
+- **修复方向**：先修 ③（可平量预留/下单即扣），保留 close-first 的去库存语义；
+  报价纯 open 化是备选（会改变库存语义，需专项评估）。
 
-#### ② ActionPolicy 平仓规则劫持做市报价 → (50) 卡死报价通道
-- **现象**：`CTP:平今仓位不足(50)` 今日 353 次、11-27 已有 72 次（iconv -c 重查，
-  此前 UTF-8 grep 因 GBK 编码假阴性为 0）；样本 `action: closetoday long, qty: 1`；
-- **机制**（源码实证）：`actpolicy.yaml default 组 = [close, open]`——卖出报价
-  （开空意图）在合约有 long 持仓时，被规则引擎先解释为**平今/平昨多**
-  （TraderAdapter sell 流程 AT_Close 分支，拆分逻辑本身完整：先平昨再平今）；
-  买入报价对称。ghost 成交制造的意外 long 今仓使劫持持续化；
-- **后果升级（复核新认识）**：被拒的是**报价单本身**（非仅减仓单）→ 该合约
-  **卖出侧报价中断** → 义务双边在场受损 + 风险倾斜失效；
-- **修复方向**：做市报价走纯 open 语义（报价单与减仓单的 offset 路径隔离），
-  或评估 default 组规则顺序对做市品种的影响。
+#### ② 本地可平量（s_newavail/s_preavail）不预留 → 在途平仓单重复占用 → (50) 风暴
+- **机制**（源码实证）：TraderAdapter 在**首笔订单通知**时才扣减可平量
+  （TraderAdapter.cpp:2104，下单时不动；`updateUndone` 只维护独立 undone 量 `:525`）。
+  OQM 在 wait_for_cancels=false 下"撤旧发新"不等确认，同一持仓的多笔平仓单在
+  通知到达前连续发出 → 柜台冻结后 (50)。日志实证：09:05:16 P100000 拒绝时柜台已是
+  `short:0[0]|1[0]`（今仓可用 0），本地仍发出平今单。
+- **修复方向**：下单即预留（reserve-on-place）+ 拒绝恢复（onRspEntrust）+ 撤单恢复
+  （既有 :2124 路径）+ 通知扣减对已预留单跳过；成交不动可用量（已验证 fills 不改 avail），
+  持仓快照覆盖后清预留表。
 
-#### ③ OQM stuck-sweep 清簿遗忘 → ghost → 成交绕过风控
-- **机制**（源码实证）：`sendCancelAll()` 立即 `m_bidOrders/askOrders.clear()`
-  （OptionQuoteManager.cpp:898-905）→ 本地遗忘柜台仍活旧单 → 重报 → max 40 层；
-  ghost 在旧价位被动成交（late fill 21s 实证）→ **绕过风险倾斜**（倾斜只作用于
-  新报价）→ vega/delta 失控主通道；
-- **修复方向**：registry presumed-dead（原工程遗留，今日实证为 P0）——清簿前
-  标记而非遗忘，ghost 成交纳入风控视野。
+#### ③ OQM stuck-sweep 清簿遗忘 → ghost → 旧价位成交绕过报价倾斜
+- **机制**（源码实证）：`sendCancelAll()` 立即清 `m_bid/m_ask/m_orderMarketTracker`
+  （OptionQuoteManager.cpp:899-905）→ 本地遗忘柜台仍活旧单 → 重报新单 → 多层累积；
+  ghost 在旧价位被动成交（late fill 21s 实证）→ **绕过报价倾斜**（倾斜只作用于新报价；
+  风险记账本身仍更新——registry 保留记录，Unknown fill 也走 addFill/onFill）。
+- **规模**：`cancel ack lost` sweep **1867 次**，单合约最高 117 次（P.88000）。
+- **修复方向**：presumed-dead——清簿改标记（保留 localid 供成交归因，不计入活量，
+  TTL 后清理），配合 retries 回 2-3。
+
+### P0/P1——合规与风控数据
+
+#### ④ OQM 撤单日计数三重失效（交易所 500/日镜像失效）
+- **(a) sweep 绕闸**：`sendCancelAll → m_cancelAll → executeCancel → stra_cancel_all`
+  （HftOptionStrategy.cpp:4176-4181、HftStraBaseCtx.cpp:1021）——engine 级撤单**发送时
+  不过 `canCancel()` 总闸**，确认后照样 `m_numCancel++`（:545）。
+- **(b) 确认时计数**：`m_numCancel++` 只在撤单确认时执行（:545，全天唯一自增点），
+  在途确认可一次越过 470 实际闸（500-30，config :225 注释）。
+- **(c) channel_ready 清零**：`_otg->onSessionBegin()` 在 channel_ready 里全量 reset
+  （HftOptionStrategy.cpp:3447；10:16:33 日志 `155 position guards reset`）→ 日计数重启。
+  注：13:30 `session_resume` 不清计数（:1697-1704 只 enableAll），已排除。
+- **实证**：OQM CSV `outputs_option/oqm_counters_20261130.csv`：P.86000=**684**、
+  P.84000=**661**，远超 470 闸。SimNow 无处罚，真实 CTP 是交易所合规风险。
+- **次级更正**：原"csv 恢复被 reset 抵消"不成立——10:08 无 `OQM counters restored`
+  日志（09:31 断线未落盘），重启从 0 开始；恢复路径本身当日未发生。
+- **修复方向**：发送即计数（含 sweep 按发送笔数计）+ sweep 纳闸 + channel_ready 只清
+  guard（reject-only/retry）不清日计数。
+
+#### ⑤ PnL 链路失真 → PnlLimit 硬熔断实际失效
+- **现象**：UI 快照 09:25 显示 -36.8 万，但 `PnlLimit BREACH` 全天 **0 条**，
+  `RiskLimitsEx` 仅 7 次 `max_vega` BREACH、从未 `max_loss_per_day`（pnlToday 从未
+  < -10 万）。信号本身已启用（ISignal.h:49 默认 enabled + config enable:true）——
+  **喂给 `PnlLimitSignal` 的 portfolioPnl（:2288）与 UI pnlCur 至少一个不是真实组合亏损**。
+- **已知代码不对称**：期货腿 mark 仍受 `isActive()` 门控（:2241），期权腿 11-27 已修
+  （:2263 `dirty||pos≠0`）；initPosition 置 curpnl=lastpnl；首 tick 早于持仓快照时
+  静默按 pos=0 初始化（init 日志只在 pos≠0 打印，10:08 各合约 init 正常）。
+- **修复方向**：期货腿改为持仓驱动门控 + 加 PnL 链路对账日志（portfolioPnl vs
+  tracker 求和 vs UI pnlCur，60s 限频），定位分歧源后再依赖 PnlLimit。
 
 ### P1——机制缺陷
 
 | # | 问题 | 证据与要点 |
 |---|---|---|
-| ④ | **可平今（s_newavail）回报丢失下虚高 → (50) 循环拒绝不自愈** | 平仓成交回报丢失 → 本地今仓不减 → 后续报价卖出持续平今超发 → 整单拒 → 卖出侧中断，等下次持仓查询同步才恢复。SimNow 放大，真实环境低频可能 |
-| ⑤ | **OQM 日计数器被 channel_ready 无门控清零** | :3441-3452（为修 11-24 重启锁死故意放在 channel_ready，但日内重连也触发）→ 交易所"单合约单日撤单 500"镜像失效；**叠加：启动时 csv 恢复的计数被 reset 抵消——11-27 持久化加固在重启路径上被中和** |
-| ⑥ | **on_entrust 失败无 tag 过滤 → 对冲退避污染** | :2829 无条件 `_hedgeCoord.onTerminal(Reject)`——OQM 期权报价单拒绝全部计入对冲 reject streak（今日 94 次全来自期权单）→ 冷却 2^5=32×。终态路径有 tag 区分（Ignore），entrust 失败路径漏了 |
-| ⑦ | **panic 死判定被 ghost 成交欺骗** | `reducingChannelFailed`（:5436）以最近 reducing fill 为锚；`noteReducingFill` 无差别重置——ghost 被动成交让系统误判"减仓通道活着"→ streak 94 + 对冲全灭，panic 全天 0 触发 |
-| ⑧ | **pnl 浮动失真（cur==realized 精确相等）** | **期货腿 :2242 `isActive()` 门控漏修**（11-27 修复只覆盖期权腿 :2263 `dirty\|\|pos≠0`）——非活跃报价的持仓期货腿永不 mark；SimNow 稀疏盘口（bid/ask≤0）加剧；initPosition/resetSession 置 curpnl=lastpnl，重启后 realized 从 0 重计。若 severity 用此 pnl 则风险判定同步失真 |
-| ⑨ | **对冲 in-flight 无超时**（设计缺陷，今日未触发） | `check()`/`checkMulti` 的 `!m_inflight.empty()` 静默 return（OptionHedgeCoordinator.cpp:158）——终态回报丢失即永久卡死。今日因① disarm 未走到此路径，arm 修复后即成现实风险 |
-| ⑩ | **retries=1 副作用（批次 1 配置复盘）** | 机制链属实（判死快→清簿频→ghost 多）；**幅度归因弱化**——今日 vs 11-27（max 40 vs max 12）受趋势强度（+4% vs +3.4%）、sprd_fwd=10、重启周期混杂，不能干净归因。正解是③ presumed-dead + retries 2-3 配套 |
+| ⑥ | **on_entrust 失败无 tag 过滤 → 对冲退避污染** | :2829 无条件 `_hedgeCoord.onTerminal(Reject)`；终态路径有 tag 区分（:2710-2716 Reset/Ignore）。reject streak **峰值 461**（非 94），全来自期权单（期货 0 记录）→ 冷却 2^5=32×。当日主阻断是 bail-out 阈值，此为 arm 后的现实风险 |
+| ⑦ | **减仓失败告警被 ghost 重置**（非 panic——v4.1 已把 failStreak 移出 panic 源，:2163-2171） | `reducingChannelFailed` 是 60s 限频运维告警（:2213），`REDUCING CHANNEL FAILED` 全天 0 条。`noteReducingFill/Order/Reject` 均无 tag 过滤——统计的是全部报价流而非主动减仓单。panic 0 触发是设计预期，非故障 |
+| ⑧ | **对冲 in-flight 无超时** | `check/checkMulti` 在 `!m_inflight.empty()` 时静默 return（OptionHedgeCoordinator.cpp:158）——终态回报丢失即永久卡死。当日 bail-out 未 arm 未触发；修复后即成现实风险，需配套超时 |
+| ⑨ | **retries=1 副作用（批次 1 配置复盘）** | 机制链属实（判死快→sweep 频→ghost 多，1867 次）；幅度归因弱化（趋势/sprd_fwd/重启混杂）。正解 = ③ presumed-dead + retries 2-3 配套，单改 retries 无效 |
+| ⑩ | **OQM 对永久拒绝（50）重试 3 次** | reject 不分类（m_rejectMaxRetries=3 硬编码默认，无 config 键），269 次 retry 含永久拒绝，延长 REJECT-ONLY。message 已在 on_entrust(:3809) 可得，可分类直通 no-retry |
 
 ### P2——设计/配置
 
 | # | 问题 | 要点 |
 |---|---|---|
-| ⑪ | 无硬性风险断路器 | delta 超 7.5 倍期间唯一手段是报价倾斜（可被 ghost 绕过）+ bail-out（① 已 disarm）；无"超 N 倍→停开仓/强减"硬闸 |
-| ⑫ | max_pos_fut=2 vs 实际 short 31 | 配置与现实脱节（不阻断对冲——对冲走 executeOrderIds 不过 OQM max_pos，但配置本身失去意义） |
-| ⑬ | targ_vega:202701=+5000 陈旧热调 | 11-27 运营意图，今日 vega 已自然转正（+11108）仍挂买 vega 目标 → 加剧 delta 失衡。v3 持久语义副作用实例——需 PARAMRESET（工具已具备） |
-| ⑭ | OQM 对永久拒绝（50）重试 3 次 | reject 不分类（永久/瞬时），放大拒绝风暴（全天 rejects 22655） |
+| ⑪ | 中间层硬对冲缺失（① 原判的降级形态） | v3 bail-out 是灾难兜底档（arm = 0.8×maxDelta 1000 = 800，targ_delta 缺省 0），当日 pfDelta 300-550 未到属**预期**；quote-shift 被 ghost 击穿后 250-800 区间无硬对冲是**设计缺口**。⚠ 勿改 riskTolDelta 对齐 40——会在 delta 32 就 arm，违背 v3 |
+| ⑫ | `_limitsBreached` 不进 panic 链（注释过时） | :4186 注释称 "feeds the CTG panic OR-chain"，实际只消费于 margin latch(:4566)/告警(:5440)/UI(:5799)。Panic 源只有 Toxicity/PnlLimit/fill-price（:2177）。5 修复后 PnlLimit 复活，另无 delta/vega 严重度→停开仓硬闸 |
+| ⑬ | 期货腿 max_pos_fut 语义澄清（原 ⑫ 误解，撤销） | `max_pos_fut` 只是期货报价 size clamp（CompositeOptionPricer.cpp:1270），不进对冲链、非持仓上限；short 31 为 11-27 结转非违规。若要期货总持仓硬上限是新需求 |
+| ⑭ | targ_vega=+5000 方向澄清（原 ⑬ 方向说反，修正） | targ_vega 是目标值：链路 `pushExpiryHotAware:4940 setExpiryTargets` → `m_prop_exp_vega_tw_targets` → pgn=(vega−targ)/tol；actual +11108 > targ +5000 → 倾斜方向是**降 vega**。属运营复核项（PARAMRESET 可用），非 bug。新运营事实：12-01 09:21 运营已 UI 收窄 202701 delta band 至 0.45/0.55（hot_params `by:"ui"`） |
 
 ### P3——可观测性
 
-- ⑮ CTP 错误 GBK 编码 → 日志乱码（盘中需 iconv -c 解码；且导致统计假阴性）；
-- ⑯ `entrust rejected` 缺合约/方向上下文（需 id 反查 registry）；
-- ⑰ "instrument frozen" 语义误导（实际清簿即解冻，瞬时）；
-- ~~⑱ configure 未传 LogFn~~ **复核推翻**：:711-713 已传 LogFn，"DeltaHedger
-  fired" 零条是因从未 fire（① disarm），非日志缺失。
+- ⑮ CTP 错误 GBK 编码 → 日志乱码（统计需 `iconv -cf GB18030`；且曾致 grep 假阴性）；
+- ⑯ `entrust rejected` 缺合约/方向上下文（msg 在 :3809 可得，可顺带补 code）；
+- ⑰ "instrument frozen" 语义误导（实际 sweep 清簿即解冻，瞬时）；
+- ~~⑱ configure 未传 LogFn~~ **推翻**：:711-713 已传，fired 零条 = 从未 fire。
 
-## 3. 复核修正记录（初判 → 定论）
+## 3. 复核修正记录
 
-| # | 初判 | 复核定论 | 关键证据 |
+| 轮 | 初判/前轮结论 | 定论 | 关键证据 |
 |---|---|---|---|
-| ① | "平今/平昨拆分缺失"（P0，今日最大发现） | **错误**。拆分完整（AT_Close 分支先平昨再平今）；真问题 = ActionPolicy 劫持报价（②）+ s_newavail 漂移（④）；且 11-27 已有 72 次，非新发现 | TraderAdapter.cpp:794-875；11-27 日志 `action: closetoday long` |
-| ④ | "期货对冲零执行，疑似 in-flight 卡死" | **根因错误**。in-flight 重启即清空、m_code 每次重设、m_price 有 fallback、withinPriceLimits 无 REJECT——真根因 = bail-out 口径错位 disarm（①） | risk_prem_opt=1000（config:152）→ arm 需 pfDelta≥800 |
-| ⑯ | "configure 未传 LogFn，fired 不打印" | **错误**。LogFn 已传（:711-713）；fired 零条 = 从未 fire | HftOptionStrategy.cpp:711 |
-| — | "(50) 上周 0 次"（grep 结论） | **假阴性**。GBK 编码日志需 iconv -c；11-27 实际 72 次 | iconv -cf GB18030 重查 |
-| ⑧ | "retries=1 使 ghost 比 11-27 更糟" | **机制属实，幅度归因弱化**（趋势/sprd_fwd/重启混杂） | 两日语境对比 |
+| 1 | "平今/平昨拆分缺失" | **错误**。拆分完整（AT_Close 先平昨再平今）；真问题 = ActionPolicy 劫持（①）+ 可平量不预留（②）；11-27 已有 20 笔 | TraderAdapter.cpp:794-875；11-27 `action: closetoday long` |
+| 1 | "期货对冲零执行 = in-flight 卡死" | **根因错误**。bail-out 未 arm（pfDelta<800），属 v3 设计内 | risk_prem_opt=1000 与 maxDelta=1000 对齐 |
+| 1 | "(50) 上周 0 次" | **GBK grep 假阴性**，11-27 实有 20 笔 | iconv -cf GB18030 |
+| 2 | "bail-out 口径错位（限 40）" | **误报**。"40" 是设计文档的期货手数当量；maxDelta=1000 无 riskLimits 覆盖；severity 4.44 由 vega 4.0 驱动自洽 | RiskLimitsEx.h:11；quote-shift-design-proposal-v3.md:58 |
+| 2 | "panic 死判定被 ghost 欺骗" | **定性错误**。它是 v4.1 运维告警非 panic 源；告警 0 条才是问题（⑦） | :2163-2171/:2213 |
+| 2 | "max_pos_fut 与现实脱节" | **语义误解**，报价 size clamp 非持仓上限 | CompositeOptionPricer.cpp:1270 |
+| 2 | "targ_vega 挂买 vega 加剧失衡" | **方向说反**，targ 是目标，倾斜在降 vega | :4940/:1489/:1556 |
+| 2 | ⑤ "csv 恢复被 reset 抵消" | **当日不成立**（无 restore 日志）；但补出第三机制 sweep 绕闸 | :4176-4181 |
+| 2 | "(50) 353 次 / streak 94 / 卖出侧中断" | 117 笔唯一（353 条）/ 峰值 461 / 买侧 87+卖侧 31 | 唯一 id 口径 |
 
 ## 4. 压力下的正常项（批次 1-3 交付物全部工作）
 
-- v2 hot_params replay（10:08 重启 4 键恢复 ✓，v2 路径生产首验）；
-- PARAMRESET / C1 量纲护栏 / P0-1 pushExpiryHotAware（批次 1-3 核心交付）；
-- Recovery sweep（10:16 清 ghost + 计数重置 + 155 持仓守卫重置）；
-- session 时段调度（11:29 正常午休 stop）；
-- **vega 风险倾斜**：-40051 → -24539 → +11108，方向性工作正常（失效的是执行通道）；
-- 义务在场率：报价恢复后 quoting 正常（② 的 (50) 卡单是局部合约级）。
+- v2 hot_params replay（10:08 重启 4 键恢复 ✓；12-01 晨 UI 写入 delta band 的 `by:"ui"` 溯源 ✓）；
+- PARAMRESET / C1 量纲护栏 / P0-1 pushExpiryHotAware；
+- Recovery sweep 发出 + 守卫重置（**但不清 OQM 簿**——第二节问题重演，见 ③）；
+- session 时段调度（11:29 午休 stop / 13:30 resume，resume 不清计数 ✓）；
+- **vega 风险倾斜**：-40051 → +11108，方向性工作；
+- 义务在场率：整体 quoting 恢复，但 18 个合约因 (50) 出现一侧中断，**未按合约量化**。
 
-## 5. 修复优先级（复核修正版）
+## 5. 修复优先级（三轮复核定稿）
 
 | 序 | 项 | 性质 | 量级 |
 |---|---|---|---|
-| 1 | ① bail-out 口径对齐（maxDelta 同源或重标定） | 环境无关 P0，一行级 | 小 |
-| 2 | ② 做市报价 offset 语义与 ActionPolicy 隔离 | 环境无关 P0，义务直接相关 | 中 |
-| 3 | ③ presumed-dead + 清簿防护 | ghost 根因 | 中 |
-| 4 | ④ (50) 循环自愈（拒绝后强制持仓同步/可平今重核） | 真实环境低频但存在 | 小 |
-| 5 | ⑤ reset 限定 session-begin + 恢复不被抵消 | 交易所合规 | 小 |
-| 6 | ⑥ tag 过滤 + ⑦ panic 锚点改"主动减仓单成交" + ⑧ 期货腿 mark | 风控兜底 | 中 |
-| 7 | ⑨ in-flight 超时（① 修复后即成现实风险，需配套） | 对冲健壮性 | 小 |
-| 8 | ⑩ retries 2-3 复盘（与③配套）+ ⑬ PARAMRESET targ_vega | 参数复盘 | 小 |
-| 9 | ⑪ 硬断路器 + ⑫ max_pos_fut 对齐 + ⑭ reject 分类 + P3 可观测性 | 加固 | 中 |
+| 1 | ② 可平量下单即预留（含拒绝/撤单恢复） | P0，(50) 根治 | 中 |
+| 2 | ③ OQM presumed-dead + retries 2-3 配套 | P0，ghost 根因 | 中 |
+| 3 | ④ 撤单计数三件套（发送即计/sweep 纳闸/reset 分离） | P0/P1，交易所合规 | 中 |
+| 4 | ⑤ 期货腿 mark + PnL 对账日志 | P0/P1，PnlLimit 复活 | 小 |
+| 5 | ⑥ tag 过滤 + ⑦ 告警 tag 过滤 | P1 | 小 |
+| 6 | ⑧ in-flight 超时（配 ⑪） | P1 | 小 |
+| 7 | ⑩ 永久拒绝分类 no-retry | P1/P2 | 小 |
+| 8 | ⑪ 中间层硬对冲（设计专项）+ ⑫ 注释修正 + P3 | P2/P3 | 中 |
 
 ## 6. 证据索引
 
-- 源码：`OptionQuoteManager.cpp:855-905`（stuck-sweep-clear）、
-  `HftOptionStrategy.cpp:2829`（on_entrust 无 tag 过滤）、`:5436-5470`
-  （reducingChannelFailed）、`:2242/:2263`（pnl mark 门控）、`:3441-3452`
-  （channel_ready reset）、`:5471-5510`（checkDeltaHedge + bail 逻辑）、
-  `:711-713`（LogFn 已传）、`OptionHedgeCoordinator.cpp:59/:158`
-  （effThreshold/in-flight）、`CompositeOptionPricer.cpp:1340`（riskTolDelta）、
-  `TraderAdapter.cpp:694-985`（buy 规则引擎）、`:987+`（sell 对称）、
-  `ActionPolicyMgr.cpp:50-70`（action→atype 映射）；
-- 配置：生产 `config.yaml:152`（risk_prem_opt: 1000）、`actpolicy.yaml`
-  （default 组 [close, open]）、`delta_hedge` 段（bail_pgn 0.8 /
-  bail_threshold_delta 250 / threshold_delta 30）；
-- 日志：`Logs/Runner_2026-11-30.log`（时间线全部条目）、
-  `Logs/Runner_2026-11-27.log`（(50) ×72，iconv -c 重查）；
-- 快照：09:25 / 09:51 / 12:55 三次 UiBridge snapshot（pnl/greeks/risk/orders）。
+- 源码：`OptionQuoteManager.cpp:505-518`（活量口径）、`:545`（确认计数）、`:855-905`
+  （watchdog/sweep）、`:618-670`（onOrderRejected）、`:762-782`（resetCounters）；
+  `HftOptionStrategy.cpp:2241/:2263`（pnl mark 门控）、`:2288`（PnlLimit 喂值）、
+  `:2710-2716/:2829`（onTerminal 双路径）、`:3447`（channel_ready reset）、
+  `:3809-3825`（on_entrust message）、`:3995-3996`（报价下单路径）、`:4176-4181`
+  （executeCancel）、`:5471-5510`（bail 逻辑）；`OptionHedgeCoordinator.cpp:158/:205-232`；
+  `CompositeOptionPricer.cpp:1489/:1556/:1340`；`TraderAdapter.cpp:525/:794-875/:1608-1616
+  （action 语义）/:2104（通知扣减）/:2124（撤单恢复）`；`ActionPolicyMgr.cpp:50-70`；
+  `RiskLimitsEx.h:11`；`Signals/RiskSignals.cpp:150-158`（PnlLimit）；
+  `ISignal.h:49`（默认 enabled）；
+- 配置：生产 `config.yaml:126-137`（delta_hedge/bail）、`:152`（risk_prem_opt: 1000）、
+  `:217-225`（止血三项 + 撤单闸注释）；`actpolicy.yaml`（default [close, open]）；
+  `generated/hot_params.json`（v2，6 键，targ_vega:202701=5000 by session +
+  delta_min/max:202701=0.45/0.55 by ui @12-01 09:21）；
+- 数据：`outputs_option/oqm_counters_20261130.csv`（P.86000=684 / P.84000=661 cancels）；
+- 日志：`Logs/Runner_2026-11-30.log`（GBK，iconv -cf GB18030 解码）：(50)×117 唯一 id/
+  353 条、sweep×1867、streak 峰值 461、OQM retry×269、Closing new long×4208、
+  RiskLimitsEx×7 全 max_vega、PnlLimit/REDUCING×0；`Logs/Runner_2026-11-27.log`
+  （(50)×20 唯一/72 条）；
+- 快照：09:25 / 09:51 / 12:55 UiBridge snapshot（pnl/greeks/risk/orders——其中 09:25
+  pnl -36.8 万与 PnlLimit 0 BREACH 矛盾，是 ⑤ 的核心线索）。
