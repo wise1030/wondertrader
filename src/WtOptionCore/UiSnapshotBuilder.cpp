@@ -435,6 +435,20 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
             w.numOrNull("sprdAtmvol", e.sprdAtmvol);
             w.numOrNull("sprdCorr", e.sprdCorr);
         }
+        // Batch 2 echo (quoting/obligation params): the view carries all
+        // seven (buildUiSnapshot populates them hot-wins over config) and
+        // the SetParamPanel reads them via the schema expField — but the
+        // writer used to drop them, so the UI rendered "-" for delta_min/
+        // delta_max/max_qsize/max_pos_stk/max_pos_opt/sprd_fut/
+        // enable_auto_close (12-02 UI audit: 7 of 12 per-expiry params
+        // missing). Keys must match the registry expField strings.
+        w.numOrNull("deltaMin", e.deltaMin);
+        w.numOrNull("deltaMax", e.deltaMax);
+        w.numOrNull("maxQsize", e.maxQsize);
+        w.numOrNull("maxPosStk", e.maxPosStk);
+        w.numOrNull("maxPosOpt", e.maxPosOpt);
+        w.numOrNull("sprdFut", e.sprdFut);
+        w.numOrNull("autoClose", e.autoClose);
         w.key("und"); if (e.hasUnd) {
             w.StartObject();
             w.key("code"); w.String(e.undCode.c_str());

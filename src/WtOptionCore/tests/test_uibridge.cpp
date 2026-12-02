@@ -473,6 +473,31 @@ int main()
     ASSERT_TRUE(pj.find("\"perExpiry\":true") != std::string::npos);
     ASSERT_TRUE(pj.find("\"expField\":\"targDelta\"") != std::string::npos);
 
+    // ------------------------------------------------------------------
+    // 11) expiry echo serialization (12-02 UI audit: the writer dropped 7
+    //     of 12 per-expiry fields, so the SetParamPanel rendered "-" for
+    //     delta_min/delta_max/max_qsize/max_pos_stk/max_pos_opt/sprd_fut/
+    //     enable_auto_close). Keys must match the registry expField strings.
+    // ------------------------------------------------------------------
+    {
+        UiSnapshotView ev;
+        UiExpiryView e;
+        e.expiry = 202701;
+        e.deltaMin = 0.05; e.deltaMax = 0.55;
+        e.maxQsize = 3; e.maxPosStk = 100; e.maxPosOpt = 200;
+        e.sprdFut = 2.5; e.autoClose = 1;
+        ev.expiries.push_back(e);
+        std::string ej;
+        UiSnapshotBuilder::encodeSnapshot(ev, "sid", ej);
+        ASSERT_TRUE(ej.find("\"deltaMin\":0.05") != std::string::npos);
+        ASSERT_TRUE(ej.find("\"deltaMax\":0.55") != std::string::npos);
+        ASSERT_TRUE(ej.find("\"maxQsize\":3") != std::string::npos);
+        ASSERT_TRUE(ej.find("\"maxPosStk\":100") != std::string::npos);
+        ASSERT_TRUE(ej.find("\"maxPosOpt\":200") != std::string::npos);
+        ASSERT_TRUE(ej.find("\"sprdFut\":2.5") != std::string::npos);
+        ASSERT_TRUE(ej.find("\"autoClose\":1") != std::string::npos);
+    }
+
     std::cout << "ALL UI BRIDGE TESTS PASSED" << std::endl;
     return 0;
 }

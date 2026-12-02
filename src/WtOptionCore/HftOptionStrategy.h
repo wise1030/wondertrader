@@ -294,6 +294,13 @@ private:
     // seed carried positions immediately instead of leaving the trackers
     // flat until the first tick of the day (fills in that window realized 0).
     std::map<std::string, double> _preCloseCache;
+    // 12-02 UI audit: latest broker-snapshot net position per code. Unlike
+    // the position book (cleared on every channel_ready), this survives the
+    // reconnect clearAll→snapshot window, so the first-tick tracker init
+    // seeds the CARRIED position instead of a transient 0 (which the P1
+    // guard then locked in for the whole session — 25/26 position legs
+    // showed pnl 0.00 on 12-02).
+    std::map<std::string, int32_t> _snapshotPos;
 
     // State
     IHftStraCtx* _ctx = nullptr;

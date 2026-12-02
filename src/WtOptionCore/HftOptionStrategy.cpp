@@ -1968,7 +1968,15 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (_pnlPendingInit.count(code)) {
                 _pnlPendingInit.erase(code);
                 _pnlInited.insert(code);
-                const double pos = _positionBook.net(code);
+                // 12-02 UI audit: seed from the broker-SNAPSHOT position, not
+                // the live book — a reconnect session-begin re-arms this init
+                // while channel_ready's clearAll has emptied the book but the
+                // snapshots have not landed yet, and reading the book here
+                // wiped correct seeds to 0 (the P1 guard then blocked any
+                // re-seed). _snapshotPos survives that window.
+                const double pos = _snapshotPos.count(code)
+                    ? static_cast<double>(_snapshotPos[code])
+                    : _positionBook.net(code);
                 if (_otg) {
                     auto utd = _otg->getUnderlyingTradingData(code);
                     // P1 fix (pnl basis): the exchange marks carried
@@ -3444,6 +3452,10 @@ void HftOptionStrategy::setupAsyncCallbacks()
         _positionBook.onBrokerPosition(code, isLong, prevol, preavail, newvol, newavail);
         const auto& fullPos = _positionBook.get(code);
         const double pos = fullPos.net();
+        // 12-02 UI audit: remember the snapshot net — the first-tick tracker
+        // init reads this (not the live book) so a reconnect clearAll cannot
+        // wipe carried positions to 0.
+        _snapshotPos[code] = static_cast<int32_t>(pos);
 
         if (_risk) {
             // Initialize option RiskData from the broker snapshot as well as
@@ -3458,8 +3470,32 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // never been seeded — otherwise every broker snapshot (periodic pos
         // refresh) would re-run initPosition and reset lastfillpx to preClose,
         // making floating PnL jump into checkRiskLimitsEx (spurious panics).
-        if (!_pnlInited.count(code))
+        if (!_pnlInited.count(code)) {
             _pnlPendingInit.insert(code);
+        } else if (pos != 0) {
+            // 12-02 UI audit: a reconnect session-begin re-arms the first-tick
+            // init while the book is momentarily empty (channel_ready clearAll
+            // lands before the snapshots), wiping a correct seed to 0 — the
+            // guard above then locked it there for the rest of the session
+            // (25/26 position legs showed pnl 0.00). Re-arm when the tracker
+            // provably lost the carried position: it holds 0 while the broker
+            // reports non-zero. getPosition()==0 keeps the re-seed safe — any
+            // fill would have moved it off 0, and initPosition preserves the
+            // realized aggregates (PnlTracker.cpp:114).
+            bool lost = false;
+            if (_otg) {
+                auto utd = _otg->getUnderlyingTradingData(code);
+                if (utd && utd->getPnlTracker() &&
+                    utd->getPnlTracker()->getPosition() == 0)
+                    lost = true;
+                auto otd = _otg->getTradingData(code);
+                if (otd && otd->getPnlTracker() &&
+                    otd->getPnlTracker()->getPosition() == 0)
+                    lost = true;
+            }
+            if (lost)
+                _pnlPendingInit.insert(code);
+        }
 
         // Enhancement: PositionGuard - consume the authoritative full snapshot
         // P0 fix (2026-11-24): feed the guard ONLY on the short edge. The
