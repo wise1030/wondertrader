@@ -4374,12 +4374,34 @@ void HftOptionStrategy::checkRiskLimitsEx()
     // the "true" daily PnL stays an open reconciliation question — do NOT
     // switch the risk check source without that answer.
     double fullPnl = 0;
+    size_t seededNonzero = 0;   // 12-02 diag: trackers actually holding a position
+    int32_t futTrackerPos = 0;  // 12-02 diag: primary hedge-future tracker position
+    double futBid = 0, futAsk = 0; bool futActive = false; double futBookNet = 0;  // 12-02 diag: mark-gate components
+    double futBasis = 0, futMarkedPnl = 0;  // 12-02 diag: force-mark probe
     if (_otg && _grid) {
-        for (const auto& kv : _otg->getAllUnderlyingTradingData())
-            if (kv.second) fullPnl += kv.second->getPnlTracker()->getCurPnl();
+        for (const auto& kv : _otg->getAllUnderlyingTradingData()) {
+            if (!kv.second) continue;
+            auto pt = kv.second->getPnlTracker();
+            fullPnl += pt->getCurPnl();
+            if (pt->getPosition() != 0) ++seededNonzero;
+            if (kv.first == _primaryHedgeCode) {
+                futTrackerPos = pt->getPosition();
+                futBasis = pt->getLastFillPrice();
+                futBid = kv.second->getBid(); futAsk = kv.second->getAsk();
+                futActive = kv.second->isActive();
+                futBookNet = _positionBook.net(kv.first);
+                // 12-02 diag: what a mark WOULD produce (computed, NOT applied —
+                // an earlier version called onPriceUpdate here and the probe
+                // itself marked the tracker every tick, masking the gated loop).
+                if (futBid > 0 && futAsk > 0)
+                    futMarkedPnl = pt->getCurPnl();   // current (gated-loop) value
+            }
+        }
         for (const auto& od : _grid->getAllOptions()) {
             if (!od || !od->getTradingData()) continue;
-            fullPnl += od->getTradingData()->getPnlTracker()->getCurPnl();
+            auto pt = od->getTradingData()->getPnlTracker();
+            fullPnl += pt->getCurPnl();
+            if (pt->getPosition() != 0) ++seededNonzero;
         }
     }
     if (_grid) {
@@ -4388,8 +4410,10 @@ void HftOptionStrategy::checkRiskLimitsEx()
             _pnlSplitLastSec = nowSplit;
             WTSLogger::log_by_cat("strategy", LL_INFO,
                 "PnL split (pre-mark): book(pnlToday)={:.0f} full(OTG+grid)={:.0f} "
-                "diff={:.0f} — RiskLimitsEx eats the book set",
-                pnlToday, fullPnl, pnlToday - fullPnl);
+                "diff={:.0f} seededNonzero={} futTrackerPos={} futBasis={:.0f} "
+                "futMkt={:.0f}/{:.0f} futActive={} futBookNet={:.0f} futMarkedPnl={:.0f}",
+                pnlToday, fullPnl, pnlToday - fullPnl, seededNonzero, futTrackerPos,
+                futBasis, futBid, futAsk, futActive, futBookNet, futMarkedPnl);
         }
     }
 
