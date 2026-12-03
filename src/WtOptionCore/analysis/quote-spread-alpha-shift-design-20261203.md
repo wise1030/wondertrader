@@ -152,14 +152,15 @@ quoteCenter、rawBid/rawAsk 合法
 - 额外 passivity cap 的触发依据从“仅 L3 delta/vega shift”改为“本次总 shift 非零”，避免漏掉 alpha、ddAdj、risk2/cov。
 - teenie 后继续执行 `bid≤mktAsk-tick`、`ask≥mktBid+tick`；一跳市场中优先避免 marketable touch。
 - 双边写盘后再次检查 `bid<ask`，若交叉则整对撤下并限频告警。
+- CTG `values(0)/values(2)` 合并后、`check_markets` 前再次执行同一整对擦除；空 desired 走正常 CANCEL，避免多源合成交叉后由 OQM STP 跳过更新而遗留旧单。
 
 ### 5.3 可观测性
 
 新增限频日志：
 
-- `AlphaDiag`：每路信号的原始 vega/delta 调整、权重及**加权后的价格贡献**，同时记录 alpha vega/delta/total 汇总。
+- `AlphaDiag`：每路信号的原始 vega/delta 调整、权重及**加权后的价格贡献**，同时记录 alpha vega/delta/total 汇总；诊断载荷有界、汇总采用紧凑数值格式，不得超过 logger 固定缓冲。
 - `ShiftClamp`：保留现有限频语义。
-- `SpreadDiag`：补充 quoteCenter、raw 与最终 desired 价格，诊断口径覆盖 teenie 后结果。
+- `SpreadDiag`：补充 quoteCenter、raw 与主定价源最终 `pricer` 价格，诊断口径覆盖 teenie 后结果；CTG 合并后的实际 desired 由 CTG guard 与 UI 快照验收。
 - `QuoteCrossGuard`：最终双边交叉时记录 bid/ask、market、center 并整对撤下。
 
 日志是采样诊断，不用日志条数替代真实触发次数。
@@ -256,5 +257,6 @@ V_target × EMA(sign_i × √size_i × V_source_i × T_source_i)
 5. 完整 3,184,988 tick structural replay 中，②b与E1的 extract 直接比较完全一致。仓库 11-13 旧 golden 在②b与E1上出现同一既有漂移，故未以该陈旧基线 re-baseline，也未把其误判为E1回归。
 
 6. 23:03 在生产部署 `ad0fc57d`（库 hash `950c750dd81ae6fd6c770a81d95b9fd5`，PID 2151404），`channel_ready` 与 `Recovery complete` 成功；23:05 生产 `AlphaDiag` 已输出，启动后未见 `QuoteCrossGuard/QuoteInputGuard/OQM STP`。部署在夜盘收盘后，market-stale 停报价符合预期；日亏超限在当天 09:32 已存在，并非本次发布引入。下一交易时段仍需继续观察 desired/orders 和最终价差。
+7. 补充静态审查后：CTG 多源合并后增加同一整对擦除，单测验证空 desired 经 `check_markets` 进入 CANCEL；②b clamp 提取为被生产实际调用的纯函数并覆盖 `±10C`；AlphaDiag 限制载荷并压缩数值格式；QuoteInputGuard 使用独立限频表；Composite 日志的 `pricer=` 与 CTG/UI 的实际 desired 明确区分。修正版再次通过 13/13、804,998 tick 生产形态回放及完整 structural extract 对比。
 
 E2 的经济性 A/B 尚未完成，不得据此宣称成交率或 PnL 改善；E1 的目标仅是等价结构、诊断与安全不变量。

@@ -147,6 +147,24 @@ inline bool quoteCrossed(double bid, double ask) {
     return bid >= ask;
 }
 
+inline double clampQuoteShift(double shiftRaw, double halfSpread) {
+    return clampd(shiftRaw, -halfSpread, halfSpread);
+}
+
+// Erase BOTH sides of a crossed market and report whether anything was
+// withdrawn. Used after the pricer transforms AND after CTG's multi-source
+// merge; an empty desired market flows through check_markets as CANCEL.
+template<typename Market>
+inline bool withdrawCrossedPair(Market& market) {
+    const auto& bid = market.getBestBid();
+    const auto& ask = market.getBestAsk();
+    if (bid.empty() || ask.empty() || !quoteCrossed(bid.px(), ask.px()))
+        return false;
+    market.eraseBids();
+    market.eraseAsks();
+    return true;
+}
+
 // Sticky band downweight: 1.0 at maxRisk ≤ 0.5, linear to 0.0 at ≥ 1.0.
 inline double stickyScaleFor(double maxRisk) {
     return clampd(1.0 - (maxRisk - 0.5) / 0.5, 0.0, 1.0);

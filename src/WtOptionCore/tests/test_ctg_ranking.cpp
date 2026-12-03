@@ -15,6 +15,7 @@
 #include "../OptionValues.h"
 #include "../OptionData.h"
 #include "../check_markets.h"
+#include "../QuoteRiskHelpers.h"
 #include <iostream>
 #include <cmath>
 #include <cstdlib>
@@ -78,6 +79,26 @@ void test_check_markets_basic() {
         desired.setBid(100.0, 10);
         current.setBid(100.0, 5);
         ASSERT_TRUE(check_markets(desired, current) == UT_UPDATE);
+    }
+
+    // E1: multi-source merge can produce a crossed desired even when each
+    // source is internally valid. The shared guard erases BOTH sides and the
+    // resulting empty desired takes the normal CANCEL path for old orders.
+    {
+        MultiMarket desired, current;
+        desired.setBid(110.0, 1);   // merged: best bid from source 1
+        desired.setAsk(100.0, 1);   // merged: best ask from source 2
+        current.setBid(105.0, 1);
+        current.setAsk(107.0, 1);
+        ASSERT_TRUE(quote_risk::withdrawCrossedPair(desired));
+        ASSERT_TRUE(desired.empty());
+        ASSERT_TRUE(check_markets(desired, current) == UT_CANCEL);
+
+        MultiMarket valid;
+        valid.setBid(110.0, 1);
+        valid.setAsk(120.0, 1);
+        ASSERT_TRUE(!quote_risk::withdrawCrossedPair(valid));
+        ASSERT_TRUE(valid.hasBids() && valid.hasAsks());
     }
 
     std::cout << "  PASS" << std::endl;

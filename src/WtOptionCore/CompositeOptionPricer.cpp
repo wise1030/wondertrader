@@ -1016,7 +1016,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         black_values.theoPrices().clear();
         option->setActive(false);
         const double nowD = static_cast<double>(m_marketNowMs);
-        double& last = m_spreadDiagLast[option->getCode()];
+        double& last = m_quoteInputLast[option->getCode()];
         if (nowD - last >= 30000.0) {
             last = nowD;
             WTSLogger::log_by_cat("strategy", LL_WARN,
@@ -1030,7 +1030,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         return;
     }
 
-    const double shift = std::max(-halfSpread, std::min(halfSpread, shiftRaw));
+    const double shift = quote_risk::clampQuoteShift(shiftRaw, halfSpread);
     const bool shiftClamped = shift != shiftRaw;
     const auto centered = quote_risk::makeCenteredQuote(mid, shift, halfSpread);
     if (!quote_risk::finiteCenteredQuote(centered)) {
@@ -1246,8 +1246,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
     // update and could leave stale resting orders in place.
     const PriceSize checkedBid = multmkt.getBest(BID);
     const PriceSize checkedAsk = multmkt.getBest(ASK);
-    if (active && !checkedBid.empty() && !checkedAsk.empty()
-        && quote_risk::quoteCrossed(checkedBid.px(), checkedAsk.px())) {
+    if (active && quote_risk::withdrawCrossedPair(multmkt)) {
         const double nowD = static_cast<double>(m_marketNowMs);
         double& last = m_quoteCrossLast[option->getCode()];
         if (nowD - last >= 30000.0) {
@@ -1293,7 +1292,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
             last = nowD;
             WTSLogger::log_by_cat("strategy", LL_INFO,
                 "ShiftClamp {} shiftRaw={:.1f} -> {:.1f} (our_cost={:.1f} alpha={:.1f} adj={:.1f} ddAdj={:.1f}) "
-                "half={:.1f} center={:.1f} raw={:.1f}/{:.1f} desired={:.1f}/{:.1f} sprd={:.1f} "
+                "half={:.1f} center={:.1f} raw={:.1f}/{:.1f} pricer={:.1f}/{:.1f} pricerSprd={:.1f} "
                 "mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={}",
                 option->getCode(), shiftRaw, shift, our_cost, alpha_val, adj_val, ddAdj,
                 halfSpread, quoteCenter, rawBid, rawAsk, desiredBidPx, desiredAskPx,
@@ -1313,7 +1312,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
             WTSLogger::log_by_cat("strategy", LL_INFO,
                 "SpreadDiag {} theo={:.1f} vega={:.2f} cost={:.2f} half={:.2f} center={:.1f} "
                 "alpha={:.2f} adj={:.2f} ddAdj={:.2f} widen={:.2f} raw={:.1f}/{:.1f} "
-                "desired={:.1f}/{:.1f} sprd={:.1f} mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={}",
+                "pricer={:.1f}/{:.1f} pricerSprd={:.1f} mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={}",
                 option->getCode(), mid, black_values.greeks().vega(), our_cost,
                 halfSpread, quoteCenter, alpha_val, adj_val, ddAdj, widen,
                 rawBid, rawAsk, desiredBidPx, desiredAskPx, desiredSpread,
@@ -1756,9 +1755,19 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
         black_values.alpha().total += vega * vega_total + delta * delta_total;
         if (diagDue) {
             m_alphaDiagLast[code] = nowD;
+            std::string details = diag->str();
+            // WTSLogger has a fixed 2048-byte buffer and unbounded
+            // fmt::format_to. Cap the variable-length signal list and use
+            // compact scientific totals so even extreme legal values cannot
+            // overflow the logger (normal five-signal lines stay untouched).
+            constexpr size_t MAX_ALPHA_DIAG_DETAILS = 1200;
+            if (details.size() > MAX_ALPHA_DIAG_DETAILS) {
+                details.resize(MAX_ALPHA_DIAG_DETAILS);
+                details += "...[truncated]";
+            }
             WTSLogger::log_by_cat("strategy", LL_INFO,
-                "AlphaDiag {} vegaTotal={:.4f} deltaTotal={:.4f} alpha={:.2f}{}",
-                code, vega_total, delta_total, black_values.alpha().total, diag->str());
+                "AlphaDiag {} vegaTotal={:.6g} deltaTotal={:.6g} alpha={:.6g}{}",
+                code, vega_total, delta_total, black_values.alpha().total, details);
         }
         return;
     }

@@ -176,6 +176,7 @@ public:
     std::set<std::string> m_udlUpdateSet;
     std::map<std::string, bool> m_bUpdatedMap;
     std::map<uint32_t, bool> m_expiryReady;  // B15: expiry readiness tracking
+    std::map<std::string, double> m_quoteCrossLast;  // E1 post-merge crossed-pair diagnostics
 
     int32_t m_traceLevel = 0;
 };

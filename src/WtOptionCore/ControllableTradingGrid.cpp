@@ -23,6 +23,7 @@
 #include "StrikeData.h"
 #include "Scanners/IScanModule.h"
 #include "CompositeOptionPricer.h"
+#include "QuoteRiskHelpers.h"
 #include "fmtlib.h"
 
 #include <cmath>
@@ -275,6 +276,25 @@ void ControllableTradingGrid::refresh() {
                         if (our_mkt.getBestAsk().empty() ||
                             src2.getBestAsk().px() < our_mkt.getBestAsk().px())
                             our_mkt.setAsk(src2.getBestAsk());
+                    }
+                }
+
+                // E1: values(0) and values(2) can be individually valid yet
+                // cross after best-bid/best-ask merging (e.g. 110/120 and
+                // 90/100 -> 110/100). Clear the actual CTG desired pair HERE,
+                // before check_markets; the empty desired then takes the
+                // normal CANCEL path instead of OQM STP skipping an update
+                // and leaving stale resting orders.
+                const PriceSize mergedBid = our_mkt.getBestBid();
+                const PriceSize mergedAsk = our_mkt.getBestAsk();
+                if (quote_risk::withdrawCrossedPair(our_mkt)) {
+                    const double now = m_ctx->getTime();
+                    double& last = m_quoteCrossLast[od->getCode()];
+                    if (now < last || now - last >= 30.0) {
+                        last = now;
+                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                            "QuoteCrossGuard CTG {} bid={:.1f} ask={:.1f} — post-merge pair withdrawn",
+                            od->getCode(), mergedBid.px(), mergedAsk.px());
                     }
                 }
             }

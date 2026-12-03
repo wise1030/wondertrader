@@ -646,6 +646,7 @@ private:
     std::map<std::string, double> m_spreadDiagLast;  // 12-03 SpreadDiag rate-limit per code
     std::map<std::string, double> m_shiftClampLast;  // ②b shift-clamp log rate-limit per code
     std::map<std::string, double> m_alphaDiagLast;   // E1 per-signal price-contribution diagnostics
+    std::map<std::string, double> m_quoteInputLast;  // E1 invalid-input guard diagnostics
     std::map<std::string, double> m_quoteCrossLast;  // E1 final crossed-quote guard diagnostics
     std::map<uint32_t, double> m_gvvWeightOverride;   // P1 follow-up per-expiry GVV
 

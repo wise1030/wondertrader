@@ -3497,6 +3497,9 @@ void test_quote_risk_helpers()
 
     // --- E1 centered quote: exact equivalence inside the ②b ±C cap ---
     const double theo = 100.0, C = 5.0;
+    ASSERT_TRUE(qr::clampQuoteShift(10.0 * C, C) == C);
+    ASSERT_TRUE(qr::clampQuoteShift(-10.0 * C, C) == -C);
+    ASSERT_TRUE(qr::clampQuoteShift(0.5 * C, C) == 0.5 * C);
     for (double shift : {0.0, 2.5, -2.5, 5.0, -5.0}) {
         const auto q = qr::makeCenteredQuote(theo, shift, C);
         const double legacyBid = theo - (C - shift);
