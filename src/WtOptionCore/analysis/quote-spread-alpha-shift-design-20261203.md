@@ -258,5 +258,6 @@ V_target × EMA(sign_i × √size_i × V_source_i × T_source_i)
 
 6. 23:03 在生产部署 `ad0fc57d`（库 hash `950c750dd81ae6fd6c770a81d95b9fd5`，PID 2151404），`channel_ready` 与 `Recovery complete` 成功；23:05 生产 `AlphaDiag` 已输出，启动后未见 `QuoteCrossGuard/QuoteInputGuard/OQM STP`。部署在夜盘收盘后，market-stale 停报价符合预期；日亏超限在当天 09:32 已存在，并非本次发布引入。下一交易时段仍需继续观察 desired/orders 和最终价差。
 7. 补充静态审查后：CTG 多源合并后增加同一整对擦除，单测验证空 desired 经 `check_markets` 进入 CANCEL；②b clamp 提取为被生产实际调用的纯函数并覆盖 `±10C`；AlphaDiag 限制载荷并压缩数值格式；QuoteInputGuard 使用独立限频表；Composite 日志的 `pricer=` 与 CTG/UI 的实际 desired 明确区分。修正版再次通过 13/13、804,998 tick 生产形态回放及完整 structural extract 对比。
+8. 23:24 将补充审查修正版 `1d2958a5` 部署生产（库 hash `9b1f652e3ad18be057e34933a9b387a4`，PID 2157171），`channel_ready` 与 `Recovery complete` 成功。上一版 E1 备份为 `libWtOptionCore.so.bak-20261203-e1multi`，最初②b回滚包仍保留为 `libWtOptionCore.so.bak-20261203-e1quote`。
 
 E2 的经济性 A/B 尚未完成，不得据此宣称成交率或 PnL 改善；E1 的目标仅是等价结构、诊断与安全不变量。
