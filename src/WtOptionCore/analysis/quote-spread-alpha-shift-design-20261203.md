@@ -255,4 +255,6 @@ V_target × EMA(sign_i × √size_i × V_source_i × T_source_i)
 4. 同一②b库重复回放的成交集合也会变化，证明该配置存在异步时序不确定性，不能把逐笔成交 diff 当作本次行为回归结论。
 5. 完整 3,184,988 tick structural replay 中，②b与E1的 extract 直接比较完全一致。仓库 11-13 旧 golden 在②b与E1上出现同一既有漂移，故未以该陈旧基线 re-baseline，也未把其误判为E1回归。
 
+6. 23:03 在生产部署 `ad0fc57d`（库 hash `950c750dd81ae6fd6c770a81d95b9fd5`，PID 2151404），`channel_ready` 与 `Recovery complete` 成功；23:05 生产 `AlphaDiag` 已输出，启动后未见 `QuoteCrossGuard/QuoteInputGuard/OQM STP`。部署在夜盘收盘后，market-stale 停报价符合预期；日亏超限在当天 09:32 已存在，并非本次发布引入。下一交易时段仍需继续观察 desired/orders 和最终价差。
+
 E2 的经济性 A/B 尚未完成，不得据此宣称成交率或 PnL 改善；E1 的目标仅是等价结构、诊断与安全不变量。
