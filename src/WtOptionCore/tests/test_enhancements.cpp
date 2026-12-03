@@ -9,6 +9,7 @@
 #include "../QuoteRiskHelpers.h"
 #include "../GarchLiteEstimator.h"
 #include <unordered_map>
+#include <limits>
 #include "../FillPriceChecker.h"
 #include "../IssuedOrderRegistry.h"
 #include "../RiskLimitsEx.h"
@@ -3493,6 +3494,51 @@ void test_quote_risk_helpers()
     ASSERT_TRUE(std::fabs(qr::teenieCapPrice(qr::Side::BID, 700.0, 690.0, 2.0) - 692.0) < EPS);  // capped at mkt+1t
     ASSERT_TRUE(std::fabs(qr::teenieCapPrice(qr::Side::BID, 691.0, 690.0, 2.0) - 691.0) < EPS);  // already inside
     ASSERT_TRUE(std::fabs(qr::teenieCapPrice(qr::Side::ASK, 700.0, 710.0, 2.0) - 708.0) < EPS);  // floored at mkt−1t
+
+    // --- E1 centered quote: exact equivalence inside the ②b ±C cap ---
+    const double theo = 100.0, C = 5.0;
+    for (double shift : {0.0, 2.5, -2.5, 5.0, -5.0}) {
+        const auto q = qr::makeCenteredQuote(theo, shift, C);
+        const double legacyBid = theo - (C - shift);
+        const double legacyAsk = theo + (C + shift);
+        ASSERT_TRUE(std::fabs(q.bid - legacyBid) < EPS);
+        ASSERT_TRUE(std::fabs(q.ask - legacyAsk) < EPS);
+        ASSERT_TRUE(std::fabs((q.ask - q.bid) - 2.0 * C) < EPS);
+        ASSERT_TRUE(q.bid < q.ask);
+        ASSERT_TRUE(qr::finiteCenteredQuote(q));
+    }
+    // Outside the cap the RAW width stays 2C, but one side may cross theo;
+    // this is a semantic change, not passive-only behaviour.
+    const auto qPos = qr::makeCenteredQuote(theo, 10.0 * C, C);
+    const auto qNeg = qr::makeCenteredQuote(theo, -10.0 * C, C);
+    ASSERT_TRUE(qPos.bid > theo && qNeg.ask < theo);
+    ASSERT_TRUE(std::fabs((qPos.ask - qPos.bid) - 2.0 * C) < EPS);
+    ASSERT_TRUE(std::fabs((qNeg.ask - qNeg.bid) - 2.0 * C) < EPS);
+    ASSERT_TRUE(!qr::finiteCenteredQuote(qr::makeCenteredQuote(theo, 0.0, 0.0)));
+    ASSERT_TRUE(!qr::finiteCenteredQuote(qr::makeCenteredQuote(
+        theo, std::numeric_limits<double>::quiet_NaN(), C)));
+
+    // E1 regression from the 12-03 live review: teenie can recreate a wide
+    // EXECUTABLE quote even though the centered raw spread is exactly 30.
+    const auto liveQ = qr::makeCenteredQuote(2518.5, -159.7, 15.0);
+    const double liveBid = qr::teenieCapPrice(BID, liveQ.bid, 2498.0, 2.0);
+    const double liveAsk = qr::teenieCapPrice(ASK, liveQ.ask, 2524.0, 2.0);
+    ASSERT_TRUE(std::fabs((liveQ.ask - liveQ.bid) - 30.0) < EPS);
+    ASSERT_TRUE(std::fabs(liveBid - 2343.8) < 1e-6);
+    ASSERT_TRUE(std::fabs(liveAsk - 2522.0) < EPS);
+    ASSERT_TRUE(std::fabs((liveAsk - liveBid) - 178.2) < 1e-6);
+
+    // One-tick market: teenie alone permits a marketable touch; the E1
+    // passivity cap puts the quote behind the opposite best instead.
+    const double touchBid = qr::teenieCapPrice(BID, 105.0, 100.0, 2.0);
+    ASSERT_TRUE(std::fabs(touchBid - 102.0) < EPS);  // == mktAsk
+    ASSERT_TRUE(std::fabs(qr::passiveTouchCapPrice(BID, touchBid, 102.0, 2.0) - 100.0) < EPS);
+    const double touchAsk = qr::teenieCapPrice(ASK, 95.0, 102.0, 2.0);
+    ASSERT_TRUE(std::fabs(touchAsk - 100.0) < EPS);  // == mktBid
+    ASSERT_TRUE(std::fabs(qr::passiveTouchCapPrice(ASK, touchAsk, 100.0, 2.0) - 102.0) < EPS);
+    ASSERT_TRUE(qr::quoteCrossed(100.0, 100.0));
+    ASSERT_TRUE(qr::quoteCrossed(102.0, 100.0));
+    ASSERT_TRUE(!qr::quoteCrossed(98.0, 100.0));
 
     // --- stickyScaleFor ---
     ASSERT_TRUE(qr::stickyScaleFor(0.5) == 1.0);

@@ -111,6 +111,42 @@ inline double teenieCapPrice(Side dir, double ourPx, double mktPx,
     return std::max(ourPx, mktPx - ts);
 }
 
+// Centered theoretical quote. The 2×halfSpread invariant applies ONLY here,
+// before sticky/rounding/trade-shock/teenie and CTG multi-source merging.
+struct CenteredQuote {
+    double center;
+    double halfSpread;
+    double bid;
+    double ask;
+};
+
+inline CenteredQuote makeCenteredQuote(double theo, double shift,
+                                       double halfSpread) {
+    const double center = theo + shift;
+    return {center, halfSpread, center - halfSpread, center + halfSpread};
+}
+
+inline bool finiteCenteredQuote(const CenteredQuote& q) {
+    return std::isfinite(q.center) && std::isfinite(q.halfSpread)
+        && std::isfinite(q.bid) && std::isfinite(q.ask) && q.halfSpread > 0;
+}
+
+// Final anti-touch cap for a shifted quote. Unlike teenieCapPrice (which may
+// allow a marketable touch in a one-tick market), this keeps the order behind
+// the opposite best by one tick. The caller still performs final bid<ask
+// validation after all price transformations.
+inline double passiveTouchCapPrice(Side dir, double ourPx, double oppositePx,
+                                   double tickSize) {
+    const double ts = tickSize > 0 ? tickSize : 1e-6;
+    if (dir == Side::BID)
+        return std::min(ourPx, oppositePx - ts);
+    return std::max(ourPx, oppositePx + ts);
+}
+
+inline bool quoteCrossed(double bid, double ask) {
+    return bid >= ask;
+}
+
 // Sticky band downweight: 1.0 at maxRisk ≤ 0.5, linear to 0.0 at ≥ 1.0.
 inline double stickyScaleFor(double maxRisk) {
     return clampd(1.0 - (maxRisk - 0.5) / 0.5, 0.0, 1.0);

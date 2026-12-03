@@ -365,7 +365,7 @@ private:
         , const PriceSize& ourmkt_bid, const PriceSize& ourmkt_ask
         , double tick_size = 1.0);
     void __computeBidAndAsk(bo_data* out
-        , double mid, double bid_spread, double ask_spread
+        , double mid, double quote_center, double half_spread
         , const PriceSize& ourmkt_bid, const PriceSize& ourmkt_ask
         , OptionData* od);
 
@@ -645,6 +645,8 @@ private:
     std::map<uint32_t, double> m_intensityMul;   // P1 batch-3.2
     std::map<std::string, double> m_spreadDiagLast;  // 12-03 SpreadDiag rate-limit per code
     std::map<std::string, double> m_shiftClampLast;  // ②b shift-clamp log rate-limit per code
+    std::map<std::string, double> m_alphaDiagLast;   // E1 per-signal price-contribution diagnostics
+    std::map<std::string, double> m_quoteCrossLast;  // E1 final crossed-quote guard diagnostics
     std::map<uint32_t, double> m_gvvWeightOverride;   // P1 follow-up per-expiry GVV
 
     /// Audit 11-22 (round 3): re-push the effective blend weight to the

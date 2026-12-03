@@ -37,6 +37,9 @@
 #include <set>
 #include <numeric>
 #include <cstdio>
+#include <sstream>
+#include <iomanip>
+#include <optional>
 
 namespace wt_option {
 
@@ -780,17 +783,17 @@ double CompositeOptionPricer::__apply_sticky_params(
 }
 
 // ============================================================================
-// __computeBidAndAsk — theo bid/ask with sticky + round_to_tick
+// __computeBidAndAsk — centered quote with sticky + round_to_tick
 // ============================================================================
 void CompositeOptionPricer::__computeBidAndAsk(
-    bo_data* out, double mid, double bid_spread, double ask_spread,
+    bo_data* out, double mid, double quote_center, double half_spread,
     const PriceSize& ourmkt_bid, const PriceSize& ourmkt_ask, OptionData* od) {
     double tick_size = od->getTickSize();
     if (tick_size <= 0) tick_size = 1e-6;
 
-    // compute theoretical b/a
-    out->bid = mid - bid_spread;
-    out->ask = mid + ask_spread;
+    // The 2×half_spread invariant applies only to this pre-processing quote.
+    out->bid = quote_center - half_spread;
+    out->ask = quote_center + half_spread;
 
     out->bid = std::max(tick_size, out->bid);
     out->ask = std::max(tick_size, out->ask);
@@ -801,6 +804,10 @@ void CompositeOptionPricer::__computeBidAndAsk(
     if (!ourmkt_bid.empty()) {
         out->qbid = __apply_sticky_params(BID, ourmkt_bid, out->qbid, out->qbid_tick_size);
     }
+    // E1 keeps the legacy base-theo rounding reference so the centered
+    // refactor is price-equivalent inside the retained ±halfSpread cap.
+    // Switching this reference to quote_center belongs to E2, atomically
+    // with any relaxation of that cap and its market-envelope rules.
     out->bid = round_to_tick_by_side(out->bid, tick_size, BID, mid);
     out->qbid = round_to_tick_by_side(out->qbid, tick_size, BID, mid);
 
@@ -946,9 +953,10 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
 
     bool inputs_good = marketFresh
         && black_values.isPriced()
-        && !std::isnan(alpha_val)
-        && !std::isnan(adj_val)
-        && !EQZ(mid)
+        && std::isfinite(alpha_val)
+        && std::isfinite(adj_val)
+        && std::isfinite(mid) && !EQZ(mid)
+        && std::isfinite(option->getBid()) && std::isfinite(option->getAsk())
         && option->getBid() > 0 && option->getAsk() > 0;
 
     if (!inputs_good) {
@@ -968,7 +976,10 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         return;
     }
 
-    // spread
+    // E1 (quote-spread-alpha-shift-design-20261203.md v2): separate the
+    // execution quote center from the theoretical half-spread, while keeping
+    // ②b's ±halfSpread total-shift safety cap. This is an algebraic refactor,
+    // not the rejected unbounded "3~5×cost" rollout.
     double our_cost = __getOptionCosts(option, mid);
     double widen = getRiskWidenFactorByCode(option->getCode());
     our_cost *= widen;
@@ -978,19 +989,13 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         if (im != m_intensityMul.end() && im->second > 1.0)
             our_cost *= im->second;
     }
-    double bid_spread = our_cost;
-    double ask_spread = our_cost;
 
-    double delta = std::abs(black_values.greeks().delta());
+    double spread_tick_size = option->getTickSize();
+    if (spread_tick_size <= 0) spread_tick_size = 1e-6;
+    const double halfSpread = std::max(our_cost,
+        (0.5 + config().sticky_base) * spread_tick_size);
+    const double delta = std::abs(black_values.greeks().delta());
 
-    {
-        double tick_size = option->getTickSize();
-        if (tick_size <= 0) tick_size = 1e-6;
-        bid_spread = std::max(bid_spread, (0.5 + config().sticky_base) * tick_size);
-        ask_spread = std::max(ask_spread, (0.5 + config().sticky_base) * tick_size);
-    }
-
-    // floor by zero, apply alpha + adj
     // P1 (2026-11-18): per-expiry net-delta quote skew. expNetDelta is
     // exp_cxt.pos_delta = eg->totalDelta() (option + EXCLUSIVE hedge legs of
     // this month only; shared portfolio legs are excluded so N expiries never
@@ -1004,45 +1009,37 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         ddAdj = wt_option::quote_risk::expiryDeltaSkew(
             expNetDelta, cDelta, config().wgt_exp_ddelta);
     }
-    // ②b (12-03, live-pressure-test): bound the total quote shift
-    // (alpha+adj+ddAdj) so neither side floors. The SpreadDiag showed
-    // alpha=-353 (a vega²-inflated signal) driving ask_spread to the
-    // max(0,·) floor and bid_spread to 388 — an unbounded shift breaks the
-    // quote (spread 388 vs market 32). Clamping shift to [-ask_spread,
-    // +bid_spread] keeps both sides non-negative, so the spread stays
-    // 2×our_cost and the shift only moves the quote mid. The alpha can
-    // still steer the quote, it just can't blow up the spread anymore.
-    const double shiftRaw = alpha_val + adj_val + ddAdj;
-    const double shift = std::max(-ask_spread, std::min(bid_spread, shiftRaw));
-    if (shift != shiftRaw) {
-        const double nowD = static_cast<double>(m_marketNowMs);
-        double& last = m_shiftClampLast[option->getCode()];
-        if (nowD - last >= 30000.0) {
-            last = nowD;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
-                "ShiftClamp {} shiftRaw={:.1f} -> {:.1f} (our_cost={:.1f} alpha={:.1f} adj={:.1f} ddAdj={:.1f})",
-                option->getCode(), shiftRaw, shift, our_cost, alpha_val, adj_val, ddAdj);
-        }
-    }
-    bid_spread = std::max(0.0, bid_spread - shift);
-    ask_spread = std::max(0.0, ask_spread + shift);
 
-    // 12-03 SpreadDiag: surface abnormally wide quotes with their components
-    // (user report: ask side ~+300 over theo vs market spread ~28 — suspected
-    // cost/adj/shift dimension mismatch). Rate-limited per code.
-    if (ask_spread > 50.0 || bid_spread > 50.0) {
+    const double shiftRaw = alpha_val + adj_val + ddAdj;
+    auto rejectInvalidQuote = [&]() {
+        black_values.ourMarket().clear();
+        black_values.theoPrices().clear();
+        option->setActive(false);
         const double nowD = static_cast<double>(m_marketNowMs);
         double& last = m_spreadDiagLast[option->getCode()];
         if (nowD - last >= 30000.0) {
             last = nowD;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
-                "SpreadDiag {} theo={:.1f} vega={:.2f} cost={:.2f} alpha={:.2f} adj={:.2f} "
-                "ddAdj={:.2f} widen={:.2f} bidSprd={:.2f} askSprd={:.2f} mktSprd={:.1f}",
-                option->getCode(), mid, black_values.greeks().vega(), our_cost,
-                alpha_val, adj_val, ddAdj, widen, bid_spread, ask_spread,
-                option->getAsk() - option->getBid());
+            WTSLogger::log_by_cat("strategy", LL_WARN,
+                "QuoteInputGuard {} theo={} cost={} halfSpread={} shiftRaw={} — quote cleared",
+                option->getCode(), mid, our_cost, halfSpread, shiftRaw);
         }
+    };
+    if (!std::isfinite(our_cost) || !std::isfinite(halfSpread) || halfSpread <= 0
+        || !std::isfinite(shiftRaw)) {
+        rejectInvalidQuote();
+        return;
     }
+
+    const double shift = std::max(-halfSpread, std::min(halfSpread, shiftRaw));
+    const bool shiftClamped = shift != shiftRaw;
+    const auto centered = quote_risk::makeCenteredQuote(mid, shift, halfSpread);
+    if (!quote_risk::finiteCenteredQuote(centered)) {
+        rejectInvalidQuote();
+        return;
+    }
+    const double quoteCenter = centered.center;
+    const double rawBid = centered.bid;
+    const double rawAsk = centered.ask;
 
     // bid/ask
     MultiMarket& multmkt = black_values.ourMarket();
@@ -1050,7 +1047,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
     PriceSize ourmkt_ask = multmkt.getBest(ASK);
 
     bo_data bo;
-    __computeBidAndAsk(&bo, mid, bid_spread, ask_spread, ourmkt_bid, ourmkt_ask, option);
+    __computeBidAndAsk(&bo, mid, quoteCenter, halfSpread, ourmkt_bid, ourmkt_ask, option);
     double bid = bo.qbid;
     double bid_tick_size = bo.qbid_tick_size;
     double ask = bo.qask;
@@ -1164,12 +1161,17 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
     const double pgnV = black_values.vega_risk_norm;
     const double deltaSign = (black_values.greeks().delta() > 0) ? 1.0
                            : (black_values.greeks().delta() < 0 ? -1.0 : 0.0);
-    // L3 translation active? (delta_risk/vega_risk carry shift × greek.)
-    const bool shiftActive = std::fabs(black_values.adj().delta_risk) > 1e-9
-                          || std::fabs(black_values.adj().vega_risk) > 1e-9;
+    // E1: passivity applies to the TOTAL clamped shift, not just the two L3
+    // fields. The old test missed alpha, ddAdj, risk2 and covariance; in a
+    // one-tick market teenie alone could produce a marketable touch.
+    const bool quoteShiftActive = std::fabs(shift) > 1e-9;
     const double mktBid = option->getBid();
     const double mktAsk = option->getAsk();
     const bool teenieOn = config().enable_teenie_pricing;
+    bool teenieBidApplied = false;
+    bool teenieAskApplied = false;
+    bool passiveBidApplied = false;
+    bool passiveAskApplied = false;
 
     if (enable_bid) {
         // v3 teenie (original MMPricer semantics): cap our bid at
@@ -1178,13 +1180,18 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         if (teenieOn && mktBid <= 0) {
             multmkt.eraseBids();
         } else {
-            if (teenieOn)
-                bid = quote_risk::teenieCapPrice(quote_risk::Side::BID, bid, mktBid, tick_size);
-            // v3 passivity cap: an L3-shifted quote stays RESTING (never
-            // crosses). Only binds when the shift is active — the unshifted
-            // theo path keeps its previous behavior.
-            if (shiftActive && mktAsk > 0)
-                bid = std::min(bid, mktAsk - tick_size);
+            if (teenieOn) {
+                const double capped = quote_risk::teenieCapPrice(
+                    quote_risk::Side::BID, bid, mktBid, tick_size);
+                teenieBidApplied = capped != bid;
+                bid = capped;
+            }
+            if (quoteShiftActive && mktAsk > 0) {
+                const double capped = quote_risk::passiveTouchCapPrice(
+                    quote_risk::Side::BID, bid, mktAsk, tick_size);
+                passiveBidApplied = capped != bid;
+                bid = capped;
+            }
             int32_t bid_size = __computeQuoteSize(erc, BID, mid, bid, opt_pos, stk_pos, delta
                 , deltaSign, pgnD, pgnV);
             bool valid = erc.enable && (bid_size > 0);
@@ -1205,10 +1212,18 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         if (teenieOn && mktAsk <= 0) {
             multmkt.eraseAsks();
         } else {
-            if (teenieOn)
-                ask = quote_risk::teenieCapPrice(quote_risk::Side::ASK, ask, mktAsk, tick_size);
-            if (shiftActive && mktBid > 0)
-                ask = std::max(ask, mktBid + tick_size);
+            if (teenieOn) {
+                const double capped = quote_risk::teenieCapPrice(
+                    quote_risk::Side::ASK, ask, mktAsk, tick_size);
+                teenieAskApplied = capped != ask;
+                ask = capped;
+            }
+            if (quoteShiftActive && mktBid > 0) {
+                const double capped = quote_risk::passiveTouchCapPrice(
+                    quote_risk::Side::ASK, ask, mktBid, tick_size);
+                passiveAskApplied = capped != ask;
+                ask = capped;
+            }
             int32_t ask_size = __computeQuoteSize(erc, ASK, mid, ask, opt_pos, stk_pos, delta
                 , deltaSign, pgnD, pgnV);
             bool valid = erc.enable && (ask_size > 0);
@@ -1225,6 +1240,30 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         }
     }
 
+    // E1 final safety invariant: the old EQ(bid,ask) check ran BEFORE teenie,
+    // passivity and the last rounding, and did not catch bid>ask. A crossed
+    // pair is withdrawn together; relying on OQM STP would skip the whole
+    // update and could leave stale resting orders in place.
+    const PriceSize checkedBid = multmkt.getBest(BID);
+    const PriceSize checkedAsk = multmkt.getBest(ASK);
+    if (active && !checkedBid.empty() && !checkedAsk.empty()
+        && quote_risk::quoteCrossed(checkedBid.px(), checkedAsk.px())) {
+        const double nowD = static_cast<double>(m_marketNowMs);
+        double& last = m_quoteCrossLast[option->getCode()];
+        if (nowD - last >= 30000.0) {
+            last = nowD;
+            WTSLogger::log_by_cat("strategy", LL_WARN,
+                "QuoteCrossGuard {} bid={:.1f} ask={:.1f} center={:.1f} raw={:.1f}/{:.1f} "
+                "mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={} — pair withdrawn",
+                option->getCode(), checkedBid.px(), checkedAsk.px(), quoteCenter,
+                rawBid, rawAsk, mktBid, mktAsk,
+                teenieBidApplied, teenieAskApplied, passiveBidApplied, passiveAskApplied);
+        }
+        multmkt.eraseBids();
+        multmkt.eraseAsks();
+        active = false;
+    }
+
     if (!active) {
         black_values.ourMarket().clear();
         option->setActive(false);
@@ -1235,6 +1274,52 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
     if (isPanicked()) {
         black_values.ourMarket().eraseBids();
         black_values.ourMarket().eraseAsks();
+    }
+
+    // E1 diagnostics run AFTER all local price transformations. The old
+    // SpreadDiag only inspected pre-sticky spreads and could report a healthy
+    // 2×cost while teenie had already recreated a wide executable quote.
+    const PriceSize desiredBid = multmkt.getBest(BID);
+    const PriceSize desiredAsk = multmkt.getBest(ASK);
+    const bool hasDesiredPair = !desiredBid.empty() && !desiredAsk.empty();
+    const double desiredBidPx = desiredBid.empty() ? 0.0 : desiredBid.px();
+    const double desiredAskPx = desiredAsk.empty() ? 0.0 : desiredAsk.px();
+    const double desiredSpread = hasDesiredPair ? desiredAskPx - desiredBidPx : 0.0;
+    const double nowD = static_cast<double>(m_marketNowMs);
+
+    if (shiftClamped) {
+        double& last = m_shiftClampLast[option->getCode()];
+        if (nowD - last >= 30000.0) {
+            last = nowD;
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "ShiftClamp {} shiftRaw={:.1f} -> {:.1f} (our_cost={:.1f} alpha={:.1f} adj={:.1f} ddAdj={:.1f}) "
+                "half={:.1f} center={:.1f} raw={:.1f}/{:.1f} desired={:.1f}/{:.1f} sprd={:.1f} "
+                "mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={}",
+                option->getCode(), shiftRaw, shift, our_cost, alpha_val, adj_val, ddAdj,
+                halfSpread, quoteCenter, rawBid, rawAsk, desiredBidPx, desiredAskPx,
+                desiredSpread, mktBid, mktAsk,
+                teenieBidApplied, teenieAskApplied, passiveBidApplied, passiveAskApplied);
+        }
+    }
+
+    const double marketSpread = mktAsk - mktBid;
+    const double spreadDiagThreshold = std::max({50.0,
+        2.0 * halfSpread + 2.0 * tick_size,
+        marketSpread + 2.0 * tick_size});
+    if (hasDesiredPair && desiredSpread > spreadDiagThreshold) {
+        double& last = m_spreadDiagLast[option->getCode()];
+        if (nowD - last >= 30000.0) {
+            last = nowD;
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "SpreadDiag {} theo={:.1f} vega={:.2f} cost={:.2f} half={:.2f} center={:.1f} "
+                "alpha={:.2f} adj={:.2f} ddAdj={:.2f} widen={:.2f} raw={:.1f}/{:.1f} "
+                "desired={:.1f}/{:.1f} sprd={:.1f} mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={}",
+                option->getCode(), mid, black_values.greeks().vega(), our_cost,
+                halfSpread, quoteCenter, alpha_val, adj_val, ddAdj, widen,
+                rawBid, rawAsk, desiredBidPx, desiredAskPx, desiredSpread,
+                mktBid, mktAsk, teenieBidApplied, teenieAskApplied,
+                passiveBidApplied, passiveAskApplied);
+        }
     }
 
     // bidvol/askvol (for display)
@@ -1633,16 +1718,48 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
 
     // If signals are configured, read alpha from them
     if (!m_alphaSignals.empty()) {
+        const double nowD = static_cast<double>(m_marketNowMs);
+        const std::string& code = option->getCode();
+        auto diagIt = m_alphaDiagLast.find(code);
+        const bool diagDue = nowD > 0 && (diagIt == m_alphaDiagLast.end()
+            || nowD < diagIt->second || nowD - diagIt->second >= 60000.0);
+        std::optional<std::ostringstream> diag;
+        if (diagDue) {
+            diag.emplace();
+            diag->setf(std::ios::fixed);
+            *diag << std::setprecision(4);
+        }
+
         double vega_total = 0, delta_total = 0;
         for (const auto& sig : m_alphaSignals) {
             if (!sig->isEnabled()) continue;
-            double w = sig->getWeight();
-            vega_total  += sig->getVegaAdjust(option, m_signalCtx) * w;
-            delta_total += sig->getDeltaAdjust(option, m_signalCtx) * w;
+            const double w = sig->getWeight();
+            const double vegaAdjust = sig->getVegaAdjust(option, m_signalCtx);
+            const double deltaAdjust = sig->getDeltaAdjust(option, m_signalCtx);
+            const double weightedVega = vegaAdjust * w;
+            const double weightedDelta = deltaAdjust * w;
+            vega_total  += weightedVega;
+            delta_total += weightedDelta;
+            if (diagDue) {
+                // Attribution is in PRICE units after the leg greek, so the
+                // contributions sum to alpha.total and heterogeneous signal
+                // weights are not mistaken for normalized percentages.
+                const double priceContribution = vega * weightedVega
+                    + delta * weightedDelta;
+                *diag << " | " << sig->getName()
+                      << "(w=" << w << ",v=" << vegaAdjust
+                      << ",d=" << deltaAdjust << ",px=" << priceContribution << ")";
+            }
         }
         black_values.alpha().vega_total = vega_total;
         black_values.alpha().delta_total = delta_total;
         black_values.alpha().total += vega * vega_total + delta * delta_total;
+        if (diagDue) {
+            m_alphaDiagLast[code] = nowD;
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "AlphaDiag {} vegaTotal={:.4f} deltaTotal={:.4f} alpha={:.2f}{}",
+                code, vega_total, delta_total, black_values.alpha().total, diag->str());
+        }
         return;
     }
 
