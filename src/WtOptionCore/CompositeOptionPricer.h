@@ -643,6 +643,8 @@ private:
     };
     std::map<uint32_t, ExpiryDataPub> m_prop_edpub;
     std::map<uint32_t, double> m_intensityMul;   // P1 batch-3.2
+    std::map<std::string, double> m_spreadDiagLast;  // 12-03 SpreadDiag rate-limit per code
+    std::map<std::string, double> m_shiftClampLast;  // ②b shift-clamp log rate-limit per code
     std::map<uint32_t, double> m_gvvWeightOverride;   // P1 follow-up per-expiry GVV
 
     /// Audit 11-22 (round 3): re-push the effective blend weight to the

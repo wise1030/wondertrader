@@ -1004,8 +1004,45 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         ddAdj = wt_option::quote_risk::expiryDeltaSkew(
             expNetDelta, cDelta, config().wgt_exp_ddelta);
     }
-    bid_spread = std::max(0.0, bid_spread - alpha_val - adj_val - ddAdj);
-    ask_spread = std::max(0.0, ask_spread + alpha_val + adj_val + ddAdj);
+    // ②b (12-03, live-pressure-test): bound the total quote shift
+    // (alpha+adj+ddAdj) so neither side floors. The SpreadDiag showed
+    // alpha=-353 (a vega²-inflated signal) driving ask_spread to the
+    // max(0,·) floor and bid_spread to 388 — an unbounded shift breaks the
+    // quote (spread 388 vs market 32). Clamping shift to [-ask_spread,
+    // +bid_spread] keeps both sides non-negative, so the spread stays
+    // 2×our_cost and the shift only moves the quote mid. The alpha can
+    // still steer the quote, it just can't blow up the spread anymore.
+    const double shiftRaw = alpha_val + adj_val + ddAdj;
+    const double shift = std::max(-ask_spread, std::min(bid_spread, shiftRaw));
+    if (shift != shiftRaw) {
+        const double nowD = static_cast<double>(m_marketNowMs);
+        double& last = m_shiftClampLast[option->getCode()];
+        if (nowD - last >= 30000.0) {
+            last = nowD;
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "ShiftClamp {} shiftRaw={:.1f} -> {:.1f} (our_cost={:.1f} alpha={:.1f} adj={:.1f} ddAdj={:.1f})",
+                option->getCode(), shiftRaw, shift, our_cost, alpha_val, adj_val, ddAdj);
+        }
+    }
+    bid_spread = std::max(0.0, bid_spread - shift);
+    ask_spread = std::max(0.0, ask_spread + shift);
+
+    // 12-03 SpreadDiag: surface abnormally wide quotes with their components
+    // (user report: ask side ~+300 over theo vs market spread ~28 — suspected
+    // cost/adj/shift dimension mismatch). Rate-limited per code.
+    if (ask_spread > 50.0 || bid_spread > 50.0) {
+        const double nowD = static_cast<double>(m_marketNowMs);
+        double& last = m_spreadDiagLast[option->getCode()];
+        if (nowD - last >= 30000.0) {
+            last = nowD;
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "SpreadDiag {} theo={:.1f} vega={:.2f} cost={:.2f} alpha={:.2f} adj={:.2f} "
+                "ddAdj={:.2f} widen={:.2f} bidSprd={:.2f} askSprd={:.2f} mktSprd={:.1f}",
+                option->getCode(), mid, black_values.greeks().vega(), our_cost,
+                alpha_val, adj_val, ddAdj, widen, bid_spread, ask_spread,
+                option->getAsk() - option->getBid());
+        }
+    }
 
     // bid/ask
     MultiMarket& multmkt = black_values.ourMarket();
@@ -1080,10 +1117,17 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
             qmode = QM_CLOSE;
     }
 
-    bool is_within_delta_range = delta > erc.delta_min && delta < erc.delta_max
+    // ① (12-03, live-pressure-test): the delta band applies to QM_ON too —
+    // the old unconditional enable quoted out-of-band options ("qmode=on 时
+    // delta 带不起作用，超过 min/max delta 的期权也参与报价"). QM_ON now
+    // forces a quote only INSIDE the delta band; it still ignores the
+    // near-the-money liquidity filter that QM_AUTO adds (that's what makes
+    // QM_ON a force mode rather than a synonym of QM_AUTO).
+    bool is_within_delta_band = delta > erc.delta_min && delta < erc.delta_max;
+    bool is_within_delta_range = is_within_delta_band
         && is_strike_near_the_money(sdata);
 
-    if (qmode == QM_ON) {
+    if (qmode == QM_ON && is_within_delta_band) {
         enable_bid = true;
         enable_ask = true;
     } else if (qmode == QM_AUTO && is_within_delta_range) {
