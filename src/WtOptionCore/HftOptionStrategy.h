@@ -605,6 +605,8 @@ private:
 
     void checkMarginLimits(double nowSec);       // B1
     void checkRiskLimitsEx();                    // A2 (Greeks / daily loss)
+    /// 12-03: ungated carried-position PnL mark (see call site for rationale).
+    void markCarriedPositions();
     bool submitAsyncVolFit();                    // Phase 9 async fit snapshot
     void publishAsyncVolFit();                   // worker batch-boundary publish
     void submitAsyncStress(double now);          // worker: value snapshot only

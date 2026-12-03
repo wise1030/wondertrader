@@ -2161,6 +2161,16 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // checkRiskLimitsEx runs off position greeks (fresh after the
         // unconditional update above).
         const double nowUngated = _timeService.nowSeconds(_ctx);
+        // 12-03 (live-pressure-test): mark carried positions BEFORE the risk
+        // checks read getCurPnl(). The gated block's marking is suspended
+        // whenever marketFresh is false (SimNow option MD is chronically
+        // stale — "fresh again" fired once all day), which froze carried
+        // pnl at 0 and hid it from both the UI and max_loss_per_day. Mark
+        // here, ungated, whenever a bid/ask is available: an approximate
+        // mark on the last quote is strictly better than 0 for risk
+        // visibility. Quoting/pricing stay in the gated block (they SHOULD
+        // wait for fresh markets); only the PnL mark moves out.
+        markCarriedPositions();
         checkRiskLimitsEx();
         checkMarginLimits(nowUngated);
         // P0 fix (2026-11-24): the hedge ORDER path — unlike the risk checks
@@ -4344,6 +4354,38 @@ int32_t HftOptionStrategy::executeCancel(const std::string& code)
 // Runs once per compute cycle; a REJECT latches _limitsBreached which feeds
 // the CTG panic OR-chain (auto-resolves when the breach clears).
 // ============================================================================
+// ============================================================================
+// markCarriedPositions — 12-03 (live-pressure-test): ungated PnL mark for
+// position-holding trackers. The gated block (enabled && marketFresh) owns
+// quoting/pricing and must wait for fresh markets, but the PnL mark of a
+// CARRIED position only needs a usable bid/ask — gating it on marketFresh
+// froze carried pnl at 0 whenever the SimNow option MD went stale (which is
+// most of the time: "fresh again" fired once all day on 12-03), hiding the
+// carried unrealized from both the UI and the max_loss_per_day check.
+// Runs every tick before checkRiskLimitsEx(); onPriceUpdate is an
+// idempotent recompute, so the gated block marking the same trackers again
+// is harmless.
+// ============================================================================
+void HftOptionStrategy::markCarriedPositions()
+{
+    if (!_otg || !_grid) return;
+    for (const auto& kv : _otg->getAllUnderlyingTradingData()) {
+        auto utd = kv.second;
+        if (!utd) continue;
+        auto pt = utd->getPnlTracker();
+        if (pt->getPosition() != 0 && utd->getBid() > 0 && utd->getAsk() > 0)
+            pt->onPriceUpdate(utd->getBid(), utd->getAsk());
+    }
+    for (const auto& od : _grid->getAllOptions()) {
+        if (!od) continue;
+        auto otd = od->getTradingData();
+        if (!otd) continue;
+        auto pt = otd->getPnlTracker();
+        if (pt->getPosition() != 0 && od->getBid() > 0 && od->getAsk() > 0)
+            pt->onPriceUpdate(od->getBid(), od->getAsk());
+    }
+}
+
 void HftOptionStrategy::checkRiskLimitsEx()
 {
     if (!_risk) { _limitsBreached = false; return; }
