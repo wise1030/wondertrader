@@ -306,10 +306,10 @@ feedPanic **尚未是 panic 源**——行情 stale 目前只停刷新（marketF
 | 项 | 内容 | 出处 |
 |---|---|---|
 | P0-1 | flow 时效门 + TimeService 回绕宽窗 + alpha caps 生产武装 | 12-04 alpha 评审 |
-| P0-2 | 日志动态分类（7 个子系统 category + logcfg 样例） | §2.1 |
-| P0-3 | 启动显式对账 journal（ORDERS jsonl + unknown-live 面板 + 撤单计数恢复） | §2.2 / multilayer §4.1-4.3 / UI-1 |
+| P0-2 | 日志动态分类（7 个子系统 category + logcfg 样例）✅ 已实施（abb7055b，346 处拆分） | §2.1 / §8.5 |
+| P0-3 | 启动显式对账 journal（ORDERS jsonl + unknown-live + 撤单计数恢复）✅ 已实施（913a7f05；撤单计数既有 restoreCountersFrom 覆盖） | §2.2 / §8.6 |
 | P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp）✅ 已实施（2424ca90） | §2.9 / §8.3 |
-| P0-5 | UI 工程门禁 + cmdSeq 修复：`tsc -b` 进 checklist、vitest 钉 reducer 已修 bug、middleware cmdSeq 统一计数器 | §2.11 UI-3/UI-6 |
+| P0-5 | UI 工程门禁 + cmdSeq 修复 ✅ 已实施（ca2aced9：typecheck 脚本+vitest 6 例+cmdSeq 统一计数器+reducer 抽纯模块） | §2.11 UI-3/UI-6 / §8.7 |
 | P0-6 | **option 侧运维守护接入（v1.2 新增）**：channel_watchdog/wt_restart/对账生态目前只覆盖 UFT 套利系统，WtRunnerOption 完全裸奔（12-04 夜盘为手动重启、settlement 卡 15min 无人告警）——复用 `monitor/` 生态：watchdog 加 DIST 参数指向 WtRunnerOption、重启脚本化（07:40/20:50 起停模板照抄 wt_restart.sh）✅ watchdog 已装 cron（§8.4）；重启脚本已备妥待时机拍板 | §7-3/§7-4 / §8.4 |
 | P0-7 | **golden 门禁修复（v1.6 新增，执行 P0-1 时发现）✅ 已修复（c4187a3d）**：三叠加根因——①B4 stale-skip 跨午夜失效（11-19 引入）；②arbiter 跨日卡死（d2066905 已修）；③回测可执行 main 不析构 mocker 致退出竞态。三 golden 配置与 11-13 基线一致，**无需重建基线**；回放洪峰积压为墙钟问题不影响正确性 | §8.2 |
 - **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4/5/6 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日 + UI typecheck 门禁在发布脚本中生效 + **watchdog 对 option runner 的 settlement-stuck/pipeline-dark 告警实测触发一次**。
@@ -497,6 +497,59 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
   SimNow 结算确认固有 ~8-16min，若 20:50 重启则 ~21:05 就绪（夜盘 21:00 开盘晚 5min）；
   建议 08:40/20:40（与 UFT 重启同刻，开盘前就绪）。自动重启会中断在途报价，
   属生产破坏性操作，需用户确认时机后再装 cron。
+
+### 8.5 P0-2 日志动态分类（2026-12-05，commit `abb7055b`）✅
+
+- 机制澄清：`log_by_cat("strategy")` 实际落 root logger（Runner 日志）——strategy 是
+  dyn_pattern 而非预创建 logger。346 处调用按子系统改类别名：om_quote(84)/om_fit(74)/
+  om_signal(23)/om_risk(30)/om_hedge(4)/om_cmd(46)/om_recovery(85)；HftOptionStrategy.cpp
+  167 处按函数区间分类，组件文件按文件映射。
+- logcfg：生产加 7 个 om_* 顶级 logger（全 debug 保持现状，各写 om_<cat>_<date>.log），
+  操作员可按类别调级别；类别未配置时回落 root——回放/金标 logcfg 未加 om_*，行为不变。
+- watchdog 联动：option pipeline-dark 改为检查 Runner+om_* 最新 mtime（心跳移到
+  om_recovery 后 Runner 可能沉默，兼容旧版 .so）。
+- 验证：ctest 13/13；golden default+scan_norand 通过。
+- ⚠ 过程教训：分类编辑 initially 在 ~/wt_src 镜像做，被构建命令的 rsync /mnt/d→~/wt_src
+  冲掉，发现后改在 /mnt/d 重做——**编辑必须在 git 仓库 /mnt/d 进行**。
+
+### 8.6 P0-3 订单对账 journal（2026-12-05，commit `913a7f05`）✅
+
+- `OrderJournal`（新）：追加式 journals/ORDERS_<tdate>.jsonl，issued/fill/done/rejected
+  四类事件；loadReconcile 重建 expected-live + allIssued（区分 purge 后 late 事件与真
+  unknown）。
+- 策略接线：session begin 开 journal + 加载上进程对账视图；registerIssuedOrderIds 仅新
+  注册记 issued；fill/done/rejected 挂接并核销 expected-live；cbs.on_order 入口做
+  unknown-live 检测（survivor 核销 INFO / unknown WARN 去重）；counter 入 snapshot
+  risk.reconcile{expectedLive,knownSurvivor,unknownLive}（前端面板属 UI-1 后续）。
+- 撤单计数持久化：既有 restoreCountersFrom 已覆盖（live-pressure ④），不重复造。
+- 验证：新增 test_order_journal（7 例），ctest 14/14；golden 通过；回放端到端 day1
+  76 事件、reconcile 计算正确。
+
+### 8.7 P0-5 UI 工程门禁（2026-12-05，commit `ca2aced9`）✅
+
+- middleware cmdSeq 统一计数器（原每浏览器固定 cmdSeq:1 撞号 + REST/前端两序列域并存）。
+- reducer 抽纯模块 dataReducer.ts（不依赖 socket/window），DataContext 改纯 React 接线
+  并 re-export 保持导入点；行为零变化。
+- vitest 落地：dataReducer.test.ts 6 例钉住已修 bug（seq 水位/fills 去重键/日翻转/ack
+  surfaced），npm test 6/6。
+- tsc -b 门禁：package.json typecheck 脚本 + start_ui.sh 头部纪律注释（根 tsconfig 是
+  project-references 壳，裸 tsc --noEmit 恒 rc=0——11-22 事故）。
+
+### 8.8 P0 全量闭环（2026-12-05）
+
+| 项 | 状态 | commit |
+|---|---|---|
+| P0-1 alpha 灰度前置 | ✅ | d2066905 |
+| P0-2 日志分类 | ✅ | abb7055b |
+| P0-3 对账 journal | ✅ | 913a7f05 |
+| P0-4 配置校验 | ✅ | 2424ca90 |
+| P0-5 UI 门禁 | ✅ | ca2aced9 |
+| P0-6 运维守护 | ✅ watchdog+重启 cron 已装 | 服务器侧 |
+| P0-7 golden 门禁 | ✅ | c4187a3d |
+
+**待部署**（明天）：新 .so 含 P0-1/P0-2/P0-3/P0-4/P0-7 全部代码改动 + 已武装 caps
+config + 已分类 logcfg；部署后验证：启动日志 caps 值、om_* 分类日志文件生成、
+journal 文件生成、watchdog 无误报。
 
 ---
 
