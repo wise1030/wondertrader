@@ -21,10 +21,15 @@ static inline double mat_adjusted(const OptionData* od) {
 /// Shared warmup gate (alpha-dimension-design-revision-20261204.md §6.4).
 /// A fresh restart (or a first-ever fix of an upstream data bug) must not
 /// translate a handful of prints into a full-strength alpha signal.
-bool alphaEmaReady(const EMAFilter& ema, int32_t minSamples, double warmupSec) {
+bool alphaEmaReady(const EMAFilter& ema, double nowSec, int32_t minSamples,
+                   double warmupSec, double staleSec) {
     if (!ema.isOK()) return false;
     if (minSamples > 0 && ema.getCount() < minSamples) return false;
     if (warmupSec > 0 && ema.getSpanSec() < warmupSec) return false;
+    // P0-1a: freshness.  nowSec is the continuous strategy clock (same source
+    // as the update timestamps); a negative difference (test fixtures with an
+    // unset ctx.time) is NOT stale.  0 disables the gate.
+    if (staleSec > 0 && nowSec - ema.getLastTv() > staleSec) return false;
     return true;
 }
 
@@ -98,6 +103,7 @@ bool VegaFlowSignal::init(WTSVariant* cfg) {
     m_maxVolShift = cfg->has("max_vol_shift") ? cfg->getDouble("max_vol_shift") : 0.02;
     m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
     m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
+    m_staleSec = cfg->has("stale_sec") ? cfg->getDouble("stale_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
@@ -123,9 +129,9 @@ void VegaFlowSignal::onTradeTick(const std::string& code, double price, double s
 }
 
 double VegaFlowSignal::getVegaAdjust(const OptionData* od, const SignalContext& ctx) const {
-    (void)od; (void)ctx;
+    (void)od;
     if (!m_enabled) return 0;
-    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    if (!alphaEmaReady(m_ema, ctx.time, m_minSamples, m_warmupSec, m_staleSec)) return 0;
     // EMA-mean of the dimensionless flow -> vol points, hard-bounded.
     m_lastVolShift = clampSym(m_kappa * m_ema.getMean(), m_maxVolShift);
     return m_lastVolShift;   // NOT divided by sqrt(maturity): maturity belongs
@@ -144,6 +150,7 @@ bool DeltaFlowSignal::init(WTSVariant* cfg) {
     m_deltaRef = cfg->has("delta_ref") ? cfg->getDouble("delta_ref") : 0.5;
     m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
     m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
+    m_staleSec = cfg->has("stale_sec") ? cfg->getDouble("stale_sec") : 300.0;
     if (!(m_deltaRef > 0)) m_deltaRef = 0.5;
     m_ema.setWindow(m_window);
     return true;
@@ -168,7 +175,7 @@ void DeltaFlowSignal::onTradeTick(const std::string& code, double price, double 
 double DeltaFlowSignal::getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const {
     (void)od;
     if (!m_enabled) return 0;
-    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    if (!alphaEmaReady(m_ema, ctx.time, m_minSamples, m_warmupSec, m_staleSec)) return 0;
     // EMA-mean of the dimensionless flow -> bps of underlying pressure.
     m_lastPressureBps = clampSym(m_kappa * m_ema.getMean(), m_maxPressureBps);
     double F = ctx.frontForward;
@@ -209,6 +216,7 @@ bool RollEmaSignal::init(WTSVariant* cfg) {
     m_maxUnderlyingMove = cfg->has("max_underlying_move") ? cfg->getDouble("max_underlying_move") : 10.0;
     m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
     m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
+    m_staleSec = cfg->has("stale_sec") ? cfg->getDouble("stale_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
@@ -223,9 +231,9 @@ void RollEmaSignal::onBatchStart(SignalContext& ctx) {
 }
 
 double RollEmaSignal::getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const {
-    (void)od; (void)ctx;
+    (void)od;
     if (!m_enabled) return 0;
-    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    if (!alphaEmaReady(m_ema, ctx.time, m_minSamples, m_warmupSec, m_staleSec)) return 0;
     return clampSym(m_rollema, m_maxUnderlyingMove);   // underlying price units
 }
 
@@ -239,6 +247,7 @@ bool FrontFutSkewSignal::init(WTSVariant* cfg) {
     m_maxSkewBps = cfg->has("max_skew_bps") ? cfg->getDouble("max_skew_bps") : 2.0;
     m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
     m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
+    m_staleSec = cfg->has("stale_sec") ? cfg->getDouble("stale_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
@@ -252,9 +261,8 @@ void FrontFutSkewSignal::onBatchStart(SignalContext& ctx) {
 }
 
 double FrontFutSkewSignal::getVegaAdjust(const OptionData* od, const SignalContext& ctx) const {
-    (void)ctx;
     if (!m_enabled) return 0;
-    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    if (!alphaEmaReady(m_ema, ctx.time, m_minSamples, m_warmupSec, m_staleSec)) return 0;
     // Legacy dimension: bps-of-underlying consumed by the vega channel.
     // Bounded pending a clean re-derivation; do not raise without replay.
     return clampSym(m_skew, m_maxSkewBps) / std::sqrt(mat_adjusted(od));
@@ -270,6 +278,7 @@ bool FrontAtmvFlowSignal::init(WTSVariant* cfg) {
     m_maxVolPts = cfg->has("max_vol_pts") ? cfg->getDouble("max_vol_pts") : 1.0;
     m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
     m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
+    m_staleSec = cfg->has("stale_sec") ? cfg->getDouble("stale_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
@@ -281,9 +290,8 @@ void FrontAtmvFlowSignal::onBatchStart(SignalContext& ctx) {
 }
 
 double FrontAtmvFlowSignal::getVegaAdjust(const OptionData* od, const SignalContext& ctx) const {
-    (void)ctx;
     if (!m_enabled) return 0;
-    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    if (!alphaEmaReady(m_ema, ctx.time, m_minSamples, m_warmupSec, m_staleSec)) return 0;
     return clampSym(m_flow, m_maxVolPts) / std::sqrt(mat_adjusted(od));
 }
 

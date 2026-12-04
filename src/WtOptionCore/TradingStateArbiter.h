@@ -33,7 +33,8 @@ inline int tradingModeRank(TradingStateType m) {
 }
 
 inline bool shouldAllowTransition(TradingStateType prev, TradingStateType next,
-                                  const std::string& reason) {
+                                  const std::string& reason,
+                                  const std::string& prevReason = "") {
     if (tradingModeRank(next) >= tradingModeRank(prev)) return true;  // upgrade/same
     // Operator hot-commands are ALWAYS honoured regardless of origin — the
     // switch below must never swallow them.  (Bug fixed 11-20: the per-origin
@@ -46,7 +47,16 @@ inline bool shouldAllowTransition(TradingStateType prev, TradingStateType next,
     // not flip SessionStopped back to Recovering).
     switch (prev) {
     case TradingStateType::Disabled:
-        return reason == "channel_ready";
+        if (reason == "channel_ready") return true;
+        // P0-1d (framework-alignment-upgrade-plan-20261204): EOD auto-disable
+        // recovers at the NEXT session begin — session_end sets Disabled
+        // (:3445) and without this the arbiter rejected the session_begin
+        // downgrade, leaving every CONTINUOUS multi-day run (replay, or a
+        // live process crossing the 01:00 night close into the 09:00 day
+        // session without a restart) stuck Disabled forever.  Only an
+        // EOD-entered Disabled recovers this way: an operator STOP
+        // (hotcmd_stop) or channel_lost must persist across sessions.
+        return reason == "session_begin" && prevReason == "session_end";
     case TradingStateType::SessionStopped:
         return reason == "session_resume";
     case TradingStateType::Panic:

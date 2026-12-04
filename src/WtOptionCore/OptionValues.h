@@ -56,6 +56,13 @@ public:
     int32_t getCount()   const { return m_count; }
     double  getSpanSec() const { return m_hasTv ? (m_curTv - m_firstTv) : 0.0; }
 
+    /// P0-1a (framework-alignment-upgrade-plan-20261204.md §3.4): last update
+    /// timestamp (same clock the strategy feeds update() with — the continuous
+    /// OptionTimeService seconds).  0 when never updated.  Flow signals gate
+    /// on `now - getLastTv()` so a stalled trade feed cannot leave a frozen
+    /// flow alpha in the quote center (EMA decay only happens ON updates).
+    double  getLastTv() const { return m_hasTv ? m_curTv : 0.0; }
+
     void setWindow(double windowSeconds)
     {
         double hl = (windowSeconds > 0.01) ? windowSeconds : 0.01;

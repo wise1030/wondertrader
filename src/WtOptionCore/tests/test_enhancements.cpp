@@ -2609,6 +2609,49 @@ void test_time_service_midnight_rollover() {
     ASSERT_TRUE(backwards < nextSession);
     ASSERT_TRUE(std::fabs(backwards - (86400.0 + 32399.9)) < 1e-9);
 
+    // P0-1b (framework-alignment-upgrade-plan-20261204 §3.4): WIDE rollover
+    // window.  A night session with NO samples between 00:00 and 01:00
+    // (thin market, or a product whose night session ends before midnight,
+    // e.g. rb 23:00) must still be classified as a rollover when the next
+    // sample is 09:00 — otherwise the raw clock jumps backwards ~19h and
+    // every EMAFilter (secs<0 -> drop) freezes for the whole day.
+    {
+        OptionTimeService svc2;
+        MockCtx c2{2350, 0};                     // 23:50:00.0 baseline
+        (void)svc2.nowSeconds(&c2);
+        c2.hhmm = 900; c2.ssms = 0;              // 09:00 of the NEW day
+        const double t09 = svc2.nowSeconds(&c2);
+        ASSERT_TRUE(std::fabs(t09 - (86400.0 + 32400.0)) < 1e-9);
+
+        // 01:00 -> 09:00 (after a midnight-crossing night session) is the SAME
+        // synthetic day — no offset (last sample < 20:00).
+        OptionTimeService svc3;
+        MockCtx c3{100, 0};                      // 01:00:00
+        (void)svc3.nowSeconds(&c3);
+        c3.hhmm = 900; c3.ssms = 0;
+        ASSERT_TRUE(std::fabs(svc3.nowSeconds(&c3) - 32400.0) < 1e-9);
+
+        // Day->night (15:00 -> 21:00) and within-night (21:00 -> 23:00)
+        // transitions never advance the day.
+        OptionTimeService svc4;
+        MockCtx c4{1500, 0};
+        (void)svc4.nowSeconds(&c4);
+        c4.hhmm = 2100; c4.ssms = 0;
+        ASSERT_TRUE(std::fabs(svc4.nowSeconds(&c4) - 75600.0) < 1e-9);
+        c4.hhmm = 2300; c4.ssms = 0;
+        ASSERT_TRUE(std::fabs(svc4.nowSeconds(&c4) - 82800.0) < 1e-9);
+
+        // In-session regression after 20:00 (23:59 -> 21:30) is NOT a rollover
+        // (raw stays above 20:00): the clock goes backwards but no day is added.
+        OptionTimeService svc5;
+        MockCtx c5{2359, 59900};
+        const double c5before = svc5.nowSeconds(&c5);
+        c5.hhmm = 2130; c5.ssms = 0;
+        const double c5after = svc5.nowSeconds(&c5);
+        ASSERT_TRUE(c5after < c5before);
+        ASSERT_TRUE(std::fabs(c5after - 77400.0) < 1e-9);
+    }
+
     std::cout << "  PASS" << std::endl;
 }
 
@@ -3211,6 +3254,12 @@ void test_trading_state_arbiter() {
     ASSERT_TRUE(shouldAllowTransition(T::GetFlat, T::Normal, "close_flatten_disarmed"));
     ASSERT_TRUE(!shouldAllowTransition(T::GetFlat, T::Normal, "session_resume"));
     ASSERT_TRUE(shouldAllowTransition(T::Disabled, T::Recovering, "channel_ready"));
+    // P0-1d: EOD auto-disable (session_end) recovers at the next session
+    // begin; an operator STOP (hotcmd_stop) or channel_lost must NOT.
+    ASSERT_TRUE(shouldAllowTransition(T::Disabled, T::Recovering, "session_begin", "session_end"));
+    ASSERT_TRUE(!shouldAllowTransition(T::Disabled, T::Recovering, "session_begin", "hotcmd_stop"));
+    ASSERT_TRUE(!shouldAllowTransition(T::Disabled, T::Recovering, "session_begin", "channel_lost"));
+    ASSERT_TRUE(!shouldAllowTransition(T::Disabled, T::Recovering, "session_begin"));   // no origin -> deny
     // same-rank transitions pass
     ASSERT_TRUE(shouldAllowTransition(T::Normal, T::Normal, "whatever"));
 

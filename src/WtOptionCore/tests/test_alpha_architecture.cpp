@@ -73,6 +73,74 @@ wtp::WTSVariant* flowParams(double kappa, int32_t minSamples, double warmup)
     return cfg;   // caller keeps ownership via WTSVariant refcount
 }
 
+// ---------------------------------------------------------------------------
+// P0-1a (framework-alignment-upgrade-plan-20261204.md §3.4): flow signals
+// gate on freshness — a stalled trade feed must zero the output instead of
+// emitting the frozen warmup-passed EMA value forever.
+// ---------------------------------------------------------------------------
+void test_flow_staleness_gate()
+{
+    std::cout << "=== test_flow_staleness_gate ===" << std::endl;
+    auto od = makeOption(0.5, 10.0);
+
+    // VegaFlow: stale_sec=10, warmup off (min_samples=2).
+    VegaFlowSignal sig;
+    auto* cfg = flowParams(0.001, 2, 0.0);
+    cfg->append("stale_sec", 10.0);
+    ASSERT_TRUE(sig.init(cfg));
+    sig.setSignalTime(100.0);
+    sig.onTradeTick("TEST.OPT", 12.0, 2.0, od.get(), SignalContext{});
+    sig.onTradeTick("TEST.OPT", 12.0, 3.0, od.get(), SignalContext{});
+
+    SignalContext fresh;
+    fresh.time = 105.0;                       // 5s after last update
+    ASSERT_NEAR(sig.getVegaAdjust(od.get(), fresh), 0.0025, 1e-12);
+
+    SignalContext stale;
+    stale.time = 111.0;                        // 11s > stale_sec=10 -> zero
+    ASSERT_NEAR(sig.getVegaAdjust(od.get(), stale), 0.0, 1e-12);
+
+    // Boundary: exactly stale_sec (10s) is still fresh (strictly-greater test).
+    stale.time = 110.0;
+    ASSERT_NEAR(sig.getVegaAdjust(od.get(), stale), 0.0025, 1e-12);
+
+    // Default config (no stale_sec key) keeps the 300s default: 150s is fresh.
+    VegaFlowSignal sig2;
+    auto* cfg2 = flowParams(0.001, 2, 0.0);
+    ASSERT_TRUE(sig2.init(cfg2));
+    sig2.setSignalTime(100.0);
+    sig2.onTradeTick("TEST.OPT", 12.0, 2.0, od.get(), SignalContext{});
+    sig2.onTradeTick("TEST.OPT", 12.0, 3.0, od.get(), SignalContext{});
+    SignalContext mid;
+    mid.time = 250.0;
+    ASSERT_NEAR(sig2.getVegaAdjust(od.get(), mid), 0.0025, 1e-12);
+    mid.time = 500.0;                          // 400s > 300s default -> zero
+    ASSERT_NEAR(sig2.getVegaAdjust(od.get(), mid), 0.0, 1e-12);
+
+    // DeltaFlow: same gate on the delta channel (needs frontForward for output).
+    DeltaFlowSignal dsig;
+    auto* dcfg = flowParams(0.5, 2, 0.0);
+    dcfg->append("stale_sec", 10.0);
+    ASSERT_TRUE(dsig.init(dcfg));
+    dsig.setSignalTime(100.0);
+    dsig.onTradeTick("TEST.OPT", 12.0, 2.0, od.get(), SignalContext{});
+    dsig.onTradeTick("TEST.OPT", 12.0, 3.0, od.get(), SignalContext{});
+
+    SignalContext dfresh;
+    dfresh.time = 105.0;
+    dfresh.frontForward = 4000.0;
+    ASSERT_NEAR(dsig.getDeltaAdjust(od.get(), dfresh), 0.5, 1e-9);
+    SignalContext dstale = dfresh;
+    dstale.time = 150.0;
+    ASSERT_NEAR(dsig.getDeltaAdjust(od.get(), dstale), 0.0, 1e-12);
+
+    // EMAFilter accessor: last update timestamp round-trip.
+    EMAFilter ema;
+    ASSERT_NEAR(ema.getLastTv(), 0.0, 1e-12);
+    ema.update(1234.5, 1.0);
+    ASSERT_NEAR(ema.getLastTv(), 1234.5, 1e-9);
+}
+
 class TestSignal : public IAlphaSignal {
 public:
     const std::string& getName() const override { return m_name; }
@@ -467,6 +535,7 @@ int main()
 {
     test_alpha_mode_parsing();
     test_ema_warmup_accessors();
+    test_flow_staleness_gate();
     test_vegaflow_bounded_and_dimensionless();
     test_deltaflow_bounded_df();
     test_atmsig_clamp();

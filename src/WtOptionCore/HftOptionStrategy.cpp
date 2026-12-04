@@ -5051,8 +5051,11 @@ void HftOptionStrategy::setState(wt_option::TradingStateType t, const std::strin
     const wt_option::TradingStateType prev = _tstate.type;
 
     // P1 batch-3.1: arbitration guard — see TradingStateArbiter.h for the
-    // single deterministic downgrade policy (unit-tested).
-    if (!wt_option::shouldAllowTransition(prev, t, reason)) {
+    // single deterministic downgrade policy (unit-tested).  P0-1d: the
+    // CURRENT state's entry reason is passed along so the guard can
+    // distinguish an EOD auto-disable (session_end -> recoverable at the
+    // next session_begin) from an operator STOP (hotcmd_stop -> persists).
+    if (!wt_option::shouldAllowTransition(prev, t, reason, _tstate.reason)) {
         WTSLogger::log_by_cat("strategy", LL_WARN,
             "TradingStateArbiter: ignore downgrade {} -> {} (reason={})",
             wt_option::toString(prev), wt_option::toString(t), reason);

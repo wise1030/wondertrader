@@ -21,12 +21,20 @@
 // Every flow/direction signal output is bounded by an explicit cap and gated
 // by a warmup (min samples + covered time span) so a restart or a data fix
 // (e.g. the ParserCTP volume fix) can never slam the quote center.
+// P0-1a (framework-alignment-upgrade-plan-20261204.md §3.4): flow signals are
+// ADDITIONALLY gated on staleness — `now - last EMA update <= stale_sec`.
+// EMAFilter decay only happens ON updates, so a stalled trade feed would
+// otherwise keep emitting the frozen warmup-passed value forever.
 // ----------------------------------------------------------------------------
 
 namespace wt_option {
 
-/// Shared warmup gate: EMA isOK + minimum sample count + minimum covered span.
-bool alphaEmaReady(const EMAFilter& ema, int32_t minSamples, double warmupSec);
+/// Shared readiness gate: EMA isOK + minimum sample count + minimum covered
+/// span + freshness (nowSec - last update <= staleSec; 0 disables).  nowSec
+/// must come from the SAME continuous clock the updates were fed with
+/// (SignalContext.time / setSignalTime — both driven by OptionTimeService).
+bool alphaEmaReady(const EMAFilter& ema, double nowSec, int32_t minSamples,
+                   double warmupSec, double staleSec);
 
 class VegaFlowSignal : public IAlphaSignal {
 public:
@@ -56,6 +64,8 @@ private:
     double m_maxVolShift = 0.02;
     int32_t m_minSamples = 20;
     double m_warmupSec = 300.0;
+    /// P0-1a: output is zero when `now - last EMA update` exceeds this (seconds).
+    double m_staleSec = 300.0;
     /// Diagnostic cache of the last bounded output (mutable: set from the
     /// const getters; same worker thread as onTradeTick, test/diag only).
     mutable double m_lastVolShift = 0.0;
@@ -91,6 +101,8 @@ private:
     double m_deltaRef = 0.5;
     int32_t m_minSamples = 20;
     double m_warmupSec = 300.0;
+    /// P0-1a: output is zero when `now - last EMA update` exceeds this (seconds).
+    double m_staleSec = 300.0;
     /// Diagnostic cache (see VegaFlowSignal::m_lastVolShift).
     mutable double m_lastPressureBps = 0.0;
 };
@@ -132,6 +144,8 @@ private:
     double m_maxUnderlyingMove = 10.0;
     int32_t m_minSamples = 20;
     double m_warmupSec = 300.0;
+    /// P0-1a: output is zero when `now - last EMA update` exceeds this (seconds).
+    double m_staleSec = 300.0;
 };
 
 class FrontFutSkewSignal : public IAlphaSignal {
@@ -155,6 +169,8 @@ private:
     double m_maxSkewBps = 2.0;
     int32_t m_minSamples = 20;
     double m_warmupSec = 300.0;
+    /// P0-1a: output is zero when `now - last EMA update` exceeds this (seconds).
+    double m_staleSec = 300.0;
 };
 
 class FrontAtmvFlowSignal : public IAlphaSignal {
@@ -177,6 +193,8 @@ private:
     double m_maxVolPts = 1.0;
     int32_t m_minSamples = 20;
     double m_warmupSec = 300.0;
+    /// P0-1a: output is zero when `now - last EMA update` exceeds this (seconds).
+    double m_staleSec = 300.0;
 };
 
 class ForwardSpreadSignal : public IAlphaSignal {

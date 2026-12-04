@@ -37,9 +37,20 @@ public:
         if (!ctx) return m_dayOffsetSec;
         const double raw = ctxTimeSeconds(ctx);
 
-        // Detect the normal midnight rollover only.  Arbitrary backwards jumps
-        // inside a session must not advance the synthetic day.
-        if (m_haveRaw && m_lastRawSecOfDay > 23.0 * 3600.0 && raw < 1.0 * 3600.0)
+        // P0-1b (framework-alignment-upgrade-plan-20261204.md §3.4): WIDE
+        // rollover window.  The old narrow rule (last > 23:00 && raw < 01:00)
+        // missed the case where NO sample arrives between 00:00 and 01:00
+        // (thin night session, or a product whose night session ends before
+        // midnight, e.g. rb 23:00): the next sample is 09:00 of the NEW day,
+        // the raw clock looks like a huge BACKWARDS jump, and every EMAFilter
+        // (secs<0 -> drop) freezes for the entire day while flow signals keep
+        // emitting their stale warmup-passed values.  New rule: a sample after
+        // 20:00 followed by a sample before 20:00 is a rollover — within any
+        // legal day (09-15) / night (21-01) session the seconds-of-day clock
+        // never moves from >20:00 to <20:00 without crossing midnight.
+        // Arbitrary in-session regressions (e.g. 23:59 -> 21:30) stay above
+        // 20:00 on the raw side and do NOT advance the day.
+        if (m_haveRaw && m_lastRawSecOfDay > 20.0 * 3600.0 && raw < 20.0 * 3600.0)
             m_dayOffsetSec += 24.0 * 3600.0;
 
         m_lastRawSecOfDay = raw;
