@@ -1,9 +1,13 @@
-# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.1 复核修订）
+# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.2 夜盘实况校验版）
 
 > **v1.1（同日复核）**：补全 `ui/optiontrader-ui/` 交互层分析（新增 §2.11，UI-1~UI-8 八项）；
 > 修正 §2.10——快照 seq 水位三层早已存在（UiBridge seq / middleware snapshotAgeMs / 前端
 > lastSnapshotSeq），QoS 真实缺口是事件域序号、alert 投递与可见性面板，非"补 seq"；
 > §0 雷达表、§1.4、§3.3、§4、§5、§6 随之更新。
+>
+> **v1.2（同日夜盘实况校验）**：结合远程 SimNow 测试环境 12-04 全天+夜盘日志与源码复核，
+> 新增 **§7 实况校验与证据**（7 项发现）；据此升级 P0-6（运维守护缺口）、修正 §1.3 限位
+> 行动语义、§2.2 对账证据、§2.11 UI 面板清单、§4 路线图、§5 衔接表。
 >
 > **定位**：本方案是"框架级"总纲。方法为两轮对照调研：
 > ①框架本体优秀模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/基础库/Runner/插件体系，含"框架自身做得不好的部分"清单）；
@@ -86,6 +90,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 - 每个 risk source 声明 `severity()`，单一出口对接 `TradingStateArbiter` 与 `_riskSeverity`（C6 前端展示顺带解决）；
 - 可配置的 panic 信号类型扩展（C5）从此只是"注册新实现"，不动策略主体；
 - 保留现有单写者/单向闩不变量（TradingStateArbiter 已是正确形态）。
+- **（v1.2）限位行动语义决策纳入注册链设计**：12-04 夜盘实证 `RiskLimitsEx GREEKS/DAILYLOSS BREACH`（max_vega -10,781/10,000、max_loss_per_day -121,230/-100,000）全天多次触发而策略保持 `Normal/enabled` 持续报价——源码核实 `_limitsBreached` 闩仅消费于 margin 闩（`HftOptionStrategy.cpp:5013`）/告警/UI，**不进 panic 链**（live-pressure-review ⑫ 在案，注释过时）。"全停锁死降险通道"的批评与"停增险保降险"的 L3 分级方案在 quote-shift-design-proposal v2 已提出但未落地；IRiskSource 落地时必须一并拍板限位 breach 的行动语义（告警-only / 停增险 / 分级），否则注册链只是把"无行动"组织得更好看。
 
 ### 1.4 数据与事件架构：单出口 telemetry + bar 重采样层
 
@@ -128,7 +133,8 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 
 ### 2.2 启动显式对账（journal 化）【P0】
 - **借鉴**：`TraderAdapter.h:303-304` 每日订单/成交文本日志用于重启对账——框架"对账靠解析日志"很糙，但"**每日留痕可对账**"的原则正确。
-- **落点**：OQM/IssuedOrderRegistry 写滚动 journal（` journals/ORDERS_YYYYMMDD.jsonl`：localid/code/side/qty/px/状态流转带时间戳）；启动时 ` stra_qry_orders` 比对柜台在途单，差异 → 显式 WARN + UI unknown-live 面板（吸收 multilayer §4.1/4.2/4.3 三项，**同时关闭 live-pressure ④ 撤单计数持久化**：日撤单计数随 journal 恢复）。
+- **实况证据（v1.2）**：远端已有同类实践且已暴露其脆弱性——UFT 套利系统侧的 `monitor/reconcile_journals.py`（cron 15:10/01:10，trade.membin 簿记 vs Runner 日志 grep 对账）在 11-17 起持续产出 `MISMATCH :: log has no fills (log parsing broken?)` 误报，**日志 grep 对账天然易碎**，佐证结构化 journal 的必要性；WtRunnerOption 侧则完全没有任何对账工具。
+- **落点**：OQM/IssuedOrderRegistry 写滚动 journal（`journals/ORDERS_YYYYMMDD.jsonl`：localid/code/side/qty/px/状态流转带时间戳）；启动时 `stra_qry_orders` 比对柜台在途单，差异 → 显式 WARN + UI unknown-live 面板（吸收 multilayer §4.1/4.2/4.3 三项，**同时关闭 live-pressure ④ 撤单计数持久化**：日撤单计数随 journal 恢复）。夜盘实证的 2 次 CTP 撤单竞态（"报单已全成交或已撤销，不能再撤"）正是撤单三分账要归位的对象。
 - **验收**：模拟"重启时交易所残留挂单"场景，UI 显示 unknown-live 且计数正确；正常重启无差异告警。
 
 ### 2.3 状态持久化与崩溃恢复【P2】
@@ -182,7 +188,8 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 **UI-1 可见性面板补齐**【P0-P2 分批，部分与后端项联动】：后端有数据、前端无展示——
 - alpha 观测面板【P2，AtmSig 灰度硬前置】：AlphaDiag 现在只进日志；快照增 `alpha:{mode,vegaTotal,deltaTotal,capsHit,通道值}` 与 `predictor:{bps,conf,ready}`（DirPredictor 30s 限频日志已存在，快照化零成本）——灰度期间运营必须有页面可看，否则只能 ssh 看 log；
 - unknown-live 订单面板 + 撤单三分账计数【P0，随 P0-3 journal】：对账差异要"看得见才能处理"；
-- risk severity 面板【P1，随 IRiskSource（C6 关闭）】：后端 `risk.severity` 已在快照（`UiSnapshotBuilder.cpp:366`），前端 HealthPanel 未展示，补展示即可；
+- **PositionGuard 状态面板**【P1，v1.2 实况新增】：12-04 夜盘 22:22:23-28 实证 fill 竞态导致 internal/broker 差 6 手 → 全局 TRADING DISABLED 5 秒后自愈（`cu2701.C.94000` 成交 1 手后持仓快照在途）——此类"短暂禁停"发生后运营无任何 UI 可见痕迹，只有日志 error；快照的 `risk`/`state` 段应带 guard 状态与最近 discrepancy 摘要；
+- risk severity 面板【P1，随 IRiskSource（C6 关闭）】：后端 `risk.severity` 已在快照（`UiSnapshotBuilder.cpp:366`），前端 HealthPanel 未展示，补展示即可；`risk.limitsBreached` 同样在快照（`HftOptionStrategy.cpp:6262`）但夜盘实证 vega/日亏双超限时 UI 上无任何提示；
 - MarketReadiness 曲线确认细节（现只有 fitReady 灯，startup-confirm 1/2 之类的中间态盲区）【P1】。
 
 **UI-2 协议 schema 单一来源**【P1】：C++ `UiSnapshotBuilder`（rapidjson `w.key` 手写 40+ 字段）与前端 `types.ts`（300 行手写 interface）双份维护，新增字段改两处、漏一处即运行时 undefined。落点：从快照 schema（`UiSnapshotView.h` 已有 "schema" 字段）生成 TS types，或反向以一份 schema IDL 生成两侧；过渡期先在 test_uibridge 加"字段清单与 types.ts 一致"的守护测试。验收：新增字段只改一处。
@@ -255,11 +262,12 @@ WtUftCore 的 TradeIdDedup/CloseFreezeLedger（头注释写不变量与用户裁
 | P0-3 | 启动显式对账 journal（ORDERS jsonl + unknown-live 面板 + 撤单计数恢复） | §2.2 / multilayer §4.1-4.3 / UI-1 |
 | P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp） | §2.9 |
 | P0-5 | UI 工程门禁 + cmdSeq 修复：`tsc -b` 进 checklist、vitest 钉 reducer 已修 bug、middleware cmdSeq 统一计数器 | §2.11 UI-3/UI-6 |
-- **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4/5 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日 + UI typecheck 门禁在发布脚本中生效。
+| P0-6 | **option 侧运维守护接入（v1.2 新增）**：channel_watchdog/wt_restart/对账生态目前只覆盖 UFT 套利系统，WtRunnerOption 完全裸奔（12-04 夜盘为手动重启、settlement 卡 15min 无人告警）——复用 `monitor/` 生态：watchdog 加 DIST 参数指向 WtRunnerOption、重启脚本化（07:40/20:50 起停模板照抄 wt_restart.sh） | §7-3/§7-4 |
+- **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4/5/6 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日 + UI typecheck 门禁在发布脚本中生效 + **watchdog 对 option runner 的 settlement-stuck/pipeline-dark 告警实测触发一次**。
 - **回滚**：每项独立 `.so`/脚本可单独回退备份。
 
 ### P1 — 架构夯实（1-2 月）
-§3.1 分解步 1-3（ParamRegistry/ChannelRecovery/Hedge 迁出）、HedgeExecuteUnit 工厂化（§1.2）、IRiskSource 注册链（§1.3，含 severity 前端展示 UI-1）、TelemetryBus + 事件 QoS（§1.4/§2.10）、bar 重采样层 + GARCH 分钟化（§1.4B，关 C1/C7）、SLOW/Stress 出热路径（comprehensive-review P1）、**UI：协议 schema 单源（UI-2）、部署守护化（UI-4）、安全加固（UI-5）、MarketReadiness 细节面板（UI-1）**。
+§3.1 分解步 1-3（ParamRegistry/ChannelRecovery/Hedge 迁出）、HedgeExecuteUnit 工厂化（§1.2）、IRiskSource 注册链（§1.3，含 severity 前端展示 UI-1、**限位 breach 行动语义拍板**——告警-only 现状见 §7-1）、TelemetryBus + 事件 QoS（§1.4/§2.10）、bar 重采样层 + GARCH 分钟化（§1.4B，关 C1/C7）、SLOW/Stress 出热路径（comprehensive-review P1）、**UI：协议 schema 单源（UI-2）、部署守护化（UI-4）、安全加固（UI-5）、MarketReadiness 细节面板（UI-1）**。
 - **DoD**：HftOptionStrategy.cpp <4000 行；新增组件各有直接单测；风控新增源零策略改动（含前端面板展示）；GARCH A/B 报告出炉；协议字段双源漂移被守护测试拦截。
 
 ### P2 — 能力扩展（2-3 月）
@@ -297,6 +305,10 @@ UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7 + UI-8 fan-in�
 | severity 前端展示（C6） | outstanding-items C6 | **P1-IRiskSource + UI-1** |
 | tsc -b 陷阱（裸 tsc --noEmit 恒 rc=0） | AGENTS.md / 11-22 事故 | **P0-5 构建门禁** |
 | unknown-live / 撤单三分账的 UI 展示面 | multilayer §4.1-4.2 | **P0-3 + UI-1** |
+| `reconcile_journals.py`（UFT 侧日志 grep 对账，11-17 起 MISMATCH 误报） | 远端 `dist/monitor/` cron 生态 | **P0-3 结构化 journal 替代**（误报证据即立项理由） |
+| `channel_watchdog.sh`/`wt_restart.sh`/`convert_trades.py`（仅覆盖 UFT dist） | 远端 `dist/monitor/` cron 生态 | **P0-6 复制到 WtRunnerOption**（脚本带 DIST 参数即可复用） |
+| `_limitsBreached` 不进 panic 链（注释过时） | live-pressure-review ⑫ | **P1-IRiskSource 限位行动语义拍板**（§7-1 夜盘再证实） |
+
 
 ---
 
@@ -311,6 +323,65 @@ UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7 + UI-8 fan-in�
 | **UI 写命令链路是唯一人工干预入口**（PANIC/STOP/ORDER/SETPARAM） | readonly 硬闸 + token + 确认流三重闸维持不动；UI 侧任何改动（UI-2/4/5/6）不得触碰命令翻译层语义，只动传输与展示；命令审计日志为发布 checklist 常设核对项 |
 | **UI 面板扩张引入 worker 开销**（alpha/predictor/unknown-live 进快照） | 快照字段从既有诊断缓存读取（AlphaDiag/DirPredictor 限频日志数据同源），worker 侧只做字段拼装，快照体积增量 <5KB；1Hz 节流不变 |
 | 方案本身过时 | 每期开期时以当时生产复盘为准修订优先级（本文件是活文档） |
+
+---
+
+## 7. 实况校验与证据（v1.2，2026-12-04 夜盘，SimNow 远端测试环境）
+
+> 环境：`ubuntu@129.211.5.54:/home/ubuntu/projects/wondertrader/dist/WtRunnerOption/`，
+> 当前进程 PID 2525747（21:21:52 启动，夜盘；.so md5 `0a4af5f1…` 与 14:33 部署一致——
+> 新版 .so 当天经历第二次重启，行为复现一致）。cu 夜盘 21:00–01:00，交易日 20261207。
+
+**§7-0 架构行为复现（正向证据）**：21:21:52 重启后三条 alpha 架构日志与 14:33 首启逐字一致
+（`Alpha mode: signals (caps 0/0/0)`、`alpha is OFF`、`No predictor … slot stays empty`）；
+夜盘 AlphaDiag 持续 `mode=signals alpha=0`。**显式架构跨重启稳定，P0-1 前置条件不因此新增**。
+
+**§7-1 限位 breach 是"仅告警"语义，行动语义待拍板**：`RiskLimitsEx GREEKS/DAILYLOSS BREACH`
+全天多触发（09:00:34 首次 max_loss_per_day -116,950/-100,000；夜盘 max_vega -10,781/10,000
+与 max_loss_per_day -121,230/-100,000），策略全程 `Normal/enabled=True` 持续报价。源码核实
+`_limitsBreached` 闩只消费于 margin 闩（`HftOptionStrategy.cpp:5013`）/告警/UI（`:6262`），
+不进 panic 链——live-pressure-review ⑫ 在案（注释 `:4546` 已过时）。**这不是缺陷是未决**：
+SimNow 遗留库存（A1/A3，cu2701 ITM put 空 210+）造成的超限是慢性常态，若在实盘沿用
+"仅告警"语义等于没有日亏限额。P1 IRiskSource 必须带行动语义拍板（告警/停增险/分级）。
+
+**§7-2 PositionGuard fill 竞态短禁停（自愈正确、可观测性缺失）**：22:22:21 `cu2701.C.94000`
+成交 1 手 → 持仓快照在途，22:22:23-24 guard 观测 internal -2/-3 vs broker -8/-9（diff=6）
+→ **全局 TRADING DISABLED**，22:22:28 下一轮持仓查询到齐后 `discrepancy resolved` 复启。
+行为评估：fail-safe 方向正确（5 秒自愈、无误停残留在册）；两个改进点——① 竞态窗内的
+discrepancy 应有"宽限一轮再禁停"选项（设计决策，全局禁停 vs 单码禁停也要拍板）；
+② UI 无任何痕迹（新增 PositionGuard 面板，见 UI-1）。
+
+**§7-3 运维守护生态只覆盖 UFT 套利系统，option 侧裸奔**：远端 `dist/monitor/` 已有成熟生态——
+`channel_watchdog.sh`（*/2 分钟：settlement-stuck / pipeline-dark / md-down 三签名检测，
+**settlement-stuck 正是今晨两次 ~15 分钟 SimNow 结算确认卡死的已知签名**，11-02 已修正过
+Parser 日志恒误报问题）、`wt_restart.sh`（cron 08:40/20:40 自动重启 UftRunner）、
+`convert_trades.py`（每分钟）、`reconcile_journals.py`（15:10/01:10）。**WtRunnerOption
+一个都没有**：21:21:45 旧进程被手动 kill、21:21:52 手动拉起；SimNow 结算卡 8-16 分钟期间
+无任何告警。→ P0-6：watchdog/重启脚本带 DIST 参数复用（成本≈0），settlement-stuck 告警
+立即可用。
+
+**§7-4 日志 grep 对账的脆弱性实证**：`reconcile.log`（99 行，9-28 起）在 11-17 前后持续
+`MISMATCH :: log has no fills but journal has 224 rows (log parsing broken?)` ——
+日志文本对账对格式漂移零防御。P0-3 的结构化 journal（jsonl）+ 启动显式对账正是其替代；
+option 侧 journal 设计时应吸收此教训：**对账输入必须是自产结构化数据，不是日志**。
+
+**§7-5 撤单竞态仍在产生 CTP 错误回执**：夜盘 2 次
+`CTP:报单已全成交或已撤销，不能再撤`（21:45:41、22:00:22）——撤单请求与成交回报竞态，
+量小无害但持续存在；归入 P0-3 撤单三分账 + multilayer §4.2 的计数归位。
+
+**§7-6 夜盘报价范围观察（待确认，未定性）**：夜盘仅 202701 在报（3 腿），
+202702-2704 `curvesReady=True/fitReady=True` 但 quoting=0；日盘 14:45 为四链全报。
+可能原因：夜盘报价范围配置/风险门/到期滚动节奏，**未定性，列入观察**——
+若属预期（如夜盘只做近月）应在配置注释中写明，否则是 MarketReadiness 之外的新盲区。
+
+**§7-7 UI 中间件未运行**：本机 8710 可直连（UiBridge 正常出快照），middleware :8002
+未见监听——夜盘处于"桥正常、Web UI 未起"状态，UI-4（守护化）与 P0-6 的守护对象
+应包含 middleware。运维纪律：当前 UI 需人工起 start_ui.sh，无守护。
+
+**§7-8 CONFIG-AUDIT 死键检测已在 UFT 侧存在**：20:40 重启日志见
+`[CONFIG-AUDIT] source=coordinator_ec.yaml UNKNOWN key '…' -- 配了但无读取点（拼错? 死键?）`。
+死键检测模式已在另一系统落地且产出真实告警——P0-4 ConfigValidator 扩面与 WTSVariant
+静默失败治理与此同源，可参照其白名单机制。
 
 ---
 
