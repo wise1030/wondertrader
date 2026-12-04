@@ -43,6 +43,11 @@ USING_NS_WTP;
 class IDataSink
 {
 public:
+	// P0-7: polymorphic base needs a virtual destructor — the backtest runner
+	// deletes the concrete mocker through this pointer at shutdown (so the
+	// strategy's async queue drains before the loggers stop).
+	virtual ~IDataSink() = default;
+
 	virtual void	handle_tick(const char* stdCode, WTSTickData* curTick, uint32_t pxType) = 0;
 	virtual void	handle_order_queue(const char* stdCode, WTSOrdQueData* curOrdQue) {};
 	virtual void	handle_order_detail(const char* stdCode, WTSOrdDtlData* curOrdDtl) {};

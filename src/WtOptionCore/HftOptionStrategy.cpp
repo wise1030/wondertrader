@@ -3137,7 +3137,21 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // 11:29:11 event (curSec=41351, still inside the quotable zone)
             // immediately "resumed", flipping the state back out of
             // SessionStopped. Skip anything not newer than what we handled.
-            if (curSec <= _b4LastCurSec) {
+            //
+            // P0-7 (framework-alignment-upgrade-plan-20261204 §8.2): the skip
+            // must be MIDNIGHT-AWARE — curSec is seconds-of-day and wraps
+            // 86399 -> 0; a wrap is FORWARD progress, not staleness.  Without
+            // this, every timer after the first midnight (curSec < 86399) was
+            // skipped as "stale" and B4 scheduling (session stop/resume,
+            // close flatten) died for the rest of the run — the 11-19
+            // stale-skip silently broke every continuous multi-day replay
+            // (the 11-13 golden baseline predates it).  A genuine pre-midnight
+            // stale event cannot arrive after a post-midnight one: timers are
+            // enqueued in sim-time order from the single on_tick producer and
+            // delivered FIFO, so wrap detection on the raw clock is safe.
+            const bool b4MidnightWrap = (_b4LastCurSec > 20u * 3600u
+                                         && curSec < 20u * 3600u);
+            if (!b4MidnightWrap && curSec <= _b4LastCurSec) {
                 // stale; still keep the grid clock fresh above
             } else {
             _b4LastCurSec = curSec;

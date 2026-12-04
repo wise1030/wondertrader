@@ -80,9 +80,16 @@ int main(int argc, char* argv[])
 	WTSVariant* cfgEnv = cfg->get("env");
 	const char* mode = cfgEnv->getCString("mocker");
 	int32_t slippage = cfgEnv->getInt32("slippage");
+	// P0-7 (framework-alignment-upgrade-plan-20261204 §8.2): keep the mocker
+	// pointer so it can be DELETED after the replay — previously it was leaked,
+	// the strategy was never destroyed, its async event queue never drained,
+	// and every timer/session event still queued at feed-end was silently lost
+	// (the golden structural gate flapped run-to-run on exactly this).
+	IDataSink* mockerSink = nullptr;
 	if (strcmp(mode, "cta") == 0)
 	{
 		CtaMocker* mocker = new CtaMocker(&replayer, "cta", slippage);
+		mockerSink = mocker;
 		mocker->init_cta_factory(cfg->get("cta"));
 		const char* stra_id = cfg->get("cta")->get("strategy")->getCString("id");
 		// 加载增量回测的基础历史回测数据
@@ -96,6 +103,7 @@ int main(int argc, char* argv[])
 	else if (strcmp(mode, "hft") == 0)
 	{
 		HftMocker* mocker = new HftMocker(&replayer, "hft");
+		mockerSink = mocker;
 		mocker->init_hft_factory(cfg->get("hft"));
 		const char* stra_id = cfg->get("hft")->get("strategy")->getCString("id");
 		replayer.register_sink(mocker, stra_id);
@@ -103,6 +111,7 @@ int main(int argc, char* argv[])
 	else if (strcmp(mode, "sel") == 0)
 	{
 		SelMocker* mocker = new SelMocker(&replayer, "sel", slippage);
+		mockerSink = mocker;
 		mocker->init_sel_factory(cfg->get("sel"));
 		const char* stra_id = cfg->get("sel")->get("strategy")->getCString("id");
 		replayer.register_sink(mocker, stra_id);
@@ -113,12 +122,14 @@ int main(int argc, char* argv[])
 	else if (strcmp(mode, "exec") == 0)
 	{
 		ExecMocker* mocker = new ExecMocker(&replayer);
+		mockerSink = mocker;
 		mocker->init(cfg->get("exec"));
 		replayer.register_sink(mocker, "exec");
 	}
 	else if (strcmp(mode, "uft") == 0)
 	{
 		UftMocker* mocker = new UftMocker(&replayer, "uft");
+		mockerSink = mocker;
 		mocker->init_uft_factory(cfg->get("uft"));
 		const char* stra_id = cfg->get("uft")->get("strategy")->getCString("id");
 		replayer.register_sink(mocker, stra_id);
@@ -127,6 +138,14 @@ int main(int argc, char* argv[])
 	replayer.prepare();
 
 	replayer.run(true);
+
+	// P0-7: destroy the mocker (and with it the strategy) BEFORE the loggers
+	// stop, so the strategy's shutdown drains its async event queue while the
+	// logging system is still alive — the final session's stop/resume /
+	// QuoteDuty / AEP-metrics lines are then processed and emitted
+	// deterministically instead of vanishing with the process.
+	delete mockerSink;
+	mockerSink = nullptr;
 
 	printf("press enter key to exit\r\n");
 	getchar();
