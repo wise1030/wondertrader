@@ -261,7 +261,7 @@ bool UiBridge::start()
     if (!_cfg.allowRemote && _cfg.bind != "127.0.0.1" && _cfg.bind != "localhost"
         && _cfg.bind != "::1")
     {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_cmd", LL_ERROR,
             "UiBridge: refusing to bind non-loopback address '{}' without allow_remote — UI disabled",
             _cfg.bind.c_str());
         return false;
@@ -269,7 +269,7 @@ bool UiBridge::start()
 
     if (pipe(&_pipeR) != 0)
     {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_cmd", LL_ERROR,
             "UiBridge: pipe() failed: {}", strerror(errno));
         return false;
     }
@@ -277,7 +277,7 @@ bool UiBridge::start()
     _listenFd = socket(AF_INET, SOCK_STREAM, 0);
     if (_listenFd < 0)
     {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_cmd", LL_ERROR,
             "UiBridge: socket() failed: {}", strerror(errno));
         close(_pipeR); close(_pipeW); _pipeR = _pipeW = -1;
         return false;
@@ -295,7 +295,7 @@ bool UiBridge::start()
     const char* host = _cfg.bind == "localhost" ? "127.0.0.1" : _cfg.bind.c_str();
     if (inet_pton(AF_INET, host, &addr.sin_addr) != 1)
     {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_cmd", LL_ERROR,
             "UiBridge: bad bind address '{}' (IPv4 only)", _cfg.bind.c_str());
         close(_listenFd); close(_pipeR); close(_pipeW);
         _listenFd = _pipeR = _pipeW = -1;
@@ -304,7 +304,7 @@ bool UiBridge::start()
 
     if (bind(_listenFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
     {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_cmd", LL_ERROR,
             "UiBridge: bind {}:{} failed: {} — trading continues without UI",
             _cfg.bind.c_str(), (int)_cfg.port, strerror(errno));
         close(_listenFd); close(_pipeR); close(_pipeW);
@@ -314,7 +314,7 @@ bool UiBridge::start()
 
     if (listen(_listenFd, 8) != 0)
     {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_cmd", LL_ERROR,
             "UiBridge: listen failed: {}", strerror(errno));
         close(_listenFd); close(_pipeR); close(_pipeW);
         _listenFd = _pipeR = _pipeW = -1;
@@ -337,7 +337,7 @@ bool UiBridge::start()
     _io = std::thread([this]() { ioThreadMain(); });
     _started.store(true, std::memory_order_release);
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_cmd", LL_INFO,
         "UiBridge: listening on {}:{} (readonly={}, heartbeat={}s, interval={}s)",
         _cfg.bind.c_str(), (int)_boundPort, _cfg.readonly ? 1 : 0,
         _cfg.heartbeatSec, _cfg.snapshotIntervalSec);
@@ -497,7 +497,7 @@ void UiBridge::closeClient(int clientId)
     auto it = std::find_if(_clients.begin(), _clients.end(),
                            [clientId](const Client& c) { return c.id == clientId; });
     if (it == _clients.end()) return;
-    WTSLogger::log_by_cat("strategy", LL_DEBUG, "UiBridge: client {} disconnected", clientId);
+    WTSLogger::log_by_cat("om_cmd", LL_DEBUG, "UiBridge: client {} disconnected", clientId);
     if (it->fd >= 0) close(it->fd);
     _clients.erase(it);
     _clientCount.store(static_cast<int>(_clients.size()), std::memory_order_relaxed);
@@ -522,12 +522,12 @@ void UiBridge::handleLine(int clientId, const std::string& raw)
             std::string hello;
             UiSnapshotBuilder::encodeHello(_cfg.sid, _cfg.readonly, hello);
             sendTo(clientId, hello);
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "UiBridge: client {} authenticated", clientId);
         }
         else
         {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "UiBridge: client {} auth failed — closing", clientId);
             closeClient(clientId);
         }
@@ -592,7 +592,7 @@ void UiBridge::handleLine(int clientId, const std::string& raw)
 
 void UiBridge::ioThreadMain()
 {
-    WTSLogger::log_by_cat("strategy", LL_DEBUG, "UiBridge: IO thread started");
+    WTSLogger::log_by_cat("om_cmd", LL_DEBUG, "UiBridge: IO thread started");
 
     auto lastHeartbeat = std::chrono::steady_clock::now();
 
@@ -617,7 +617,7 @@ void UiBridge::ioThreadMain()
         if (pr < 0)
         {
             if (errno == EINTR) continue;
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_cmd", LL_ERROR,
                 "UiBridge: poll failed: {}", strerror(errno));
             break;
         }
@@ -645,7 +645,7 @@ void UiBridge::ioThreadMain()
                 const int newId = cl.id;
                 _clients.push_back(std::move(cl));
                 _clientCount.store(static_cast<int>(_clients.size()), std::memory_order_relaxed);
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_cmd", LL_INFO,
                     "UiBridge: client {} connected (total {})", cfd, (int)_clients.size());
 
                 if (authedNow)
@@ -682,12 +682,12 @@ void UiBridge::ioThreadMain()
                             try { handleLine(cid, line); }
                             catch (const std::exception& e)
                             {
-                                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                                WTSLogger::log_by_cat("om_cmd", LL_ERROR,
                                     "UiBridge: handleLine exception: {}", e.what());
                             }
                             catch (...)
                             {
-                                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                                WTSLogger::log_by_cat("om_cmd", LL_ERROR,
                                     "UiBridge: handleLine unknown exception");
                             }
                             // handleLine may have closed this client
@@ -811,7 +811,7 @@ void UiBridge::ioThreadMain()
         }
     }
 
-    WTSLogger::log_by_cat("strategy", LL_DEBUG, "UiBridge: IO thread stopped");
+    WTSLogger::log_by_cat("om_cmd", LL_DEBUG, "UiBridge: IO thread stopped");
 }
 
 #else // _WIN32 — stubs (Windows UI not in P1 scope, see design doc)
@@ -819,7 +819,7 @@ void UiBridge::ioThreadMain()
 uint16_t UiBridge::boundPort() const { return 0; }
 bool UiBridge::start()
 {
-    WTSLogger::log_by_cat("strategy", LL_WARN,
+    WTSLogger::log_by_cat("om_cmd", LL_WARN,
         "UiBridge: not implemented on Windows — UI disabled");
     return false;
 }

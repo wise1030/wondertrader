@@ -36,7 +36,7 @@ void SpreadComboOrder::setupLegs(OptionData* leg1, bool leg1IsBuy,
 ComboOrder::SendResult SpreadComboOrder::sendOrders()
 {
     if (!m_execCtx || !m_execCtx->sendOrder) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "SpreadComboOrder {}: no executor", m_name);
         return SendResult::Failed;
     }
@@ -44,7 +44,7 @@ ComboOrder::SendResult SpreadComboOrder::sendOrders()
     // Send leg1 only first (sequential execution)
     m_leg1LocalId = m_execCtx->sendOrder(m_leg1Code, m_leg1IsBuy, m_leg1Price, m_totalSize);
     if (m_leg1LocalId == 0) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "SpreadComboOrder {}: leg1 send failed {}", m_name, m_leg1Code);
         return SendResult::Failed;
     }
@@ -54,7 +54,7 @@ ComboOrder::SendResult SpreadComboOrder::sendOrders()
     trackLegOrder(m_leg1LocalId, m_leg1Code, m_leg1IsBuy, m_leg1Price, m_totalSize);
     m_sendTime = m_execCtx->getTime ? m_execCtx->getTime() : 0;
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "SpreadComboOrder {} leg1 sent: {} {} {}@{}",
         m_name, m_leg1Code, m_leg1IsBuy ? "BUY" : "SELL", m_totalSize, m_leg1Price);
 
@@ -87,12 +87,12 @@ void SpreadComboOrder::hedge(uint32_t qty)
         m_leg2Ids.push_back(id);
         m_leg2Open.insert(id);
         m_leg2Committed += qty;  // B27: track cumulative hedge commitment
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "SpreadComboOrder {} leg2 sent: {} {} {}@{} (improved from {}, committed={}/{})",
             m_name, m_leg2Code, m_leg2IsBuy ? "BUY" : "SELL",
             qty, improvedPrice, m_leg2Price, m_leg2Committed, m_totalSize);
     } else {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "SpreadComboOrder {} leg2 send FAILED: {}", m_name, m_leg2Code);
         markFailed("leg2 send failed");
     }
@@ -108,7 +108,7 @@ bool SpreadComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
             uint32_t need = (m_leg1Filled > m_leg2Committed)
                 ? (m_leg1Filled - m_leg2Committed) : 0;
             if (need > 0) {
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_quote", LL_INFO,
                     "SpreadComboOrder {}: leg1 fill {}/{}, sending hedge {}",
                     m_name, m_leg1Filled, m_totalSize, need);
                 hedge(need);
@@ -174,7 +174,7 @@ void SpreadComboOrder::markFailed(const char* reason)
 {
     if (m_failed) return;
     m_failed = true;
-    WTSLogger::log_by_cat("strategy", LL_ERROR,
+    WTSLogger::log_by_cat("om_quote", LL_ERROR,
         "SpreadComboOrder {} FAILED: {} (leg1 {}/{} leg2 {}/{} committed={})",
         m_name, reason, m_leg1Filled, m_totalSize,
         m_leg2Filled, m_totalSize, m_leg2Committed);
@@ -217,7 +217,7 @@ bool SpreadComboOrder::checkTimeout()
 
     double now = m_execCtx->getTime();
     if ((now - m_sendTime) > m_timeoutSec) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "SpreadComboOrder {} timeout after {:.0f}ms, cancelling",
             m_name, (now - m_sendTime) * 1000);
         return true;
@@ -296,12 +296,12 @@ void SynComboOrder::unwindResidual()
             trackLegOrder(id, leg.code, !leg.isBuy, leg.price, leg.filledQty);
             m_unwindIds.push_back(id);
             m_unwindOpen.insert(id);
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
                 "SynComboOrder {} residual unwind leg{}: {} {} {}@{} id={}",
                 m_name, i, leg.code, !leg.isBuy ? "BUY" : "SELL",
                 leg.filledQty, leg.price, id);
         } else {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "SynComboOrder {} residual unwind FAILED leg{} {}; manual flatten required",
                 m_name, i, leg.code);
         }
@@ -337,7 +337,7 @@ void SynComboOrder::setupLegs(OptionData* call, OptionData* put,
 ComboOrder::SendResult SynComboOrder::sendOrders()
 {
     if (!m_execCtx || !m_execCtx->sendOrder) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "SynComboOrder {}: no executor", m_name);
         return SendResult::Failed;
     }
@@ -372,12 +372,12 @@ void SynComboOrder::sendNextLeg()
         trackLegOrder(id, leg.code, leg.isBuy, price, leg.desiredQty);
         recordLegId(leg, id);
         leg.committedQty = leg.desiredQty;  // B27: track actual commitment
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "SynComboOrder {} leg{} sent: {} {} {}@{} id={}",
             m_name, m_nextLegToSend, leg.code,
             leg.isBuy ? "BUY" : "SELL", leg.desiredQty, price, id);
     } else {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "SynComboOrder {} leg{} send FAILED: {}",
             m_name, m_nextLegToSend, leg.code);
         // Cancel all previous legs
@@ -389,7 +389,7 @@ void SynComboOrder::sendNextLeg()
 bool SynComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 {
     if (std::find(m_unwindIds.begin(), m_unwindIds.end(), localid) != m_unwindIds.end()) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "SynComboOrder {} residual unwind fill id={} qty={}", m_name, localid, fillQty);
         return true;
     }
@@ -405,7 +405,7 @@ bool SynComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
         leg.filledQty += fillQty;
         leg.filled = (leg.filledQty >= leg.desiredQty);
 
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "SynComboOrder {} leg{} filled: {} qty={}/{}",
             m_name, i, leg.code, leg.filledQty, leg.desiredQty);
 
@@ -430,7 +430,7 @@ bool SynComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
                         trackLegOrder(id, nxt.code, nxt.isBuy, price, extra);
                         recordLegId(nxt, id);
                         nxt.committedQty += extra;
-                        WTSLogger::log_by_cat("strategy", LL_INFO,
+                        WTSLogger::log_by_cat("om_quote", LL_INFO,
                             "SynComboOrder {} leg{} top-up id={} extra={} (committed={})",
                             m_name, i + 1, nxt.code, id, extra, nxt.committedQty);
                     } else {
@@ -508,7 +508,7 @@ void SynComboOrder::markFailed(const char* reason)
 {
     if (m_failed) return;
     m_failed = true;
-    WTSLogger::log_by_cat("strategy", LL_ERROR,
+    WTSLogger::log_by_cat("om_quote", LL_ERROR,
         "SynComboOrder {} FAILED: {}", m_name, reason);
     cancelAll();
     unwindResidual();
@@ -525,7 +525,7 @@ bool SynComboOrder::checkTimeout()
 
     double now = m_execCtx->getTime();
     if ((now - m_sendTime) > m_timeoutSec) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "SynComboOrder {} timeout after {:.0f}ms, cancelling",
             m_name, (now - m_sendTime) * 1000);
         return true;

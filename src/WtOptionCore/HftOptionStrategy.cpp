@@ -84,11 +84,11 @@ void HftOptionStrategy::shutdown()
     if (_ctx) {
         try {
             const OrderIDs ids = _ctx->stra_cancel_all("");
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "shutdown: cancel-all issued for {} live orders", ids.size());
             std::this_thread::sleep_for(std::chrono::milliseconds(800));
         } catch (const std::exception& e) {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                 "shutdown: cancel-all failed: {}", e.what());
         }
     }
@@ -107,7 +107,7 @@ void HftOptionStrategy::shutdown()
         try {
             exportFillAttribution(_curSessionDate);
         } catch (const std::exception& e) {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                 "final exportFillAttribution failed: {}", e.what());
         }
     }
@@ -147,11 +147,11 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     // but are ignored are reported as warnings.
     _configLoad = wt_option::OptionConfigLoader::load(cfg);
     for (const auto& err : _configLoad.errors)
-        WTSLogger::log_by_cat("strategy", LL_ERROR, "ConfigLoader: {}", err);
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR, "ConfigLoader: {}", err);
     for (const auto& warn : _configLoad.warnings)
-        WTSLogger::log_by_cat("strategy", LL_WARN, "ConfigLoader: {}", warn);
+        WTSLogger::log_by_cat("om_recovery", LL_WARN, "ConfigLoader: {}", warn);
     if (!_configLoad.ok) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR,
             "ConfigLoader: invalid config; strategy init aborted");
         return false;
     }
@@ -194,7 +194,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         if (i > 0) optPidsStr += ",";
         optPidsStr += _optionPids[i];
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "HftOptionStrategy config: exchange={} futuresProduct={} optionPids=[{}] underlyingType={} underlyingCode={}",
         _exchange, _futuresProduct, optPidsStr, _underlyingType, _underlyingCode);
 
@@ -212,7 +212,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             // Sort by days (required for interpolation)
             std::sort(_rateCurve.begin(), _rateCurve.end(),
                 [](const auto& a, const auto& b) { return a.first < b.first; });
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "Rate curve loaded with {} points", _rateCurve.size());
         }
     }
@@ -292,7 +292,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             // the value and warn once instead of dropping it silently.
             optionOqmCfg.order_delay_ms = optOm->has("order_delay_ms") ? optOm->getDouble("order_delay_ms") : 0.0;
             if (optionOqmCfg.order_delay_ms > 0) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "orderManager.option.order_delay_ms={} set but order delay is not implemented yet — value ignored",
                     optionOqmCfg.order_delay_ms);
                 optionOqmCfg.order_delay_ms = 0.0;
@@ -329,7 +329,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             futureOqmCfg.enable_ioc = futOm->has("enable_ioc") ? futOm->getBoolean("enable_ioc") : false;
             futureOqmCfg.order_delay_ms = futOm->has("order_delay_ms") ? futOm->getDouble("order_delay_ms") : 0.0;
             if (futureOqmCfg.order_delay_ms > 0) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "orderManager.future.order_delay_ms={} set but order delay is not implemented yet — value ignored",
                     futureOqmCfg.order_delay_ms);
                 futureOqmCfg.order_delay_ms = 0.0;
@@ -377,7 +377,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
 
     _pricerType = cfg->has("pricerType") ? cfg->getCString("pricerType") : "composite_mm";
     if (!wt_option::parseOptionPricerMode(_pricerType, _pricerMode)) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
             "Unknown pricerType '{}'; expected composite_mm|gammascalp (defaulting to composite_mm)",
             _pricerType);
         _pricerType = "composite_mm";
@@ -444,7 +444,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             const auto& hc = _expiryConfigs[expiry].hedgeCode;
             if (!hc.empty() && hc != _underlyingCode)
                 _hedgeCodes.insert(hc);
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "Expiry config loaded: {} enable={} hedge={} delta=[{},{}]", expiry,
                 e->getBoolean("enable"),
                 hc.empty() ? "(=underlying)" : hc.c_str(),
@@ -467,7 +467,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         if (!anyOwnUnderlying) {
             _underlyingCode = fmt::format("{}.{}.main", _exchange, _futuresProduct);
         } else {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "Global underlyingCode unset and per-expiry underlyings configured "
                 "— main-continuous fallback skipped");
         }
@@ -488,7 +488,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             _exchange = _underlyingCode.substr(0, pos);
     }
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "HftOptionStrategy[{}] init: underlying={} product={} exchange={} rate={} tps={}",
         id(), _underlyingCode, _optionProduct, _exchange, _riskFreeRate, _maxTPS);
 
@@ -520,7 +520,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             _marginCfg.maxMargin = mCfg->has("max_margin") ? mCfg->getDouble("max_margin") : 0;
             _marginCfg.warnRatio = mCfg->has("warn_ratio") ? mCfg->getDouble("warn_ratio") : 0.9;
             _marginCfg.checkPeriodSec = mCfg->has("check_period_sec") ? mCfg->getDouble("check_period_sec") : 5.0;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "Margin guard: enable={} max={:.0f} warnRatio={:.2f}",
                 _marginCfg.enabled, _marginCfg.maxMargin, _marginCfg.warnRatio);
         }
@@ -565,7 +565,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
                 _hedgeCfg.deltaPerLot = dh->getDouble("delta_per_lot");
             } else if (dh->has("minHedgeQty")) {
                 _hedgeCfg.deltaPerLot = dh->getDouble("minHedgeQty");
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "delta_hedge.minHedgeQty is deprecated; migrating to delta_per_lot={}",
                     _hedgeCfg.deltaPerLot);
             } else {
@@ -575,7 +575,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
                 _flattenAggrTicks = dh->getDouble("flatten_aggr_ticks");
             if (dh->has("flatten_lead_seconds"))
                 _closeFlattenLead = dh->getDouble("flatten_lead_seconds");
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "DeltaHedger: enable={} threshold={} delta_per_lot={} flatten_lead={}s",
                 _deltaHedgeEnable, _hedgeCfg.thresholdDelta, _hedgeCfg.deltaPerLot,
                 (uint32_t)_closeFlattenLead);
@@ -596,19 +596,19 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     // Enhancement: Initialize FillPriceChecker
     _fillPriceChecker = std::make_shared<wt_option::FillPriceChecker>();
     _fillPriceChecker->setPanicCallback([this](const std::string& code, double, double, double) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR,
             "FillPriceChecker PANIC callback: {} -> triggering risk check", code);
         // P1-e: route through the unified state machine (single writer of
         // panicked) instead of poking the atomic directly.
         setState(wt_option::TradingStateType::Panic, "fill_price_deviation");
     });
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "Enhancement modules initialized: RiskLimitsEx FillPriceChecker");
 
     // Effective-value dump: proves which high-risk keys were actually consumed
     // and with what value, instead of relying on schema membership alone.
-    WTSLogger::log_by_cat("strategy", LL_INFO, "{}",
+    WTSLogger::log_by_cat("om_recovery", LL_INFO, "{}",
         wt_option::OptionConfigLoader::dumpEffectiveValues(_configLoad));
 
     // P1 UI bridge config. MUST live under params.ui: WtRunner only forwards
@@ -626,7 +626,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         if (uiCfg->has("token")) _uiCfg.token = uiCfg->getCString("token");
         _uiCfg.allowRemote = uiCfg->has("allow_remote") ? uiCfg->getBoolean("allow_remote") : false;
         if (_uiCfg.enabled)
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "UI bridge configured: {}:{} interval={}s heartbeat={}s readonly={} token={}",
                 _uiCfg.bind.c_str(), (int)_uiCfg.port, _uiCfg.snapshotIntervalSec,
                 _uiCfg.heartbeatSec, _uiCfg.readonly ? 1 : 0,
@@ -678,7 +678,7 @@ void HftOptionStrategy::loadOptionExpireDates()
     } else {
         return;
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "Option expiry table loaded: {} option contracts", _optExpireDates.size());
 }
 
@@ -720,7 +720,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
             return _grid ? _grid->getUnderlyingPrice() : 0.0;
         },
         [](const std::string& msg) {
-            WTSLogger::log_by_cat("strategy", LL_INFO, "{}", msg);
+            WTSLogger::log_by_cat("om_recovery", LL_INFO, "{}", msg);
         });
     // L1 (live-pressure-test-review 12-01): the coordinator must never send a
     // half-tick fire price — SHFE rejects it and the bail-out disposal
@@ -732,7 +732,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         return utd ? utd->getTickSize() : 0.0;
     });
     _ctx = ctx;
-    WTSLogger::log_by_cat("strategy", LL_INFO, "HftOptionStrategy[{}] on_init", id());
+    WTSLogger::log_by_cat("om_recovery", LL_INFO, "HftOptionStrategy[{}] on_init", id());
 
     loadOptionExpireDates();
 
@@ -772,11 +772,11 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
                     _positionGuards[stdCode] = std::make_shared<wt_option::PositionGuard>(_positionGuardCfg);
                     _positionOffsets[stdCode] = std::make_shared<wt_option::PositionOffsetMgr>();
                 }
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
                     "Auto-discovered {} option contracts for {} (skipped {} non-option, {} expired)",
                     codes.size() - skipped - expired, commKey, skipped, expired);
             } else {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "Option product {} not found", commKey);
             }
         }
@@ -793,7 +793,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         WTSCommodityInfo* commInfo = _ctx->stra_get_comminfo(commKey.c_str());
         if (commInfo && commInfo->getSessionInfo()) {
             _sessionInfo = commInfo->getSessionInfo();
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "Session info loaded for {}: {} sections",
                 commKey, _sessionInfo->getTradingSections().size());
         }
@@ -809,7 +809,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
             std::chrono::steady_clock::now().time_since_epoch()).count());
     });
     _orderRegistry.setAlertCallback([this](const std::string& msg) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR, "OrderAnomaly: {}", msg);
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR, "OrderAnomaly: {}", msg);
         pushUiAlert(2, "OrderAnomaly: " + msg);   // P1 batch-5.5
     });
 
@@ -832,7 +832,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     {
         const size_t n = replayHotParams();
         if (n > 0)
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "hot-param persistence: {} params restored from generated/hot_params.json", n);
     }
 
@@ -843,7 +843,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     if (WTSVariant* pf = cfgPtr_->get("panic")) {
         _panicCheckerEnable = pf->has("enable_fill_price_checker")
             ? pf->getBoolean("enable_fill_price_checker") : true;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
             "Panic switches: fill_price_checker={}", _panicCheckerEnable ? "on" : "off");
     }
 
@@ -866,7 +866,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         _attrKeepMaxRecs = atCfg->has("keepMaxRecords") ? atCfg->getUInt32("keepMaxRecords") : 20000;
         _attrGraceSec = atCfg->has("graceSeconds") ? atCfg->getUInt32("graceSeconds") : 300;
         if (_attrEnable)
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "Fill attribution enabled: outputDir={} keepMaxRecords={} graceSeconds={}",
                 _attrOutDir, _attrKeepMaxRecs, _attrGraceSec);
     }
@@ -955,7 +955,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     // Subscribe to underlying ticks (global pricing underlying, e.g. index for CFFEX)
     if (!_underlyingCode.empty()) {
         ctx->stra_sub_ticks(_underlyingCode.c_str());
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
             "HftOptionStrategy subscribed underlying: {}", _underlyingCode);
     }
 
@@ -964,7 +964,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     for (const auto& [exp, ec] : _expiryConfigs) {
         std::string ulCode = ec.underlyingCode.empty() ? _underlyingCode : ec.underlyingCode;
         if (ulCode.empty()) {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                 "Expiry {} has NO pricing underlying (neither expiries[].underlyingCode "
                 "nor global underlyingCode) — its options cannot be priced or routed",
                 exp);
@@ -988,7 +988,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         ctx->stra_sub_ticks(code.c_str());
     }
     if (!perExpiryUnderlyingCodes.empty()) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
             "HftOptionStrategy subscribed {} per-expiry underlying contracts",
             perExpiryUnderlyingCodes.size());
     }
@@ -999,7 +999,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         ctx->stra_sub_ticks(code.c_str());
         optCount++;
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "HftOptionStrategy subscribed {} option contracts", optCount);
 
     // Subscribe to hedge contracts (distinct from underlying)
@@ -1007,11 +1007,11 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         ctx->stra_sub_ticks(code.c_str());
     }
     if (!_hedgeCodes.empty()) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
             "HftOptionStrategy subscribed {} hedge contracts", _hedgeCodes.size());
     }
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "HftOptionStrategy[{}] initialized, grid={} pricer={} ctg={}",
         id(), (bool)_grid, (bool)_pricer, (bool)_ctg);
 }
@@ -1080,7 +1080,7 @@ void HftOptionStrategy::setupGrid()
         _grid->setRateCurve(_rateCurve);
     }
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "HftOptionStrategy grid created: product={} underlying={} holidays={}",
         _optionProduct, _underlyingCode, _grid->numHolidays());
 
@@ -1116,7 +1116,7 @@ void HftOptionStrategy::wireStrikeFinders()
         else
             _grid->setStrikeFinder(exps[i],
                 std::make_shared<wt_option::DceMOStrikeFinder>(type));
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_fit", LL_INFO,
             "StrikeFinder wired: exp={} type={}", exps[i],
             type == wt_option::IStrikeFinder::MONTHLY ? "MONTHLY" : "QUARTERLY");
     }
@@ -1197,7 +1197,7 @@ void HftOptionStrategy::setupPricer()
                 return false;
             }
             if (rep.result == wt_option::RiskLimitsEx::CheckResult::WARN) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_fit", LL_WARN,
                     "RiskLimits WARN {}: {}", pcode, rep.reason);
             }
             return true;
@@ -1217,7 +1217,7 @@ void HftOptionStrategy::setupPricer()
         std::error_code ec;
         std::filesystem::create_directories("outputs_option", ec);
         if (ec)
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "cannot create outputs_option/ ({}): OQM per-day counter dumps "
                 "will fail", ec.message());
     }
@@ -1250,7 +1250,7 @@ void HftOptionStrategy::setupPricer()
                             _volFitMode = m;
                             p2cfg.enable_fitter = (m == "sync");
                         } else {
-                            WTSLogger::log_by_cat("strategy", LL_WARN,
+                            WTSLogger::log_by_cat("om_fit", LL_WARN,
                                 "pricer.blackCalc.volCurve.fitter.mode '{}' invalid (use async|sync), defaulting to async",
                                 m);
                         }
@@ -1290,7 +1290,7 @@ void HftOptionStrategy::setupPricer()
                         // legal, but usually a config slip; say so once.
                         for (const auto& [days, thresh] : p2cfg.vol_fitting_good_points_thresh) {
                             if (thresh > p2cfg.vol_fitting_point_count) {
-                                WTSLogger::log_by_cat("strategy", LL_WARN,
+                                WTSLogger::log_by_cat("om_fit", LL_WARN,
                                     "VolFitter: good_points_thresh[{}d]={} > point_count={} — "
                                     "readiness bar above the fit window (legal, likely unintended)",
                                     days, thresh, p2cfg.vol_fitting_point_count);
@@ -1321,7 +1321,7 @@ void HftOptionStrategy::setupPricer()
                     if (wt_option::isValidMainCurveType(t))
                         p2cfg.volcurve_type = t;
                     else
-                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                        WTSLogger::log_by_cat("om_fit", LL_WARN,
                             "pricer.blackCalc.volCurve.type '{}' invalid (use gvv|power)", t);
                 }
                 // P1 (2026-11-18): WLS wing-weight decay — same key as the fit.
@@ -1335,7 +1335,7 @@ void HftOptionStrategy::setupPricer()
                     if (wt_option::isValidCurve2Type(t))
                         p2cfg.curve2_type = t;
                     else
-                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                        WTSLogger::log_by_cat("om_fit", LL_WARN,
                             "pricer.blackCalc.volCurve.curve2_type '{}' invalid (use linear)", t);
                 }
                 // P2 startup protection + P1 freshness (2026-11-26): see
@@ -1423,7 +1423,7 @@ void HftOptionStrategy::setupPricer()
         _pricer = _gammaPricer;
         _compositePricer = nullptr;
 
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_fit", LL_INFO,
             "HftOptionStrategy: gammascalp pricer created");
     } else {
         // --- CompositeOptionPricer (default: market making) ---
@@ -1468,7 +1468,7 @@ void HftOptionStrategy::setupPricer()
                     modeInt = static_cast<int>(am);
                     explicitMode = true;
                 } else {
-                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                    WTSLogger::log_by_cat("om_fit", LL_ERROR,
                         "alpha.mode '{}' is not off|signals|legacy — treating as off",
                         alphaCfg->getCString("mode"));
                     modeInt = static_cast<int>(wt_option::AlphaMode::Off);
@@ -1484,13 +1484,13 @@ void HftOptionStrategy::setupPricer()
             // so the silent-fallback trap cannot recur unnoticed.
             if (wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)
                     == wt_option::AlphaMode::Legacy && hasAlphaSignalsSection) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_fit", LL_WARN,
                     "alpha.mode=legacy while a signals.alpha section exists — "
                     "signal weights are ignored and the hardcoded fallback "
                     "alpha (top-level wgt_*) drives the quote center");
             }
             if (!explicitMode) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_fit", LL_WARN,
                     "alpha.mode not set — resolved to {} ({}); set alpha.mode "
                     "explicitly (off|signals|legacy)",
                     wt_option::alphaModeName(wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)),
@@ -1508,7 +1508,7 @@ void HftOptionStrategy::setupPricer()
                     copCfg.alpha_cap_total_price = caps->getDouble("total_max_price");
                 }
             }
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "Alpha mode: {} (caps price vega={} delta={} total={})",
                 wt_option::alphaModeName(wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)),
                 copCfg.alpha_cap_vega_price, copCfg.alpha_cap_delta_price,
@@ -1551,7 +1551,7 @@ void HftOptionStrategy::setupPricer()
             wt_option::GarchLiteEstimator::Config gc;
             gc.sampleSec = 60.0;
             _garchEstimator.configure(gc);
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "GARCH-lite ATM-vol anchor enabled (weight={})", _garchWeight);
         }
         // Sync to the hot-param fallback members so applyHotParams (empty hot
@@ -1628,7 +1628,7 @@ void HftOptionStrategy::setupPricer()
                                       ec.min_strikes_for_synthetic,
                                       p2cfg.vol_fitting_good_points_thresh);
         if (ec.min_strikes_for_synthetic < 0)
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "Expiry {} min_strikes linked to vol-fit good-points gate", exp);
         // Hedge override
         std::string hedgeCode = ec.hedgeCode.empty()
@@ -1650,7 +1650,7 @@ void HftOptionStrategy::setupPricer()
             // breaking unit consistency vs option greeks scaled by volScale)
             double mult = hedgeMultiplier(shc);
             _risk->registerHedgeInstrument(shc, exp, mult);
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "Secondary hedge registered: {} for expiry {} (mult={})", shc, exp, mult);
         }
     }
@@ -1670,7 +1670,7 @@ void HftOptionStrategy::setupPricer()
                 if (_sharedHedgeCode.empty()) {
                     _sharedHedgeCode = code;
                 } else {
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_fit", LL_WARN,
                         "shared_hedge_codes: {} registered but only the first ({}) "
                         "is wired as the residual leg (v1)", code, _sharedHedgeCode);
                 }
@@ -1692,7 +1692,7 @@ void HftOptionStrategy::setupPricer()
         _grid->addListener(_compositePricer.get());
     }
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "HftOptionStrategy pricer+risk+OTG created (type={})", _pricerType);
 }
 
@@ -1750,7 +1750,7 @@ void HftOptionStrategy::setupCTG()
             bvc, [this]() { return _risk ? _risk->totalDelta() : 0.0; });
         _ctg->setBatchValidator(validator);
         if (bvc.enable)
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_quote", LL_INFO,
                 "BatchValidate: enable=true expDeltaAdd={} expShortAdd={} pfDelta={}",
                 bvc.maxExpDeltaAdd, bvc.maxExpShortAdd, bvc.maxPortfolioDelta);
     }
@@ -1834,7 +1834,7 @@ void HftOptionStrategy::setupCTG()
             chain->add(std::make_unique<wt_option::OptionsShortLimitFilter>(
                 _riskLimitsEx.maxShortCallPerSymbol,
                 _riskLimitsEx.maxShortPutPerSymbol, provider));
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_quote", LL_INFO,
                 "RiskFilterChain: OptionsShortLimit added (call<={}, put<={})",
                 _riskLimitsEx.maxShortCallPerSymbol, _riskLimitsEx.maxShortPutPerSymbol);
         }
@@ -1854,7 +1854,7 @@ void HftOptionStrategy::setupCTG()
             };
             chain->add(std::make_unique<wt_option::MaxOpenOffsetFilter>(
                 cfg.max_open_per_expiry_day, expProvider, openedProvider));
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_quote", LL_INFO,
                 "RiskFilterChain: MaxOpenOffset added (limit={}/exp/day)",
                 cfg.max_open_per_expiry_day);
         }
@@ -1864,7 +1864,7 @@ void HftOptionStrategy::setupCTG()
     _futureFilterChain = buildFilterChain(_futureFilterCfg);
 
     if (_optionFilterCfg.enabled || _futureFilterCfg.enabled) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "RiskFilterChain: option={} (filters={}), future={} (filters={})",
             _optionFilterCfg.enabled, _optionFilterChain ? _optionFilterChain->size() : 0,
             _futureFilterCfg.enabled, _futureFilterChain ? _futureFilterChain->size() : 0);
@@ -1936,7 +1936,7 @@ void HftOptionStrategy::setupCTG()
         });
     }
 
-    WTSLogger::log_by_cat("strategy", LL_INFO, "HftOptionStrategy CTG created, tps={}", _maxTPS);
+    WTSLogger::log_by_cat("om_quote", LL_INFO, "HftOptionStrategy CTG created, tps={}", _maxTPS);
 }
 
 // ============================================================================
@@ -2049,7 +2049,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     if (_otg) _otg->enableAll();
                     setState(wt_option::TradingStateType::Normal,
                              "recovery_first_underlying_tick");
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "Recovery complete: trading activated on first underlying tick");
                 }
             }
@@ -2083,7 +2083,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     if (otd) otd->getPnlTracker()->initPosition(pos, basis);
                 }
                 if (pos != 0) {
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "PnlTracker init {} pos={} basis(preSettle)={}",
                         code, pos, tick.preSettle);
                 }
@@ -2142,7 +2142,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 const bool ok = _cmdBus.dispatch(line, err);
                 const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - t0).count();
-                WTSLogger::log_by_cat("strategy", ok ? LL_INFO : LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", ok ? LL_INFO : LL_WARN,
                     "UI cmd: {} -> {} ({}us)", line, ok ? "ok" : err.c_str(), us);
                 return ok;
             });
@@ -2177,7 +2177,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
 
         ++_batchCount;
         if (_batchCount <= 5 || _batchCount % 100 == 0) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "HftOptionStrategy batch #{} enabled={} options={} strikes={} underlying={} p50={:.1f}us p95={:.1f}us p99={:.1f}us p99.9={:.1f}us",
                 _batchCount, _traderCtx ? _traderCtx->enabled.load() : false,
                 _grid->numOptions(), _grid->numStrikes(), _grid->getUnderlyingPrice(),
@@ -2192,7 +2192,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
         const bool marketFresh = isMarketFresh(nowMs);
         if (!marketFresh && _traderCtx && _traderCtx->enabled && !_marketStaleActive) {
             _marketStaleActive = true;
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                 "Market data stale (>{} ms); cancelling desired quotes and suspending refresh",
                 _marketStaleTimeoutMs);
             if (_ctg) {
@@ -2201,7 +2201,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
         } else if (marketFresh && _marketStaleActive) {
             _marketStaleActive = false;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "Market data fresh again; resuming quote refresh");
             _needsRefresh = true;
             _underlyingChanged = true;
@@ -2318,13 +2318,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     _scanCoord.startAll();
                 }
                 if (_traderCtx->panicked && !wasPanicked) {
-                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                    WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                         "Auto-panic triggered by market risk signal{}",
                         checkerPanic ? " (fill price deviation)" : "");
                     pushUiAlert(2, "PANIC: quoting suspended — market risk signal"
                         " (blackout, auto-recovery)");
                 } else if (!_traderCtx->panicked && wasPanicked) {
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "Panic blackout expired, resuming");
                     pushUiAlert(1, "Panic cleared — quoting resumed");
                 }
@@ -2339,7 +2339,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
         if (_traderCtx && reducingChannelFailed(nowUngated)) {
             if (nowUngated - _redFailAlertLastSec >= 60.0) {
                 _redFailAlertLastSec = nowUngated;
-                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                     "REDUCING CHANNEL FAILED: exposure over limit and reducing orders"
                     " not filling (reject rate {:.0f}%) — manual intervention required;"
                     " quoting continues (directional suppression active)",
@@ -2422,7 +2422,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                         !(od2->getBid() > 0 && od2->getAsk() > 0))
                         ++staleOpt;
                 }
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "PnL chain diag: portfolioPnl={:.0f} (PnlLimit gate {:.0f}) staleUnderlyingPos={} staleOptionPos={}",
                     portfolioPnl, _riskLimitsEx.maxLossPerDay, staleUtd, staleOpt);
             }
@@ -2653,7 +2653,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
     // Trade callback
     cbs.on_trade = [this](const std::string& code, uint32_t localid,
                            bool isBuy, double vol, double price) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
             "HftOptionStrategy trade: {} {} {}@{}", code, isBuy?"BUY":"SELL", vol, price);
         uint32_t fq = static_cast<uint32_t>(vol);
 
@@ -2914,7 +2914,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
         }
         if (isCanceled) {
-            WTSLogger::log_by_cat("strategy", LL_DEBUG,
+            WTSLogger::log_by_cat("om_recovery", LL_DEBUG,
                 "HftOptionStrategy order canceled: {} id={}", code, localid);
         }
 
@@ -3018,7 +3018,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // 3.3: mark the registry record rejected (WT sends no terminal
         // on_order afterwards); late fills on it are classified unknown.
         _orderRegistry.onOrderRejected(localid);
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
             "HftOptionStrategy entrust failed: id={}", localid);
         // P1 follow-up: a rejected HEDGE leg leaves naked delta on the book
         // (observed 2026-11-20 night: SimNow rejects every futures open once
@@ -3079,7 +3079,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
         if (permanent && rejectOwner)
             rejectOwner->notePermanentReject();
         if (!cleared) {
-            WTSLogger::log_by_cat("strategy", LL_DEBUG,
+            WTSLogger::log_by_cat("om_recovery", LL_DEBUG,
                 "entrust failure for unowned localid={} (manual/hot order?)", localid);
         }
         _needsRefresh = true;
@@ -3188,7 +3188,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 if (!wantQuote) {
                     _ctg->tradingStopMidDay();
                     _sessionStopped = true;
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_recovery", LL_WARN,
                         "Session stop (startup reconcile): curSec={} not in quotable zone",
                         curSec);
                 }
@@ -3196,12 +3196,12 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 _ctg->resumeTrading();
                 _sessionStopped = false;
                 disarmCloseFlatten();
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
                     "Session resume: curSec={} lag={}s", curSec, _resumeLagSeconds);
             } else if (!wantQuote && !_sessionStopped) {
                 _ctg->tradingStopMidDay();
                 _sessionStopped = true;
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "Session stop: curSec={} lead={}s", curSec, _stopLeadSeconds);
             }
 
@@ -3236,13 +3236,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     // aggressive hedge leg) — the arbiter keeps Panic/Disabled
                     // above it and blocks unrelated downgrades while active.
                     setState(wt_option::TradingStateType::GetFlat, "close_flatten_armed");
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "Close flatten armed: {}s before daily close (section end {}s), hedging portfolio delta to 0",
                         (uint32_t)_closeFlattenLead, windowClose);
                 } else if (!inArmZone && _closeFlattenActive) {
                     disarmCloseFlatten();
                     setState(wt_option::TradingStateType::Normal, "close_flatten_disarmed");
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "Close flatten disarmed: close passed, pulling unfilled orders");
                 }
             }
@@ -3256,9 +3256,9 @@ void HftOptionStrategy::setupAsyncCallbacks()
         if (_traderCtx && _traderCtx->enabled) {
             if (_volFitMode == "sync") {
                 if (_blackPricer && _blackPricer->triggerDoFit())
-                    WTSLogger::log_by_cat("strategy", LL_DEBUG, "PeriodicCurveFitter fit completed");
+                    WTSLogger::log_by_cat("om_recovery", LL_DEBUG, "PeriodicCurveFitter fit completed");
             } else if (submitAsyncVolFit()) {
-                WTSLogger::log_by_cat("strategy", LL_DEBUG, "AsyncVolFitter snapshot submitted");
+                WTSLogger::log_by_cat("om_recovery", LL_DEBUG, "AsyncVolFitter snapshot submitted");
             }
         }
 
@@ -3294,7 +3294,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
     // Session callback
     cbs.on_session = [this](uint32_t tdate, bool isBegin) {
         if (isBegin) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "HftOptionStrategy session begin: {}", tdate);
             // Rebase the continuous clock at the session boundary.  Overnight
             // sessions keep the same trading date, so the wrap detector in
@@ -3328,7 +3328,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (_analysisEnable && _curSessionDate != 0) {
                 const size_t nSeeded = _analysisRecorder.loadDay(_curSessionDate);
                 if (nSeeded > 0)
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "AnalysisRecorder: {} rows re-ingested for {} (same-day restart)",
                         nSeeded, _curSessionDate);
             }
@@ -3343,7 +3343,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     "outputs_option/oqm_counters_{}.csv", _curSessionDate);
                 const size_t n = _otg->restoreCountersFrom(oqmPath);
                 if (n > 0)
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "OQM counters restored from {} ({} codes, same-day restart)",
                         oqmPath, n);
             }
@@ -3394,7 +3394,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // them later, so late fills keep their attribution instead of
             // degrading to "unknown".
             if (_curSessionDate != 0) {
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
                     "OrderAnomaly: session {} closed with unknown={} lateAfterDone={} overfill={}",
                     _curSessionDate, _orderRegistry.unknownFillCount(),
                     _orderRegistry.lateAfterDoneCount(), _orderRegistry.overfillCount());
@@ -3435,7 +3435,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 for (const auto& [exp, ed] : _grid->expiries())
                     if (ed) { setExpiryFitReady(exp, false, "session open — awaiting first fit"); ++n; }
                 if (n > 0)
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "MarketReadiness: {} expiries blocked at session open (awaiting first vol fit)", n);
             }
             // B20 fix: clear risk-signal latches (PnlLimit panic used to
@@ -3455,7 +3455,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             _quoteStats.onSessionBegin(tdate);
             _dailyOpenByExp.clear();   // P1 batch-4.4: per-trading-day opening budget
         } else {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "HftOptionStrategy session end: {}", tdate);
             _curSessionDate = tdate;   // records issued between here and the
                                        // next begin still belong to this session
@@ -3468,7 +3468,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 sessionNet.emplace(posCode, instrumentPos.net());
             wt_option::OptionExpiryLifecycle::onSessionEnd(_ctx, sessionNet,
                 [](double gross, size_t codes) {
-                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                    WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                         "HftOptionStrategy session_end: non-zero gross position {:.0f} lots across {} codes (manual/next-session closeout required)",
                         gross, codes);
                 });
@@ -3505,7 +3505,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 const double winSec = (_dutyWinEndT > _dutyWinStartT)
                     ? (_dutyWinEndT - _dutyWinStartT) : 0.0;
                 const double pct = winSec > 0 ? 100.0 * _dutyAccumSec / winSec : 0.0;
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
                     "QuoteDuty session {}: enabled {:.1f}s of {:.1f}s tick-active ({:.1f}%)",
                     tdate, _dutyAccumSec, winSec, pct);
             }
@@ -3523,7 +3523,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 const size_t trdDepth = _async->traderDepth();
                 const double p50 = _batchLatencyUs.p50();
                 const double p95 = _batchLatencyUs.p95();
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
                     "AEP session {}: events={} dropsDelta={} mdOverflowDepth={} traderQueueDepth={} batchLatency p50={:.0f}us p95={:.0f}us",
                     tdate, totalEv, dropsDelta, ovfDepth, trdDepth, p50, p95);
                 // CSV sidecar: the log line above can race process exit
@@ -3552,7 +3552,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (_otg) {
                 std::string path = fmt::format("outputs_option/oqm_counters_{}.csv", tdate);
                 _otg->dumpCountersCsv(path);
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
                     "OQM counters dumped to {}", path);
             }
         }
@@ -3644,7 +3644,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
     // A3: Channel callback (processed in worker thread)
     cbs.on_channel = [this](bool isReady) {
         if (isReady) {
-            WTSLogger::log_by_cat("strategy", LL_INFO, "channel_ready (worker)");
+            WTSLogger::log_by_cat("om_recovery", LL_INFO, "channel_ready (worker)");
             // Restart/reconnect recovery: do not quote immediately.  Wait for
             // broker position snapshots and a fresh underlying tick, and sweep
             // any orders that survived the restart before enabling trading.
@@ -3662,7 +3662,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 setState(wt_option::TradingStateType::Recovering, "channel_ready");
             if (_ctx) {
                 _ctx->stra_cancel_all("");  // exchange-side recovery sweep
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "Recovery: exchange order sweep issued; waiting for broker snapshots and first underlying tick");
             }
             // D: recovery sweep issued — lift the fail-safe fence so quoting
@@ -3686,7 +3686,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             for (auto& [gcode, guard] : _positionGuards)
                 if (guard) guard->reset();
             _forbiddenBackoff.clear();   // recovery re-probes every code
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "channel_ready: OQM counters reset, {} position guards reset",
                 _positionGuards.size());
             // L2b (live-pressure-test-review 12-01): the session-begin
@@ -3706,12 +3706,12 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     "outputs_option/oqm_counters_{}.csv", _curSessionDate);
                 const size_t n = _otg->restoreCountersFrom(oqmPath);
                 if (n > 0)
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "OQM counters restored from {} ({} codes, same-day restart)",
                         oqmPath, n);
             }
         } else {
-            WTSLogger::log_by_cat("strategy", LL_WARN, "channel_lost (worker)");
+            WTSLogger::log_by_cat("om_recovery", LL_WARN, "channel_lost (worker)");
             _tstate.channelReady = false;
             _tstate.underlyingReady = false;
             setState(wt_option::TradingStateType::Disabled, "channel_lost");
@@ -3742,7 +3742,7 @@ void HftOptionStrategy::setupSignals()
 
     WTSVariant* sigCfg = cfgPtr_->get("signals");
     if (!sigCfg) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
             "No signals config (alpha.mode resolves per config; legacy wgt_* "
             "path stays available)");
         return;
@@ -3760,17 +3760,17 @@ void HftOptionStrategy::setupSignals()
             if (sig) {
                 sig->init(s->get("params"));
                 alphaSignals.push_back(sig);
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_signal", LL_INFO,
                     "Alpha signal loaded: {} weight={}", type, sig->getWeight());
             } else {
-                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                WTSLogger::log_by_cat("om_signal", LL_ERROR,
                     "Alpha signal NOT FOUND: {} — config asks for an enabled "
                     "signal that does not exist", type);
                 if (strict && _compositePricer) {
                     // Explicit degrade to OFF; never fall back to legacy alpha.
                     alphaSignals.clear();
                     _compositePricer->forceAlphaOff();
-                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                    WTSLogger::log_by_cat("om_signal", LL_ERROR,
                         "Alpha degraded to OFF (signals.strict=true): refuse "
                         "to run with a partially-loaded signal set");
                     break;
@@ -3779,7 +3779,7 @@ void HftOptionStrategy::setupSignals()
         }
         if (alphaSignals.empty() && _compositePricer
                 && _compositePricer->effectiveAlphaMode() == wt_option::AlphaMode::Signals) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_signal", LL_INFO,
                 "signals.alpha present but no signal enabled/loaded — alpha is OFF "
                 "(signals mode never falls back to legacy alpha)");
         }
@@ -3796,9 +3796,9 @@ void HftOptionStrategy::setupSignals()
             if (sig) {
                 sig->init(s->get("params"));
                 riskSignals.push_back(sig);
-                WTSLogger::log_by_cat("strategy", LL_INFO, "Risk signal loaded: {}", type);
+                WTSLogger::log_by_cat("om_signal", LL_INFO, "Risk signal loaded: {}", type);
             } else {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_signal", LL_WARN,
                     "Risk signal not found: {}", type);
             }
         }
@@ -3842,13 +3842,13 @@ void HftOptionStrategy::setupPredictor()
     WTSVariant* predCfg = cfgPtr_->get("predictor");
     WTSVariant* udCfg = predCfg ? predCfg->get("underlying_direction") : nullptr;
     if (!udCfg) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
             "No predictor.underlying_direction config — AtmSig forecast slot "
             "stays empty (AtmSig alpha contributes 0)");
         return;
     }
     if (!udCfg->getBoolean("enable")) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
             "predictor.underlying_direction.enable=false — AtmSig forecast "
             "slot stays empty");
         return;
@@ -3857,14 +3857,14 @@ void HftOptionStrategy::setupPredictor()
     std::string type = udCfg->getCString("type");
     auto pred = wt_option::createDirectionPredictor(type);
     if (!pred) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_signal", LL_ERROR,
             "predictor.underlying_direction type '{}' not found — no "
             "forecast will be published (AtmSig alpha stays 0)", type);
         return;
     }
     pred->init(udCfg->get("params"));
     _dirPredictor = std::move(pred);
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_signal", LL_INFO,
         "Direction predictor loaded: {} (forecast slot live; AtmSigSignal "
         "consumes it with its own max_pred_bps clamp)", type);
 }
@@ -3881,7 +3881,7 @@ void HftOptionStrategy::publishDirectionForecast(double nowSec)
 
     if (nowSec - _dirPredictorLastLogSec >= 30.0) {
         _dirPredictorLastLogSec = nowSec;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
             "DirPredictor: bps={} conf={} ready={} horizon={}s",
             fc.expected_move_bps, fc.confidence, fc.ready, fc.horizon_sec);
     }
@@ -3916,7 +3916,7 @@ void HftOptionStrategy::setupScanners()
     // while an expiry has no accepted fit (ExpiryData::isFitReady).
 
     if (!scannersCfg || !scannersCfg->isArray() || scannersCfg->size() == 0) {
-        WTSLogger::log_by_cat("strategy", LL_INFO, "No scanners configured");
+        WTSLogger::log_by_cat("om_signal", LL_INFO, "No scanners configured");
         return;
     }
 
@@ -3931,7 +3931,7 @@ void HftOptionStrategy::setupScanners()
             ? tCfg->getDouble("comboTimeoutMs") / 1000.0 : 0.130;
     }
     _ctg->setScannerThrottle(_scanThrottleCooldown, _scanThrottleGrowth);
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_signal", LL_INFO,
         "Scanner throttle: cooldown={}s refireGrowth={} maxActiveCombos={} comboTimeout={}ms",
         _scanThrottleCooldown, _scanThrottleGrowth, _scanMaxActiveCombos,
         _comboTimeoutSec * 1000.0);
@@ -3974,7 +3974,7 @@ void HftOptionStrategy::setupScanners()
                             || ov->has("maxOrderSize") || ov->has("minProfit")
                             || ov->has("minProfitVol"))) {
                         numericWarned = true;
-                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                        WTSLogger::log_by_cat("om_signal", LL_WARN,
                             "Scanner '{}' expiryOverrides: numeric limits (maxPosOpt/"
                             "maxPosFut/maxOrderSize/minProfit) are NOT implemented and "
                             "are ignored. Position limits are enforced globally via "
@@ -3994,20 +3994,20 @@ void HftOptionStrategy::setupScanners()
             _ctg->addScanner(scanner);
             // CTG implements IScannerListener, register it
             scanner->addListener(_ctg.get());
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_signal", LL_INFO,
                 "Scanner loaded: {} type={}", config.name, type);
         } else {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
                 "Scanner NOT FOUND: {} (scanner factory has no registered types — "
                 "scanner subsystem is currently DISABLED, config ignored)", type);
         }
     }
 
     if (_scanCoord.empty()) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_signal", LL_WARN,
             "Total scanners loaded: 0 (configured entries were skipped — see errors above)");
     } else {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
             "Total scanners loaded: {}", _scanCoord.size());
     }
 
@@ -4038,7 +4038,7 @@ void HftOptionStrategy::setupScanners()
             combo->setTimeoutSec(_comboTimeoutSec);
             if (combo->sendOrders() == wt_option::ComboOrder::SendResult::Success) {
                 _activeCombos.push_back(combo);
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_signal", LL_INFO,
                     "Scanner simultaneous combo sent: {} legs={} edge={:.4f}",
                     event.reason, event.legs.size(), event.signal);
                 // P1 batch-6.4: score the convergence prediction
@@ -4155,7 +4155,7 @@ void HftOptionStrategy::on_channel_ready(IHftStraCtx* ctx)
     // the recovery sweep completes (cbs.on_channel), so a ready event that
     // never reaches the worker keeps the strategy safely stopped.
     if (_async && !_async->enqueue_channel(true))
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR,
             "channel_ready event LOST (async processor not running)");
 }
 
@@ -4166,7 +4166,7 @@ void HftOptionStrategy::on_channel_lost(IHftStraCtx* ctx)
     // latency or drop (the queued callback below still does the cleanup).
     _channelDown = true;
     if (_async && !_async->enqueue_channel(false))
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR,
             "channel_lost event LOST (async processor not running)");
 }
 
@@ -4188,14 +4188,14 @@ void HftOptionStrategy::on_entrust(uint32_t localid, bool bSuccess, const char* 
             (strstr(message, "(50)") != nullptr ||
              strstr(message, "(51)") != nullptr ||
              strstr(message, "(31)") != nullptr);
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "HftOptionStrategy entrust rejected: id={} msg={} permanent={}",
             localid, message, permanent);
         // D: a lost reject cleanup leaves a phantom order in the OQM (its
         // price level never re-quotes) — log at error; the registry record is
         // still marked rejected below only when the event is delivered.
         if (_async && !_async->enqueue_entrust(localid, false, permanent))
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "entrust-reject event LOST (async processor not running): id={}", localid);
     }
 }
@@ -4212,7 +4212,7 @@ void HftOptionStrategy::on_session_begin(IHftStraCtx* ctx, uint32_t uTDate)
 void HftOptionStrategy::on_session_end(IHftStraCtx* ctx, uint32_t uTDate)
 {
     if (!_initialized) return;
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "HftOptionStrategy[{}] session_end: {} total_ticks={}", id(), uTDate,
         _tickCount.load(std::memory_order_relaxed));
     _async->enqueue_session(uTDate, false);
@@ -4235,7 +4235,7 @@ bool HftOptionStrategy::withinPriceLimits(const std::string& code, double price)
     const auto& pl = it->second;
     auto rep = _riskLimitsEx.checkPriceLimit(price, pl.upper, pl.lower);
     if (rep.result == wt_option::RiskLimitsEx::CheckResult::REJECT) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "PriceLimit REJECT {}: {} ({})", code, price, rep.reason);
         return false;
     }
@@ -4317,14 +4317,14 @@ std::pair<uint32_t, uint32_t> HftOptionStrategy::executeQuoteIds(
     }
 
     auto ids = _ctx->stra_quote(code.c_str(), bidP, bidQ, askP, askQ, "OptionMM");
-    WTSLogger::log_by_cat("strategy", LL_DEBUG,
+    WTSLogger::log_by_cat("om_quote", LL_DEBUG,
         "Quote: {} bid={}x{} ask={}x{} → ids={},{}",
         code, bidP, bidQ, askP, askQ, ids.first, ids.second);
 
     if (ids.first == 0 && ids.second == 0)
     {
         _forbiddenBackoff[code] = _timeService.nowSeconds(_ctx) + _forbiddenBackoffSec;
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "Quote gateway: {} got empty ids (forbidden/rejected pre-trade), backing off {:.0f}s",
             code, _forbiddenBackoffSec);
         return ids;
@@ -4373,7 +4373,7 @@ OrderIDs HftOptionStrategy::executeOrderIds(const std::string& code, bool isBuy,
     if (ids.empty())
     {
         _forbiddenBackoff[code] = _timeService.nowSeconds(_ctx) + _forbiddenBackoffSec;
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "Order gateway: {} got empty ids (forbidden/rejected pre-trade), backing off {:.0f}s",
             code, _forbiddenBackoffSec);
         return ids;
@@ -4508,12 +4508,12 @@ void HftOptionStrategy::exportFillAttribution(uint32_t tdate)
     int totN = 0; double totEdge = 0, totCap = 0, totLag = 0;
     for (const auto& [code, a] : perCode) {
         totN += a.n; totEdge += a.edge; totCap += a.cap; totLag += a.lag;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "ATTR {} n={} edgeBps={:.2f} |captureBps|={:.2f} lagMs={:.1f}",
             code, a.n, a.edge / a.n, a.cap / a.n, a.lag / a.n);
     }
     if (totN > 0)
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "ATTR TOTAL date={} n={} edgeBps={:.2f} |captureBps|={:.2f} lagMs={:.1f} -> {}",
             tdate, totN, totEdge / totN, totCap / totN, totLag / totN, path);
 
@@ -4659,7 +4659,7 @@ void HftOptionStrategy::checkRiskLimitsEx()
         const double nowSplit = _timeService.nowSeconds(_ctx);
         if (nowSplit - _pnlSplitLastSec >= 60.0) {
             _pnlSplitLastSec = nowSplit;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_risk", LL_INFO,
                 "PnL split (pre-mark): book(pnlToday)={:.0f} full(OTG+grid)={:.0f} "
                 "diff={:.0f} seededNonzero={} futTrackerPos={} futBasis={:.0f} "
                 "futMkt={:.0f}/{:.0f} futActive={} futBookNet={:.0f} futMarkedPnl={:.0f}",
@@ -4671,7 +4671,7 @@ void HftOptionStrategy::checkRiskLimitsEx()
     auto rep = _riskLimitsEx.checkGreeks(pg->delta(), pg->gamma(), pg->vega(), pnlToday);
     bool breach = (rep.result == wt_option::RiskLimitsEx::CheckResult::REJECT);
     if (breach && !_limitsBreached.load()) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_risk", LL_ERROR,
             "RiskLimitsEx GREEKS/DAILYLOSS BREACH: {} (value={:.2f} limit={:.2f})",
             rep.reason, rep.value, rep.limit);
     }
@@ -4801,7 +4801,7 @@ bool HftOptionStrategy::submitAsyncVolFit()
             volFitGoodPointsNeeded(ed->daysToExpiry(), fcfg.vol_fitting_good_points_thresh));
         const size_t ptsUngated = cands.size();
         if (ptsUngated < need || !hasUpside || !hasDownside) {
-            WTSLogger::log_by_cat("strategy", LL_DEBUG,
+            WTSLogger::log_by_cat("om_fit", LL_DEBUG,
                 "AsyncVolFitter exp={} skipped: ptsU={} need={} up={} down={}",
                 exp, ptsUngated, need, hasUpside, hasDownside);
             // Market-readiness: insufficient VALID market points — the market
@@ -4831,7 +4831,7 @@ bool HftOptionStrategy::submitAsyncVolFit()
             // Market IS liquid (ungated set passes) but the nearest-N window
             // is one-sided (forward near the grid edge) — the last accepted
             // curve stays authoritative; no readiness block.
-            WTSLogger::log_by_cat("strategy", LL_DEBUG,
+            WTSLogger::log_by_cat("om_fit", LL_DEBUG,
                 "AsyncVolFitter exp={} defer: nearest {} pts one-sided (keep last curve)",
                 exp, take);
             continue;
@@ -4911,7 +4911,7 @@ void HftOptionStrategy::publishAsyncStress(double now)
         // Never let an old position/session breach panic the new book. Consume
         // the stale result and make the next eligible compute resubmit promptly.
         _lastStressTime = -1e9;
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_risk", LL_DEBUG,
             "STRESS discard stale result seq={} session={}/{} position={}/{} age={:.3f}s",
             report.seq, report.sessionDate, _curSessionDate,
             report.positionVersion, _positionBook.version(),
@@ -4921,24 +4921,24 @@ void HftOptionStrategy::publishAsyncStress(double now)
 
     const auto& g = report.portfolio;
     const auto& w = report.worst;
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_risk", LL_INFO,
         "STRESS worst={:.2f} scenario={} (spot={:.2f} delta={:.2f} gamma={:.4f} vega={:.2f} theta={:.2f})",
         w.pnl, w.scenario.name, report.spot, g.delta, g.gamma, g.vega, g.theta);
     for (const auto& r : report.all) {
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_risk", LL_DEBUG,
             "STRESS {} pnl={:.2f} spot_shock={:.2f} vol_shock={:.2f}",
             r.scenario.name, r.pnl, r.scenario.spot_shock_pct,
             r.scenario.vol_shock);
     }
     if (_stressLimit > 0 && w.pnl < -_stressLimit
         && _tstate.type != wt_option::TradingStateType::Panic) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_risk", LL_ERROR,
             "STRESS limit breached: worst={:.2f} < -{:.2f}, PANIC",
             w.pnl, _stressLimit);
         setState(wt_option::TradingStateType::Panic, "stress_limit");
     }
     for (const auto& er : report.expiries) {
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_risk", LL_DEBUG,
             "STRESS_EXP {} worst={:.2f} scenario={} delta={:.2f}",
             er.expiry, er.worst.pnl, er.worst.scenario.name, er.optionDelta);
     }
@@ -4957,7 +4957,7 @@ void HftOptionStrategy::setExpiryFitReady(uint32_t exp, bool ready, const char* 
     wt_option::ExpiryDataPtr ed = _grid->getExpiryData(exp);
     if (!ed || ed->isFitReady() == ready) return;   // log transitions only
     ed->setFitReady(ready);
-    WTSLogger::log_by_cat("strategy", ready ? LL_INFO : LL_WARN,
+    WTSLogger::log_by_cat("om_fit", ready ? LL_INFO : LL_WARN,
         "MarketReadiness: expiry {} {} — {} (no theo-based quoting/scanning while blocked)",
         exp, ready ? "ready" : "BLOCKED", reason);
 }
@@ -5028,13 +5028,13 @@ void HftOptionStrategy::checkMarginLimits(double nowSec)
 
     if (estMargin > _marginCfg.maxMargin) {
         if (!_limitsBreached.load()) {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_risk", LL_ERROR,
                 "MARGIN GUARD BREACH (estimated): {:.0f} > max {:.0f} → panic latch",
                 estMargin, _marginCfg.maxMargin);
         }
         _limitsBreached = true;
     } else if (estMargin > _marginCfg.maxMargin * _marginCfg.warnRatio) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_risk", LL_WARN,
             "MARGIN GUARD WARNING (estimated): {:.0f} > {:.0f}% of max",
             estMargin, _marginCfg.warnRatio * 100);
     }
@@ -5049,7 +5049,7 @@ void HftOptionStrategy::applyTradingState()
     const bool en = _tstate.enabledFlag();
     const bool pn = _tstate.panickedFlag();
     if (en != _traderCtx->enabled.load() || pn != _traderCtx->panicked.load()) {
-        WTSLogger::log_by_cat("strategy", pn ? LL_WARN : LL_INFO,
+        WTSLogger::log_by_cat("om_recovery", pn ? LL_WARN : LL_INFO,
             "TradingState: {} -> {} ({})  panicked={}",
             wt_option::toString(_tstate.type), _tstate.reason,
             en ? "ON" : "OFF", pn ? "Y" : "N");
@@ -5073,7 +5073,7 @@ void HftOptionStrategy::setState(wt_option::TradingStateType t, const std::strin
     // distinguish an EOD auto-disable (session_end -> recoverable at the
     // next session_begin) from an operator STOP (hotcmd_stop -> persists).
     if (!wt_option::shouldAllowTransition(prev, t, reason, _tstate.reason)) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
             "TradingStateArbiter: ignore downgrade {} -> {} (reason={})",
             wt_option::toString(prev), wt_option::toString(t), reason);
         return;
@@ -5253,7 +5253,7 @@ void HftOptionStrategy::applyParamRangesFromConfig()
             ok = true;
         }
         if (!ok || !(hi >= lo)) {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "param_ranges: '{}' malformed (need [lo,hi] or {{min,max}} with hi>=lo) — ignored",
                 base);
             continue;
@@ -5266,10 +5266,10 @@ void HftOptionStrategy::applyParamRangesFromConfig()
             matched = true;
         }
         if (matched)
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "param_ranges: {} = [{}, {}]", base, lo, hi);
         else
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "param_ranges: unknown param '{}' — ignored", base);
     }
 }
@@ -5434,7 +5434,7 @@ bool HftOptionStrategy::resetHotParam(const std::string& key, std::string& err)
     const double newV = d->read(exp);   // config default (hot map entry gone)
     if (d->persist) writeHotParams();   // key already erased from _hotStamps
     appendParamAudit("RESET:" + key, oldV, newV);
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_cmd", LL_INFO,
         "PARAMRESET: {} {} -> {} (config default)", key, oldV, newV);
     if (!_replayingHotParams)
         pushUiAlert(0, fmt::format("PARAMRESET {}: {} -> {} (config default)",
@@ -5511,7 +5511,7 @@ size_t HftOptionStrategy::replayHotParams() {
         // months (e.g. targ_delta:202612) never replay into the hot maps.
         const auto colon = key.find(':');
         if (colon != std::string::npos && isExpiredExpiryMonth(key.substr(colon + 1))) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "hot-param replay: expired key dropped: {}", key);
             continue;
         }
@@ -5523,19 +5523,19 @@ size_t HftOptionStrategy::replayHotParams() {
         // B12: accept old persisted keys during the deprecation cycle, but
         // never drop them silently. Numeric behavior is intentionally unchanged.
         if (key == "risk_shift_distort_vega" || key == "risk_shift_max_vega")
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "hot-param replay: {} is deprecated; migrate to {}_vol",
                 key, key.c_str());
         std::string err;
         // _cmdHandlers exposes the same hooks the UI SETPARAM uses.
         if (_cmdHandlers.setHotParam(key, value, err)) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "hot-param replayed from disk: {} = {}", key, value);
             ++applied;
         } else {
             // Roll the stamp back out — the value is NOT live.
             _hotStamps.erase(key);
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "hot-param replay FAILED: {} = {} ({})", key, value, err);
         }
     }
@@ -5549,13 +5549,13 @@ size_t HftOptionStrategy::replayHotParams() {
 bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
     auto it = _expiryConfigs.find(exp);
     if (it == _expiryConfigs.end()) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_cmd", LL_WARN,
             "EXPIRYENABLE: expiry {} not configured", exp);
         return false;
     }
     auto& ec = it->second;
     if (ec.enable == enable) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_cmd", LL_INFO,
             "EXPIRYENABLE: expiry {} already {}", exp, enable ? "on" : "off");
         return true;
     }
@@ -5571,7 +5571,7 @@ bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
     } else {
         _compositePricer->setExpiryEnabled(exp, false);
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_cmd", LL_INFO,
         "EXPIRYENABLE: expiry {} quoting -> {} (hot, effective max_qsize={})",
         exp, enable ? "ON" : "OFF", ec.max_qsize);
     _needsRefresh = true;
@@ -5645,7 +5645,7 @@ void HftOptionStrategy::registerCommands()
             return false;
         }
         if (key == "risk_shift_distort_vega" || key == "risk_shift_max_vega")
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "SETPARAM {} is deprecated; use {}_vol", key, key.c_str());
         if (d->perExpiry && _expiryConfigs.count(exp) == 0) {
             err = "expiry not configured: " + std::to_string(exp);
@@ -5663,7 +5663,7 @@ void HftOptionStrategy::registerCommands()
         if (!_replayingHotParams) {
             const std::string warn = hotParamSanityMsg(*d, exp, value);
             if (!warn.empty()) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_cmd", LL_WARN,
                     "hot-param sanity: {}", warn);
                 pushUiAlert(0, "hot-param sanity: " + warn);
             }
@@ -5678,7 +5678,7 @@ void HftOptionStrategy::registerCommands()
                     err = fmt::format("max_qsize {} < min_quote_qty {} "
                         "(obligation floor) — rejected",
                         value, ecIt->second.min_quote_qty);
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_cmd", LL_WARN,
                         "hot-param reject: {} — {}", key, err);
                     return false;
                 }
@@ -5687,7 +5687,7 @@ void HftOptionStrategy::registerCommands()
         const double oldValue = d->read(exp);
         d->write(exp, value);
         _hotUpdatePending.store(true, std::memory_order_release);
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_cmd", LL_INFO,
             "{}: {} = {} (was {})",
             _replayingHotParams ? "hot-param replay" : "UI SETPARAM",
             key, value, oldValue);
@@ -5733,7 +5733,7 @@ void HftOptionStrategy::registerCommands()
             // P1 follow-up: make the channel-fence skip VISIBLE — during a
             // disconnect/SimNow daily-maintenance window CTP physically
             // cannot cancel; the recovery sweep on reconnect covers it.
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "UI CANCELALL skipped: channel fence (not ready or down) — "
                 "recovery sweep will cancel all on reconnect");
             return 0;
@@ -5744,7 +5744,7 @@ void HftOptionStrategy::registerCommands()
             if (rec.done || rec.rejected) continue;
             if (executeCancel(kv.first)) ++n;
         }
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_cmd", LL_INFO,
             "UI CANCELALL: {} cancels issued", n);
         return n;
     };
@@ -5781,7 +5781,7 @@ void HftOptionStrategy::registerCommands()
                 auto otd = od->getTradingData();
                 if (otd && _ctg->onSetQMode(od->getCode(), mode)) ++n;
             }
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "QMODEE: expiry {} mode {} applied to {} contracts", exp, mode, n);
             return true;
         });
@@ -5810,7 +5810,7 @@ double HftOptionStrategy::resolveDeltaPerLot()
     }
     if (!_deltaHedgeLotWarned) {
         _deltaHedgeLotWarned = true;
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_hedge", LL_ERROR,
             "DeltaHedger: cannot resolve delta_per_lot for hedge code '{}'; hedge disabled until configured",
             _primaryHedgeCode);
     }
@@ -5891,7 +5891,7 @@ void HftOptionStrategy::computeCloseSectionEnds()
         if (gaps[i] >= median)
             _closeSectionEnds.insert(secs[i].second % 86400);
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_hedge", LL_INFO,
         "Close flatten: {} daily close(s) from session sections (median gap {}s)",
         _closeSectionEnds.size(), median);
 }
@@ -6032,13 +6032,13 @@ void HftOptionStrategy::on_params_updated()
     // control event, STOP/PANIC could sit behind an empty event loop forever.
     if (_async)
         _async->enqueue_control();
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_cmd", LL_INFO,
         "HftOptionStrategy[{}] PARAMS HOT UPDATE queued", id());
 }
 
 void HftOptionStrategy::applyHotParams()
 {
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_cmd", LL_INFO,
         "HftOptionStrategy[{}] === PARAMS HOT UPDATE ===", id());
 
     // 1. Read hot values into the Composite MM pricer config. GammaScalp is a
@@ -6062,7 +6062,7 @@ void HftOptionStrategy::applyHotParams()
             _wgt_rollema = roll;
         } else if (!_alphaFallbackSkipLogged) {
             _alphaFallbackSkipLogged = true;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "applyHotParams: fallback alpha weights (wgt_*) skipped — "
                 "alpha.mode={} (only legacy mode consumes them)",
                 wt_option::alphaModeName(_compositePricer->effectiveAlphaMode()));
@@ -6134,7 +6134,7 @@ void HftOptionStrategy::applyHotParams()
             for (uint32_t e : exps)
                 pushExpiryHotAware(e, /*enableIt=*/false);
         }
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_cmd", LL_INFO,
             "  alpha weights (mode={}, legacy-only): vega={} frontfut={} delta={} atmsig={} rollema={} | volcurve_weight={}"
             " | sticky_base={} improve_retreat={} shock_ticks={}",
             wt_option::alphaModeName(_compositePricer->effectiveAlphaMode()),
@@ -6145,7 +6145,7 @@ void HftOptionStrategy::applyHotParams()
     // 2. Update TPS
     int32_t newTps = hotVal(_hot.max_tps, _maxTPS);
     if (newTps != _maxTPS && _ctg) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_cmd", LL_INFO,
             "  maxTPS: {} → {}", _maxTPS, newTps);
         _maxTPS = newTps;
         _ctg->setMaxTransactionsPerSec(_maxTPS);
@@ -6199,7 +6199,7 @@ void HftOptionStrategy::applyHotParams()
         // R9: structured dispatch via the command bus (ORDER/CANCEL/STOP/...)
         std::string err;
         if (!_cmdBus.dispatch(cmd, err)) {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
                 "CommandBus rejected '{}': {}", cmd, err);
         }
         // Clear the command (reset shared memory string)

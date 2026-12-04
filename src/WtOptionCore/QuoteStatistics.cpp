@@ -28,7 +28,7 @@ namespace wt_option {
 bool QuoteStats::setSessionInfo(wtp::WTSSessionInfo* sessInfo, const char* codeForLog) {
     _sessionInfo = sessInfo;
     if (!sessInfo) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "QuoteStats: {} setSessionInfo nullptr, stats DISABLED",
             codeForLog ? codeForLog : "");
         return false;
@@ -47,7 +47,7 @@ bool QuoteStats::setSessionInfo(wtp::WTSSessionInfo* sessInfo, const char* codeF
     }
     _sessionTotalSec = totalMin * 60;
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "QuoteStats: {} session total={}min ({} sections)",
         codeForLog ? codeForLog : "", totalMin, sections.size());
     return true;
@@ -248,13 +248,13 @@ void QuoteStatistics::onSessionBegin(uint32_t date) {
     // P1 batch-3.3: same-day restart restores the persisted counters so the
     // exchange's per-day cancel/order limits keep accruing across restarts.
     if (loadFromDisk(date)) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "QuoteStatistics: session begin date={} — counters restored from disk", date);
     } else {
         for (auto& pair : m_stats) {
             pair.second.onSessionStart();
         }
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "QuoteStatistics: session begin date={}", date);
     }
     _countersDirty = false;
@@ -268,7 +268,7 @@ void QuoteStatistics::onSessionEnd() {
     }
 
     auto summary = getSessionSummary();
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "QuoteStatistics session {} summary: codes={} bilateralRatio={:.1f}% "
         "spread={:.2f}ticks fillRatio={:.1f}% cancelRatio={:.1f}% "
         "avgLatency={}us orders={} fills={} cancels={} rejects={} switches={}",
@@ -458,7 +458,7 @@ bool QuoteStatistics::loadFromDisk(uint32_t date) {
                            (uint32_t)std::stoul(c), (uint32_t)std::stoul(r));
         ++restored;
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "QuoteStatistics: restored counters for {} contracts (tdate={})", restored, date);
     return restored > 0;
 }

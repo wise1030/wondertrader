@@ -203,7 +203,7 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
         }
     }
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "OTG::onAddOption created OTD for {}", code);
 }
 
@@ -213,7 +213,7 @@ void OptionTradingGrid::onAddExpiry(const ExpiryDataPtr& ed)
     auto it = m_hedgeOverrides.find(ed->getExpiry());
     if (it != m_hedgeOverrides.end() && !it->second.empty()) {
         ed->setHedgeCode(it->second);
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "OTG hedge override: exp={} hedge={}", ed->getExpiry(), it->second);
     }
     auto existing = m_tblExpiryTradingData.find(ed->getExpiry());
@@ -440,7 +440,7 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
 
     m_tblExpiryTradingData[ed->getExpiry()] = etd;
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "OTG::__createExpiryTradingData exp={} hedge={}", ed->getExpiry(), hedgeCode);
 
     return etd;

@@ -70,7 +70,7 @@ public:
 
         const double mae = m_sumAbsErr / m_resolved;
         const double hitRate = 100.0 * m_hits / m_resolved;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
             "PredictionEvaluator: resolved={} hitRate={:.1f}% MAE={:.4f} pending={}",
             m_resolved, hitRate, mae, m_pending.size());
     }

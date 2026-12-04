@@ -57,7 +57,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     if (m_cancelStuck) {
         if (now - m_lastCancelStuckLog > 5.0) {
             m_lastCancelStuckLog = now;
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "OQM: {} cancel ack stuck (retries exhausted), suppressing new orders", m_code);
         }
         return 0;
@@ -75,7 +75,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
 
     // Enhancement: PositionGuard - check before trading
     if (m_positionGuard && !m_positionGuard->isOK()) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM: {} PositionGuard DISABLED, skipping updateOrders", m_code);
         return 0;
     }
@@ -129,7 +129,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
                     if (!canCancel()) {
                         if (!m_ttlGateLogged) {
                             m_ttlGateLogged = true;
-                            WTSLogger::log_by_cat("strategy", LL_WARN,
+                            WTSLogger::log_by_cat("om_quote", LL_WARN,
                                 "OQM: {} TTL cancel blocked by canCancel gate "
                                 "(numCancel={} >= trueMax={}) — order left resting",
                                 m_code, m_numCancel, getTrueMaxCancels());
@@ -148,7 +148,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
 
     // STP: prevent self-crossing
     if (!newBid.empty() && !newAsk.empty() && is_crossed(newBid.px(), newAsk.px())) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM STP: {} bid {} >= ask {}, skip", m_code, newBid.px(), newAsk.px());
         return 0;
     }
@@ -178,7 +178,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     if (!newAsk.empty() && !blockAsk) potentialPos -= static_cast<int32_t>(askQty);
 
     if (m_cfg.check_potential_position && std::abs(potentialPos) > static_cast<int32_t>(m_cfg.max_position)) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM: {} potential position {} > max {}", m_code, potentialPos, m_cfg.max_position);
         cancelSide(true);
         cancelSide(false);
@@ -189,7 +189,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     if (m_cfg.hard_flat_after_n_fills > 0 && m_numFill >= m_cfg.hard_flat_after_n_fills) {
         if (!m_hardFlatMode) {
             m_hardFlatMode = true;
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
                 "OQM: {} HARD FLAT triggered (fills={})", m_code, m_numFill);
         }
     }
@@ -212,7 +212,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
         && m_numReject >= m_cfg.hard_flat_after_n_new_orders) {
         if (!m_hardFlatMode) {
             m_hardFlatMode = true;
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "OQM: {} HARD FLAT after {} entrust rejects — cancelling both sides",
                 m_code, m_numReject);
         }
@@ -230,7 +230,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
         if (!(m_cfg.reject_release_sec > 0 && quiet >= m_cfg.reject_release_sec)) {
             if (!m_rejectOnlyLogged) {
                 m_rejectOnlyLogged = true;
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_quote", LL_WARN,
                     "OQM: {} REJECT-ONLY entered (entrust rejects={} >= {}); new orders suppressed",
                     m_code, m_numReject, m_cfg.reject_max_new_orders);
             }
@@ -240,7 +240,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
         m_numReject = 0;
         m_rejectRetryCount = 0;
         m_rejectOnlyLogged = false;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "OQM: {} REJECT-ONLY released after {:.0f}s without new rejects",
             m_code, quiet);
     }
@@ -251,7 +251,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     if (isCancelSoftWarn()) {
         if (!m_cancelSoftLogged) {
             m_cancelSoftLogged = true;
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
                 "OQM: {} cancel soft warn (cancels={})", m_code, m_numCancel);
         }
     } else {
@@ -272,7 +272,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
             uint32_t q = bidQty;
             if (!m_preTradeCheck(m_code, true, newBid.px(), q, m_position, reason)) {
                 blockBid = true;
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_quote", LL_WARN,
                     "OQM: {} bid blocked by pre-trade limits: {}", m_code, reason);
             } else if (q != bidQty) {
                 bidQty = q;   // checker truncated
@@ -282,7 +282,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
             uint32_t q = askQty;
             if (!m_preTradeCheck(m_code, false, newAsk.px(), q, m_position, reason)) {
                 blockAsk = true;
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_quote", LL_WARN,
                     "OQM: {} ask blocked by pre-trade limits: {}", m_code, reason);
             } else if (q != askQty) {
                 askQty = q;
@@ -656,7 +656,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
             m_rejectRetryCount++;
             m_lastRejectTime = m_getTime ? m_getTime() : 0;
             m_retryPending = true;
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
                 "OQM reject retry: {} attempt {}/{} pending",
                 m_code, m_rejectRetryCount, m_rejectMaxRetries);
         }
@@ -714,7 +714,7 @@ bool OptionQuoteManager::onOrderRejected(uint32_t localid)
     if (m_rejectRetryCount < m_rejectMaxRetries) {
         m_rejectRetryCount++;
         m_retryPending = true;
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM reject retry (entrust): {} attempt {}/{} pending",
             m_code, m_rejectRetryCount, m_rejectMaxRetries);
     }
@@ -740,7 +740,7 @@ void OptionQuoteManager::onFill(uint32_t localid, bool isLong,
             // void-cast to keep the instrumentation explicit.
             (void)lateFill;
             m_numLateFills++;
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
                 "OQM late fill: {} {}@{} ({}s after update cycle #{})",
                 m_code, fill_qty, fill_px,
                 now - m_lastUpdateCycleTime, m_numLateFills);
@@ -814,7 +814,7 @@ bool OptionQuoteManager::isGuardOK() const {
 
 void OptionQuoteManager::setScaleFactor(double scale) {
     m_runtimeScale = std::max(0.0, std::min(1.0, scale));
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "OQM: {} scale factor set to {:.2f}", m_code, m_runtimeScale);
 }
 
@@ -850,7 +850,7 @@ void OptionQuoteManager::resetCounters() {
     m_ttlGateLogged = false;   // L2: re-arm the one-shot TTL gate warn per session
     m_cancelSoftLogged = false;
     m_stopCancelGateLogged = false;
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "OQM: {} counters reset (session begin)", m_code);
 }
 
@@ -868,7 +868,7 @@ void OptionQuoteManager::resetGuards() {
     m_retryPending = false;
     m_cancelStuck = false;
     m_cancelSoftLogged = false;
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "OQM: {} guards reset (channel ready) — day counters kept (cancels={}, newOrders={})",
         m_code, m_numCancel, m_numNewOrders);
 }
@@ -882,7 +882,7 @@ void OptionQuoteManager::notePermanentReject() {
     if (m_rejectRetryCount < m_rejectMaxRetries || m_retryPending) {
         m_rejectRetryCount = m_rejectMaxRetries;
         m_retryPending = false;
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM: {} permanent reject — retry budget exhausted, no re-send", m_code);
     }
 }
@@ -931,7 +931,7 @@ void OptionQuoteManager::applyOffsetGuard(uint32_t& qty, bool isBuy)
     if ((int32_t)qty <= closeable) return;
 
     uint32_t capped = closeable > 0 ? (uint32_t)closeable : 0;
-    WTSLogger::log_by_cat("strategy", LL_WARN,
+    WTSLogger::log_by_cat("om_quote", LL_WARN,
         "OQM offset-guard {}: close-direction {} {} -> capped to closeable {}",
         m_code, isBuy ? "buy" : "sell", qty, capped);
     qty = capped;
@@ -948,7 +948,7 @@ void OptionQuoteManager::dumpCountersCsv(const std::string& path) const
         static std::atomic<uint64_t> s_dumpFail{0};
         const uint64_t n = ++s_dumpFail;
         if (n <= 20 || n % 100 == 0)
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
                 "OQM: counter dump FAILED to open {} (count={}) — per-day "
                 "cancel/order statistics are NOT being persisted", path, n);
         return;
@@ -984,7 +984,7 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
                 if (!o.presumedDead || o.unknownLiveAlerted) continue;
                 if (now - o.presumedDeadTime > m_cfg.presumed_dead_ttl_sec) {
                     o.unknownLiveAlerted = true;
-                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                    WTSLogger::log_by_cat("om_quote", LL_ERROR,
                         "OQM: {} swept order id={} still unknown-live after {:.0f}s; "
                         "side remains blocked until terminal/reconcile",
                         m_code, o.localid, m_cfg.presumed_dead_ttl_sec);
@@ -1012,7 +1012,7 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
                 o.cancelRetry++;
                 o.cancelSentTime = now;
                 sendCancelById(o.localid);
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_quote", LL_WARN,
                     "OQM: {} cancel ack timeout ({:.0f}ms), retry #{}/{} id={}",
                     m_code, m_cfg.cancel_ack_timeout_ms, o.cancelRetry,
                     m_cfg.cancel_max_retries, o.localid);
@@ -1028,7 +1028,7 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
         // frozen until a terminal callback arrives.
         sendCancelAll();
         m_cancelStuck = true;
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "OQM: {} cancel ack lost after {} retries, cancelAll sweep issued; instrument frozen",
             m_code, m_cfg.cancel_max_retries);
     }
@@ -1047,7 +1047,7 @@ uint32_t OptionQuoteManager::sendCancelAll() {
     // orders stay blocking until a terminal callback / explicit reconcile.
     const uint32_t sent = m_cancelAll();
     if (sent == 0) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "OQM: {} contract-wide cancel returned 0 — orders remain blocking; "
             "no presumed-dead marking and no cancel-count fallback",
             m_code);
@@ -1075,7 +1075,7 @@ uint32_t OptionQuoteManager::sendCancelAll() {
     // engine returned 0 and let presumed-dead TTL hide real layers.
     m_numCancel += static_cast<int32_t>(sent);
     m_orderMarketTracker.clear();
-    WTSLogger::log_by_cat("strategy", LL_WARN,
+    WTSLogger::log_by_cat("om_quote", LL_WARN,
         "OQM: {} cancelAll sweep issued, {} local orders presumed-dead, "
         "cancels sent {} (day total {})",
         m_code, marked, sent, m_numCancel);
@@ -1086,7 +1086,7 @@ int32_t OptionQuoteManager::cancelSide(bool isBuy, bool ignore_daily_gate) {
     auto& orders = isBuy ? m_bidOrders : m_askOrders;
     int32_t sent = 0;  // B22a: count cancels issued THIS call
     if (ignore_daily_gate && !canCancel() && !m_stopCancelGateLogged) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "OQM: {} stop/reconcile cancel bypasses exhausted day gate "
             "(cancels={}); exchange may reject, but attempting is safer than "
             "silently leaving orders resting",

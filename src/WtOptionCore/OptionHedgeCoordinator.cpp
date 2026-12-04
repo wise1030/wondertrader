@@ -236,12 +236,12 @@ void OptionHedgeCoordinator::onTerminal(uint32_t localid, TermAction action)
     switch (action) {
     case TermAction::Reject:
         ++m_rejectStreak;
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_hedge", LL_DEBUG,
             "HedgeCoordinator: reject streak -> {}", m_rejectStreak);
         break;
     case TermAction::Reset:
         if (m_rejectStreak != 0) {
-            WTSLogger::log_by_cat("strategy", LL_DEBUG,
+            WTSLogger::log_by_cat("om_hedge", LL_DEBUG,
                 "HedgeCoordinator: streak reset (hedge order terminal)");
             m_rejectStreak = 0;
         }

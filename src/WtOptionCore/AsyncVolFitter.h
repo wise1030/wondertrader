@@ -232,7 +232,7 @@ private:
                     static std::atomic<uint64_t> s_l1Reject{0};
                     const uint64_t n = ++s_l1Reject;
                     if (n <= 20 || n % 100 == 0)
-                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                        WTSLogger::log_by_cat("om_fit", LL_WARN,
                             "AsyncVolFitter exp={} fit rejected by dataset gate: {} "
                             "(atmVol={:.4f} n={} count={})",
                             s.expiry, why, s.atmVol, s.points.size(), n);
@@ -263,7 +263,7 @@ private:
                 static std::atomic<uint64_t> s_mainFail{0};
                 const uint64_t n = ++s_mainFail;
                 if (n <= 20 || n % 100 == 0)
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_fit", LL_WARN,
                         "AsyncVolFitter exp={} main curve '{}' fit failed at weight={:.2f} "
                         "— expiry not published (count={})",
                         s.expiry, m_curveType, w, n);
@@ -273,7 +273,7 @@ private:
                 static std::atomic<uint64_t> s_c2Fail{0};
                 const uint64_t n = ++s_c2Fail;
                 if (n <= 20 || n % 100 == 0)
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_fit", LL_WARN,
                         "AsyncVolFitter exp={} curve2 '{}' fit failed at weight={:.2f} "
                         "— expiry not published (count={})",
                         s.expiry, m_curve2Type, w, n);
@@ -285,7 +285,7 @@ private:
                 static std::atomic<uint64_t> s_mainSkip{0};
                 const uint64_t n = ++s_mainSkip;
                 if (n <= 20 || n % 500 == 0)
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_fit", LL_INFO,
                         "AsyncVolFitter exp={} curve1 unfit — linear pricing "
                         "(weight=0, gate-only mirror failed, count={})",
                         s.expiry, n);

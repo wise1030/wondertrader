@@ -158,7 +158,7 @@ void OptionAsyncEventProcessor::start()
 {
     _worker_running = true;
     _worker = std::thread(&OptionAsyncEventProcessor::worker_loop, this);
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "OptionAsyncEventProcessor started (double-queue: md_spsc + trader_mutex)");
 }
 
@@ -191,12 +191,12 @@ void OptionAsyncEventProcessor::stop()
     AsyncEvent drop;
     while (_md_queue.pop(drop)) {}
     if (!remaining.empty()) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
             "OptionAsyncEventProcessor: draining {} queued events at shutdown",
             remaining.size());
         dispatchEvents(remaining);
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO, "OptionAsyncEventProcessor stopped");
+    WTSLogger::log_by_cat("om_recovery", LL_INFO, "OptionAsyncEventProcessor stopped");
 }
 
 //=============================================================================
@@ -307,7 +307,7 @@ bool OptionAsyncEventProcessor::push_trader(AsyncEvent&& ev)
 
         if (_trader_queue.size() >= kMaxTraderQueue) {
             _queue_drops.fetch_add(1, std::memory_order_relaxed);
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                 "AEP trader queue full after backpressure wait; trader event dropped");
             return false;
         }
@@ -478,7 +478,7 @@ void OptionAsyncEventProcessor::worker_loop()
             const int64_t elapsed = static_cast<int64_t>(now) -
                                     static_cast<int64_t>(_last_warning_time);
             if (elapsed > 5000 || elapsed < -3600000) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
                     "OPTION ASYNC QUEUE BOTTLENECK! size={}, drops={}",
                     queue_size, _queue_drops.load(std::memory_order_relaxed));
                 _last_warning_time = now;
@@ -564,10 +564,10 @@ void OptionAsyncEventProcessor::dispatchEvents(std::vector<AsyncEvent>& events)
 
         if (_cbs.on_batch_complete) _cbs.on_batch_complete();
     } catch (const std::exception& e) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR,
             "Async worker batch exception: {} (batch skipped)", e.what());
     } catch (...) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_recovery", LL_ERROR,
             "Async worker unknown exception (batch skipped)");
     }
 }

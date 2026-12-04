@@ -187,7 +187,7 @@ void CompositeOptionPricer::enableExpiry(uint32_t exp, double deltaMin, double d
         erc.sprd_atmvol = 0.1;
         erc.sprd_corr = 0.0;
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "CompositeOptionPricer::enableExpiry {} enable={} delta=[{},{}] sprd_fwd={} sprd_atmvol={}{}",
         exp, erc.enable, erc.delta_min, erc.delta_max, erc.sprd_fwd, erc.sprd_atmvol,
         ret.second ? " (cold defaults)" : " (preserved)");
@@ -334,7 +334,7 @@ bool CompositeOptionPricer::computeValues(OptionGrid* grid) {
 
     double refpx = grid->getUnderlyingPrice();
     if (refpx <= 0) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "CompositeOptionPricer: bad underlying price %.4f, skipping compute", refpx);
         return false;
     }
@@ -519,7 +519,7 @@ void CompositeOptionPricer::computeValues_SLOW(OptionGrid* grid) {
             for (const auto& v : grid->expiries()) {
                 if (v.second && !v.second->isForwardReady()) notReady++;
             }
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "SLOW #{}: priced={}/{} fwdNotReady expiries={}",
                 s_slowDiag, priced, grid->numOptions(), notReady);
         }
@@ -1038,7 +1038,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         double& last = m_quoteInputLast[option->getCode()];
         if (nowD - last >= 30000.0) {
             last = nowD;
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "QuoteInputGuard {} theo={} cost={} halfSpread={} shiftRaw={} — quote cleared",
                 option->getCode(), mid, our_cost, halfSpread, shiftRaw);
         }
@@ -1270,7 +1270,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         double& last = m_quoteCrossLast[option->getCode()];
         if (nowD - last >= 30000.0) {
             last = nowD;
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "QuoteCrossGuard {} bid={:.1f} ask={:.1f} center={:.1f} raw={:.1f}/{:.1f} "
                 "mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={} — pair withdrawn",
                 option->getCode(), checkedBid.px(), checkedAsk.px(), quoteCenter,
@@ -1309,7 +1309,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         double& last = m_shiftClampLast[option->getCode()];
         if (nowD - last >= 30000.0) {
             last = nowD;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "ShiftClamp {} shiftRaw={:.1f} -> {:.1f} (our_cost={:.1f} alpha={:.1f} adj={:.1f} ddAdj={:.1f}) "
                 "half={:.1f} center={:.1f} raw={:.1f}/{:.1f} pricer={:.1f}/{:.1f} pricerSprd={:.1f} "
                 "mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={}",
@@ -1328,7 +1328,7 @@ void CompositeOptionPricer::computeOurMarkets(OptionData* option, StrikeData* sd
         double& last = m_spreadDiagLast[option->getCode()];
         if (nowD - last >= 30000.0) {
             last = nowD;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "SpreadDiag {} theo={:.1f} vega={:.2f} cost={:.2f} half={:.2f} center={:.1f} "
                 "alpha={:.2f} adj={:.2f} ddAdj={:.2f} widen={:.2f} raw={:.1f}/{:.1f} "
                 "pricer={:.1f}/{:.1f} pricerSprd={:.1f} mkt={:.1f}/{:.1f} tb={} ta={} pb={} pa={}",
@@ -1819,7 +1819,7 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
                 details.resize(MAX_ALPHA_DIAG_DETAILS);
                 details += "...[truncated]";
             }
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "AlphaDiag {} mode=signals alpha={:.6g} (vega_px={:.6g} delta_px={:.6g}){}",
                 code, black_values.alpha().total, alpha_vega_px, alpha_delta_px, details);
         }
@@ -1978,7 +1978,7 @@ void CompositeOptionPricer::setPanic() {
         m_panicBlackoutSec = quote_risk::escalateBlackout(
             age, m_panicBlackoutSec, config().panic_blackout_interval, 1800.0);
         if (m_panicBlackoutSec > config().panic_blackout_interval) {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "CompositeOptionPricer: panic re-armed after {:.0f}s (blackout {:.0f}s "
                 "not expired) — escalating blackout to {:.0f}s",
                 age, m_panicBlackoutSec, m_panicBlackoutSec);

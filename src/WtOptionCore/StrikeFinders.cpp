@@ -20,7 +20,7 @@ uint32_t CffexIOStrikeFinder::getStrikeInterval() const
     default:
         // Original threw for WEEKLY (no weekly IO series at migration time);
         // we degrade to the monthly grid instead of crashing a worker thread.
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "CffexIOStrikeFinder: WEEKLY unsupported, falling back to 50-point grid");
         return 50;
     }
@@ -42,7 +42,7 @@ uint32_t DceMOStrikeFinder::getStrikeInterval(double price) const
         else if (price < 5000) return 50;
         else                   return 100;
     default:
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "DceMOStrikeFinder: WEEKLY unsupported, falling back to tiered grid");
         return (price < 2000) ? 25 : (price < 5000 ? 50 : 100);
     }

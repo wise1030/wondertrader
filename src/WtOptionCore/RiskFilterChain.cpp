@@ -15,7 +15,7 @@ FilterResult RiskFilterChain::execute(FilterContext& ctx) {
     for (auto& f : m_filters) {
         FilterResult r = f->process(ctx);
         if (r == FilterResult::REJECTED) {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_risk", LL_WARN,
                 "RiskFilter {} REJECTED {} {}: {}",
                 f->name(), ctx.code, ctx.qty, ctx.rejectReason);
             return FilterResult::REJECTED;
@@ -119,7 +119,7 @@ FilterResult MaxNewOrdersFilter::process(FilterContext& ctx) {
     if (m_hardFlatLimit > 0 && ctx.numReject >= m_hardFlatLimit) {
         if (!m_hardFlatLogged) {
             m_hardFlatLogged = true;
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_risk", LL_ERROR,
                 "MaxNewOrders HARD FLAT: {} entrust rejects={} — rejecting all new orders",
                 ctx.code, ctx.numReject);
         }
@@ -180,13 +180,13 @@ FilterResult OptionsShortLimitFilter::process(FilterContext& ctx) {
              isCall ? "call" : "put", cur, add, limit);
     ctx.rejectReason = buf;
     if (allowed <= 0) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_risk", LL_WARN,
             "OptionsShortLimit REJECT {}: {}", ctx.code, ctx.rejectReason);
         return FilterResult::REJECTED;
     }
     // Truncate to what still fits below the cap
     ctx.modifiedQty = static_cast<uint32_t>(allowed);
-    WTSLogger::log_by_cat("strategy", LL_WARN,
+    WTSLogger::log_by_cat("om_risk", LL_WARN,
         "OptionsShortLimit MODIFY {} {} -> qty={}", ctx.code, ctx.rejectReason, allowed);
     return FilterResult::MODIFIED;
 }

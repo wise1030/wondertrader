@@ -100,7 +100,7 @@ void ControllableTradingGrid::onScannerHit(const ScannerHitEvent& event) {
             || event.signal < last * (1.0 + m_scanRefireGrowth)) {
             m_throttledHits++;
             if (m_throttledHits <= 5 || m_throttledHits % 1000 == 0)
-                WTSLogger::log_by_cat("strategy", LL_DEBUG,
+                WTSLogger::log_by_cat("om_quote", LL_DEBUG,
                     "CTG::onScannerHit THROTTLED {} signal={:.2f} last={:.2f} dt={:.2f}s cooldown={:.1f}",
                     code, event.signal, last, now - it->second, m_scanCooldownSec);
             return;
@@ -109,11 +109,11 @@ void ControllableTradingGrid::onScannerHit(const ScannerHitEvent& event) {
     m_lastHitTime[code] = now;
     m_lastHitSignal[code] = event.signal;
     if (m_throttledHits == 0 && m_lastHitTime.size() == 1)
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_quote", LL_DEBUG,
             "CTG::onScannerHit throttle armed: cooldown={:.1f}s growth={:.2f} now={:.2f}",
             m_scanCooldownSec, m_scanRefireGrowth, now);
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "CTG::onScannerHit {} signal={:.4f} reason={}",
         code, event.signal, event.reason);
 
@@ -136,7 +136,7 @@ void ControllableTradingGrid::tradingStopMidDay() {
         // callback wired (unit tests).
         if (m_sessionStopCb) m_sessionStopCb(true);
         else m_ctx->enabled = false;
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "CTG::tradingStopMidDay - trading disabled");
         refresh();
         // CRITICAL: drainPendingQuotes unconditionally to actually send CANCEL
@@ -153,7 +153,7 @@ void ControllableTradingGrid::resumeTrading() {
         // setState()/applyTradingState(), the single writer of enabled.
         if (m_sessionStopCb) m_sessionStopCb(false);
         else m_ctx->enabled = true;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "CTG::resumeTrading — trading enabled");
     }
 }
@@ -190,7 +190,7 @@ bool ControllableTradingGrid::onSetQMode(const std::string& code, const std::str
         }
     }
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "CTG::onSetQMode {} -> {}", code, modeStr);
     return true;
 }
@@ -217,7 +217,7 @@ void ControllableTradingGrid::onAddExpiry(const ExpiryDataPtr& ed) {
     bool isReady = ed->isValuesReady();
     m_expiryReady[exp] = isReady;
     if (isReady && !wasReady) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "CTG: Expiry {} values ready (fwd={} fit={})",
             exp, ed->isForwardReady(), ed->isFitReady());
     }
@@ -292,7 +292,7 @@ void ControllableTradingGrid::refresh() {
                     double& last = m_quoteCrossLast[od->getCode()];
                     if (now < last || now - last >= 30.0) {
                         last = now;
-                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                        WTSLogger::log_by_cat("om_quote", LL_WARN,
                             "QuoteCrossGuard CTG {} bid={:.1f} ask={:.1f} — post-merge pair withdrawn",
                             od->getCode(), mergedBid.px(), mergedAsk.px());
                     }
@@ -632,7 +632,7 @@ void ControllableTradingGrid::applyBatchValidation() {
             }
             break;
         }
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "BatchValidate: veto {} {} (rank={} qty={} {})",
             L.code, L.isBuy ? "bid" : "ask", L.rank, L.qty, res.reasons[k]);
     }
@@ -715,7 +715,7 @@ void ControllableTradingGrid::drainPendingQuotes() {
     // then moved back to m_pendingQuotes for the next refresh() cycle.
     // refresh() now preserves them via swap + prepend.
     if (m_txDrop > 0) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
             "CTG: {} quotes dropped (TPS limit {} reached, txCount={})",
             m_txDrop, txnLimit, m_txCount);
         // Move dropped quotes back to pending for next cycle

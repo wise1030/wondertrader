@@ -88,7 +88,7 @@ bool PowerVolCurve::fit(const dataset_t& src_pts)
     }
 
     if (xs.size() < 3) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "PowerVolCurve::fit: only {} usable points (need >=3), keep previous params",
             xs.size());
         return false;
@@ -107,7 +107,7 @@ bool PowerVolCurve::fit(const dataset_t& src_pts)
 
     const double det = S0 * S2 - S1 * S1;
     if (!std::isfinite(det) || std::fabs(det) < 1e-12) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "PowerVolCurve::fit: degenerate normal matrix (det={:.3e}), keep previous params", det);
         return false;
     }
@@ -115,7 +115,7 @@ bool PowerVolCurve::fit(const dataset_t& src_pts)
     const double lnA = (S2 * T0 - S1 * T1) / det;
     const double b   = (S0 * T1 - S1 * T0) / det;
     if (!std::isfinite(lnA) || !std::isfinite(b)) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "PowerVolCurve::fit: non-finite solution, keep previous params");
         return false;
     }
@@ -144,7 +144,7 @@ bool PowerVolCurve::fit(const dataset_t& src_pts)
         || !std::isfinite(wingLo) || wingLo < 0.05
         || !std::isfinite(wingHi) || wingHi < 0.05
         || maxResid > 0.4) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "PowerVolCurve::fit: rejected (a={:.4f} b={:.4f} c={:.2f} level={:.3f} "
             "wing=[{:.3f},{:.3f}] maxResid={:.3f})",
             m_a, m_b, m_c, level, wingLo, wingHi, maxResid);
@@ -153,7 +153,7 @@ bool PowerVolCurve::fit(const dataset_t& src_pts)
 
     m_bInitialized = true;
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "PowerVolCurve::fit: n={} a={:.4f} b={:.4f} c={:.2f}",
         xs.size(), m_a, m_b, m_c);
     return true;

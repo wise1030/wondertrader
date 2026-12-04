@@ -13,7 +13,7 @@ void PositionGuard::applyUndoIfDue(double now) {
         return;   // still inside the window, keep waiting for a fill
 
     // Window expired without an explaining fill -> commit the adjustment
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_risk", LL_INFO,
         "PositionGuard: optimistic adjustment committed ({:+d}), internal={}",
         m_pendingAdjust, m_internalPos);
     m_pendingAdjust = 0;
@@ -42,7 +42,7 @@ void PositionGuard::onFill(bool isBuy, uint32_t qty) {
         double now = m_getTime();
         if ((now - m_pendingAdjustTime) < m_cfg.undoWindowSec) {
             m_internalPos -= m_pendingAdjust;
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_risk", LL_INFO,
                 "PositionGuard: UNDO optimistic adjust ({:+d}) on fill, internal={}",
                 m_pendingAdjust, m_internalPos);
             m_pendingAdjust = 0;
@@ -54,13 +54,13 @@ void PositionGuard::onFill(bool isBuy, uint32_t qty) {
         double now = m_getTime ? m_getTime() : 0;
         if (now - m_lastAlertTime >= m_cfg.alertCooldownSec || m_lastAlertTime == 0) {
             m_lastAlertTime = now;
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_risk", LL_ERROR,
                 "PositionGuard DISCREPANCY: internal={} broker={} diff={}",
                 m_internalPos, m_brokerPos, diff);
 
             if (m_cfg.disableOnBreach && !m_disabled) {
                 m_disabled = true;
-                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                WTSLogger::log_by_cat("om_risk", LL_ERROR,
                     "PositionGuard: TRADING DISABLED due to position discrepancy");
             }
 
@@ -84,7 +84,7 @@ void PositionGuard::onBrokerPosition(bool isLong, double vol) {
         m_initialized = true;
         m_disabled = false;
         m_lastBrokerUpdate = m_getTime ? m_getTime() : 0;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_risk", LL_INFO,
             "PositionGuard: initialized from broker pos={}", signedVol);
         return;
     }
@@ -108,7 +108,7 @@ void PositionGuard::onBrokerPosition(bool isLong, double vol) {
     if (std::abs(diff) > std::max(m_cfg.tolerance, 0)) {
         // C1: clamp — broker wins when the divergence blows past clampLimit
         if (m_cfg.clampLimit != 0 && std::abs(diff) > m_cfg.clampLimit) {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_risk", LL_WARN,
                 "PositionGuard CLAMP: internal={} -> broker={} (diff={} > limit={})",
                 m_internalPos, m_brokerPos, diff, m_cfg.clampLimit);
             m_internalPos = m_brokerPos;
@@ -118,7 +118,7 @@ void PositionGuard::onBrokerPosition(bool isLong, double vol) {
             m_pendingAdjust = -diff;                 // adjustment that would align
             m_internalPos = m_brokerPos;             // apply optimistically
             m_pendingAdjustTime = now;
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_risk", LL_WARN,
                 "PositionGuard: optimistic adjust {:+d} (undo window {:.1f}s)",
                 m_pendingAdjust, m_cfg.undoWindowSec);
             diff = 0;
@@ -130,13 +130,13 @@ void PositionGuard::onBrokerPosition(bool isLong, double vol) {
     if (std::abs(diff) > m_cfg.tolerance) {
         if (now - m_lastAlertTime >= m_cfg.alertCooldownSec || m_lastAlertTime == 0) {
             m_lastAlertTime = now;
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_risk", LL_ERROR,
                 "PositionGuard DISCREPANCY (broker update): internal={} broker={} diff={}",
                 m_internalPos, m_brokerPos, diff);
 
             if (m_cfg.disableOnBreach && !m_disabled) {
                 m_disabled = true;
-                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                WTSLogger::log_by_cat("om_risk", LL_ERROR,
                     "PositionGuard: TRADING DISABLED due to position discrepancy");
             }
 
@@ -144,7 +144,7 @@ void PositionGuard::onBrokerPosition(bool isLong, double vol) {
         }
     } else if (m_disabled) {
         m_disabled = false;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_risk", LL_INFO,
             "PositionGuard: discrepancy resolved (diff={}), trading re-enabled", diff);
     }
 }
@@ -155,7 +155,7 @@ void PositionGuard::reconcile() {
     m_disabled = false;
     m_initialized = true;
     m_lastBrokerUpdate = m_getTime ? m_getTime() : 0;
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_risk", LL_INFO,
         "PositionGuard: reconciled to broker pos={}", m_brokerPos);
 }
 

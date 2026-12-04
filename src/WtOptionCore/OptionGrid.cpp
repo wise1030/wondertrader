@@ -47,7 +47,7 @@ OptionGrid::OptionGrid(const std::string& optionProduct,
     if (pos != std::string::npos)
         m_exchange = underlyingCode.substr(0, pos);
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "OptionGrid created: product={} underlying={}", optionProduct, underlyingCode);
 }
 
@@ -110,7 +110,7 @@ void OptionGrid::setExpiryUnderlying(uint32_t expiry, const std::string& code) {
         if (e == expiry) return;
     }
     vec.push_back(expiry);
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "OptionGrid: expiry {} underlying registered as '{}'", expiry, code);
 }
 
@@ -350,7 +350,7 @@ OptionDataPtr OptionGrid::__createOption(const std::string& stdCode) {
         return it->second;
 
     if (!CodeHelper::isStdChnFutOptCode(stdCode.c_str())) {
-        WTSLogger::log_by_cat("strategy", LL_WARN, "OptionGrid: not option: {}", stdCode);
+        WTSLogger::log_by_cat("om_fit", LL_WARN, "OptionGrid: not option: {}", stdCode);
         return nullptr;
     }
 
@@ -456,7 +456,7 @@ OptionDataPtr OptionGrid::__createOption(const std::string& stdCode) {
     mkt.underlyingPrice = getUnderlyingPrice();
     od->updateMarket(mkt);
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "OptionGrid: created {} exp={} strike={} {}",
         stdCode, expiry, strike, rightStr);
 
@@ -663,7 +663,7 @@ void OptionGrid::purgeExpired()
             return std::find(dead.begin(), dead.end(), exp) != dead.end();
         }), m_allStrikes.end());
 
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "OptionGrid: purged {} expired expiries, {} options remain",
         dead.size(), m_allOptions.size());
 }
@@ -678,7 +678,7 @@ void OptionGrid::refreshExpiryDays() {
             ed->updateDaysToExpiration(m_currentDate, expireDate);
         }
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "refreshExpiryDays: date={}, {} expiries updated",
         m_currentDate, m_expiries.size());
 }
@@ -842,7 +842,7 @@ double OptionGrid::__getBestSyntheticPrice(const ExpiryDataPtr& ed) {
             static int s_fwdDiag = 0;
             if (s_fwdDiag < 20) {
                 s_fwdDiag++;
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_fit", LL_INFO,
                     "FWD OK #{} exp={} fwd={:.2f} validCount={} (options={} future={}) underlying={:.2f}",
                     s_fwdDiag, ed->getExpiry(), synFwd, validCount,
                     validCount - (ed->isFutureValid() ? 1 : 0),

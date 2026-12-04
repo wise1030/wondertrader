@@ -218,7 +218,7 @@ double GvvVolCurve::eval(double x) const
         static std::atomic<uint64_t> s_warnCount{0};
         const uint64_t n = ++s_warnCount;
         if (n <= 20 || n % 1000 == 0) {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "GvvVolCurve::eval solve failed: {} (rawX={:.6f} clampedX={:.6f} "
                 "window=[{:.6f},{:.6f}] F={:.2f} T={:.6f} atmVol={:.6f} "
                 "spotvol={:.6f} rho={:.6f} volvol={:.6f} alpha={:.6f}) -> fallback ATM, count={}",
@@ -231,7 +231,7 @@ double GvvVolCurve::eval(double x) const
         static std::atomic<uint64_t> s_unknownWarnCount{0};
         const uint64_t n = ++s_unknownWarnCount;
         if (n <= 20 || n % 1000 == 0)
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "GvvVolCurve::eval unknown solver failure (rawX={:.6f} clampedX={:.6f}) -> fallback ATM, count={}",
                 rawX, x, n);
         return 1.0;

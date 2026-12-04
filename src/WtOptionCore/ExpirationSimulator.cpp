@@ -103,12 +103,12 @@ DayResult ExpirationSimulator::checkExpiration(uint32_t curDate, double spotPric
 
 void ExpirationSimulator::printSummary() const
 {
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_risk", LL_INFO,
         "ExpirationSimulator: {} day results, total PnL={:.2f}",
         m_dayResults.size(), m_dayResults.empty() ? 0.0 : m_dayResults.back().totalPnl);
 
     for (const auto& dr : m_dayResults) {
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_risk", LL_INFO,
             "  Date={} dayPnl={:.2f} totalPnl={:.2f} "
             "(trading={:.2f} settle={:.2f} close={:.2f})",
             dr.date, dr.dayPnl, dr.totalPnl,

@@ -90,7 +90,7 @@ bool AttributePublisher::publish(double now)
     }
 
     // Publish summary via structured log
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
         "ATTRS: opt={} fut={} sides={} delta={:.2f} vega={:.2f} gamma={:.6f}",
         m_activeOptions, m_activeFutures, m_activeSides,
         portDelta, portVega, portGamma);
@@ -98,7 +98,7 @@ bool AttributePublisher::publish(double now)
     // Publish per-option attributes (only if priced and enabled)
     for (const auto& [code, a] : m_optAttrs) {
         if (!a.priced) continue;
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_quote", LL_DEBUG,
             "OPT {} d={:.3f} pos={} theo={:.4f} iv={:.4f} "
             "mb={:.4f}/{:.4f} ob={:.4f}/{:.4f}({}/{})",
             code, a.delta, static_cast<int>(a.position), a.theo, a.impliedVol,
@@ -108,7 +108,7 @@ bool AttributePublisher::publish(double now)
     // Publish per-underlying attributes
     for (const auto& [code, a] : m_undAttrs) {
         if (!a.enabled) continue;
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_quote", LL_DEBUG,
             "UND {} pos={} mb={:.4f}/{:.4f} ob={:.4f}/{:.4f} fwd={:.4f}",
             code, static_cast<int>(a.position), a.mbid, a.mask,
             a.obid, a.oask, a.fwd);
@@ -123,7 +123,7 @@ void AttributePublisher::publishSingle(const std::string& code, bool isOption)
         auto it = m_optAttrs.find(code);
         if (it == m_optAttrs.end()) return;
         const OptionAttrs& a = it->second;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "OPT {} d={:.3f} pos={} theo={:.4f} iv={:.4f} "
             "mb={:.4f}/{:.4f} ob={:.4f}/{:.4f}({}/{})",
             code, a.delta, static_cast<int>(a.position), a.theo, a.impliedVol,
@@ -132,7 +132,7 @@ void AttributePublisher::publishSingle(const std::string& code, bool isOption)
         auto it = m_undAttrs.find(code);
         if (it == m_undAttrs.end()) return;
         const UnderlyingAttrs& a = it->second;
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
             "UND {} pos={} mb={:.4f}/{:.4f} ob={:.4f}/{:.4f} fwd={:.4f}",
             code, static_cast<int>(a.position), a.mbid, a.mask,
             a.obid, a.oask, a.fwd);

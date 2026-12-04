@@ -140,7 +140,7 @@ OptionRisk::HedgeDataPtr OptionRisk::registerHedgeInstrument(const std::string& 
         if (hd->code == code && hd->expiry == exp && hd->shared == shared)
             return hd;
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_risk", LL_INFO,
         "OptionRisk::registerHedgeInstrument {} (exp={}, mult={}, shared={})",
         code, exp, multiplier, shared);
     auto hd = std::make_shared<HedgeData>();
@@ -187,7 +187,7 @@ void OptionRisk::setHedgePosition(const std::string& code, int32_t position)
     }
     if (!found)
     {
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_risk", LL_DEBUG,
             "OptionRisk::setHedgePosition: unknown hedge code {}", code);
     }
 }

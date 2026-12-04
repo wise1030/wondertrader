@@ -21,7 +21,7 @@ bool OptionValueWriter::init(uint32_t tdate)
 
     m_file.open(m_filename);
     if (!m_file.is_open()) {
-        WTSLogger::log_by_cat("strategy", LL_ERROR,
+        WTSLogger::log_by_cat("om_fit", LL_ERROR,
             "OptionValueWriter: cannot open {}", m_filename);
         return false;
     }
@@ -34,7 +34,7 @@ bool OptionValueWriter::init(uint32_t tdate)
     }
     m_ready.store(true, std::memory_order_release);
     m_ioThread = std::thread(&OptionValueWriter::ioLoop, this);
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "OptionValueWriter initialized (async IO): {}", m_filename);
     return true;
 }
@@ -108,7 +108,7 @@ void OptionValueWriter::close()
     if (m_ioThread.joinable()) m_ioThread.join();
     if (m_file.is_open()) {
         m_file.close();
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_fit", LL_INFO,
             "OptionValueWriter closed: {} writes to {}",
             m_writeCount, m_filename);
     }

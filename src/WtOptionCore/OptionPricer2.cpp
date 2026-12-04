@@ -150,7 +150,7 @@ void OptionPricer2::ExpiryInfo::setATMVReseed(double atmv)
         const double factor = old / atmv;
         if (m_spVolCurve)  m_spVolCurve->rescale(factor);
         if (m_spVolCurve2) m_spVolCurve2->rescale(factor);
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_fit", LL_INFO,
             "ATM bootstrap reseed exp={} {:.4f} -> {:.4f} (curves re-based by {:.4f})",
             m_expiry, old, atmv, factor);
     }
@@ -199,7 +199,7 @@ OptionPricer2::OptionPricer2(const OptionPricer2Config& c,
     , m_prop_atmsig(0.0)
     , m_bReprice(true)
 {
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "OptionPricer2 created (fitter={}, start={:.0f}, end={:.0f})",
         config().enable_fitter, config().vol_fitting_start_time, config().vol_fitting_end_time);
 
@@ -341,7 +341,7 @@ void OptionPricer2::publishFittedCurves(const std::vector<FittedCurveSet>& fitte
                 if (!ed->isFitReady())
                     ed->setFitReady(true);
                 if (ed->isCurvesReady()) {
-                    WTSLogger::log_by_cat("strategy", LL_INFO,
+                    WTSLogger::log_by_cat("om_fit", LL_INFO,
                         "MarketReadiness: expiry {} curves ready — publish v{}/v{} "
                         "(main={}, curve2={}, weight={:.2f}, publish #{})",
                         f.expiry, version, version2,
@@ -349,7 +349,7 @@ void OptionPricer2::publishFittedCurves(const std::vector<FittedCurveSet>& fitte
                         f.volCurve2 ? "ok" : "absent",
                         getGvvWeight(f.expiry), m_publishCount[f.expiry]);
                 } else {
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_fit", LL_WARN,
                         "MarketReadiness: expiry {} published but NOT ready "
                         "(required curve missing for weight={:.2f} or startup-confirm "
                         "{}/{} pending)",
@@ -446,7 +446,7 @@ void OptionPricer2::refreshCurvesReady(uint32_t exp)
 
     if (ed->isCurvesReady() != ready) {
         ed->setCurvesReady(ready);
-        WTSLogger::log_by_cat("strategy", ready ? LL_INFO : LL_WARN,
+        WTSLogger::log_by_cat("om_fit", ready ? LL_INFO : LL_WARN,
             "MarketReadiness: expiry {} curves {} (weight={:.2f}, publishes={}, "
             "confirm={}, maxAge={:.0f}s)",
             exp, ready ? "READY" : "not ready", getGvvWeight(exp), cnt,
@@ -513,7 +513,7 @@ bool OptionPricer2::computeValues(OptionGrid* grid)
         // os-style trace removed; nothing required here
     }
     if (refPrice <= std::numeric_limits<double>::min()) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "Warning: bad underlying price: {:.6f}", refPrice);
         return false;
     }
@@ -576,7 +576,7 @@ bool OptionPricer2::computeValues(OptionGrid* grid)
         m_spFitter->setTime(getTime());
         bool fitOk = m_spFitter->doFit();
         if (fitOk) {
-            WTSLogger::log_by_cat("strategy", LL_INFO, "doFit success expiry count updated");
+            WTSLogger::log_by_cat("om_fit", LL_INFO, "doFit success expiry count updated");
         }
     }
     m_perfCounter.stop();
@@ -830,7 +830,7 @@ bool OptionPricer2::initValuesCompute(OptionGrid* grid)
                     if (std::fabs(capped) > 1e-9)
                     {
                         setATMVol(exp, cur + capped);
-                        WTSLogger::log_by_cat("strategy", LL_INFO,
+                        WTSLogger::log_by_cat("om_fit", LL_INFO,
                             "ATM re-anchor exp={} {:.4f} -> {:.4f} (med={:.4f})",
                             exp, cur, cur + capped, med);
                     }
@@ -946,7 +946,7 @@ void OptionPricer2::computeValue(OptionData* option)
     if (!std::isfinite(theoVol)) {
         // Never turn a failed vol (NaN/Inf) into a 1% quote: that silently
         // prices every option off a fake vol and keeps sending orders.
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
             "OptionPricer2: non-finite theoVol for {} (gvv_weight={}), skip pricing",
             option->getCode(), gvv_weight);
         values.setPriced(false);
@@ -1167,7 +1167,7 @@ bool OptionPricer2::triggerDoFit()
     m_spFitter->setTime(getTime());
     bool ok = m_spFitter->onTimer(getTime());
     if (ok) {
-        WTSLogger::log_by_cat("strategy", LL_INFO, "triggerDoFit fit completed time={:.1f}", getTime());
+        WTSLogger::log_by_cat("om_fit", LL_INFO, "triggerDoFit fit completed time={:.1f}", getTime());
         for (auto& sink : m_fitCompletedEvent)
             sink(*m_spFitter);
     }

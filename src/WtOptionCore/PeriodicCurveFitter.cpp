@@ -99,7 +99,7 @@ void PeriodicCurveFitter::FitData::print()
         double stk = p.first + atm_forward;
         pts += std::to_string(stk) + " ";
     }
-    WTSLogger::log_by_cat("strategy", LL_INFO,
+    WTSLogger::log_by_cat("om_fit", LL_INFO,
         "FitData exp={} atm_fwd={:.4f} atm_vol={:.4f} pts=[{}]",
         exp, atm_forward, atm_vol, pts);
 }
@@ -205,7 +205,7 @@ bool PeriodicCurveFitter::fitToExpiry(uint32_t exp)
         // 3. atm_vol — safe for 0/1 points and forwards outside the fitted range
         double atm_vol = 0.0;
         if (!interpolate_value(strike_vol, atm_forward, atm_vol)) {
-            WTSLogger::log_by_cat("strategy", LL_WARN,
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "PeriodicCurveFitter exp={} t={:.1f} cannot interpolate atmvol (no vol points), exit",
                 exp, getTime());
             return false;
@@ -243,11 +243,11 @@ bool PeriodicCurveFitter::fitToExpiry(uint32_t exp)
 
         // fit fwd curve
         if (ed && ed->daysToExpiry() < 7) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "PeriodicCurveFitter exp={} t={:.1f} skip stkfwd fit: <7 days to expire (dte={})",
                 exp, getTime(), ed->daysToExpiry());
         } else if (stkfwd_points.size() < 4) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "PeriodicCurveFitter exp={} t={:.1f} skip stkfwd fit: only {} points (need 4)",
                 exp, getTime(), stkfwd_points.size());
         } else if (fwdcurve) {
@@ -255,7 +255,7 @@ bool PeriodicCurveFitter::fitToExpiry(uint32_t exp)
         }
 
         if (stkvol_points.size() < 4 || !has_upside_point || !has_downside_point) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "PeriodicCurveFitter exp={} t={:.1f} not enough vol points: total={} upside={} downside={}, exit",
                 exp, getTime(), stkvol_points.size(), has_upside_point, has_downside_point);
             return false;
@@ -270,7 +270,7 @@ bool PeriodicCurveFitter::fitToExpiry(uint32_t exp)
 
         int32_t good_points_thresh = (int32_t)evalThresh(ed ? ed->daysToExpiry() : 30);
         if ((int)stkvol_points.size() < good_points_thresh) {
-            WTSLogger::log_by_cat("strategy", LL_INFO,
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "PeriodicCurveFitter exp={} t={:.1f} good points {} < thresh {}, exit",
                 exp, getTime(), stkvol_points.size(), good_points_thresh);
             fd_new.print();
@@ -291,7 +291,7 @@ bool PeriodicCurveFitter::fitToExpiry(uint32_t exp)
         // is visible in the log instead of silent.
         if (auto gvv = std::dynamic_pointer_cast<GvvVolCurve>(volcurve)) {
             if (!gvv->isLastFitOK()) {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
+                WTSLogger::log_by_cat("om_fit", LL_WARN,
                     "PeriodicCurveFitter exp={} t={:.1f} GVV fit not ok, exit",
                     exp, getTime());
                 return false;
@@ -301,7 +301,7 @@ bool PeriodicCurveFitter::fitToExpiry(uint32_t exp)
         if (getTraceLevel() >= 1) {
             for (auto& p : stkvol_points) {
                 double stk = p.first + atm_forward;
-                WTSLogger::log_by_cat("strategy", LL_INFO,
+                WTSLogger::log_by_cat("om_fit", LL_INFO,
                     "PeriodicCurveFitter exp={} t={:.1f} pts stk={:.4f} vol={:.6f}",
                     exp, getTime(), stk, (atm_vol * p.second));
             }
@@ -385,7 +385,7 @@ bool PeriodicCurveFitter::doFit()
 
     double tod = std::fmod(m_time, 86400.0);
     if (tod < m_volFittingStartTime || tod > m_volFittingEndTime) {
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_fit", LL_DEBUG,
             "PeriodicCurveFitter doFit skip: tod={:.0f} outside window [{:.0f}, {:.0f}]",
             tod, m_volFittingStartTime, m_volFittingEndTime);
         return false;

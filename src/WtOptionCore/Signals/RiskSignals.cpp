@@ -58,7 +58,7 @@ void ToxicitySignal::onFill(const std::string& code, bool isBuy, double qty, dou
 
     if (adverseCount >= m_maxAdverseFills && m_signalTime > 0) {
         m_lastAdverseTime[code] = m_signalTime;
-        WTSLogger::log_by_cat("strategy", LL_WARN,
+        WTSLogger::log_by_cat("om_signal", LL_WARN,
             "Toxicity {} adverse_fills={}", code, adverseCount);
     }
 }
@@ -151,7 +151,7 @@ void PnlLimitSignal::onBatchEnd() {
     if (!m_enabled) return;
     if (m_portfolioPnl < -m_maxDailyLoss) {
         if (m_action != RiskAction::Panic) {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
                 "PnlLimit BREACH pnl={:.2f} limit={:.2f} → PANIC", m_portfolioPnl, m_maxDailyLoss);
         }
         m_action = RiskAction::Panic;

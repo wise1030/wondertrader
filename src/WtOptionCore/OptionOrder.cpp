@@ -118,7 +118,7 @@ void ComboOrder::legOrderFilled(uint32_t localid, double price, uint32_t qty, ui
     if (it == m_legOrderRecords.end() || !it->second) return;
     it->second->addFill(price, qty, timeMs);
     if (it->second->isFilled()) {
-        WTSLogger::log_by_cat("strategy", LL_DEBUG,
+        WTSLogger::log_by_cat("om_quote", LL_DEBUG,
             "ComboOrder[{}] leg {} FILLED {}x{} avg={:.2f}",
             m_name, localid, it->second->getFilledQty(),
             it->second->getCode(), it->second->getAvgFillPrice());
@@ -130,7 +130,7 @@ void ComboOrder::legOrderTerminal(uint32_t localid, bool rejected)
     auto it = m_legOrderRecords.find(localid);
     if (it == m_legOrderRecords.end() || !it->second) return;
     it->second->setState(rejected ? OrderState::Rejected : OrderState::Cancelled);
-    WTSLogger::log_by_cat("strategy", LL_DEBUG,
+    WTSLogger::log_by_cat("om_quote", LL_DEBUG,
         "ComboOrder[{}] leg {} TERMINAL state={} filled={}/{} avg={:.2f}",
         m_name, localid, rejected ? "Rejected" : "Cancelled",
         it->second->getFilledQty(), it->second->getQuantity(),

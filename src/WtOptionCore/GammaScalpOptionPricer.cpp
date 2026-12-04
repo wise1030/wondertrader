@@ -359,12 +359,12 @@ void GammaScalpOptionPricer::evaluateDynamicHedging(OptionGrid* grid)
             ? ed->getUnderlyingCode() : ed->getHedgeCode();
         if (hedgeCode.empty()) return;
 
-        WTSLogger::log_by_cat("strategy", LL_INFO,
+        WTSLogger::log_by_cat("om_fit", LL_INFO,
             "GammaScalp: Delta {:.2f} > Band {:.2f}, Hedging {} {} lots at {:.2f} (perLot={})",
             totalDelta, H, isBuy ? "BUY" : "SELL", orderQty, execPrice, deltaPerLot);
         const auto ids = m_orderSender(hedgeCode, isBuy, execPrice, orderQty);
         if (ids.empty()) {
-            WTSLogger::log_by_cat("strategy", LL_ERROR,
+            WTSLogger::log_by_cat("om_fit", LL_ERROR,
                 "GammaScalp hedge send failed: {} {} lots @ {}",
                 hedgeCode, orderQty, execPrice);
             return;

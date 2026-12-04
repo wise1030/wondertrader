@@ -143,7 +143,7 @@ public:
         static const char* required[] = {"pricer", "expiries", "orderManager"};
         for (const char* sec : required) {
             if (!cfg->has(sec)) {
-                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                WTSLogger::log_by_cat("om_cmd", LL_ERROR,
                     "CONFIG-STRUCTURE: required section '{}' MISSING — keys below it "
                     "are silently demoted into the previous section. Fix the YAML "
                     "(the section header was likely dropped by a config patch).", sec);
@@ -190,7 +190,7 @@ public:
                 wtp::WTSVariant* item = arr->get(i);
                 if (!item || item->type() != wtp::WTSVariant::VT_Object) continue;
                 if (!item->has("type")) {
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_cmd", LL_WARN,
                         "ConfigValidator: signals.{}[{}] has no 'type' key", group, i);
                     continue;
                 }
@@ -199,7 +199,7 @@ public:
                 if (sit == sch.end()) {
                     // Unknown types are also caught by setupSignals (factory);
                     // warn here so the config review sees it at validation time.
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_cmd", LL_WARN,
                         "ConfigValidator: signals.{}[{}] unknown signal type '{}' "
                         "(not in validator whitelist — new plugin or typo?)", group, i, type);
                     continue;
@@ -208,7 +208,7 @@ public:
                 if (!params || params->type() != wtp::WTSVariant::VT_Object) continue;
                 for (const auto& name : params->memberNames()) {
                     if (sit->second.count(name) == 0) {
-                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                        WTSLogger::log_by_cat("om_cmd", LL_WARN,
                             "ConfigValidator: UNKNOWN param '{}' for signal '{}' "
                             "(signals.{}[{}]) — silently ignored by the loader (typo?)",
                             name, type, group, i);
@@ -235,7 +235,7 @@ public:
                 || path == "param_ranges");   // batch 3 (§C3): keys are param base names
             for (const auto& name : cfg->memberNames()) {
                 if (sit != sch.end() && !dynamic_section && sit->second.count(name) == 0) {
-                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                    WTSLogger::log_by_cat("om_cmd", LL_WARN,
                         "ConfigValidator: UNKNOWN key '{}' in section '{}' (ignored by loader?)",
                         name, path.empty() ? "<root>" : path);
                 }
