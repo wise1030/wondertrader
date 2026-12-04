@@ -7,6 +7,11 @@
 > - 启动日志确认：`Alpha mode: signals (caps price vega=0 delta=0 total=0)`、
 >   `signals.alpha present but no signal enabled/loaded — alpha is OFF`、
 >   `No predictor.underlying_direction config — AtmSig forecast slot stays empty`
+> - 部署后验证（14:45）：新 AlphaDiag 格式生效且 alpha 恒 0
+>   （`AlphaDiag SHFE.cu2703.P.102000 mode=signals alpha=0 (vega_px=0 delta_px=-0)`，
+>   对比事故期 11:15 的 `alpha=13005` 无界格式）；14:41:20 通道 ready → Normal，
+>   14:45 四个月份 curvesReady 全部确认，报价恢复（4 个合约挂单，Registry 5 笔，
+>   全部为本轮新报价）。重启前遗留 5 笔订单已由旧进程 CANCELALL 清理，无孤儿单。
 > - 生产 config 未再改动（维持 12-04 紧急止血版：五信号 enable:false + wgt_*=0），
 >   新架构下解析为 signals 模式 → alpha 恒 0；重启后恢复报价（用户确认盘中部署）。
 > - 注：SimNow 交易通道 ready 固有延迟 ~15 分钟（09:26→09:42、10:52→11:07 同模式），
