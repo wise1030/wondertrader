@@ -43,6 +43,7 @@
 #include "Signals/TradingIntensity.h"
 #include "GammaScalpOptionPricer.h"
 #include "IssuedOrderRegistry.h"
+#include "OrderJournal.h"
 #include "TradingState.h"
 #include "CommandBus.h"
 #include "DeltaHedgeExecutor.h"
@@ -412,6 +413,18 @@ private:
     // fill-quality attribution source.  Replaces the former parallel
     // OrderAnomalyGuard::Rec / FillPriceChecker::IssueInfo tables.
     wt_option::IssuedOrderRegistry _orderRegistry;
+
+    // P0-3 (framework-alignment-upgrade-plan-20261204 §2.2): rolling order
+    // journal + startup reconcile.  The journal appends every order lifecycle
+    // event to journals/ORDERS_<tdate>.jsonl; at session begin the previous
+    // run's expected-live set is loaded so broker survivors can be reconciled
+    // (known survivor vs unknown-live, multilayer §4.1).
+    wt_option::OrderJournal _orderJournal;
+    std::unordered_map<uint32_t, wt_option::OrderJournal::LiveRec> _journalLiveExpected;
+    std::unordered_map<uint32_t, wt_option::OrderJournal::LiveRec> _journalAllIssued;
+    uint32_t _unknownLiveCount = 0;      // broker orders with no journal record
+    uint32_t _knownSurvivorCount = 0;    // broker orders reconciled to the journal
+    std::unordered_set<uint32_t> _unknownLiveIds;   // dedup unknown-live WARN per order
 
     // 3.6 fill-quality attribution configuration
     bool _attrEnable = false;

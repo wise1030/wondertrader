@@ -201,6 +201,13 @@ struct UiSnapshotView
     // greeks (delta/gamma/vega/daily loss). Consumed by the UI risk panel —
     // keeps _riskSeverity from being a write-only member.
     double riskSeverity = 0.0;
+    // P0-3: startup order-journal reconcile (multilayer-order-fix-plan §4.1
+    // unknown-live observability).  expectedLive = journal's expected-live at
+    // session begin; knownSurvivor = broker orders reconciled to the journal;
+    // unknownLive = broker orders with NO journal record (warn-worthy).
+    uint32_t reconcileExpectedLive = 0;
+    uint32_t reconcileKnownSurvivor = 0;
+    uint32_t reconcileUnknownLive = 0;
     int32_t tps = 0, tpsMax = 0;
     // P1 batch-5.1: delta-hedge fire threshold — the hedge panel colours a
     // row red when |$Δ| exceeds it while Γ≠0 (a gamma-active expiry that the

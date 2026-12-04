@@ -366,6 +366,12 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("severity"); w.Double(v.riskSeverity);
     w.key("tps"); w.Int(v.tps);
     w.key("tpsMax"); w.Int(v.tpsMax);
+    // P0-3: order-journal reconcile (unknown-live observability)
+    w.key("reconcile"); w.StartObject();
+    w.key("expectedLive"); w.Uint(v.reconcileExpectedLive);
+    w.key("knownSurvivor"); w.Uint(v.reconcileKnownSurvivor);
+    w.key("unknownLive"); w.Uint(v.reconcileUnknownLive);
+    w.EndObject();
     w.key("ordersSent"); w.Uint(v.ordersSent);
     {   // P1 batch-4.3 per-source buckets
         w.key("liveByTag"); w.StartArray();

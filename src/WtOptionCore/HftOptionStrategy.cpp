@@ -2692,6 +2692,9 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
         }
         auto fillClass = _orderRegistry.onFill(localid, fq, price, fillSpot);
+        // P0-3: journal the fill (any class — late/unknown fills are facts too,
+        // but only Normal fills belong to a live order; journal all for audit).
+        _orderJournal.fill(localid, fq, price, _ctx ? _timeService.nowSeconds(_ctx) : 0.0);
         const bool skipOqm = (fillClass == wt_option::IssuedOrderRegistry::FillClass::Unknown);
 
         // P1 batch-4.4: opened-lots accounting BEFORE applying the fill.
@@ -2872,6 +2875,27 @@ void HftOptionStrategy::setupAsyncCallbacks()
     // Order callback
     cbs.on_order = [this](const std::string& code, uint32_t localid, bool isBuy,
                            double totalQty, double leftQty, double price, bool isCanceled) {
+        // P0-3: reconcile broker order events against the journal.  An event
+        // for a localid this process never issued (not in the registry) is
+        // either a known survivor from the pre-restart run (in the journal's
+        // expected-live set) or an unknown-live order (multilayer §4.1) —
+        // warn loudly on the latter (deduped per order).
+        if (localid != 0 && _orderRegistry.get(localid) == nullptr) {
+            if (_journalLiveExpected.erase(localid) > 0) {
+                ++_knownSurvivorCount;
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                    "P0-3 reconcile: survivor id={} {} reconciled to journal ({} known, {} expected-live left)",
+                    localid, code, _knownSurvivorCount, _journalLiveExpected.size());
+            } else if (_journalAllIssued.count(localid) == 0
+                       && _unknownLiveIds.insert(localid).second) {
+                ++_unknownLiveCount;
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                    "P0-3 UNKNOWN-LIVE order: id={} {} buy={} px={} qty={} left={} — broker order with no journal record (total={})",
+                    localid, code, isBuy, price, totalQty, leftQty, _unknownLiveCount);
+            }
+            // else: in allIssued but not liveExpected — a done/purged order's
+            // late event; it is ours, no action.
+        }
         // Delta-hedge in-flight bookkeeping: release the slot on terminal state.
         if (isCanceled || leftQty <= 0) {
             // P1 follow-up (three-tier terminal): a bridged insert-reject
@@ -2920,6 +2944,11 @@ void HftOptionStrategy::setupAsyncCallbacks()
 
         // B2: record done/cancel in the anomaly guard
         _orderRegistry.onOrderDone(localid, isCanceled, leftQty);
+        // P0-3: journal the terminal state and reconcile against the expected-
+        // live set (a survivor we knew about is no longer "expected").
+        _orderJournal.done(localid, isCanceled, leftQty,
+                           _ctx ? _timeService.nowSeconds(_ctx) : 0.0);
+        _journalLiveExpected.erase(localid);
 
         // Forward to OQM (order status tracking), including future OQMs.
         if (_otg) {
@@ -3018,6 +3047,8 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // 3.3: mark the registry record rejected (WT sends no terminal
         // on_order afterwards); late fills on it are classified unknown.
         _orderRegistry.onOrderRejected(localid);
+        _orderJournal.rejected(localid, _ctx ? _timeService.nowSeconds(_ctx) : 0.0);
+        _journalLiveExpected.erase(localid);
         WTSLogger::log_by_cat("om_recovery", LL_WARN,
             "HftOptionStrategy entrust failed: id={}", localid);
         // P1 follow-up: a rejected HEDGE leg leaves naked delta on the book
@@ -3301,6 +3332,24 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // OptionTimeService is responsible for the actual midnight jump.
             _timeService.reset();
             _tstate.underlyingReady = false;
+            // P0-3: open today's order journal and load the previous run's
+            // reconcile view (expected-live + all-issued).  A mid-day restart
+            // appends to the same file, so the survivor set is exact.
+            {
+                const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+                if (!_orderJournal.open("journals", tdate)) {
+                    WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                        "P0-3: order journal open failed for tdate={} — reconcile degraded", tdate);
+                }
+                auto rc = wt_option::OrderJournal::loadReconcile(_orderJournal.path());
+                _journalLiveExpected = std::move(rc.live);
+                _journalAllIssued = std::move(rc.allIssued);
+                if (!_journalLiveExpected.empty() || !_journalAllIssued.empty()) {
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                        "P0-3 journal reconcile: tdate={} expectedLive={} allIssued={} (from previous run)",
+                        tdate, _journalLiveExpected.size(), _journalAllIssued.size());
+                }
+            }
             setState(_tstate.channelReady ? wt_option::TradingStateType::Recovering
                                           : wt_option::TradingStateType::Disabled,
                      "session_begin");
@@ -4260,10 +4309,13 @@ void HftOptionStrategy::registerIssuedOrderIds(const std::string& code,
     const bool splitUnknown = ids.size() > 1;
     for (uint32_t id : ids) {
         if (id == 0) continue;
+        const bool isNew = (_orderRegistry.get(id) == nullptr);   // P0-3: journal once
         auto& rec = _orderRegistry.ensureIssued(id, code, qty, _curSessionDate, tag);
         rec.isBuy = isBuy;
         rec.issuePx = price;
         if (splitUnknown) rec.qtySplitUnknown = true;
+        if (isNew)
+            _orderJournal.issued(id, code, isBuy, qty, price, rec.issueTimeSim);
 
         // 3.6 fill-quality attribution: snapshot the pricing context at
         // issue time.  Values live on OptionData, owned by this worker
@@ -6284,6 +6336,11 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.riskSeverity = _riskSeverity.load(std::memory_order_relaxed);
     v.tpsMax = _maxTPS;
     v.tps = _ctg ? _ctg->getTransactionCount() : 0;
+    // P0-3: order-journal reconcile counters (expected-live is reloaded at
+    // each session begin; known/unknown accumulate as broker events arrive).
+    v.reconcileExpectedLive = static_cast<uint32_t>(_journalLiveExpected.size());
+    v.reconcileKnownSurvivor = _knownSurvivorCount;
+    v.reconcileUnknownLive = _unknownLiveCount;
     const auto ss = _quoteStats.getSessionSummary();
     v.ordersSent = ss.totalOrders;
     v.fills = ss.totalFills;

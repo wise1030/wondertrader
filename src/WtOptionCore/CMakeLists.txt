@@ -339,6 +339,12 @@ add_executable(test_hotparam_store tests/test_hotparam_store.cpp)
 target_include_directories(test_hotparam_store PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_hotparam_store COMMAND test_hotparam_store)
 
+# Test: OrderJournal (P0-3 对账 journal)
+add_executable(test_order_journal tests/test_order_journal.cpp)
+target_link_libraries(test_order_journal PRIVATE WtOptionCore)
+target_include_directories(test_order_journal PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_order_journal COMMAND test_order_journal)
+
 # Test: Phase 2 command handlers
 add_executable(test_command_handlers tests/test_command_handlers.cpp)
 target_link_libraries(test_command_handlers PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
