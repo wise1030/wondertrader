@@ -213,7 +213,21 @@ quote.total_volume = Volume;
 
 ## 5. 验收标准
 
+2026-12-04 11:14 紧急补充：ParserCTP volume 修复使 VegaFlow 真实输入进入后，AlphaDiag 暴露 `wgt_vegaflow=0.35` 会把少量/累计流放大为数万元 alpha；`ShiftClamp` 全饱和。
+
+处置结果：
+
+1. UI 热参 `SETPARAM,wgt_vegaflow,0` 被拒绝：`wgt_vegaflow` 不在热参白名单。
+2. 已执行 UI `STOP`，11:16:10 进入 `Disabled/hotcmd_stop`。
+3. 已修改生产 `config.yaml`：五个 alpha signal 全部 `enable:false`，五个 fallback alpha 权重全部 `0.0`；原配置备份为 `config.yaml.bak-20261204-alpha-emergency`。
+4. 已触发 `CANCELALL`；STOP 后 Registry 仍保留 11 笔单层订单，说明部分订单可能仍为柜台 live，必须做交易所侧人工对账/撤单。
+5. 后续必须在信号重标定、白名单补齐与回放验证后，才允许逐项恢复 alpha。
+
+验收要点更新：
+
 - `max_side_orders=1` 在回报丢失、sweep `sent=0`、TTL 到期场景下均不得产生新层。
+- STOP / CANCELALL 后，Registry live 数量必须收敛；未收敛项必须触发未完成撤单告警并进入人工 reconcile。
+- alpha 权重未重标定前，生产配置保持关闭；重启后不得自动恢复危险信号。
 - SessionStopped / GetFlat 后不能静默遗留未撤单。
 - presumed-dead TTL 后不能直接变成可报价状态。
 - `CancelSoft` 日志量从 70k/日量级降到状态变化级别。
