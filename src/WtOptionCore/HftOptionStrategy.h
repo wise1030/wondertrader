@@ -167,6 +167,9 @@ private:
     // alpha + pricing params from config
     double _wgt_vegaflow = 0, _wgt_frontfut_skew = 0, _wgt_deltaflow = 0;
     double _wgt_atmsig = 0, _wgt_rollema = 0;
+    // Alpha architecture: one-time log latch — fallback wgt_* hot-apply is
+    // skipped when alpha.mode != legacy (applyHotParams).
+    bool _alphaFallbackSkipLogged = false;
     // Audit 11-22 (round 3): global GVV blend weight (0=secondary curve,
     // 1=fitted main curve). UI-hot-adjustable via SETPARAM "volcurve_weight";
     // per-expiry overrides in expiries[].volcurve_weight still win.

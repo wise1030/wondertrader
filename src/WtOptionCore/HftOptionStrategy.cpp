@@ -1440,6 +1440,77 @@ void HftOptionStrategy::setupPricer()
             (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_exp_ddelta") : 0.0);
         // P1 batch-3.2: AS fill-intensity adaptive spread (default off).
         _intensityEnable = pCfg->has("intensity_enable") ? pCfg->getBoolean("intensity_enable") : false;
+
+        // ---- Explicit alpha architecture (alpha-dimension-design-revision-
+        // ---- 20261204.md P1).  Resolve alpha.mode BEFORE constructing the
+        // pricer: auto resolution needs to know whether a signals.alpha
+        // section exists, and only the strategy config knows that.
+        {
+            const bool hasAlphaCfg = pCfg->has("alpha");
+            WTSVariant* alphaCfg = hasAlphaCfg ? pCfg->get("alpha") : nullptr;
+            // signals.alpha section present (any entries, enabled or not)?
+            bool hasAlphaSignalsSection = false;
+            {
+                WTSVariant* sc = cfgPtr_->get("signals");
+                WTSVariant* arr = sc ? sc->get("alpha") : nullptr;
+                hasAlphaSignalsSection = arr && arr->isArray() && arr->size() > 0;
+            }
+
+            int modeInt = 0;   // 0 = auto
+            bool explicitMode = false;
+            if (alphaCfg && alphaCfg->has("mode")) {
+                auto am = wt_option::AlphaMode::Off;
+                if (wt_option::parseAlphaMode(alphaCfg->getCString("mode"), am)) {
+                    modeInt = static_cast<int>(am);
+                    explicitMode = true;
+                } else {
+                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                        "alpha.mode '{}' is not off|signals|legacy — treating as off",
+                        alphaCfg->getCString("mode"));
+                    modeInt = static_cast<int>(wt_option::AlphaMode::Off);
+                    explicitMode = true;
+                }
+            } else {
+                modeInt = static_cast<int>(
+                    wt_option::resolveAlphaMode(0, hasAlphaSignalsSection));
+            }
+
+            // Config-surface conflict guard: legacy wgt_* and signal weights
+            // are two disjoint alpha knobs; when both appear we warn loudly
+            // so the silent-fallback trap cannot recur unnoticed.
+            if (wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)
+                    == wt_option::AlphaMode::Legacy && hasAlphaSignalsSection) {
+                WTSLogger::log_by_cat("strategy", LL_WARN,
+                    "alpha.mode=legacy while a signals.alpha section exists — "
+                    "signal weights are ignored and the hardcoded fallback "
+                    "alpha (top-level wgt_*) drives the quote center");
+            }
+            if (!explicitMode) {
+                WTSLogger::log_by_cat("strategy", LL_WARN,
+                    "alpha.mode not set — resolved to {} ({}); set alpha.mode "
+                    "explicitly (off|signals|legacy)",
+                    wt_option::alphaModeName(wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)),
+                    hasAlphaSignalsSection ? "signals.alpha section found" : "no signals.alpha section");
+            }
+
+            copCfg.alpha_mode = modeInt;
+
+            // Per-channel backstop caps in price units (0 = disabled).
+            if (alphaCfg) {
+                WTSVariant* caps = alphaCfg->get("caps");
+                if (caps) {
+                    copCfg.alpha_cap_vega_price  = caps->getDouble("vega_max_price");
+                    copCfg.alpha_cap_delta_price = caps->getDouble("delta_max_price");
+                    copCfg.alpha_cap_total_price = caps->getDouble("total_max_price");
+                }
+            }
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "Alpha mode: {} (caps price vega={} delta={} total={})",
+                wt_option::alphaModeName(wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)),
+                copCfg.alpha_cap_vega_price, copCfg.alpha_cap_delta_price,
+                copCfg.alpha_cap_total_price);
+        }
+
         copCfg.sticky_base       = pCfg->has("sticky_base") ? pCfg->getDouble("sticky_base") :
             (pCfg->has("quoting") ? pCfg->get("quoting")->getDouble("sticky_base") : 0.5);
         copCfg.improve_retreat_ratio = pCfg->has("improve_retreat_ratio") ? pCfg->getDouble("improve_retreat_ratio") :
@@ -1930,8 +2001,15 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (!isUnderlying && !isPerExpiryUnderlying && tick.tradeVolume > 0) {
                 auto od = _grid ? _grid->get(code) : nullptr;
                 if (od && od->values(0).isPriced() && _compositePricer) {
+                    // Context for the flow signals' reference-vega
+                    // normalisation (alpha-dimension-design-revision-
+                    // 20261204.md §3.2).  Light on purpose: grid + prices.
+                    wt_option::SignalContext sigCtx;
+                    sigCtx.time = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+                    sigCtx.grid = _grid.get();
+                    if (_grid) sigCtx.underlyingPrice = _grid->getUnderlyingPrice();
                     for (auto& sig : _compositePricer->getAlphaSignals()) {
-                        sig->onTradeTick(code, tick.price, tick.tradeVolume, od.get());
+                        sig->onTradeTick(code, tick.price, tick.tradeVolume, od.get(), sigCtx);
                     }
                     // P1 batch-3.2: feed the intensity estimator with the
                     // fill's distance from the mid in ticks.
@@ -3622,7 +3700,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
 }
 
 // ============================================================================
-// setupSignals — config-driven selective signal loading
+// setupSignals — config-driven selective signal loading.
+// alpha-dimension-design-revision-20261204.md P1 rules:
+//   - an enabled signal that the factory cannot create is a config ERROR;
+//     under `signals.strict` (default true) alpha degrades EXPLICITLY to off
+//     (forceAlphaOff) instead of silently falling back to legacy alpha;
+//   - a signals.alpha section whose every entry is disabled means alpha OFF
+//     — the pricer's signals mode never falls back to the legacy path.
 // ============================================================================
 void HftOptionStrategy::setupSignals()
 {
@@ -3630,13 +3714,16 @@ void HftOptionStrategy::setupSignals()
 
     WTSVariant* sigCfg = cfgPtr_->get("signals");
     if (!sigCfg) {
-        WTSLogger::log_by_cat("strategy", LL_INFO, "No signals config, using hardcoded alpha");
+        WTSLogger::log_by_cat("strategy", LL_INFO,
+            "No signals config (alpha.mode resolves per config; legacy wgt_* "
+            "path stays available)");
         return;
     }
 
     std::vector<wt_option::IAlphaSignal::Ptr> alphaSignals;
     WTSVariant* alphaArr = sigCfg->get("alpha");
     if (alphaArr && alphaArr->isArray()) {
+        const bool strict = sigCfg->has("strict") ? sigCfg->getBoolean("strict") : true;
         for (uint32_t i = 0; i < alphaArr->size(); i++) {
             WTSVariant* s = alphaArr->get(i);
             if (!s->getBoolean("enable")) continue;
@@ -3648,9 +3735,25 @@ void HftOptionStrategy::setupSignals()
                 WTSLogger::log_by_cat("strategy", LL_INFO,
                     "Alpha signal loaded: {} weight={}", type, sig->getWeight());
             } else {
-                WTSLogger::log_by_cat("strategy", LL_WARN,
-                    "Alpha signal not found: {}", type);
+                WTSLogger::log_by_cat("strategy", LL_ERROR,
+                    "Alpha signal NOT FOUND: {} — config asks for an enabled "
+                    "signal that does not exist", type);
+                if (strict && _compositePricer) {
+                    // Explicit degrade to OFF; never fall back to legacy alpha.
+                    alphaSignals.clear();
+                    _compositePricer->forceAlphaOff();
+                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                        "Alpha degraded to OFF (signals.strict=true): refuse "
+                        "to run with a partially-loaded signal set");
+                    break;
+                }
             }
+        }
+        if (alphaSignals.empty() && _compositePricer
+                && _compositePricer->effectiveAlphaMode() == wt_option::AlphaMode::Signals) {
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "signals.alpha present but no signal enabled/loaded — alpha is OFF "
+                "(signals mode never falls back to legacy alpha)");
         }
     }
 
@@ -4932,9 +5035,11 @@ void HftOptionStrategy::buildParamRegistry()
     };
     // Alpha weights are intentionally NOT in the UI hot-param panel (既定要求:
     // alpha 权重不进面板). Their config-time defaults still flow through
-    // sync_param below and applyHotParams re-asserts them, but they are NOT
-    // registered as SETPARAM/schema entries. Runtime alpha configuration
-    // lives in `signals.alpha[]` (type/enable/params.weight).
+    // sync_param below, but applyHotParams only re-asserts them in legacy
+    // mode (alpha.mode=legacy) — in signals mode they are a dead config
+    // surface, see alpha-dimension-design-revision-20261204.md.  Runtime
+    // alpha configuration lives in `signals.alpha[]`
+    // (type/enable/params.weight), loaded once at startup by setupSignals.
     mk(&HotParams::volcurve_weight, &HftOptionStrategy::_volcurveWeight, 0, 1, "volcurve_weight");
     mk(&HotParams::sticky_base, &HftOptionStrategy::_sticky_base, 0, 5, "sticky_base");
     mk(&HotParams::improve_retreat_ratio, &HftOptionStrategy::_improve_retreat, 1, 10, "improve_retreat_ratio");
@@ -5830,17 +5935,29 @@ void HftOptionStrategy::applyHotParams()
     // 1. Read hot values into the Composite MM pricer config. GammaScalp is a
     // separate strategy pricer (dynamic hedging), not this alpha-weight path.
     if (_compositePricer) {
-        const double vega = hotVal(_hot.wgt_vegaflow, _wgt_vegaflow);
-        const double front = hotVal(_hot.wgt_frontfut_skew, _wgt_frontfut_skew);
-        const double delta = hotVal(_hot.wgt_deltaflow, _wgt_deltaflow);
-        const double atm = hotVal(_hot.wgt_atmsig, _wgt_atmsig);
-        const double roll = hotVal(_hot.wgt_rollema, _wgt_rollema);
-        _compositePricer->setAlphaWeights(vega, front, delta, atm, roll);
-        _wgt_vegaflow = vega;
-        _wgt_frontfut_skew = front;
-        _wgt_deltaflow = delta;
-        _wgt_atmsig = atm;
-        _wgt_rollema = roll;
+        // Alpha architecture (alpha-dimension-design-revision-20261204.md):
+        // fallback wgt_* hot-apply ONLY in legacy mode.  In signals/off mode
+        // these weights are a dead config surface; applying them anyway was
+        // the 12-04 config trap (top-level wgt_* vs signals.alpha[].weight).
+        if (_compositePricer->effectiveAlphaMode() == wt_option::AlphaMode::Legacy) {
+            const double vega = hotVal(_hot.wgt_vegaflow, _wgt_vegaflow);
+            const double front = hotVal(_hot.wgt_frontfut_skew, _wgt_frontfut_skew);
+            const double delta = hotVal(_hot.wgt_deltaflow, _wgt_deltaflow);
+            const double atm = hotVal(_hot.wgt_atmsig, _wgt_atmsig);
+            const double roll = hotVal(_hot.wgt_rollema, _wgt_rollema);
+            _compositePricer->setAlphaWeights(vega, front, delta, atm, roll);
+            _wgt_vegaflow = vega;
+            _wgt_frontfut_skew = front;
+            _wgt_deltaflow = delta;
+            _wgt_atmsig = atm;
+            _wgt_rollema = roll;
+        } else if (!_alphaFallbackSkipLogged) {
+            _alphaFallbackSkipLogged = true;
+            WTSLogger::log_by_cat("strategy", LL_INFO,
+                "applyHotParams: fallback alpha weights (wgt_*) skipped — "
+                "alpha.mode={} (only legacy mode consumes them)",
+                wt_option::alphaModeName(_compositePricer->effectiveAlphaMode()));
+        }
         // Audit 11-22 (round 3): GVV blend weight (quantbox gvv_weight knob).
         // setGvvWeightDefault re-pushes the effective weight for every active
         // expiry, per-expiry overrides included.
@@ -5909,9 +6026,11 @@ void HftOptionStrategy::applyHotParams()
                 pushExpiryHotAware(e, /*enableIt=*/false);
         }
         WTSLogger::log_by_cat("strategy", LL_INFO,
-            "  alpha weights: vega={} frontfut={} delta={} atmsig={} rollema={} | volcurve_weight={}"
+            "  alpha weights (mode={}, legacy-only): vega={} frontfut={} delta={} atmsig={} rollema={} | volcurve_weight={}"
             " | sticky_base={} improve_retreat={} shock_ticks={}",
-            vega, front, delta, atm, roll, gvw, sb, irr, tst);
+            wt_option::alphaModeName(_compositePricer->effectiveAlphaMode()),
+            _wgt_vegaflow, _wgt_frontfut_skew, _wgt_deltaflow, _wgt_atmsig, _wgt_rollema,
+            gvw, sb, irr, tst);
     }
 
     // 2. Update TPS

@@ -348,6 +348,12 @@ target_link_libraries(test_async_event_processor PRIVATE WtOptionCore WtCore WTS
 target_include_directories(test_async_event_processor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_async_event_processor COMMAND test_async_event_processor)
 
+# Test: explicit alpha architecture (alpha-dimension-design-revision-20261204)
+add_executable(test_alpha_architecture tests/test_alpha_architecture.cpp)
+target_link_libraries(test_alpha_architecture PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
+target_include_directories(test_alpha_architecture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_alpha_architecture COMMAND test_alpha_architecture)
+
 # Synthetic replay-style benchmark harness (not registered as a pass/fail test)
 add_executable(test_replay_benchmark tests/test_replay_benchmark.cpp)
 target_link_libraries(test_replay_benchmark PRIVATE WtOptionCore)

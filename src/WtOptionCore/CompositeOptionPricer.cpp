@@ -295,7 +295,9 @@ void CompositeOptionPricer::setupRiskTolerances() {
 }
 
 // ============================================================================
-// computeValues — FAST/SLOW scheduling
+// setAlphaWeights — LEGACY fallback alpha weights (alpha.mode = legacy only).
+// In signals mode the strategy gates this call (applyHotParams); the setter
+// itself stays a plain config write so the legacy backtest path is unchanged.
 // ============================================================================
 void CompositeOptionPricer::setAlphaWeights(double vegaflow, double frontfut_skew,
                                             double deltaflow, double atmsig,
@@ -308,6 +310,23 @@ void CompositeOptionPricer::setAlphaWeights(double vegaflow, double frontfut_ske
     m_config.wgt_rollema       = rollema;
 }
 
+// ============================================================================
+// Alpha architecture helpers (alpha-dimension-design-revision-20261204.md)
+// ============================================================================
+AlphaMode CompositeOptionPricer::effectiveAlphaMode() const {
+    if (m_alphaForcedOff)
+        return AlphaMode::Off;
+    return resolveAlphaMode(m_config.alpha_mode, !m_alphaSignals.empty());
+}
+
+double CompositeOptionPricer::clampChannel(double x, double cap) {
+    if (!(cap > 0)) return x;
+    return std::min(std::max(x, -cap), cap);
+}
+
+// ============================================================================
+// computeValues — FAST/SLOW scheduling
+// ============================================================================
 bool CompositeOptionPricer::computeValues(OptionGrid* grid) {
     // Don't compute if we already did it this cycle
     if (getTime() == m_tvLastCompute)
@@ -1707,7 +1726,11 @@ void CompositeOptionPricer::updateRiskShiftsVega(OptionGrid* grid) {
 }
 
 // ============================================================================
-// alpha_adjustment — vegaflow + frontfut_skew + frontatmv_flow + rollema + deltaflow
+// alpha_adjustment — explicit-mode alpha (see Signals/AlphaMode.h):
+//   off     : hard zero, nothing evaluated;
+//   signals : plugin signals only, per-channel caps, NO legacy fallback;
+//   legacy  : hardcoded vegaflow/frontfut_skew/frontatmv_flow/rollema/
+//             deltaflow/atmsig fallback (explicit opt-in / old configs).
 // ============================================================================
 void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
     OptionValues& black_values = option->values(0);
@@ -1715,8 +1738,14 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
     double delta = black_values.greeks().delta();
     double vega = black_values.greeks().vega();
 
-    // If signals are configured, read alpha from them
-    if (!m_alphaSignals.empty()) {
+    const AlphaMode mode = effectiveAlphaMode();
+    if (mode == AlphaMode::Off) {
+        black_values.alpha().vega_total = 0;
+        black_values.alpha().delta_total = 0;
+        return;
+    }
+
+    if (mode == AlphaMode::Signals) {
         const double nowD = static_cast<double>(m_marketNowMs);
         const std::string& code = option->getCode();
         auto diagIt = m_alphaDiagLast.find(code);
@@ -1750,12 +1779,37 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
                       << ",d=" << deltaAdjust << ",px=" << priceContribution << ")";
             }
         }
+
+        // Per-channel price contributions + backstop caps.  The channel unit
+        // attribution (vega_total / delta_total) stays uncapped; only the
+        // price that enters the quote center is clamped.
+        double alpha_vega_px  = clampChannel(vega * vega_total,
+                                             config().alpha_cap_vega_price);
+        double alpha_delta_px = clampChannel(delta * delta_total,
+                                             config().alpha_cap_delta_price);
+        const bool capV = config().alpha_cap_vega_price > 0
+            && alpha_vega_px != vega * vega_total;
+        const bool capD = config().alpha_cap_delta_price > 0
+            && alpha_delta_px != delta * delta_total;
+        double total = alpha_vega_px + alpha_delta_px;
+        const double totalRaw = total;
+        total = clampChannel(total, config().alpha_cap_total_price);
+        const bool capT = config().alpha_cap_total_price > 0 && total != totalRaw;
+
         black_values.alpha().vega_total = vega_total;
         black_values.alpha().delta_total = delta_total;
-        black_values.alpha().total += vega * vega_total + delta * delta_total;
+        black_values.alpha().total = total;
+
         if (diagDue) {
             m_alphaDiagLast[code] = nowD;
             std::string details = diag->str();
+            if (capV || capD || capT) {
+                details += " | capsHit(";
+                if (capV) details += "vega ";
+                if (capD) details += "delta ";
+                if (capT) details += "total ";
+                details += ")";
+            }
             // WTSLogger has a fixed 2048-byte buffer and unbounded
             // fmt::format_to. Cap the variable-length signal list and use
             // compact scientific totals so even extreme legal values cannot
@@ -1766,13 +1820,15 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
                 details += "...[truncated]";
             }
             WTSLogger::log_by_cat("strategy", LL_INFO,
-                "AlphaDiag {} vegaTotal={:.6g} deltaTotal={:.6g} alpha={:.6g}{}",
-                code, vega_total, delta_total, black_values.alpha().total, details);
+                "AlphaDiag {} mode=signals alpha={:.6g} (vega_px={:.6g} delta_px={:.6g}){}",
+                code, black_values.alpha().total, alpha_vega_px, alpha_delta_px, details);
         }
         return;
     }
 
-    // Fallback: hardcoded alpha (backward compat when no signals configured)
+    // LEGACY fallback: hardcoded alpha.  Only reachable when alpha.mode
+    // resolves to legacy — an empty/disabled signals.alpha section can no
+    // longer land here silently (the strategy resolves auto->signals).
     {
         ExpiryDataPtr ed = option->getExpiryData();
         double mat = ed ? ed->getMaturity() : 0.25;

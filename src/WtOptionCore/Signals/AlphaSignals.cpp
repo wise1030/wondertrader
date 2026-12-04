@@ -4,6 +4,7 @@
 #include "../OptionData.h"
 #include "../ExpiryData.h"
 #include "../OptionGrid.h"
+#include "../StrikeData.h"
 #include <cmath>
 
 USING_NS_WTP;
@@ -17,96 +18,183 @@ static inline double mat_adjusted(const OptionData* od) {
     return std::max(0.01, mat) / 0.25;
 }
 
+/// Shared warmup gate (alpha-dimension-design-revision-20261204.md §6.4).
+/// A fresh restart (or a first-ever fix of an upstream data bug) must not
+/// translate a handful of prints into a full-strength alpha signal.
+bool alphaEmaReady(const EMAFilter& ema, int32_t minSamples, double warmupSec) {
+    if (!ema.isOK()) return false;
+    if (minSamples > 0 && ema.getCount() < minSamples) return false;
+    if (warmupSec > 0 && ema.getSpanSec() < warmupSec) return false;
+    return true;
+}
+
+static inline double clampSym(double x, double cap) {
+    if (!(cap > 0)) return x;
+    return std::min(std::max(x, -cap), cap);
+}
+
+/// Direction sign of a print vs our (clamped-to-market) theo.
+static inline double tradeSign(double price, double theo) {
+    if (price > theo + 1e-9) return 1.0;
+    if (price < theo - 1e-9) return -1.0;
+    return 0.0;
+}
+
+/// Common per-print guards for the flow signals; returns false to skip.
+/// source sign convention: buy above theo = +1 (demand), sell below = -1.
+static inline bool flowGuard(bool enabled, const OptionData* od, double price,
+                             double size, double& sOut, double& theoOut) {
+    sOut = 0; theoOut = 0;
+    if (!enabled || !od || price <= 0 || size <= 0) return false;
+    const OptionValues& v = od->values(0);
+    if (!v.isPriced()) return false;
+    double best_bid = od->getBid(), best_ask = od->getAsk();
+    if (best_bid <= 0 || best_ask <= 0) return false;
+    double theo = std::min(std::max(v.theo(), best_bid), best_ask);
+    double s = tradeSign(price, theo);
+    if (s == 0.0) return false;
+    double delta_val = std::fabs(v.greeks().delta());
+    if (delta_val < 0.2 || delta_val > 0.8) return false;   // liquid zone only
+    sOut = s; theoOut = theo;
+    return true;
+}
+
+/// Reference vega for flow normalisation: the expiry's ATM vega when the
+/// grid can provide it, otherwise the trading option's own vega.  Dividing
+/// the trade vega by this reference removes the source-vega dimension and
+/// makes the accumulated flow dimensionless (the target option's own vega
+/// is applied exactly once, by the pricer's vega channel).
+static inline double vegaRef(const SignalContext& ctx, const OptionData* od,
+                             double ownVega) {
+    double ref = 0.0;
+    if (ctx.grid && od) {
+        auto sd = ctx.grid->getAtmStrike(od->getExpiry());
+        if (sd) {
+            double sum = 0; int n = 0;
+            auto collect = [&sum, &n](const OptionDataPtr& o) {
+                if (!o) return;
+                const OptionValues& v = o->values(0);
+                if (!v.isPriced()) return;
+                sum += std::fabs(v.greeks().vega());
+                n++;
+            };
+            collect(sd->call());
+            collect(sd->put());
+            if (n > 0) ref = sum / n;
+        }
+    }
+    if (!(ref > 0)) ref = ownVega;
+    return ref;
+}
+
 // ============================================================================
-// VegaFlowSignal
+// VegaFlowSignal — vega / implied-vol demand channel (unit: vol points)
 // ============================================================================
 bool VegaFlowSignal::init(WTSVariant* cfg) {
     if (!cfg) return true;
     m_weight = cfg->getDouble("weight");
     m_window = cfg->has("window_sec") ? cfg->getDouble("window_sec") : 120.0;
+    m_kappa = cfg->has("kappa") ? cfg->getDouble("kappa") : 0.001;
+    m_maxVolShift = cfg->has("max_vol_shift") ? cfg->getDouble("max_vol_shift") : 0.02;
+    m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
+    m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
 
 void VegaFlowSignal::onTradeTick(const std::string& code, double price, double size,
-                                  const OptionData* od) {
+                                 const OptionData* od) {
+    onTradeTick(code, price, size, od, SignalContext{});
+}
+
+void VegaFlowSignal::onTradeTick(const std::string& code, double price, double size,
+                                 const OptionData* od, const SignalContext& ctx) {
     (void)code;
-    if (!m_enabled || !od || price <= 0 || size <= 0) return;
+    double s = 0, theo = 0;
+    if (!flowGuard(m_enabled, od, price, size, s, theo)) return;
     const OptionValues& v = od->values(0);
-    if (!v.isPriced()) return;
-    double best_bid = od->getBid(), best_ask = od->getAsk();
-    if (best_bid <= 0 || best_ask <= 0) return;
-    double theo = std::min(std::max(v.theo(), best_bid), best_ask);
-    double s = 0.0;
-    if (price > theo + 1e-9) s = 1.0;
-    else if (price < theo - 1e-9) s = -1.0;
-    double delta_val = std::fabs(v.greeks().delta());
-    if (delta_val < 0.2 || delta_val > 0.8) return;
-    auto ed = od->getExpiryData();
-    double maturity = ed ? ed->getMaturity() : 0.25;
-    double ve = s * std::sqrt(size) * v.greeks().vega() * maturity;
-    m_ema.update(m_signalTime, ve);  // B19 fix: was update(0,...) — decay never applied
+    double vega = std::fabs(v.greeks().vega());
+    if (!(vega > 0)) return;
+    double ref = vegaRef(ctx, od, vega);
+    if (!(ref > 0)) return;
+    // Dimensionless flow: sign * size * relative vega participation.
+    double raw = s * size * (vega / ref);
+    m_ema.update(m_signalTime, raw);
 }
 
 double VegaFlowSignal::getVegaAdjust(const OptionData* od, const SignalContext& ctx) const {
-    (void)ctx;
+    (void)od; (void)ctx;
     if (!m_enabled) return 0;
-    if (!m_ema.isOK()) return 0;
-    return m_ema.getSum() / std::sqrt(mat_adjusted(od));
+    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    // EMA-mean of the dimensionless flow -> vol points, hard-bounded.
+    m_lastVolShift = clampSym(m_kappa * m_ema.getMean(), m_maxVolShift);
+    return m_lastVolShift;   // NOT divided by sqrt(maturity): maturity belongs
+                             // to the target contract and is applied via its vega.
 }
 
 // ============================================================================
-// DeltaFlowSignal
+// DeltaFlowSignal — option-market delta-flow pressure (unit: underlying ΔF)
 // ============================================================================
 bool DeltaFlowSignal::init(WTSVariant* cfg) {
     if (!cfg) return true;
     m_weight = cfg->getDouble("weight");
     m_window = cfg->has("window_sec") ? cfg->getDouble("window_sec") : 120.0;
+    m_kappa = cfg->has("kappa") ? cfg->getDouble("kappa") : 0.5;
+    m_maxPressureBps = cfg->has("max_pressure_bps") ? cfg->getDouble("max_pressure_bps") : 5.0;
+    m_deltaRef = cfg->has("delta_ref") ? cfg->getDouble("delta_ref") : 0.5;
+    m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
+    m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
+    if (!(m_deltaRef > 0)) m_deltaRef = 0.5;
     m_ema.setWindow(m_window);
     return true;
 }
 
 void DeltaFlowSignal::onTradeTick(const std::string& code, double price, double size,
-                                   const OptionData* od) {
-    (void)code;
-    if (!m_enabled || !od || price <= 0 || size <= 0) return;
+                                  const OptionData* od) {
+    onTradeTick(code, price, size, od, SignalContext{});
+}
+
+void DeltaFlowSignal::onTradeTick(const std::string& code, double price, double size,
+                                  const OptionData* od, const SignalContext& ctx) {
+    (void)code; (void)ctx;
+    double s = 0, theo = 0;
+    if (!flowGuard(m_enabled, od, price, size, s, theo)) return;
     const OptionValues& v = od->values(0);
-    if (!v.isPriced()) return;
-    double best_bid = od->getBid(), best_ask = od->getAsk();
-    if (best_bid <= 0 || best_ask <= 0) return;
-    double theo = std::min(std::max(v.theo(), best_bid), best_ask);
-    double s = 0.0;
-    if (price > theo + 1e-9) s = 1.0;
-    else if (price < theo - 1e-9) s = -1.0;
-    double delta_val = std::fabs(v.greeks().delta());
-    if (delta_val < 0.2 || delta_val > 0.8) return;
-    auto ed = od->getExpiryData();
-    double maturity = ed ? ed->getMaturity() : 0.25;
-    double de = s * std::sqrt(size) * v.greeks().delta() / maturity;
-    m_ema.update(m_signalTime, de);  // B19 fix: was update(0,...) — decay never applied
+    // Dimensionless flow: sign * size * relative delta participation.
+    double raw = s * size * (std::fabs(v.greeks().delta()) / m_deltaRef);
+    m_ema.update(m_signalTime, raw);
 }
 
 double DeltaFlowSignal::getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const {
-    (void)ctx;
+    (void)od;
     if (!m_enabled) return 0;
-    if (!m_ema.isOK()) return 0;
-    return m_ema.getSum() * 1e-4;
+    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    // EMA-mean of the dimensionless flow -> bps of underlying pressure.
+    m_lastPressureBps = clampSym(m_kappa * m_ema.getMean(), m_maxPressureBps);
+    double F = ctx.frontForward;
+    if (!std::isfinite(F) || F <= 0) return 0;
+    return F * m_lastPressureBps * 1e-4;   // underlying ΔF in price units
 }
 
 // ============================================================================
-// AtmSigSignal
+// AtmSigSignal — underlying direction forecast (predictor P3, unit: ΔF)
 // ============================================================================
 bool AtmSigSignal::init(WTSVariant* cfg) {
     if (!cfg) return true;
     m_weight = cfg->getDouble("weight");
+    m_maxPredBps = cfg->has("max_pred_bps") ? cfg->getDouble("max_pred_bps") : 10.0;
     return true;
 }
 
 double AtmSigSignal::getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const {
     (void)od;
     if (!m_enabled || !ctx.grid) return 0;
-    double atmsig = ctx.grid->getAtmSig();
-    return atmsig * ctx.frontForward * 1e-4;
+    // OptionGrid::getAtmSig carries the predictor's bps forecast (P3 wires
+    // the producer; until then it is 0 and this signal contributes nothing).
+    double atmsigBps = clampSym(ctx.grid->getAtmSig(), m_maxPredBps);
+    if (atmsigBps == 0) return 0;
+    if (!std::isfinite(ctx.frontForward) || ctx.frontForward <= 0) return 0;
+    return atmsigBps * ctx.frontForward * 1e-4;   // ΔF price units
 }
 
 // ============================================================================
@@ -116,6 +204,9 @@ bool RollEmaSignal::init(WTSVariant* cfg) {
     if (!cfg) return true;
     m_weight = cfg->getDouble("weight");
     m_window = cfg->has("window_sec") ? cfg->getDouble("window_sec") : 120.0;
+    m_maxUnderlyingMove = cfg->has("max_underlying_move") ? cfg->getDouble("max_underlying_move") : 10.0;
+    m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
+    m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
@@ -132,7 +223,8 @@ void RollEmaSignal::onBatchStart(SignalContext& ctx) {
 double RollEmaSignal::getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const {
     (void)od; (void)ctx;
     if (!m_enabled) return 0;
-    return m_rollema;
+    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    return clampSym(m_rollema, m_maxUnderlyingMove);   // underlying price units
 }
 
 // ============================================================================
@@ -142,6 +234,9 @@ bool FrontFutSkewSignal::init(WTSVariant* cfg) {
     if (!cfg) return true;
     m_weight = cfg->getDouble("weight");
     m_window = cfg->has("window_sec") ? cfg->getDouble("window_sec") : 120.0;
+    m_maxSkewBps = cfg->has("max_skew_bps") ? cfg->getDouble("max_skew_bps") : 2.0;
+    m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
+    m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
@@ -157,7 +252,10 @@ void FrontFutSkewSignal::onBatchStart(SignalContext& ctx) {
 double FrontFutSkewSignal::getVegaAdjust(const OptionData* od, const SignalContext& ctx) const {
     (void)ctx;
     if (!m_enabled) return 0;
-    return m_skew / std::sqrt(mat_adjusted(od));
+    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    // Legacy dimension: bps-of-underlying consumed by the vega channel.
+    // Bounded pending a clean re-derivation; do not raise without replay.
+    return clampSym(m_skew, m_maxSkewBps) / std::sqrt(mat_adjusted(od));
 }
 
 // ============================================================================
@@ -167,6 +265,9 @@ bool FrontAtmvFlowSignal::init(WTSVariant* cfg) {
     if (!cfg) return true;
     m_weight = cfg->getDouble("weight");
     m_window = cfg->has("window_sec") ? cfg->getDouble("window_sec") : 120.0;
+    m_maxVolPts = cfg->has("max_vol_pts") ? cfg->getDouble("max_vol_pts") : 1.0;
+    m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
+    m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
     m_ema.setWindow(m_window);
     return true;
 }
@@ -180,7 +281,8 @@ void FrontAtmvFlowSignal::onBatchStart(SignalContext& ctx) {
 double FrontAtmvFlowSignal::getVegaAdjust(const OptionData* od, const SignalContext& ctx) const {
     (void)ctx;
     if (!m_enabled) return 0;
-    return m_flow / std::sqrt(mat_adjusted(od));
+    if (!alphaEmaReady(m_ema, m_minSamples, m_warmupSec)) return 0;
+    return clampSym(m_flow, m_maxVolPts) / std::sqrt(mat_adjusted(od));
 }
 
 // ============================================================================

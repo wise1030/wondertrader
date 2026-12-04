@@ -61,6 +61,7 @@
 #include "IOptionGridListener.h"
 #include "OptionPricer2.h"
 #include "Signals/ISignal.h"
+#include "Signals/AlphaMode.h"
 
 #include <deque>
 #include <map>
@@ -126,13 +127,30 @@ public:
     // black pricer sub-config
     OptionPricer2ConfigPtr black_params;
 
-    // alpha weights
+    // alpha weights — LEGACY fallback alpha ONLY (alpha.mode = legacy).
+    // In signals mode these are ignored and never hot-applied (see
+    // applyHotParams / setAlphaWeights); a signals.alpha section present in
+    // the strategy config forces alpha.mode=signals regardless of them.
     double wgt_vegaflow        = 0.0;
     double wgt_frontfut_skew   = 0.0;
     double wgt_frontatmv_flow  = 0.0;
     double wgt_rollema         = 0.0;
     double wgt_deltaflow       = 0.0;
     double wgt_atmsig          = 0.0;
+
+    // Explicit alpha architecture (alpha-dimension-design-revision-20261204.md).
+    // alpha_mode: 0=auto (strategy resolves before construction), 1=off,
+    // 2=signals, 3=legacy — see Signals/AlphaMode.h.
+    int    alpha_mode          = 0;
+    // Channel caps in PRICE units, applied inside alpha_adjustment in signals
+    // mode (legacy mode keeps its historical unbounded behaviour).  0 = cap
+    // disabled; the per-signal caps in AlphaSignals.* are the primary bound,
+    // these are the per-channel backstop so no combination of signals and
+    // weights can push the quote center out of the market.
+    double alpha_cap_vega_price  = 0.0;
+    double alpha_cap_delta_price = 0.0;
+    double alpha_cap_total_price = 0.0;
+
     // P1 (2026-11-18): per-expiry net-delta quote skew. ddAdj =
     // -coef * expiryNetDelta(incl. exclusive hedge legs) * sign(contractDelta)
     // folded into the alpha application (:915-916). X>0 lifts bid+ask (more
@@ -310,9 +328,29 @@ public:
     }
 
     /// Hot-update the Composite MM alpha weights (worker thread only).
-    /// GammaScalp has its own independent pricer/config and is not touched.
+    /// LEGACY MODE ONLY: with alpha.mode != legacy the strategy must not call
+    /// this — fallback weights and signal weights are two disjoint config
+    /// surfaces, and hot-applying the former in signals mode silently
+    /// resurrects the hardcoded alpha (the 12-04 incident's config trap).
     void setAlphaWeights(double vegaflow, double frontfut_skew, double deltaflow,
                          double atmsig, double rollema);
+
+    // ---- Explicit alpha architecture (Signals/AlphaMode.h) -----------------
+    /// Effective mode: the forced-off latch wins, then the resolved config.
+    AlphaMode effectiveAlphaMode() const;
+    /// Init-time degrade path: a failed/enabled-but-uncreatable signal forces
+    /// alpha OFF (never a silent fallback to legacy).
+    void forceAlphaOff() { m_alphaForcedOff = true; }
+    /// Per-channel backstop caps, price units (0 = disabled). Init-time only.
+    void setAlphaCaps(double vegaPx, double deltaPx, double totalPx) {
+        m_config.alpha_cap_vega_price = vegaPx;
+        m_config.alpha_cap_delta_price = deltaPx;
+        m_config.alpha_cap_total_price = totalPx;
+    }
+    /// Symmetric clamp helper (sign-preserving; cap<=0 -> pass-through).
+    static double clampChannel(double x, double cap);
+    /// Audit/test hook: run the alpha pass alone without the quote pipeline.
+    void computeAlphaOnly(OptionData* option) { alpha_adjustment(option); }
 
     /// Audit 11-23: quoting-parameter hot setters (SETPARAM whitelist;
     /// quantbox GUI parity — these were config-init-only until now).  All
@@ -649,6 +687,9 @@ private:
     std::map<std::string, double> m_quoteInputLast;  // E1 invalid-input guard diagnostics
     std::map<std::string, double> m_quoteCrossLast;  // E1 final crossed-quote guard diagnostics
     std::map<uint32_t, double> m_gvvWeightOverride;   // P1 follow-up per-expiry GVV
+
+    /// Alpha architecture: init-time forced-off latch (failed signal load).
+    bool m_alphaForcedOff = false;
 
     /// Audit 11-22 (round 3): re-push the effective blend weight to the
     /// black pricer for every active expiry (override wins over default).

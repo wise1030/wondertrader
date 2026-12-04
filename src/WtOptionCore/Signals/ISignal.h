@@ -33,6 +33,14 @@ public:
 
     virtual void onTradeTick(const std::string& code, double price, double size,
                              const OptionData* od) { (void)code; (void)price; (void)size; (void)od; }
+    /// Context-aware overload (alpha-dimension-design-revision-20261204.md).
+    /// The strategy dispatches this one; signals needing grid/forward context
+    /// (e.g. the flow signals' reference-vega normalisation) override it.
+    /// Default delegates to the 4-arg form so legacy signals are unaffected.
+    virtual void onTradeTick(const std::string& code, double price, double size,
+                             const OptionData* od, const SignalContext& ctx) {
+        onTradeTick(code, price, size, od); (void)ctx;
+    }
     virtual void onFill(const std::string& code, bool isBuy, double qty, double price) {
         (void)code; (void)isBuy; (void)qty; (void)price; }
     virtual void onBatchStart(SignalContext& ctx) { (void)ctx; }

@@ -50,6 +50,12 @@ public:
     double mean_raw()    const { return m_mean_raw; }
     bool   isOK()        const { return m_isOK; }
 
+    /// Alpha warmup support (alpha-dimension-design-revision-20261204.md §6.4):
+    /// number of non-zero updates and wall-clock span (seconds) covered by
+    /// the filter.  Signals gate their output on these until warmup completes.
+    int32_t getCount()   const { return m_count; }
+    double  getSpanSec() const { return m_hasTv ? (m_curTv - m_firstTv) : 0.0; }
+
     void setWindow(double windowSeconds)
     {
         double hl = (windowSeconds > 0.01) ? windowSeconds : 0.01;
@@ -66,6 +72,7 @@ public:
         m_count = 0;
         m_hasTv = false;
         m_curTv = 0.0;
+        m_firstTv = 0.0;
         m_isOK = false;
     }
 
@@ -78,6 +85,7 @@ public:
             m_curSum = v * sz;
             m_weightSum = sz;
             m_curMean = v;
+            m_firstTv = tv;
         } else {
             double secs = tv - m_curTv;
             if (secs < 0.0) return; // ignore late updates
@@ -100,6 +108,7 @@ protected:
     double m_alpha;
     bool   m_hasTv;
     double m_curTv;
+    double m_firstTv;
     double m_curSum;
     double m_weightSum;
     double m_curMean;
