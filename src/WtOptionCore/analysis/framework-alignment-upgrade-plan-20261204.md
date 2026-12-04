@@ -308,9 +308,9 @@ feedPanic **尚未是 panic 源**——行情 stale 目前只停刷新（marketF
 | P0-1 | flow 时效门 + TimeService 回绕宽窗 + alpha caps 生产武装 | 12-04 alpha 评审 |
 | P0-2 | 日志动态分类（7 个子系统 category + logcfg 样例） | §2.1 |
 | P0-3 | 启动显式对账 journal（ORDERS jsonl + unknown-live 面板 + 撤单计数恢复） | §2.2 / multilayer §4.1-4.3 / UI-1 |
-| P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp） | §2.9 |
+| P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp）✅ 已实施（2424ca90） | §2.9 / §8.3 |
 | P0-5 | UI 工程门禁 + cmdSeq 修复：`tsc -b` 进 checklist、vitest 钉 reducer 已修 bug、middleware cmdSeq 统一计数器 | §2.11 UI-3/UI-6 |
-| P0-6 | **option 侧运维守护接入（v1.2 新增）**：channel_watchdog/wt_restart/对账生态目前只覆盖 UFT 套利系统，WtRunnerOption 完全裸奔（12-04 夜盘为手动重启、settlement 卡 15min 无人告警）——复用 `monitor/` 生态：watchdog 加 DIST 参数指向 WtRunnerOption、重启脚本化（07:40/20:50 起停模板照抄 wt_restart.sh） | §7-3/§7-4 |
+| P0-6 | **option 侧运维守护接入（v1.2 新增）**：channel_watchdog/wt_restart/对账生态目前只覆盖 UFT 套利系统，WtRunnerOption 完全裸奔（12-04 夜盘为手动重启、settlement 卡 15min 无人告警）——复用 `monitor/` 生态：watchdog 加 DIST 参数指向 WtRunnerOption、重启脚本化（07:40/20:50 起停模板照抄 wt_restart.sh）✅ watchdog 已装 cron（§8.4）；重启脚本已备妥待时机拍板 | §7-3/§7-4 / §8.4 |
 | P0-7 | **golden 门禁修复（v1.6 新增，执行 P0-1 时发现）✅ 已修复（c4187a3d）**：三叠加根因——①B4 stale-skip 跨午夜失效（11-19 引入）；②arbiter 跨日卡死（d2066905 已修）；③回测可执行 main 不析构 mocker 致退出竞态。三 golden 配置与 11-13 基线一致，**无需重建基线**；回放洪峰积压为墙钟问题不影响正确性 | §8.2 |
 - **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4/5/6 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日 + UI typecheck 门禁在发布脚本中生效 + **watchdog 对 option runner 的 settlement-stuck/pipeline-dark 告警实测触发一次**。
 - **回滚**：每项独立 `.so`/脚本可单独回退备份。
@@ -474,6 +474,29 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 - **遗留（非门禁问题）**：回放喂价洪峰（~44K ticks/s）下 worker 积压仍在（墙钟 p95~2s/批），
   只影响回放耗时，不影响仿真时间正确性（FIFO + 载荷时钟）；生产实时喂价 p99=77us 无此问题。
   如需加速回放可另行评估喂价 pacing，不列入 P0。
+
+### 8.3 P0-4 配置校验扩面（2026-12-05，commit `2424ca90`）✅
+
+| 子项 | 实施 | 验证 |
+|---|---|---|
+| parseAlphaMode 大小写 | `alphaModeIequals`（可移植，避开 strcasecmp/_stricmp 平台分裂）；混合写法（"Signals"/"oFF"）不再被静默当成 junk→off | test_alpha_architecture 补 4 例（混合大小写/前缀拒绝） |
+| alpha/predictor schema | 根 schema 补 `alpha`/`predictor`；子 schema 补 `alpha{mode,caps,wgt_*}`、`alpha.caps{vega/delta/total_max_price}`、`predictor.underlying_direction{enable,type,params}` 及 ema_slope 全参数键——否则 12-04 新加的显式 alpha 配置被 validator 自己报 UNKNOWN | 生产 config（含 12-04 caps 段）不再触发 UNKNOWN |
+| validateSignals 参数白名单 | signals 段此前是 dynamic 跳过段，信号参数拼写错误（kappp→kappa）被静默忽略跑默认值（WTSVariant 静默失败类）；新增 6 类 alpha 信号 + 2 类 risk 信号的参数白名单，未知参数/类型启动即 WARN；init 中于 validateStructure/validate 后调用 | ctest 13/13；golden(default) 通过；回放 init 路径 validator 正常 |
+
+### 8.4 P0-6 运维守护接入（2026-12-05）✅ watchdog / ⏳ 自动重启待拍板
+
+- **`channel_watchdog_option.sh`**（新建，已装 cron `*/2 * * * 1-5`）：复用 UFT
+  `channel_watchdog.sh` 框架，适配期权 MM——①settlement-stuck（两签名均已确认存在于
+  option Runner 日志，解析实测正确：21:21:52 查询→21:21:56 ready 不误报）；
+  ②pipeline-dark（Runner 日志沉默>300s）。**md-down 无需适配**：期权 MM 的 timer 由
+  on_tick 驱动，无 tick→无 timer→无 batch→Runner 日志沉默，pipeline-dark 天然覆盖
+  行情中断（UFT 的 bilateral_stats 心跳是 MdSpi 专属）。告警写
+  `Logs/channel_watchdog_option.log` + MonSvr 面板 + syslog，10min 去重，不自动重启。
+- **`wt_restart_option.sh`**（已备妥，**未装 cron**）：照抄 wt_restart.sh，适配
+  WtRunner 进程名 + `LD_LIBRARY_PATH=./hft` 启动纪律。**自动重启时机待用户拍板**：
+  SimNow 结算确认固有 ~8-16min，若 20:50 重启则 ~21:05 就绪（夜盘 21:00 开盘晚 5min）；
+  建议 08:40/20:40（与 UFT 重启同刻，开盘前就绪）。自动重启会中断在途报价，
+  属生产破坏性操作，需用户确认时机后再装 cron。
 
 ---
 
