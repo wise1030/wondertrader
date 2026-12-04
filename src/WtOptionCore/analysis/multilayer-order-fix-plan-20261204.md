@@ -137,23 +137,16 @@ quote.total_volume = Volume;
 
 ## 3. 部署方案
 
-1. 构建产物：
-   - `libWtOptionCore.so`
-   - `libParserCTP.so`
-2. 生产原子替换：
-   - 备份当前版本；
-   - 先 scp 到 `.new`；
-   - `mv -f` 原子替换；
-   - 校验 md5；
-3. 重启策略：
-   - `pkill` 与启动分两条 SSH；
-   - 必须使用 `LD_LIBRARY_PATH=./hft`；
-4. 部署后观察：
-   - `sendCancelAll ... cancels sent 0` 后不应出现同价新层；
-   - swept id TTL 后应出现 `unknown-live`，不应直接放行；
-   - SessionStopped/GetFlat 后 Registry live 订单应逐步收敛；
-   - `VegaFlow/DeltaFlow` 的 AlphaDiag `v` 不应恒为 0；
-   - `CancelSoft` 不应每分钟数千条。
+2026-12-04 已按本方案部署修复版：
+
+- `libWtOptionCore.so`：`7033bd03ed823e8c3a02212efd4f33e6`
+- `libParserCTP.so`：`24e8b9b692a1691bc1dd97deafe3d237`
+- 备份：
+  - `hft/libWtOptionCore.so.bak-20261204-multilayer`
+  - `parsers/libParserCTP.so.bak-20261204-multilayer`
+- 部署方式：`.new` 上传后 `mv -f` 原子替换；`pkill` 与启动分两条 SSH。
+
+部署后观察项：
 
 ## 4. 第二阶段方案（尚未实施）
 
