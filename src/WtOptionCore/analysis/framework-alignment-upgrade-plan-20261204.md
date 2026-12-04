@@ -311,6 +311,7 @@ feedPanic **尚未是 panic 源**——行情 stale 目前只停刷新（marketF
 | P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp） | §2.9 |
 | P0-5 | UI 工程门禁 + cmdSeq 修复：`tsc -b` 进 checklist、vitest 钉 reducer 已修 bug、middleware cmdSeq 统一计数器 | §2.11 UI-3/UI-6 |
 | P0-6 | **option 侧运维守护接入（v1.2 新增）**：channel_watchdog/wt_restart/对账生态目前只覆盖 UFT 套利系统，WtRunnerOption 完全裸奔（12-04 夜盘为手动重启、settlement 卡 15min 无人告警）——复用 `monitor/` 生态：watchdog 加 DIST 参数指向 WtRunnerOption、重启脚本化（07:40/20:50 起停模板照抄 wt_restart.sh） | §7-3/§7-4 |
+| P0-7 | **golden 门禁修复（v1.6 新增，执行 P0-1 时发现）**：golden 基线停在 11-13，此后门禁从未运行，漂移已累积——①arbiter 跨日卡死（**已修复**，见 §8）；②**回放 worker 积压**（启用报价时 p95≈2.1s/批、AEP 队列 5 万+，B4 timer 事件被 stale-skip → session stop 全丢）——积压告警在 12-03 旧库上已存在，非本次引入，需专项定位（疑似 11-13→12-03 间批路径新增同步开销）；③积压修复后 **GOLDEN=write 重建基线**（显式动作，需用户拍板） | §8.2 |
 - **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4/5/6 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日 + UI typecheck 门禁在发布脚本中生效 + **watchdog 对 option runner 的 settlement-stuck/pipeline-dark 告警实测触发一次**。
 - **回滚**：每项独立 `.so`/脚本可单独回退备份。
 
@@ -432,6 +433,42 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 `[CONFIG-AUDIT] source=coordinator_ec.yaml UNKNOWN key '…' -- 配了但无读取点（拼错? 死键?）`。
 死键检测模式已在另一系统落地且产出真实告警——P0-4 ConfigValidator 扩面与 WTSVariant
 静默失败治理与此同源，可参照其白名单机制。
+
+---
+
+## 8. 执行记录
+
+### 8.1 P0-1 三件套（2026-12-04 夜，commit `d2066905`）✅
+
+| 子项 | 实施 | 验证 |
+|---|---|---|
+| P0-1a flow 时效门 | `alphaEmaReady` 增加 `nowSec - getLastTv() <= stale_sec`（默认 300s，config `stale_sec` 可调）；`EMAFilter::getLastTv()` 新增；五流信号接入，`ctx.time` 与更新时钟同源（OptionTimeService 连续秒） | test_alpha_architecture 新增 5 例（新鲜/过期/边界/默认值/DeltaFlow 通道） |
+| P0-1b TimeService 宽窗 | 回绕检测 `(last>23:00 && raw<01:00)` → `(last>20:00 && raw<20:00)`；合法 session 内秒针不会从 >20:00 到 <20:00 而不跨午夜，无误判 | test_enhancements 新增 5 例（23:50→09:00 跨日、01:00→09:00 同日、15:00→21:00、21:00→23:00、23:59→21:30 回退） |
+| P0-1c caps 生产武装 | 生产 config 插入 params 级 `alpha: {mode: signals, caps: {vega:5, delta:50, total:60}}`（备份 `config.yaml.bak-20261204-p01c`，YAML 校验通过）；**下次重启生效**，信号全 disabled 期间无运行时影响 | 启动日志待下次重启确认 `caps price vega=5 delta=50 total=60` |
+
+**P0-1d（执行中发现的既有回归，一并修复）**：`session_end` 置 Disabled 后，次日 `session_begin`
+的 `Disabled→Recovering` 被 arbiter 白名单（仅 `channel_ready`）拒绝——连续多日运行（回放、
+或跨 01:00 收盘不重启跑到 09:00 日盘的实盘）**永久卡死 Disabled**。修复：arbiter 增加进入
+原因维度，仅 `session_end` 进入的 Disabled 可在 `session_begin` 恢复（`hotcmd_stop`/
+`channel_lost` 跨 session 持续）。该回归自 11-20 arbiter 引入即存在，实盘每日重启恰好掩盖。
+测试：arbiter 矩阵新增 4 例。**生产含义：本修复前，若进程跨 01:00 夜盘收盘连续运行至 09:00
+日盘，日盘将整日 Disabled——当前靠每日重启规避，修复后连续运行安全。**
+
+### 8.2 golden 门禁现状（P0-7 立项依据）
+
+- 基线 `golden/default.golden` 写于 **11-13**，此后 `GOLDEN=1` 从未运行（12-04 执行 P0-1 时
+  首次重跑即失败）。
+- 失败签名：**基线 4 天的 session stop/resume 与 close flatten 行全部缺失**（纯移除、无新增）。
+- 原因①（已修复）：arbiter 跨日卡死 Disabled → 第 2-4 天无报价无 session 事件
+  （日志 `ignore downgrade Disabled -> Recovering (reason=session_begin)` ×3）。
+- 原因②（**未修复，P0-7**）：原因①修复后，策略 4 天全 enabled 报价，但 **AEP worker 积压**
+  （`OPTION ASYNC QUEUE BOTTLENECK size=57662`，批延迟 `p50=24us p95=2102742us`），
+  B4 timer 事件积压导致 session stop 仍未触发。该积压告警在 **12-03 旧库**（不含本次任何
+  改动）上已出现，确证为既有问题；疑似 11-13→12-03 间批路径新增同步开销（异步拟合/压力/
+  扫描器/alpha 信号评估在回测洪峰喂价 ~57K events/s 下超过 worker 容量）。**生产不受影响**
+  （实时喂价 p99=77us）。定位与基线重建（`GOLDEN=write` 为显式动作）待用户拍板。
+- 本次 P0-1 改动对 golden 为中性：回放 yaml 无 signals 段（时效门惰性）、cu 连续 tick 下
+  宽窗与窄窗触发点一致、arbiter 改动仅影响 Disabled→session_begin 路径。
 
 ---
 
