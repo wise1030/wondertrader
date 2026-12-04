@@ -109,16 +109,18 @@ int main()
         ASSERT_EQ(oqm.presumedDeadCount(), 0);
         ASSERT_EQ(oqm.getMissingPriceLevelSize(100.0, 1, true), 0);   // 1 lot still live
 
-        // TTL purge only touches presumed-dead entries: sweep both, then the
-        // watchdog must remove them so cancelSide finds nothing live.
+        // 2026-12-04 multilayer fix: TTL does NOT purge a presumed-dead order
+        // into quote-eligible state.  It remains unknown-live, keeps
+        // activeSideCount blocking, and only a terminal can retire it.
         oqm.trackOrder(true, 102.0, 1, 12);
         oqm.sendCancelAll();                // re-sweep: 10 (reactivated) + 12
         ASSERT_EQ(oqm.presumedDeadCount(), 2);
-        ASSERT_EQ(oqm.getNumCancel(), 2);   // sweep1(1) + sweep2(1), send-time
+        ASSERT_EQ(oqm.getNumCancel(), 2);   // actual sweep requests: 1 + 1
         now = 6.0;                          // sweep stamped at t=0, ttl 5s
         oqm.scanCancelTimeouts(now);
-        ASSERT_EQ(oqm.presumedDeadCount(), 0);
-        ASSERT_EQ(oqm.cancelSide(true), 0); // purged — nothing live to cancel
+        ASSERT_EQ(oqm.presumedDeadCount(), 2);        // unknown-live, not purged
+        ASSERT_EQ(oqm.activeSideCount(true), 2);      // max_side_orders must block
+        ASSERT_EQ(oqm.cancelSide(true), 0); // normal path excludes presumed-dead
     }
 
     // ---------------------------------------------------------------

@@ -1178,6 +1178,122 @@ void test_native_same_price_replace_side_gate() {
 }
 
 // ============================================================================
+// 2026-12-04 multilayer regressions
+// ============================================================================
+void test_buy_sell_same_price_never_supersedes() {
+    std::cout << "=== test_buy_sell_same_price_never_supersedes ===" << std::endl;
+    OptionQuoteManager::Config cfg;
+    cfg.enable_quote_api = false;                 // production buy/sell mode
+    cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+    cfg.max_side_orders = 1;
+    cfg.time_in_force_ms = 0;
+    OptionQuoteManager qm("TEST.OPT", cfg);
+    uint32_t nextId = 9000, sends = 0;
+    qm.setSendSingleFn([&](bool, double, uint32_t) { ++sends; return nextId++; });
+    qm.setGetTimeFn([] { return 100.0; });
+    qm.setActive(true);
+
+    MultiMarket desired;
+    desired.setBid(10.0, 1);
+    qm.updateOrders(desired, false);
+    ASSERT_EQ(sends, 1u);
+
+    // Increasing same-price size in buy/sell mode must NOT submit a second
+    // layer while max_side_orders=1; it waits for cancel/terminal.
+    desired.setBid(10.0, 2);
+    qm.updateOrders(desired, false);
+    ASSERT_EQ(sends, 1u);
+    ASSERT_EQ(qm.activeSideCount(true), 1u);
+    std::cout << "  PASS" << std::endl;
+}
+
+void test_sweep_sent_zero_is_safe() {
+    std::cout << "=== test_sweep_sent_zero_is_safe ===" << std::endl;
+    OptionQuoteManager::Config cfg;
+    cfg.presumed_dead_ttl_sec = 1.0;
+    cfg.max_side_orders = 1;
+    cfg.time_in_force_ms = 0;
+    OptionQuoteManager qm("TEST.OPT", cfg);
+    qm.setCancelAllFn([]() -> uint32_t { return 0; });
+    qm.setGetTimeFn([] { return 0.0; });
+    qm.setActive(true);
+
+    qm.trackOrder(true, 10.0, 1, 10);
+    ASSERT_EQ(qm.sendCancelAll(), 0u);
+    ASSERT_EQ(qm.getNumCancel(), 0);              // no manufactured cancel count
+    ASSERT_EQ(qm.presumedDeadCount(), 0);         // no presumed-dead hiding
+    ASSERT_EQ(qm.isCancelStuck(), false);         // caller policy owns stuck here
+
+    // max_side_orders still blocks replacement while the real order is live.
+    MultiMarket desired;
+    desired.setBid(10.0, 1);
+    ASSERT_EQ(qm.updateOrders(desired, false), 0);
+    std::cout << "  PASS" << std::endl;
+}
+
+void test_presumed_dead_ttl_blocks_unknown_live() {
+    std::cout << "=== test_presumed_dead_ttl_blocks_unknown_live ===" << std::endl;
+    OptionQuoteManager::Config cfg;
+    cfg.presumed_dead_ttl_sec = 1.0;
+    cfg.max_side_orders = 1;
+    cfg.time_in_force_ms = 0;
+    OptionQuoteManager qm("TEST.OPT", cfg);
+    qm.setCancelAllFn([]() -> uint32_t { return 1; });
+    qm.setGetTimeFn([] { return 0.0; });
+    qm.setActive(true);
+
+    qm.trackOrder(true, 10.0, 1, 10);
+    ASSERT_EQ(qm.sendCancelAll(), 1u);
+    ASSERT_EQ(qm.getNumCancel(), 1);
+    ASSERT_EQ(qm.presumedDeadCount(), 1);
+
+    // Past TTL: still unknown-live and still counted by max_side_orders.
+    double now = 2.0;
+    qm.scanCancelTimeouts(now);
+    ASSERT_EQ(qm.presumedDeadCount(), 1);
+    ASSERT_EQ(qm.activeSideCount(true), 1);
+    MultiMarket desired;
+    desired.setBid(10.0, 1);
+    ASSERT_EQ(qm.updateOrders(desired, false), 0);
+
+    // Terminal retires the unknown-live id and unfreezes the contract.
+    qm.onOrderStatusChange(10, true, 1, 0, 10.0, true);
+    ASSERT_EQ(qm.presumedDeadCount(), 0);
+    ASSERT_TRUE(!qm.isCancelStuck());
+    std::cout << "  PASS" << std::endl;
+}
+
+void test_stop_cancel_bypasses_exhausted_gate() {
+    std::cout << "=== test_stop_cancel_bypasses_exhausted_gate ===" << std::endl;
+    OptionQuoteManager::Config cfg;
+    cfg.max_cancels_allowed = 1;
+    cfg.cancel_buffer = 0;
+    cfg.max_side_orders = 5;
+    cfg.time_in_force_ms = 0;
+    OptionQuoteManager qm("TEST.OPT", cfg);
+    uint32_t nextId = 7000, cancels = 0;
+    qm.setCancelOrderFn([&](uint32_t) { ++cancels; return true; });
+    qm.setGetTimeFn([] { return 100.0; });
+    qm.setActive(true);
+    qm.trackOrder(true, 10.0, 1, 10);
+    qm.trackOrder(true, 11.0, 1, 11);
+
+    // Normal path respects the exhausted daily gate.
+    ASSERT_EQ(qm.cancelSide(true), 1);
+    ASSERT_EQ(qm.getNumCancel(), 1);
+    ASSERT_TRUE(!qm.canCancel());
+    ASSERT_EQ(qm.cancelSide(true), 0);
+
+    // Stop/GetFlat must attempt the remaining resting order even when the
+    // local exchange-cancel mirror is exhausted; the venue may reject it.
+    MultiMarket empty;
+    ASSERT_EQ(qm.updateOrders(empty, true), 1);
+    ASSERT_EQ(cancels, 2u);
+    ASSERT_EQ(qm.getNumCancel(), 2);
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
 // B5: PnlTracker FIFO matching + weighted entry price
 // ============================================================================
 void test_pnl_tracker_fifo() {
@@ -3787,6 +3903,10 @@ int main() {
     test_p0_1_disabled_cancels_hedge();
     test_p1_1_entrust_reject_clears_order();
     test_native_same_price_replace_side_gate();
+    test_buy_sell_same_price_never_supersedes();
+    test_sweep_sent_zero_is_safe();
+    test_presumed_dead_ttl_blocks_unknown_live();
+    test_stop_cancel_bypasses_exhausted_gate();
     test_p1_min_strikes_default();
     test_p0_forward_month_routing();
     test_front_roll_excludes_stale_global_underlying();

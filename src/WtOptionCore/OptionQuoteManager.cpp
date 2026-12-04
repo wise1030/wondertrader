@@ -31,6 +31,29 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     const double now = m_getTime ? m_getTime() : 0.0;
     m_lastUpdateCycleTime = now;
     scanCancelTimeouts(now);
+    if (cancel_only) {
+        // 2026-12-04 multilayer review: stop/GetFlat must be evaluated BEFORE
+        // the stuck guard and BEFORE the per-day cancel gate.  A exhausted or
+        // polluted local mirror must not silently leave orders resting during
+        // SessionStopped.  The exchange may reject an over-cap cancel; that
+        // rejection is safer than silently not attempting it.
+        int32_t cancels = cancelSide(true, true) + cancelSide(false, true);
+
+        // If previous contract-wide swept ids are still presumed-dead, a
+        // per-order stop path cannot retry them (they are intentionally
+        // excluded).  Periodically re-request the contract-wide sweep; with
+        // the sent=0 fix this cannot manufacture cancel count or ghosts.
+        if (presumedDeadCount() > 0) {
+            const double intervalSec = std::max(1.0,
+                m_cfg.cancel_ack_timeout_ms / 1000.0);
+            if (now - m_lastEmergencySweepTime >= intervalSec) {
+                m_lastEmergencySweepTime = now;
+                sendCancelAll();
+            }
+        }
+        return cancels;
+    }
+
     if (m_cancelStuck) {
         if (now - m_lastCancelStuckLog > 5.0) {
             m_lastCancelStuckLog = now;
@@ -57,24 +80,16 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
         return 0;
     }
 
-    if (!m_active && !cancel_only) return 0;
+    if (!m_active) return 0;
 
     // A3: reject-retry backoff. While a full rejection is pending its 400ms
     // backoff, suppress automatic resends (diffing alone would refill the
     // rejected level instantly, defeating the retry mechanism). When due,
     // consume the latch so this pass proceeds as the retry attempt.
-    if (!cancel_only && m_retryPending) {
+    if (m_retryPending) {
         if (m_getTime && getRetryDelayRemaining() > 0)
             return 0;
         m_retryPending = false;
-    }
-
-    if (cancel_only) {
-        // B22a fix: return the number of cancels issued THIS call, not the
-        // lifetime counter (m_numCancel grew monotonically and instantly
-        // exhausted the TPS budget on the first cancel-only cycle)
-        int32_t cancels = cancelSide(true) + cancelSide(false);
-        return cancels;
     }
 
     // Enhancement: Avoid-trade with per-side comparison (incremental)
@@ -231,10 +246,16 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     }
     m_rejectOnlyMode = false;
 
-    // Enhancement: Cancel throttle - soft warn
+    // Enhancement: Cancel throttle - soft warn (once per excursion to avoid
+    // the 70k/day warning storm observed on 2026-12-04)
     if (isCancelSoftWarn()) {
-        WTSLogger::log_by_cat("strategy", LL_WARN,
-            "OQM: {} cancel soft warn (cancels={})", m_code, m_numCancel);
+        if (!m_cancelSoftLogged) {
+            m_cancelSoftLogged = true;
+            WTSLogger::log_by_cat("strategy", LL_WARN,
+                "OQM: {} cancel soft warn (cancels={})", m_code, m_numCancel);
+        }
+    } else {
+        m_cancelSoftLogged = false;
     }
 
     // Enhancement: Wait-for-cancels - don't send new orders if cancels pending
@@ -361,11 +382,19 @@ void OptionQuoteManager::trackOrder(bool isBuy, double px, uint32_t sz, uint32_t
 {
     if (localid == 0) return;
     auto& orders = isBuy ? m_bidOrders : m_askOrders;
-    for (auto& o : orders) {
-        if (o.active && o.localid != localid &&
-            std::abs(o.price - px) < 1e-6) {
-            o.active = false;  // superseded (late acks for this id are ignored)
-            o.phase = OrderState::Phase::Dead;
+    // B21 fix applies ONLY to a native replacing quote API.  In buy/sell mode
+    // a same-price submission does not replace the resting order; marking the
+    // old id dead here would hide a real exchange layer and let later layers
+    // stack (2026-12-04 multilayer review).
+    const bool native_replace = m_cfg.enable_quote_api
+        && m_cfg.quote_style == OptionQuoteManager::Config::QS_PAIRED;
+    if (native_replace) {
+        for (auto& o : orders) {
+            if (o.active && o.localid != localid &&
+                std::abs(o.price - px) < 1e-6) {
+                o.active = false;  // superseded (late acks for this id are ignored)
+                o.phase = OrderState::Phase::Dead;
+            }
         }
     }
     double now = m_getTime ? m_getTime() : 0;
@@ -564,6 +593,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
                 o.cancelSentTime = 0;
                 o.phase = OrderState::Phase::Dead;   // C4
                 o.presumedDead = false;
+                o.unknownLiveAlerted = false;
                 // ④ (live-pressure-test): day cancel counting moved to
                 // send-time (sendCancelById / sendCancelAll) — the exchange
                 // counts requests, and confirm-time counting under-counted
@@ -578,17 +608,21 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
         }
     }
 
-    if (!found && m_cancelStuck) {
-        // After a cancelAll sweep the local entries are gone; a late terminal
-        // callback is still the signal that the stuck order is finally dead.
-        m_cancelStuck = false;
+    if (!found) {
+        // A late terminal for a TTL-erased old id only proves that id is dead.
+        // Keep frozen if other swept ids are still unknown-live.
+        if (m_cancelStuck && presumedDeadCount() == 0)
+            m_cancelStuck = false;
     }
 
     if (found) {
         orders.erase(std::remove_if(orders.begin(), orders.end(),
             [](const OrderState& o) { return !o.active; }),
             orders.end());
-        m_cancelStuck = false;
+        // Only unfreeze when every swept/unknown-live id has reached a
+        // terminal.  An UnTrd ack for one id must not expose remaining layers.
+        if (presumedDeadCount() == 0)
+            m_cancelStuck = false;
         rebuildOrderMarketTracker();
 
         // QuoteStatistics: all stats driven by callbacks (no hot-path overhead)
@@ -663,7 +697,8 @@ bool OptionQuoteManager::onOrderRejected(uint32_t localid)
         orders.erase(std::remove_if(orders.begin(), orders.end(),
             [](const OrderState& o) { return !o.active; }), orders.end());
     }
-    m_cancelStuck = false;
+    if (presumedDeadCount() == 0)
+        m_cancelStuck = false;
     rebuildOrderMarketTracker();
 
     if (m_quoteStats)
@@ -721,6 +756,7 @@ void OptionQuoteManager::onFill(uint32_t localid, bool isLong,
             if (o.presumedDead) {
                 o.presumedDead = false;
                 o.presumedDeadTime = 0;
+                o.unknownLiveAlerted = false;
             }
             break;
         }
@@ -812,6 +848,8 @@ void OptionQuoteManager::resetCounters() {
     m_rejectRetryCount = 0;
     m_retryPending = false;
     m_ttlGateLogged = false;   // L2: re-arm the one-shot TTL gate warn per session
+    m_cancelSoftLogged = false;
+    m_stopCancelGateLogged = false;
     WTSLogger::log_by_cat("strategy", LL_INFO,
         "OQM: {} counters reset (session begin)", m_code);
 }
@@ -829,6 +867,7 @@ void OptionQuoteManager::resetGuards() {
     m_rejectRetryCount = 0;
     m_retryPending = false;
     m_cancelStuck = false;
+    m_cancelSoftLogged = false;
     WTSLogger::log_by_cat("strategy", LL_INFO,
         "OQM: {} guards reset (channel ready) — day counters kept (cancels={}, newOrders={})",
         m_code, m_numCancel, m_numNewOrders);
@@ -934,16 +973,21 @@ bool OptionQuoteManager::sendCancelById(uint32_t localid) {
 
 void OptionQuoteManager::scanCancelTimeouts(double now)
 {
-    // ③ presumed-dead purge FIRST: swept orders kept for fill attribution
-    // expire even when the cancel watchdog itself is disabled.
+    // 2026-12-04 multilayer review: presumed-dead orders are NOT purged back
+    // into a quote-eligible state.  After the configured TTL they become
+    // "unknown-live": they remain in activeSideCount (so max_side_orders keeps
+    // blocking), stay excluded from missing-size math, and alert once.  Only
+    // a terminal callback or explicit reconcile may clear them.
     if (m_cfg.presumed_dead_ttl_sec > 0) {
         for (auto* orders : {&m_bidOrders, &m_askOrders}) {
-            for (auto it = orders->begin(); it != orders->end();) {
-                if (it->presumedDead &&
-                    now - it->presumedDeadTime > m_cfg.presumed_dead_ttl_sec) {
-                    it = orders->erase(it);
-                } else {
-                    ++it;
+            for (auto& o : *orders) {
+                if (!o.presumedDead || o.unknownLiveAlerted) continue;
+                if (now - o.presumedDeadTime > m_cfg.presumed_dead_ttl_sec) {
+                    o.unknownLiveAlerted = true;
+                    WTSLogger::log_by_cat("strategy", LL_ERROR,
+                        "OQM: {} swept order id={} still unknown-live after {:.0f}s; "
+                        "side remains blocked until terminal/reconcile",
+                        m_code, o.localid, m_cfg.presumed_dead_ttl_sec);
                 }
             }
         }
@@ -988,15 +1032,28 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
             "OQM: {} cancel ack lost after {} retries, cancelAll sweep issued; instrument frozen",
             m_code, m_cfg.cancel_max_retries);
     }
-    if (!any_pending) m_cancelStuck = false;
+    // A swept order can still be unknown-live after its cancelPending flag is
+    // cleared.  Do not let a quiet cancel watchdog (or an UnTrd ack for one
+    // order) unfreeze the contract while other swept ids lack terminals.
+    if (!any_pending && presumedDeadCount() == 0) m_cancelStuck = false;
 }
 
 uint32_t OptionQuoteManager::sendCancelAll() {
     if (!m_cancelAll) return 0;
-    // ③ presumed-dead: do NOT forget swept orders — mark them so late fills
-    // keep their attribution and stuck terminals still resolve, while the
-    // live-size math excludes them so quoting resumes immediately. Purged by
-    // presumed_dead_ttl_sec in scanCancelTimeouts.
+    // 2026-12-04 multilayer review: call the contract-wide cancel BEFORE
+    // marking anything.  sent==0 means the gateway did not report any cancel
+    // request, so we must NOT mark local orders dead and must NOT consume the
+    // exchange-cancel mirror by `marked`.  The caller keeps m_cancelStuck set;
+    // orders stay blocking until a terminal callback / explicit reconcile.
+    const uint32_t sent = m_cancelAll();
+    if (sent == 0) {
+        WTSLogger::log_by_cat("strategy", LL_ERROR,
+            "OQM: {} contract-wide cancel returned 0 — orders remain blocking; "
+            "no presumed-dead marking and no cancel-count fallback",
+            m_code);
+        return 0;
+    }
+
     const double now = m_getTime ? m_getTime() : 0;
     uint32_t marked = 0;
     for (auto* orders : {&m_bidOrders, &m_askOrders}) {
@@ -1007,29 +1064,38 @@ uint32_t OptionQuoteManager::sendCancelAll() {
                 o.cancelPending = false;
                 o.cancelRetry = 0;
                 o.cancelSentTime = 0;
+                o.unknownLiveAlerted = false;
                 ++marked;
             }
         }
     }
-    // ④: the sweep is an engine-level cancel that bypasses canCancel() —
-    // count what actually went out (fall back to the marked book size if the
-    // gateway cannot report).
-    const uint32_t sent = m_cancelAll();
-    m_numCancel += (sent > 0) ? sent : marked;
+
+    // Count actual requests, never the local book size.  This removes the old
+    // "fall back to marked" path that manufactured cancel volume when the
+    // engine returned 0 and let presumed-dead TTL hide real layers.
+    m_numCancel += static_cast<int32_t>(sent);
     m_orderMarketTracker.clear();
-    m_cancelStuck = false;
     WTSLogger::log_by_cat("strategy", LL_WARN,
-        "OQM: {} cancelAll sweep issued, {} orders presumed-dead, cancels sent {} (day total {})",
+        "OQM: {} cancelAll sweep issued, {} local orders presumed-dead, "
+        "cancels sent {} (day total {})",
         m_code, marked, sent, m_numCancel);
     return sent;
 }
 
-int32_t OptionQuoteManager::cancelSide(bool isBuy) {
+int32_t OptionQuoteManager::cancelSide(bool isBuy, bool ignore_daily_gate) {
     auto& orders = isBuy ? m_bidOrders : m_askOrders;
     int32_t sent = 0;  // B22a: count cancels issued THIS call
+    if (ignore_daily_gate && !canCancel() && !m_stopCancelGateLogged) {
+        WTSLogger::log_by_cat("strategy", LL_ERROR,
+            "OQM: {} stop/reconcile cancel bypasses exhausted day gate "
+            "(cancels={}); exchange may reject, but attempting is safer than "
+            "silently leaving orders resting",
+            m_code, m_numCancel);
+        m_stopCancelGateLogged = true;
+    }
     for (auto& o : orders) {
         if (o.active && !o.cancelPending && !o.presumedDead) {
-            if (canCancel()) {
+            if (ignore_daily_gate || canCancel()) {
                 sendCancelById(o.localid);
                 o.cancelPending = true;
                 sent++;

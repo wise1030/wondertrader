@@ -12,6 +12,8 @@
 #include "../Share/DLLHelper.hpp"
 #include "../API/CTP6.3.15/ThostFtdcMdApi.h"
 #include <map>
+#include <string>
+#include <unordered_map>
 
 NS_WTP_BEGIN
 class WTSTickData;
@@ -108,5 +110,11 @@ private:
 	DllHandle		m_hInstCTP;
 	typedef CThostFtdcMdApi* (*CTPCreator)(const char *, const bool, const bool);
 	CTPCreator		m_funcCreator;
+
+	// 2026-12-04: CTP `Volume` is cumulative for the trading day, while
+	// WTSTickStruct::volume is the per-tick increment consumed by order-flow
+	// signals and intensity estimators.  Track the last cumulative value per
+	// instrument; login clears it to avoid crossing trading days.
+	std::unordered_map<std::string, uint32_t>	m_lastTotalVolumes;
 };
 

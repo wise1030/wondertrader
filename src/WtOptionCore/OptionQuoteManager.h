@@ -223,7 +223,7 @@ public:
     void setGetTimeFn(GetTimeFn fn) { m_getTime = std::move(fn); }
 
     // --- Send/cancel seams (public: driven by OTD and the 11-30 fix tests) ---
-    int32_t cancelSide(bool isBuy);   // returns cancels actually sent this call (B22a)
+    int32_t cancelSide(bool isBuy, bool ignore_daily_gate = false);   // returns cancels actually sent this call (B22a)
     uint32_t sendCancelAll();
     bool canCancel() const;           // cancel throttle: day-cap gate (moved public, was private)
     void scanCancelTimeouts(double now);  // cancel watchdog + ③ presumed-dead purge
@@ -279,6 +279,10 @@ private:
         // math so quoting resumes immediately, purged after the TTL.
         bool presumedDead = false;
         double presumedDeadTime = 0;
+        // 2026-12-04 multilayer review: presumed-dead is NO LONGER purged into
+        // a quote-eligible state.  After the TTL we keep it blocking and alert
+        // once; only a terminal callback / explicit reconcile may clear it.
+        bool unknownLiveAlerted = false;
 
         static const char* phaseName(Phase p) {
             switch (p) {
@@ -311,6 +315,9 @@ private:
     bool m_ttlGateLogged = false;    // L2 (live-pressure-test): one-shot warn when the canCancel gate blocks a TTL cancel
     bool m_cancelStuck = false;
     double m_lastCancelStuckLog = 0;
+    bool m_cancelSoftLogged = false;       // log once per soft-cap excursion
+    bool m_stopCancelGateLogged = false;   // stop/GetFlat bypassed exhausted day gate
+    double m_lastEmergencySweepTime = 0;   // rate limit stop-path contract sweeps
 
     // Runtime scale factor (separate from config for runtime adjustment)
     double m_runtimeScale = 1.0;

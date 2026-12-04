@@ -195,7 +195,11 @@ void ParserCTP::OnRspUserLogin( CThostFtdcRspUserLoginField *pRspUserLogin, CTho
         //这里加一个判断，但是这样的交易日不准确，在夜盘会出错
         if(m_uTradingDate == 0)
             m_uTradingDate = TimeUtils::getCurDate();
-		
+
+		// 2026-12-04: reset cumulative-volume baselines on (re)login so a
+		// reconnect/trading-day rollover never diffs against the prior day.
+		m_lastTotalVolumes.clear();
+
 		write_log(m_sink, LL_INFO, "[ParserCTP] Market data server logined, {}", m_uTradingDate);
 
 		if(m_sink)
@@ -294,6 +298,22 @@ void ParserCTP::OnRtnDepthMarketData( CThostFtdcDepthMarketDataField *pDepthMark
 	quote.high = checkValid(pDepthMarketData->HighestPrice);
 	quote.low = checkValid(pDepthMarketData->LowestPrice);
 	quote.total_volume = pDepthMarketData->Volume;
+	// 2026-12-04: derive the per-tick increment.  CTP supplies a cumulative
+	// day volume; leaving WTSTickStruct::volume zero silently disabled
+	// VegaFlow/DeltaFlow and the trading-intensity estimator.
+	{
+		const std::string instr = pDepthMarketData->InstrumentID;
+		const uint32_t totalVolume = pDepthMarketData->Volume;
+		auto it = m_lastTotalVolumes.find(instr);
+		uint32_t tickVolume = 0;
+		if (it != m_lastTotalVolumes.end()) {
+			const uint32_t lastVolume = it->second;
+			tickVolume = (totalVolume >= lastVolume) ? (totalVolume - lastVolume) : totalVolume;
+		}
+		// First tick after login/reconnect establishes the baseline only.
+		m_lastTotalVolumes[instr] = totalVolume;
+		quote.volume = tickVolume;
+	}
 	quote.trading_date = m_uTradingDate;
 	if(pDepthMarketData->SettlementPrice != DBL_MAX)
 		quote.settle_price = checkValid(pDepthMarketData->SettlementPrice);
