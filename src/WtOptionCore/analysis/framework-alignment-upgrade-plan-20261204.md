@@ -1,4 +1,4 @@
-# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.2 夜盘实况校验版）
+# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.3：HFT 宿主决策确认）
 
 > **v1.1（同日复核）**：补全 `ui/optiontrader-ui/` 交互层分析（新增 §2.11，UI-1~UI-8 八项）；
 > 修正 §2.10——快照 seq 水位三层早已存在（UiBridge seq / middleware snapshotAgeMs / 前端
@@ -6,8 +6,12 @@
 > §0 雷达表、§1.4、§3.3、§4、§5、§6 随之更新。
 >
 > **v1.2（同日夜盘实况校验）**：结合远程 SimNow 测试环境 12-04 全天+夜盘日志与源码复核，
-> 新增 **§7 实况校验与证据**（7 项发现）；据此升级 P0-6（运维守护缺口）、修正 §1.3 限位
+> 新增 **§7 实况校验与证据**（8 项发现）；据此升级 P0-6（运维守护缺口）、修正 §1.3 限位
 > 行动语义、§2.2 对账证据、§2.11 UI 面板清单、§4 路线图、§5 衔接表。
+>
+> **v1.3（架构事实更正）**：WtOptionCore 宿主为 **HFT 引擎**（`HftOptionStrategy : HftStrategy`），
+> 不是 UFT——UFT 是兄弟套利系统（WtUftRunner/coordinator_ec）的宿主。§1.6 由"宿主迁移
+> 评估"改写为"宿主决策记录"，P3 撤销 UFT 延迟对比项，§3.5 模式出处更正。
 >
 > **定位**：本方案是"框架级"总纲。方法为两轮对照调研：
 > ①框架本体优秀模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/基础库/Runner/插件体系，含"框架自身做得不好的部分"清单）；
@@ -112,10 +116,18 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 - 输出 MM 专属回放指标：adverse selection（成交后 markout）、fill quality、theo 落带率分级（沿用 roadmap-quantbox 的口径教训：出界率不能单独当拟合质量指标）；
 - 与 `PredictionEvaluator` 闭环对接（§2.7 标定管线）。
 
-### 1.6 引擎宿主评估：HFT vs UFT（借鉴 UftEngine 精简链，只评估不承诺）
+### 1.6 引擎宿主决策记录：HFT（v1.3 更正，迁移不在议程）
 
-**事实**：`WtUftEngine.h:58` 砍基类直投 context（`WtUftEngine.cpp:229-276`），回调一跳直达（`UftStraContext.cpp:93`），模块 ~8k 行；本项目自研的 TradeIdDedup/CloseFreezeLedger 已在 UftCore 内验证过该路径。而 option MM 的批处理模型（tick batch + worker 单写者）在 HFT 引擎上运行良好，当前瓶颈不在引擎链路。
-**动作**：用现成 `WtLatencyHFT`/`WtLatencyUFT` 基建做一次同数据延迟对比，产出评估报告；**除非 p50 差距显著且可归因，否则不迁移**（迁移会丢 HFT 引擎的 executer/落地设施，收益存疑）。列为 P3 评估项。
+**架构事实**：WtOptionCore 宿主为 **HFT 引擎**——`class HftOptionStrategy : public HftStrategy`（`HftOptionStrategy.h:85`），WtRunnerOption 启动日志 `engine: HFT`。UFT（`WtUftRunner`）是**兄弟套利系统**（coordinator_ec/spread_arbitrage）的宿主，两套系统各用各的引擎，互不替代。
+
+**为何 HFT 是正确宿主（决策依据，防止未来误议）**：
+- **完整 ctx 回调面**：on_order/on_trade/on_entrust/on_position + channel 事件 + `stra_quote`（`HftStraBaseCtx.h:122`）——报价单、撤单、持仓桥接全套都在（UftStraContext 虽也有 `stra_quote`（`:220`），但其砍掉引擎基类/数据缓存的取舍面向"单策略直连"场景）；
+- **落地数据设施**：`IBaseDataMgr`（日历/合约表）由 HftStraContext 注入，回测为 null 优雅降级——到期日历、行权价列表依赖它；
+- **框架热更新通道**：ShareManager 共享内存参数是框架 **HFT 独有**设施（`WtRunner.cpp:601`），本项目自建热参数体系（sync_param+CommandBus）与之共生；
+- **批处理模型已适配**：tick batch + AEP 只入队 + worker 单写者，在 HFT 引擎的单线程事件循环上运行良好（§7-0：12-04 两次重启行为一致，无引擎层瓶颈证据）。
+
+**从 UFT 借鉴什么（不迁移，只借思想）**：精简回调链的取向（`UftStraContext.cpp:93` 一跳直达 vs HFT 的 ticker 线程中转）已体现在本项目"AEP 只入队、worker 单写者"——中转层级已经自己砍掉了；UFT 侧兄弟系统长出的 TradeIdDedup/CloseFreezeLedger"文档即代码"不变量模式是 §3.5 的推广对象（见更正后的出处表述）。
+**不迁移的理由**：迁移丢 HFT 的 executer/落地/热更新设施，换不来可归因的延迟收益（当前批处理 p50=18-22μs，§7-0/12-01 实测，瓶颈不在引擎链路）。**P3 的"UFT 宿主延迟对比"评估项撤销。**
 
 ### 1.7 多策略组合展望（框架引擎互斥是弱项，不重蹈）
 
@@ -233,7 +245,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 以上三项为 **P0**，是 alpha 重启用的硬前置。
 
 ### 3.5 "文档即代码"不变量推广
-WtUftCore 的 TradeIdDedup/CloseFreezeLedger（头注释写不变量与用户裁定）是本项目自己长出的好模式。推广到：PositionBook（昨/今桶不变量）、IssuedOrderRegistry（exactly-once 语义）、TradingStateArbiter（单写者）、OptionTimeService（连续时间线公理）。每处 20-40 行头注释，验收 = 新人只读头文件即可安全改。
+兄弟项目（UFT 宿主的套利系统）在 `WtUftCore` 内长出的 TradeIdDedup/CloseFreezeLedger（头注释写不变量与用户裁定记录）是同源代码库里最好的"文档即代码"范例——**注意出处**：那是 UFT 套利系统的成果，不是 WtOptionCore 的；此处是跨项目移植其模式。推广到 WtOptionCore：PositionBook（昨/今桶不变量）、IssuedOrderRegistry（exactly-once 语义）、TradingStateArbiter（单写者）、OptionTimeService（连续时间线公理）、AlphaMode（显式模式语义与不回落不变量）。每处 20-40 行头注释，验收 = 新人只读头文件即可安全改。
 
 ### 3.6 错误处理分级
 框架 `WtRunner.cpp:611-618` catch(...) 只打栈不分级。本项目 worker 循环已有异常隔离，补齐：
@@ -275,7 +287,7 @@ MM 保真 matcher + 回放指标（§1.5）、alpha 标定闭环 + AtmSig 灰度
 - **DoD**：标定报告可复现；重启恢复演练通过；主文件 <1500 行；灰度期间 alpha 面板全程可用。
 
 ### P3 — 展望（评估后立项）
-UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7 + UI-8 fan-in）、跨市场行权价 finder 泛化（现 Cffex/Dce 特化之外）、实盘柜台自动对账。
+多策略实例架构（§1.7 + UI-8 fan-in）、跨市场行权价 finder 泛化（现 Cffex/Dce 特化之外）、实盘柜台自动对账。（v1.3：UFT 宿主对比项撤销——宿主即 HFT，见 §1.6。）
 
 ### 排期原则
 - P0 的五项**不与 alpha 灰度耦合**（灰度前置项只有 P0-1 + UI-1 alpha 面板）；
