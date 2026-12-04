@@ -311,7 +311,7 @@ feedPanic **尚未是 panic 源**——行情 stale 目前只停刷新（marketF
 | P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp） | §2.9 |
 | P0-5 | UI 工程门禁 + cmdSeq 修复：`tsc -b` 进 checklist、vitest 钉 reducer 已修 bug、middleware cmdSeq 统一计数器 | §2.11 UI-3/UI-6 |
 | P0-6 | **option 侧运维守护接入（v1.2 新增）**：channel_watchdog/wt_restart/对账生态目前只覆盖 UFT 套利系统，WtRunnerOption 完全裸奔（12-04 夜盘为手动重启、settlement 卡 15min 无人告警）——复用 `monitor/` 生态：watchdog 加 DIST 参数指向 WtRunnerOption、重启脚本化（07:40/20:50 起停模板照抄 wt_restart.sh） | §7-3/§7-4 |
-| P0-7 | **golden 门禁修复（v1.6 新增，执行 P0-1 时发现）**：golden 基线停在 11-13，此后门禁从未运行，漂移已累积——①arbiter 跨日卡死（**已修复**，见 §8）；②**回放 worker 积压**（启用报价时 p95≈2.1s/批、AEP 队列 5 万+，B4 timer 事件被 stale-skip → session stop 全丢）——积压告警在 12-03 旧库上已存在，非本次引入，需专项定位（疑似 11-13→12-03 间批路径新增同步开销）；③积压修复后 **GOLDEN=write 重建基线**（显式动作，需用户拍板） | §8.2 |
+| P0-7 | **golden 门禁修复（v1.6 新增，执行 P0-1 时发现）✅ 已修复（c4187a3d）**：三叠加根因——①B4 stale-skip 跨午夜失效（11-19 引入）；②arbiter 跨日卡死（d2066905 已修）；③回测可执行 main 不析构 mocker 致退出竞态。三 golden 配置与 11-13 基线一致，**无需重建基线**；回放洪峰积压为墙钟问题不影响正确性 | §8.2 |
 - **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4/5/6 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日 + UI typecheck 门禁在发布脚本中生效 + **watchdog 对 option runner 的 settlement-stuck/pipeline-dark 告警实测触发一次**。
 - **回滚**：每项独立 `.so`/脚本可单独回退备份。
 
@@ -454,21 +454,26 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 测试：arbiter 矩阵新增 4 例。**生产含义：本修复前，若进程跨 01:00 夜盘收盘连续运行至 09:00
 日盘，日盘将整日 Disabled——当前靠每日重启规避，修复后连续运行安全。**
 
-### 8.2 golden 门禁现状（P0-7 立项依据）
+### 8.2 golden 门禁现状（P0-7）✅ 已修复（2026-12-05，commit `c4187a3d`）
 
 - 基线 `golden/default.golden` 写于 **11-13**，此后 `GOLDEN=1` 从未运行（12-04 执行 P0-1 时
   首次重跑即失败）。
 - 失败签名：**基线 4 天的 session stop/resume 与 close flatten 行全部缺失**（纯移除、无新增）。
-- 原因①（已修复）：arbiter 跨日卡死 Disabled → 第 2-4 天无报价无 session 事件
-  （日志 `ignore downgrade Disabled -> Recovering (reason=session_begin)` ×3）。
-- 原因②（**未修复，P0-7**）：原因①修复后，策略 4 天全 enabled 报价，但 **AEP worker 积压**
-  （`OPTION ASYNC QUEUE BOTTLENECK size=57662`，批延迟 `p50=24us p95=2102742us`），
-  B4 timer 事件积压导致 session stop 仍未触发。该积压告警在 **12-03 旧库**（不含本次任何
-  改动）上已出现，确证为既有问题；疑似 11-13→12-03 间批路径新增同步开销（异步拟合/压力/
-  扫描器/alpha 信号评估在回测洪峰喂价 ~57K events/s 下超过 worker 容量）。**生产不受影响**
-  （实时喂价 p99=77us）。定位与基线重建（`GOLDEN=write` 为显式动作）待用户拍板。
-- 本次 P0-1 改动对 golden 为中性：回放 yaml 无 signals 段（时效门惰性）、cu 连续 tick 下
-  宽窗与窄窗触发点一致、arbiter 改动仅影响 Disabled→session_begin 路径。
+- **三个叠加根因（全部修复，无需重建基线）**：
+  1. **B4 stale-skip 跨午夜失效**（11-19 `05464458` 引入）：`_b4LastCurSec` 用裸秒-of-day
+     比较，首次跨午夜后所有 curSec<86399 的 timer 被误判陈旧跳过，B4 调度永久死亡——
+     基线（11-13）早于该引入故含跨午夜 stop。修复：回绕感知（>20:00→<20:00 为前进）。
+  2. **状态机跨日卡死**（11-20 arbiter 引入）：见 §8.1 P0-1d，commit `d2066905`。
+  3. **回测退出竞态**：`WtBtRunner` 可执行 main 直接 `replayer.run()` 后退出，mocker
+     `new` 后从不 delete → 策略不析构 → AEP 队列不排空，且 logger 停止先于静态析构，
+     drain 期日志全丢，末日 session 行随积压非确定性丢失。修复：`IDataSink` 补虚析构，
+     main 在 `replayer.run()` 后、logger 停止前 `delete mocker`（commit `c4187a3d`）。
+- **验证**：三个 golden 配置（default/scan_norand/ui）全部与 11-13 基线一致
+  （59 行：17 stops/16 resumes/8 armed）；ctest 13/13。**基线无需重建**——中间提交的
+  结构行为差异全部是 bug，修复后回到基线。
+- **遗留（非门禁问题）**：回放喂价洪峰（~44K ticks/s）下 worker 积压仍在（墙钟 p95~2s/批），
+  只影响回放耗时，不影响仿真时间正确性（FIFO + 载荷时钟）；生产实时喂价 p99=77us 无此问题。
+  如需加速回放可另行评估喂价 pacing，不列入 P0。
 
 ---
 
