@@ -818,6 +818,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     setupPricer();
     setupCTG();
     setupSignals();
+    setupPredictor();
     setupScanners();
 
     // Replay AFTER setupPricer: setupPricer mirrors config into the hot-param
@@ -2027,6 +2028,16 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (isUnderlying || isPerExpiryUnderlying) {
                 _underlyingChanged = true;
                 _tstate.underlyingReady = true;
+
+                // P3: feed the direction predictor with the GLOBAL underlying
+                // price only (never per-expiry underlyings — one series per
+                // predictor), then publish the bounded forecast to the grid
+                // slot consumed by AtmSigSignal.
+                if (_dirPredictor && isUnderlying && tick.price > 0 && _ctx) {
+                    const double nowSec = _timeService.nowSeconds(_ctx);
+                    _dirPredictor->onUnderlyingTick(nowSec, tick.price);
+                    publishDirectionForecast(nowSec);
+                }
 
                 // Recovery gate: after channel ready/restart we stay in
                 // Recovering until broker snapshots have been processed and a
@@ -3781,6 +3792,84 @@ void HftOptionStrategy::setupSignals()
         _compositePricer->setRiskSignals(std::move(riskSignals));
     }
 }
+
+// ============================================================================
+// setupPredictor — P3 underlying-direction model layer
+// (alpha-dimension-design-revision-20261204.md §8).
+//
+//   predictor:
+//     underlying_direction:
+//       enable: false          # default off — replay-validate before enabling
+//       type: ema_slope
+//       params:
+//         fast_sec: 20
+//         warmup_sec: 300
+//         min_samples: 50
+//         max_abs_bps: 5
+//         min_confidence: 0.6
+//         min_signal_bps: 1.0
+//         noise_floor_bps: 1.0
+//         stale_sec: 10
+//         horizon_sec: 30
+//
+// The strategy feeds it GLOBAL underlying prices only (never per-expiry
+// underlyings, option theo, quote center or own orders) and pushes the
+// bounded forecast into OptionGrid's forecast slot every tick; AtmSigSignal
+// converts it to ΔF.  No predictor / disabled → slot stays empty → AtmSig
+// contributes zero, identical to the pre-P3 behaviour.
+// ============================================================================
+void HftOptionStrategy::setupPredictor()
+{
+    if (!cfgPtr_) return;
+
+    WTSVariant* predCfg = cfgPtr_->get("predictor");
+    WTSVariant* udCfg = predCfg ? predCfg->get("underlying_direction") : nullptr;
+    if (!udCfg) {
+        WTSLogger::log_by_cat("strategy", LL_INFO,
+            "No predictor.underlying_direction config — AtmSig forecast slot "
+            "stays empty (AtmSig alpha contributes 0)");
+        return;
+    }
+    if (!udCfg->getBoolean("enable")) {
+        WTSLogger::log_by_cat("strategy", LL_INFO,
+            "predictor.underlying_direction.enable=false — AtmSig forecast "
+            "slot stays empty");
+        return;
+    }
+
+    std::string type = udCfg->getCString("type");
+    auto pred = wt_option::createDirectionPredictor(type);
+    if (!pred) {
+        WTSLogger::log_by_cat("strategy", LL_ERROR,
+            "predictor.underlying_direction type '{}' not found — no "
+            "forecast will be published (AtmSig alpha stays 0)", type);
+        return;
+    }
+    pred->init(udCfg->get("params"));
+    _dirPredictor = std::move(pred);
+    WTSLogger::log_by_cat("strategy", LL_INFO,
+        "Direction predictor loaded: {} (forecast slot live; AtmSigSignal "
+        "consumes it with its own max_pred_bps clamp)", type);
+}
+
+void HftOptionStrategy::publishDirectionForecast(double nowSec)
+{
+    if (!_dirPredictor || !_grid) return;
+
+    const auto fc = _dirPredictor->forecast(nowSec);
+    // Even a zero/0-confidence forecast is published: it overwrites the slot
+    // and (with the horizon expiry) guarantees a stalled predictor can never
+    // leave a stale directional alpha in the quote center.
+    _grid->setAtmSigForecast(fc.expected_move_bps, nowSec, fc.horizon_sec);
+
+    if (nowSec - _dirPredictorLastLogSec >= 30.0) {
+        _dirPredictorLastLogSec = nowSec;
+        WTSLogger::log_by_cat("strategy", LL_INFO,
+            "DirPredictor: bps={} conf={} ready={} horizon={}s",
+            fc.expected_move_bps, fc.confidence, fc.ready, fc.horizon_sec);
+    }
+}
+
 
 // ============================================================================
 // setupScanners - A6: Create scanners from config and wire to CTG

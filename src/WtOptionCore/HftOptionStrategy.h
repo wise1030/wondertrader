@@ -22,6 +22,7 @@
 #include "PositionBook.h"
 #include "OptionQuoteManager.h"
 #include "Scanners/IScanModule.h"
+#include "Signals/DirectionPredictor.h"
 #include "OptionScanCoordinator.h"
 #include "OptionHedgeCoordinator.h"
 #include "OptionExpiryLifecycle.h"
@@ -170,6 +171,11 @@ private:
     // Alpha architecture: one-time log latch — fallback wgt_* hot-apply is
     // skipped when alpha.mode != legacy (applyHotParams).
     bool _alphaFallbackSkipLogged = false;
+    // P3: strategy-owned underlying-direction predictor (anti-feedback input:
+    // underlying prices only).  Pushes a bounded, horizon-expiring bps
+    // forecast into the grid slot consumed by AtmSigSignal.  Null = disabled.
+    wt_option::DirectionPredictorPtr _dirPredictor;
+    double _dirPredictorLastLogSec = -1e9;
     // Audit 11-22 (round 3): global GVV blend weight (0=secondary curve,
     // 1=fitted main curve). UI-hot-adjustable via SETPARAM "volcurve_weight";
     // per-expiry overrides in expiries[].volcurve_weight still win.
@@ -660,6 +666,10 @@ private:
     void setupCTG();
     void setupAsyncCallbacks();
     void setupSignals();
+    void setupPredictor();
+    /// P3: compute the current DirectionForecast and push it into the grid
+    /// forecast slot (+ rate-limited state log). Worker thread only.
+    void publishDirectionForecast(double nowSec);
     void setupScanners();
     void wireStrikeFinders();                        // R3
     bool withinPriceLimits(const std::string& code, double price);  // R1

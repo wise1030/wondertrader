@@ -197,6 +197,27 @@ public:
     double getAtmSig() { return m_atmSig; }
     void setAtmSig(double sig) { m_atmSig = sig; }
 
+    // --- P3 directional forecast slot (alpha-dimension-design-revision-
+    // --- 20261204.md §8).  Written by the strategy-owned DirectionPredictor;
+    // consumed by AtmSigSignal.  Independent of the legacy raw m_atmSig:
+    // without a predictor the slot stays empty and getAtmSigForecast()
+    // returns 0, so AtmSig contributes nothing (previous production state).
+    // Expiry is checked against the SAME seconds-of-day clock the strategy
+    // stamps SignalContext.time with; a stalled feed cannot leave a stale
+    // directional alpha in the quote center.
+    void setAtmSigForecast(double bps, double issuedAtSec, double horizonSec) {
+        m_atmSigForecastBps = bps;
+        m_atmSigIssuedSec = issuedAtSec;
+        m_atmSigHorizonSec = (horizonSec > 0) ? horizonSec : 0.0;
+    }
+    double getAtmSigForecast(double nowSec) const {
+        double dt = nowSec - m_atmSigIssuedSec;
+        if (dt < -43200.0) dt += 86400.0;   // midnight rollover
+        if (dt < 0 || dt > m_atmSigHorizonSec) return 0.0;
+        return m_atmSigForecastBps;
+    }
+    bool hasAtmSigForecast() const { return m_atmSigHorizonSec > 0; }
+
     // --- Expiry management ---
     bool exists(const std::string& code) const;
     std::vector<uint32_t> getValidExpiries() const;
@@ -288,6 +309,11 @@ private:
 
     // ATM signal
     double m_atmSig = 0;
+
+    // P3 directional forecast slot (see setAtmSigForecast).
+    double m_atmSigForecastBps = 0;
+    double m_atmSigIssuedSec = 0;
+    double m_atmSigHorizonSec = 0;   // 0 = never issued
 
     // ATM forward cache (per compute cycle)
     std::map<uint32_t, double> m_atmFwdCache;

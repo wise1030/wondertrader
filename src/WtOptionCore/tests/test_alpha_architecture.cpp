@@ -20,6 +20,7 @@
 #include "../CompositeOptionPricer.h"
 #include "../Signals/AlphaSignals.h"
 #include "../Signals/AlphaMode.h"
+#include "../Signals/DirectionPredictor.h"
 #include "../OptionData.h"
 #include "../OptionGrid.h"
 #include "../OptionConfigLoader.h"   // transitive WTSVariant.hpp (test_enhancements parity)
@@ -252,25 +253,125 @@ void test_atmsig_clamp()
     SignalContext ctx;
     ctx.grid = &grid;
     ctx.frontForward = 4000.0;
+    ctx.time = 1000.0;   // forecast validity is checked against ctx.time
 
-    grid.setAtmSig(0.0);
+    // no forecast published -> slot empty -> 0 (pre-P3 production behaviour)
     ASSERT_NEAR(sig.getDeltaAdjust(nullptr, ctx), 0.0, 1e-12);
 
-    grid.setAtmSig(5.0);   // 5 bps
+    // within horizon: signal flows through, clamped by max_pred_bps
+    grid.setAtmSigForecast(5.0, /*issuedAt*/ 995.0, /*horizon*/ 30.0);
     ASSERT_NEAR(sig.getDeltaAdjust(nullptr, ctx), 4000.0 * 5e-4, 1e-9);
 
-    grid.setAtmSig(500.0); // clamped to 10 bps
+    grid.setAtmSigForecast(500.0, 995.0, 30.0);   // clamped to 10 bps
     ASSERT_NEAR(sig.getDeltaAdjust(nullptr, ctx), 4000.0 * 10e-4, 1e-9);
 
-    grid.setAtmSig(-500.0);
+    grid.setAtmSigForecast(-500.0, 995.0, 30.0);
     ASSERT_NEAR(sig.getDeltaAdjust(nullptr, ctx), -4000.0 * 10e-4, 1e-9);
+
+    // expired forecast (issued before now-horizon) -> 0 (stalled-feed guard)
+    grid.setAtmSigForecast(5.0, /*issuedAt*/ 900.0, /*horizon*/ 30.0);
+    ASSERT_NEAR(sig.getDeltaAdjust(nullptr, ctx), 0.0, 1e-12);
 
     // no forward -> no alpha
     SignalContext noFwd;
     noFwd.grid = &grid;
     noFwd.frontForward = NAN;
-    grid.setAtmSig(5.0);
+    noFwd.time = 1000.0;
+    grid.setAtmSigForecast(5.0, 995.0, 30.0);
     ASSERT_NEAR(sig.getDeltaAdjust(nullptr, noFwd), 0.0, 1e-12);
+}
+
+// ---------------------------------------------------------------------------
+void test_grid_forecast_slot_expiry()
+{
+    std::cout << "=== test_grid_forecast_slot_expiry ===" << std::endl;
+    OptionGrid grid("TEST_O", "TEST_F", nullptr, nullptr);
+    ASSERT_TRUE(!grid.hasAtmSigForecast());
+    ASSERT_NEAR(grid.getAtmSigForecast(12345.0), 0.0, 1e-12);
+
+    grid.setAtmSigForecast(3.0, /*issuedAt*/ 100.0, /*horizon*/ 30.0);
+    ASSERT_TRUE(grid.hasAtmSigForecast());
+    ASSERT_NEAR(grid.getAtmSigForecast(100.0), 3.0, 1e-12);
+    ASSERT_NEAR(grid.getAtmSigForecast(129.9), 3.0, 1e-12);
+    ASSERT_NEAR(grid.getAtmSigForecast(130.0), 3.0, 1e-12);   // horizon inclusive
+    ASSERT_NEAR(grid.getAtmSigForecast(130.1), 0.0, 1e-12);   // expired
+    ASSERT_NEAR(grid.getAtmSigForecast(500.0), 0.0, 1e-12);
+
+    // midnight rollover: issued 86395, read at 00:00:05 next day (5.0)
+    grid.setAtmSigForecast(-2.0, /*issuedAt*/ 86395.0, /*horizon*/ 30.0);
+    ASSERT_NEAR(grid.getAtmSigForecast(5.0), -2.0, 1e-12);
+    ASSERT_NEAR(grid.getAtmSigForecast(40.0), 0.0, 1e-12);    // expired
+}
+
+// ---------------------------------------------------------------------------
+void test_direction_predictor_ema_slope()
+{
+    std::cout << "=== test_direction_predictor_ema_slope ===" << std::endl;
+    auto pred = createDirectionPredictor("ema_slope");
+    ASSERT_TRUE(pred != nullptr);
+    ASSERT_TRUE(createDirectionPredictor("no_such_type") == nullptr);
+
+    auto* cfg = wtp::WTSVariant::createObject();
+    cfg->append("fast_sec", 20.0);
+    cfg->append("warmup_sec", 0.0);      // tests: no time warmup
+    cfg->append("min_samples", 50);
+    cfg->append("max_abs_bps", 5.0);
+    cfg->append("min_confidence", 0.6);
+    cfg->append("min_signal_bps", 1.0);
+    cfg->append("noise_floor_bps", 1.0);
+    cfg->append("stale_sec", 10.0);
+    cfg->append("horizon_sec", 30.0);
+    ASSERT_TRUE(pred->init(cfg));
+
+    // warmup: below min_samples -> not ready, zero forecast
+    double t = 100.0;
+    for (int i = 0; i < 40; i++, t += 1.0)
+        pred->onUnderlyingTick(t, 40000.0);
+    {
+        const auto fc = pred->forecast(t);
+        ASSERT_TRUE(!fc.ready);
+        ASSERT_NEAR(fc.expected_move_bps, 0.0, 1e-12);
+        ASSERT_NEAR(fc.horizon_sec, 30.0, 1e-12);
+    }
+
+    // uptrend: fast EMA above slow EMA -> positive bounded bps
+    for (int i = 0; i < 120; i++, t += 1.0)
+        pred->onUnderlyingTick(t, 40000.0 + 8.0 * i);   // +2bps per second
+    {
+        const auto fc = pred->forecast(t);
+        ASSERT_TRUE(fc.ready);
+        ASSERT_TRUE(fc.expected_move_bps > 0.5);
+        ASSERT_TRUE(fc.expected_move_bps <= 5.0 + 1e-9);   // bounded
+        ASSERT_TRUE(fc.confidence >= 0.6);
+    }
+
+    // downtrend: sign flips, still bounded
+    for (int i = 0; i < 200; i++, t += 1.0)
+        pred->onUnderlyingTick(t, 42960.0 - 12.0 * i);
+    {
+        const auto fc = pred->forecast(t);
+        ASSERT_TRUE(fc.ready);
+        ASSERT_TRUE(fc.expected_move_bps < -0.5);
+        ASSERT_TRUE(fc.expected_move_bps >= -5.0 - 1e-9);
+    }
+
+    // staleness: no updates for > stale_sec -> not ready -> 0
+    const auto staleFc = pred->forecast(t + 60.0);
+    ASSERT_TRUE(!staleFc.ready);
+    ASSERT_NEAR(staleFc.expected_move_bps, 0.0, 1e-12);
+
+    // choppy noise around a flat level -> drift ~ 0 -> magnitude gate -> 0
+    auto pred2 = createDirectionPredictor("ema_slope");
+    ASSERT_TRUE(pred2->init(cfg));
+    double t2 = 100.0;
+    // deterministic zig-zag: zero net drift
+    for (int i = 0; i < 400; i++, t2 += 1.0)
+        pred2->onUnderlyingTick(t2, 40000.0 + ((i % 2) ? 4.0 : -4.0));
+    {
+        const auto fc = pred2->forecast(t2);
+        ASSERT_TRUE(fc.ready);
+        ASSERT_NEAR(fc.expected_move_bps, 0.0, 1e-9);   // gated to zero
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -369,6 +470,8 @@ int main()
     test_vegaflow_bounded_and_dimensionless();
     test_deltaflow_bounded_df();
     test_atmsig_clamp();
+    test_grid_forecast_slot_expiry();
+    test_direction_predictor_ema_slope();
     test_pricer_alpha_mode_isolation();
     std::cout << "ALL alpha-architecture tests PASSED" << std::endl;
     return 0;

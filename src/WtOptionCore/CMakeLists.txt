@@ -98,6 +98,7 @@ set(OPTION_CORE_SOURCES
     # Signals
     Signals/SignalFactory.cpp
     Signals/AlphaSignals.cpp
+    Signals/DirectionPredictor.cpp
     Signals/RiskSignals.cpp
 
     # Enhancement modules (borrowed from quantbox)
@@ -181,6 +182,8 @@ set(OPTION_CORE_HEADERS
     Signals/ISignal.h
     Signals/SignalFactory.h
     Signals/AlphaSignals.h
+    Signals/AlphaMode.h
+    Signals/DirectionPredictor.h
     Signals/RiskSignals.h
 
     # Enhancement modules

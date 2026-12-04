@@ -189,9 +189,11 @@ bool AtmSigSignal::init(WTSVariant* cfg) {
 double AtmSigSignal::getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const {
     (void)od;
     if (!m_enabled || !ctx.grid) return 0;
-    // OptionGrid::getAtmSig carries the predictor's bps forecast (P3 wires
-    // the producer; until then it is 0 and this signal contributes nothing).
-    double atmsigBps = clampSym(ctx.grid->getAtmSig(), m_maxPredBps);
+    // P3: consume the strategy-owned DirectionPredictor's forecast slot
+    // (bounded bps, horizon-expiring — see OptionGrid::setAtmSigForecast).
+    // Without a predictor the slot is empty and this signal contributes
+    // nothing, exactly like before P3.
+    double atmsigBps = clampSym(ctx.grid->getAtmSigForecast(ctx.time), m_maxPredBps);
     if (atmsigBps == 0) return 0;
     if (!std::isfinite(ctx.frontForward) || ctx.frontForward <= 0) return 0;
     return atmsigBps * ctx.frontForward * 1e-4;   // ΔF price units

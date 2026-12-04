@@ -748,10 +748,84 @@ AlphaDiag 升级为 `mode=signals alpha=… (vega_px=… delta_px=…) | capsHit
 - 信号重新启用前必须完成：kappa/权重按新量纲回放标定 + §10 回放指标验证；
   默认 warmup（300s/20 samples）在短周期回放中需要显式调小或置 0。
 
-### 13.4 遗留（未实施，后续阶段）
+### 13.4 P3 实施记录（2026-12-04，DirectionPredictor 模型层）
 
-- P3：DirectionPredictor 生产接入 `OptionGrid::setAtmSig()`（当前恒 0，AtmSig
-  信号天然无输出）；
+**接口**（`Signals/DirectionPredictor.h`）
+
+```cpp
+struct DirectionForecast {
+    double expected_move_bps;   // 有界 bps 预测
+    double confidence;          // 0..1 趋势效率
+    double horizon_sec;         // 有效期
+    bool   ready;               // warmup 完成 + 数据新鲜
+};
+class DirectionPredictor { onUnderlyingTick(nowSec, price); forecast(nowSec); };
+DirectionPredictorPtr createDirectionPredictor(type);   // "ema_slope"
+```
+
+**首个模型 `ema_slope`**（`Signals/DirectionPredictor.cpp`）
+
+- `drift = (EMA_fast − EMA_slow)/EMA_slow × 1e4`（bps），经 `EMA(HL=fast_sec)` 平滑；
+- confidence 采用**趋势效率比** `|EMA(drift)| / EMA(|drift|)`：持续趋势 →≈1，
+  零均值噪声 →≈0。
+  - 设计教训：最初用 `|drift − EMA(drift)|`（MAD）做噪声尺度，该量在持续
+    趋势中是恒正的滞后偏差，会把干净趋势的 confidence 系统性压在 ~0.5，
+    回归测试（趋势反转场景）暴露后改为效率比；
+- `min_signal_bps` 幅度门控：安静市场中微小 drift 无论比率多高都输出 0；
+- warmup（`min_samples=50`、`warmup_sec=300`）+ staleness（`stale_sec=10`
+  无底层 tick → ready=false → 输出 0）+ `max_abs_bps` 硬界（默认 5）；
+- 反反馈（§8.3）：只吃**全局底层**价格（代码 == `_underlyingCode` 的 tick），
+  不碰期权 theo / quote center / 自家挂成交。
+
+**forecast 槽位与消费链**
+
+```text
+strategy(仅全局底层 tick) → predictor.onUnderlyingTick → forecast()
+  → OptionGrid::setAtmSigForecast(bps, issuedAt, horizon)   [带时效槽位]
+  → AtmSigSignal::getDeltaAdjust 读 getAtmSigForecast(ctx.time)
+  → clamp ±max_pred_bps → ΔF = F×bps×1e-4 → pricer × option delta
+```
+
+- 槽位独立时效：`now − issuedAt > horizon`（含跨日回绕处理）→ 读出恒 0，
+  喂价停摆时方向 alpha 自动消失；每次 tick 都重发布（含 0），双保险；
+- 无 predictor / `enable:false` → 槽位恒空 → AtmSig 输出 0，与 P3 前
+  生产行为一致；
+- 发布侧每 30s 限频 INFO（`DirPredictor: bps= conf= ready= horizon=`），
+  接口提供 `diagSignalBps()/diagNoiseBps()` 供 AlphaDiag/运维扩展。
+
+**配置**
+
+```yaml
+predictor:
+  underlying_direction:
+    enable: false        # 默认关闭；回放验证达标后才开启
+    type: ema_slope
+    params:
+      fast_sec: 20          # slow = 4x fast
+      warmup_sec: 300
+      min_samples: 50
+      max_abs_bps: 5
+      min_confidence: 0.6
+      min_signal_bps: 1.0
+      noise_floor_bps: 1.0
+      stale_sec: 10
+      horizon_sec: 30
+```
+
+**测试**（并入 `test_alpha_architecture`）
+
+- forecast 槽位：有效期边界（horizon 含端点）、过期归零、跨日回绕；
+- AtmSig 消费链：空槽位 0、clamp、无 forward 0；
+- ema_slope：warmup 前不 ready、上行/下行趋势符号正确且有界、趋势反转后
+  confidence 恢复、停摆 staleness 归零、锯齿噪声被效率比+幅度门控归零；
+- 全量 ctest 13/13 通过，replay benchmark 正常。
+
+### 13.5 遗留（未实施，后续阶段）
+
+- P3 上线前置：ema_slope 参数回放标定（§10 指标）→ 小 cap 灰度（只启
+  AtmSig，`max_abs_bps` 从 1-2bps 起步）→ 观察 markout/库存后再放大；
+- 更多 predictor 类型（ml / garch / flow model）按需注册到
+  `createDirectionPredictor`；
 - `AlphaUnit` 显式单位枚举（替代 getVegaAdjust/getDeltaAdjust 双通道约定）；
 - alpha 与 risk shift 的预算分离审计；
 - 信号级回放标定与灰度上线（§10/§11）。
