@@ -1,5 +1,10 @@
-# WonderTrader 框架对齐·全面提升方案（2026-12-04）
+# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.1 复核修订）
 
+> **v1.1（同日复核）**：补全 `ui/optiontrader-ui/` 交互层分析（新增 §2.11，UI-1~UI-8 八项）；
+> 修正 §2.10——快照 seq 水位三层早已存在（UiBridge seq / middleware snapshotAgeMs / 前端
+> lastSnapshotSeq），QoS 真实缺口是事件域序号、alert 投递与可见性面板，非"补 seq"；
+> §0 雷达表、§1.4、§3.3、§4、§5、§6 随之更新。
+>
 > **定位**：本方案是"框架级"总纲。方法为两轮对照调研：
 > ①框架本体优秀模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/基础库/Runner/插件体系，含"框架自身做得不好的部分"清单）；
 > ②本项目现状底账（模块清单、框架接缝、线程模型、测试、在册技术债、54 篇 analysis 文档脉络）。
@@ -31,6 +36,7 @@
 | 插件化 | Signals/Scanners/DirectionPredictor 三处工厂——但定价器二选一硬编码（`_pricerType`） | 接口+工厂+动态库三级解耦贯穿全部模块 | **部分** |
 | 测试 | 13 个 ctest + golden 回放——**框架引擎层零单测，本项目大幅领先**；但定价核心无直接单测 | TestUnits 仅工具层 | **领先（补定价单测）** |
 | 内存 | shared_ptr + 不可变值快照 | WTSObject 手动引用计数（retain/release 人肉配对，`WTSObject.hpp:75` 自认析构顺序坑） | **领先（不采纳框架）** |
+| UI/交互层 | 三层链路质量高（seq 水位/auth/readonly 硬闸/命令审计/golden 场景）；但**零前端测试、协议 C++/TS 双份手写、可见性面板缺口**（alpha/unknown-live/severity 后端有数据前端无展示） | 框架无 UI 通道；EventNotifier 无 QoS 是反面教材——本项目已规避 | **结构领先、工程化与覆盖面落后** |
 
 **总体结论**：本项目"业务纵深"（报价/持仓/风控/热参数/时钟/测试）全面深于框架，**"结构纪律"**（装配分层、执行分层、事件外发、数据分层）落后于框架的架构模式。提升方向 = 用框架的结构模式重组本项目的业务资产，同时明确拒绝框架的六个反面模式（§3.7 黑名单）。
 
@@ -88,6 +94,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 - `WtDtMgr.cpp:416-455` 订阅式 tick→多周期 K 线增量合成，消费按需订阅非全量广播。
 
 **落点 A（事件总线）**：UiBridge / AttributePublisher / OptionValueWriter / AnalysisRecorder / pushUiAlert 五出口收敛为统一 `TelemetryBus`：带全局序号（解决 multilayer §4.1 unknown-live 可观测性）、latest-wins 语义沿用 UiBridge 既有界队列、UI 端检测序号断流即告警。
+**边界澄清（v1.1）**：`UiBridge` **不重写**——它已是 latest-wins 有界队列 + seq 水位 + readonly/auth 双闸的正确实现（框架 EventNotifier 无 QoS 的教训已在设计期规避）；收敛对象是策略进程内的其余四个出口，收敛后 UiBridge 只是 TelemetryBus 的一个订阅者（下游仍是现有 middleware→浏览器链路）。AnalysisRecorder 因 `/api/series` 已被 UI 消费（vol cone/attribution 面板），**保留并规范化**为 TelemetryBus 的文件落盘订阅者，不砍。
 **落点 B（bar 层）**：分钟 bar 重采样中心（复用框架 `WTSDataFactory::extractKlineData` 的 session 对齐逻辑，或 60 行自实现）挂在 tick batch 尾部——GARCH-lite 改分钟收益序列（C7 关闭）、信号 kappa 的 print 率耦合（12-04 alpha 评审发现）用"单位时间流量"量纲解决、ExpirationSimulator 的 session 级统计同源受益。
 
 ### 1.5 回测/实盘同构与撮合保真（对标 Mocker-as-ctx，补框架 MatchEngine 的不足）
@@ -153,10 +160,44 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 - **落点**：schema 补 `signals.alpha[]`（含 12-04 新参数 kappa/max_*）、`predictor.underlying_direction`、`alpha.mode/caps`；拼错/越界启动即拒；顺带实现 alpha 评审建议：`parseAlphaMode` 用 `strcasecmp`（"Signals" 不应被当 junk）。
 - **验收**：构造 3 类坏配置（错 key/越界/类型错）启动均被 validator 拒绝并给行号级提示。
 
-### 2.10 UI/监控 QoS（超越框架）【P1，随事件总线】
-- **借鉴反面**：EventNotifier 无 QoS，监控端丢事件不自知。
-- **落点**：TelemetryBus 全局序号 → UI snapshot 带 `seq`，断流显示"丢了 N 帧"；告警事件（pushUiAlert）走总线后保留 2s 限频。
-- **验收**：杀掉 IO 线程 3s 再恢复，UI 正确显示 gap 而非静默。
+### 2.10 事件 QoS 补全（超越框架）【P1，随事件总线】
+- **借鉴反面**：EventNotifier 无 QoS，publisher 空即静默丢，监控端丢事件不自知。
+- **现状核实（v1.1 修正）**：**快照 seq 水位三层已存在**——UiBridge 帧带 seq、middleware 注入 snapshotAgeMs、前端 `lastSnapshotSeq` 水位丢弃陈旧 ORDER/TRADE/REJECT（`DataContext.tsx:123,132,141`）。真实缺口是：
+  1. **事件域序号不连续可见**：增量事件沿用快照 seq 做水位去重，但前端无法区分"没有事件"与"事件被桥的 FIFO 溢出丢弃"（UiBridge 背压计数 `snapshotCoalesced` 已上报但未在前端告警）；
+  2. **alert 链路无 QoS**：middleware 的 alert webhook 是 fire-and-forget POST（`main.py:59-66`），失败仅打日志，外部监控端丢告警不自知——需至少重试/断流上报；
+  3. `pushUiAlert` 2s 限频可能合并/丢弃同级告警，无"丢弃计数"透出。
+- **落点**：TelemetryBus 统一序号域后，事件帧带 `seqGap`/丢弃计数；前端健康卡显示"桥合并 N 帧/webhook 失败 M 次"；webhook 加 1 次重试与失败计数。
+- **验收**：手工制造桥 FIFO 溢出（快照间隔拉长 + 事件风暴），前端健康卡计数变化并告警；断 webhook，1 分钟内 UI 可见失败计数。
+
+### 2.11 UI/交互层补强（v1.1 新增）
+
+**现状评估**（`ui/optiontrader-ui/`：middleware 449 行 Python + frontend ~2900 行 TS/React19，设计文档 `ui-migration-design-2026-11-16.md` v2.1）：
+
+架构三层：策略内 `UiBridge`（仅回环 TCP 8710；单槽快照 + FIFO 256 + 命令队列 1024 + auth + readonly 硬闸 + 背压计数）→ `middleware`（FastAPI 单上游：重连退避 1→30s、4MB 行限防 69KB 快照截断、hello 缓存重放防刷新丢 readonly、token gate、alert webhook、REST `/api/param` 带 ack Future 关联、`/api/series` 读 AnalysisRecorder sidecar）→ 浏览器 SPA（seq 水位、fills 历史合并去重键 `t|code|px|qty|side|tag`、100ms 批处理、NAT keepalive ping/pong、命令 ack 审计）。
+
+**已经做对的**（无需返工）：框架 EventNotifier 的三个教训（无 QoS/无状态重放/静默丢弃）在 UI 设计期已全部规避；写命令三重闸（token + readonly + 确认流）；C++ 侧 test_uibridge + golden 回放场景双门禁。UI 设计文档 §11 的 P1-P3 三期**已全部交付**——UI 进入演进期，本节即其后续路线。
+
+**缺口与提升项**：
+
+**UI-1 可见性面板补齐**【P0-P2 分批，部分与后端项联动】：后端有数据、前端无展示——
+- alpha 观测面板【P2，AtmSig 灰度硬前置】：AlphaDiag 现在只进日志；快照增 `alpha:{mode,vegaTotal,deltaTotal,capsHit,通道值}` 与 `predictor:{bps,conf,ready}`（DirPredictor 30s 限频日志已存在，快照化零成本）——灰度期间运营必须有页面可看，否则只能 ssh 看 log；
+- unknown-live 订单面板 + 撤单三分账计数【P0，随 P0-3 journal】：对账差异要"看得见才能处理"；
+- risk severity 面板【P1，随 IRiskSource（C6 关闭）】：后端 `risk.severity` 已在快照（`UiSnapshotBuilder.cpp:366`），前端 HealthPanel 未展示，补展示即可；
+- MarketReadiness 曲线确认细节（现只有 fitReady 灯，startup-confirm 1/2 之类的中间态盲区）【P1】。
+
+**UI-2 协议 schema 单一来源**【P1】：C++ `UiSnapshotBuilder`（rapidjson `w.key` 手写 40+ 字段）与前端 `types.ts`（300 行手写 interface）双份维护，新增字段改两处、漏一处即运行时 undefined。落点：从快照 schema（`UiSnapshotView.h` 已有 "schema" 字段）生成 TS types，或反向以一份 schema IDL 生成两侧；过渡期先在 test_uibridge 加"字段清单与 types.ts 一致"的守护测试。验收：新增字段只改一处。
+
+**UI-3 前端工程化门禁**【P0，成本极低】：前端零测试、无构建门禁；tsc 陷阱（根 tsconfig 是 project-references 壳，裸 `tsc --noEmit` 恒 rc=0——11-22 事故，AGENTS.md 已立案）只靠人记忆。落点：① `npm run typecheck`=`tsc -b` 并入 start_ui.sh 与发布 checklist；② vitest 覆盖 `DataContext` reducer 纯函数（seq 水位/fills 去重键/日翻转——全是已修过的真 bug，钉住防回归）；③ eslint 进门禁。验收：坏类型/坏 reducer 行为无法上线。
+
+**UI-4 部署守护化**【P1】：`start_ui.sh` setsid nohup 裸起，middleware 崩溃无自愈、无日志轮转。落点：systemd unit（Restart=always）或与 WtRunner 同级守护脚本；uvicorn 日志轮转。验收：kill middleware 后自动恢复，浏览器断线重连全链路自愈（现前端 WS 重连与上游重连已具备，缺的只是进程层）。
+
+**UI-5 安全加固**【P1，低成本】：token 模式下——① `?token=` 首访后残留在浏览器历史（middleware "／" 路径不清 URL，`main.py:177`），改 302 到干净 URL；② cookie 补 `SameSite=Strict`（HTTPS 部署时加 `Secure`）；③ CORS `allow_origins=["*"]`+`allow_credentials=True` 组合收紧为同源（当前同源部署可直接移除 CORS 中间件）。README 已自知"HTTP 明文 token 防君子"的定位，本项不改变定位，只消除低成本弱点。
+
+**UI-6 小缺陷修复**【P0，顺手】：middleware 每个浏览器接入固定发 `{"cmd":"refresh","cmdSeq":1}`（`main.py:216`）——cmdSeq 硬编码，多浏览器/审计撞号；REST `/api/param` 用 `time%1e9`、前端用 `Date.now()%1e5`，两个序列域并存。统一为 middleware 内单递增计数器。另：`_read_series_csv` 的 SERIES_DIR 硬编码服务器绝对路径，挪环境变量样例进 README（已支持 env，补文档）。
+
+**UI-7 快照体积与增量订阅**【P2，扩品种前置】：单行 69KB×1Hz（4MB 行限 60x 余量，公网 ~550kbps 可承受）。维持"全量+seq"简单模型直至实测压力；扩品种/多链后做客户端订阅裁剪（连接时声明关心的 expiry/字段集）或快照分层（state 高频/grid 低频）。框架 WtDtMgr 订阅式是现成参照。
+
+**UI-8 多策略 fan-in 展望**【P3，只登记】：hello/snapshot 已带 sid（前向兼容已备），middleware 单上游假设与框架"单引擎三选一"同构。未来多策略实例时 middleware 改多上游聚合（每策略一连接、sid 路由），前端按 sid 切换。当前单策略生产，不实施。
 
 ---
 
@@ -174,6 +215,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 
 ### 3.3 测试补强
 - **定价核心直接单测**（当前唯一靠 golden 间接覆盖的骨架）：OptionPricer2（B76 解析 vs 数值、IV 往返、GVV 拟合收敛/象限门）、CompositeOptionPricer（FAST/SLOW 调度、alpha cap 命中、effectiveAlphaMode 矩阵）、GvvVolCurve（β=0 退化、翼外推）——各一个 test_*.cpp，纯值断言不依赖引擎。
+- **前端测试与门禁（v1.1，随 UI-3）**：vitest 钉住 `DataContext` reducer 的已修 bug 行为（seq 水位、fills 去重键、日翻转、useReducer 函数 action 陷阱）；`tsc -b` 进发布 checklist；协议字段清单守护测试（随 UI-2）。
 - **ASan/UBSan 常态**：框架有 build_asan 但非默认——本项目 ctest 全量加 ASan 变体（CI/发布前跑一次），dv 上的开发机不跑（慢）。
 - **回归门禁固化**：改公共头 → 全量 `cmake --build` → ctest 13/13 + replay golden，写入 §4 每期 Definition of Done。
 
@@ -210,24 +252,25 @@ WtUftCore 的 TradeIdDedup/CloseFreezeLedger（头注释写不变量与用户裁
 |---|---|---|
 | P0-1 | flow 时效门 + TimeService 回绕宽窗 + alpha caps 生产武装 | 12-04 alpha 评审 |
 | P0-2 | 日志动态分类（7 个子系统 category + logcfg 样例） | §2.1 |
-| P0-3 | 启动显式对账 journal（ORDERS jsonl + unknown-live 面板 + 撤单计数恢复） | §2.2 / multilayer §4.1-4.3 |
+| P0-3 | 启动显式对账 journal（ORDERS jsonl + unknown-live 面板 + 撤单计数恢复） | §2.2 / multilayer §4.1-4.3 / UI-1 |
 | P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp） | §2.9 |
-- **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日。
-- **回滚**：每项独立 `.so` 可单独回退备份。
+| P0-5 | UI 工程门禁 + cmdSeq 修复：`tsc -b` 进 checklist、vitest 钉 reducer 已修 bug、middleware cmdSeq 统一计数器 | §2.11 UI-3/UI-6 |
+- **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4/5 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日 + UI typecheck 门禁在发布脚本中生效。
+- **回滚**：每项独立 `.so`/脚本可单独回退备份。
 
 ### P1 — 架构夯实（1-2 月）
-§3.1 分解步 1-3（ParamRegistry/ChannelRecovery/Hedge 迁出）、HedgeExecuteUnit 工厂化（§1.2）、IRiskSource 注册链（§1.3）、TelemetryBus + UI QoS（§1.4/§2.10）、bar 重采样层 + GARCH 分钟化（§1.4B，关 C1/C7）、SLOW/Stress 出热路径（comprehensive-review P1）。
-- **DoD**：HftOptionStrategy.cpp <4000 行；新增组件各有直接单测；风控新增源零策略改动；GARCH A/B 报告出炉。
+§3.1 分解步 1-3（ParamRegistry/ChannelRecovery/Hedge 迁出）、HedgeExecuteUnit 工厂化（§1.2）、IRiskSource 注册链（§1.3，含 severity 前端展示 UI-1）、TelemetryBus + 事件 QoS（§1.4/§2.10）、bar 重采样层 + GARCH 分钟化（§1.4B，关 C1/C7）、SLOW/Stress 出热路径（comprehensive-review P1）、**UI：协议 schema 单源（UI-2）、部署守护化（UI-4）、安全加固（UI-5）、MarketReadiness 细节面板（UI-1）**。
+- **DoD**：HftOptionStrategy.cpp <4000 行；新增组件各有直接单测；风控新增源零策略改动（含前端面板展示）；GARCH A/B 报告出炉；协议字段双源漂移被守护测试拦截。
 
 ### P2 — 能力扩展（2-3 月）
-MM 保真 matcher + 回放指标（§1.5）、alpha 标定闭环 + AtmSig 灰度上线（§2.7，依赖 P0-1）、状态持久化 checkpoint（§2.3）、过滤器热装载（§2.6）、插件版本戳（§2.8）、分解步 4-5（SignalHost/QuotePipelineHost）。
-- **DoD**：标定报告可复现；重启恢复演练通过；主文件 <1500 行。
+MM 保真 matcher + 回放指标（§1.5）、alpha 标定闭环 + AtmSig 灰度上线（§2.7，依赖 P0-1 与 alpha 观测面板）、**alpha/predictor 观测面板（UI-1，灰度运营硬前置）**、状态持久化 checkpoint（§2.3）、过滤器热装载（§2.6）、插件版本戳（§2.8）、分解步 4-5（SignalHost/QuotePipelineHost）、**快照增量订阅评估（UI-7，扩品种前置）**。
+- **DoD**：标定报告可复现；重启恢复演练通过；主文件 <1500 行；灰度期间 alpha 面板全程可用。
 
 ### P3 — 展望（评估后立项）
-UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7）、跨市场行权价 finder 泛化（现 Cffex/Dce 特化之外）、实盘柜台自动对账。
+UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7 + UI-8 fan-in）、跨市场行权价 finder 泛化（现 Cffex/Dce 特化之外）、实盘柜台自动对账。
 
 ### 排期原则
-- P0 的四项**不与 alpha 灰度耦合**（灰度前置项只有 P0-1）；
+- P0 的五项**不与 alpha 灰度耦合**（灰度前置项只有 P0-1 + UI-1 alpha 面板）；
 - P1/P2 每项独立可回滚，生产发布仍走"rsync → 全量 → ctest → golden → scp .new 校验 → 备份 → 分步 SSH 部署"流程；
 - 任何一项遇生产事故优先级让位（事故复盘沉淀进对应 analysis 文档，如 12-04 三连）。
 
@@ -250,7 +293,10 @@ UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7）、跨市场
 | 重启后 alpha EMA 无 warmup/持久化 | live-multilayer §5-6 | **P2-checkpoint** |
 | AtmSig setAtmSig 无调用者 | live-multilayer | **已由 8890a70c 关闭** |
 | quantbox 借鉴线（GVV 四小修、扫描器调优、sticky/depth） | roadmap-quantbox 2026-11-19 | 独立线继续，本方案不重复 |
-| UI 迁移 v2.1 | ui-migration-design | 独立线；TelemetryBus 序号对前端是增量 |
+| UI 迁移 v2.1 P1-P3 三期 | ui-migration-design §11（已全部交付） | **后续演进由本方案 §2.11 接续**（不再是独立线） |
+| severity 前端展示（C6） | outstanding-items C6 | **P1-IRiskSource + UI-1** |
+| tsc -b 陷阱（裸 tsc --noEmit 恒 rc=0） | AGENTS.md / 11-22 事故 | **P0-5 构建门禁** |
+| unknown-live / 撤单三分账的 UI 展示面 | multilayer §4.1-4.2 | **P0-3 + UI-1** |
 
 ---
 
@@ -262,6 +308,8 @@ UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7）、跨市场
 | 生产窗口叠加改动 | 每期最多一个 `.so` 语义变更点；P0 各项互不依赖可分批上 |
 | 测试二进制 ABI 假阴性 | 全期执行"公共头改动 → 全量重编 → ctest"纪律（AGENTS.md） |
 | 框架升级冲突 | 借鉴的是模式不是代码；唯一直接复用（WTSDataFactory 重采样逻辑）以源码内联吸收并注明出处，不建立对框架内部的运行时依赖 |
+| **UI 写命令链路是唯一人工干预入口**（PANIC/STOP/ORDER/SETPARAM） | readonly 硬闸 + token + 确认流三重闸维持不动；UI 侧任何改动（UI-2/4/5/6）不得触碰命令翻译层语义，只动传输与展示；命令审计日志为发布 checklist 常设核对项 |
+| **UI 面板扩张引入 worker 开销**（alpha/predictor/unknown-live 进快照） | 快照字段从既有诊断缓存读取（AlphaDiag/DirPredictor 限频日志数据同源），worker 侧只做字段拼装，快照体积增量 <5KB；1Hz 节流不变 |
 | 方案本身过时 | 每期开期时以当时生产复盘为准修订优先级（本文件是活文档） |
 
 ---
