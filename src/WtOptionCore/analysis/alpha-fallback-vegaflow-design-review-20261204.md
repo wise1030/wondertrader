@@ -1,5 +1,17 @@
 # Fallback alpha 与 VegaFlow 量纲设计复核（2026-12-04）
 
+> **部署记录（2026-12-04 14:33）**：P1+P2+P3（alpha 显式架构 + 信号分维 + DirectionPredictor 层）
+> 已部署生产 WtRunnerOption：
+> - `libWtOptionCore.so` md5 = `0a4af5f14a54ecc7c4ca90be968fb82c`
+>   （commit `8890a70c`；旧版 `7033bd03…` 备份为 `libWtOptionCore.so.bak-20261204-alpha-arch`）
+> - 启动日志确认：`Alpha mode: signals (caps price vega=0 delta=0 total=0)`、
+>   `signals.alpha present but no signal enabled/loaded — alpha is OFF`、
+>   `No predictor.underlying_direction config — AtmSig forecast slot stays empty`
+> - 生产 config 未再改动（维持 12-04 紧急止血版：五信号 enable:false + wgt_*=0），
+>   新架构下解析为 signals 模式 → alpha 恒 0；重启后恢复报价（用户确认盘中部署）。
+> - 注：SimNow 交易通道 ready 固有延迟 ~15 分钟（09:26→09:42、10:52→11:07 同模式），
+>   属环境行为，与本次部署无关。
+
 > 结论：当前 alpha 存在**三条语义混用的路径**：signal plugin、fallback hardcoded alpha、sync_param/hot-update fallback weights。  
 > 生产策略不应保留“静默 fallback alpha”。VegaFlow 的初始量纲也不是干净的 vol-shift 设计；ParserCTP volume 修复后暴露的数万元 alpha 是量纲/标定问题，不是单纯热更问题。
 
