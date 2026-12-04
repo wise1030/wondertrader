@@ -1,0 +1,269 @@
+# WonderTrader 框架对齐·全面提升方案（2026-12-04）
+
+> **定位**：本方案是"框架级"总纲。方法为两轮对照调研：
+> ①框架本体优秀模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/基础库/Runner/插件体系，含"框架自身做得不好的部分"清单）；
+> ②本项目现状底账（模块清单、框架接缝、线程模型、测试、在册技术债、54 篇 analysis 文档脉络）。
+> 与既有专项 roadmap（quantbox 借鉴线、多合一技术债、alpha 分维设计）**整合衔接而非重复**，衔接映射见 §5。
+>
+> **不变约束**：
+> - 生产稳定优先：所有改造分期推进、行为等价优先、每期可独立回滚；
+> - `src/WtFutuCore/`、`src/ParserEsunny/`、`src/TraderEsunny/` 为用户文件，永不出现在任何改动中；
+> - alpha 权重不做日常热更（既定要求）；信号重启用前必须回放标定（§4-P0 前置项）；
+> - 发布构建走 Linux 原生文件系统（`~/wt_src` → `~/build/rel`），公共头改动后全量重编 test 二进制再跑 ctest。
+
+---
+
+## 0. 对照结论总览
+
+| 领域 | 本项目现状 | 框架标杆（出处） | 差距判定 |
+|---|---|---|---|
+| 装配/生命周期 | `HftOptionStrategy.cpp` 6454 行上帝类，init 500 行 + setupPricer 570 行 + 回调主体 1770 行 + 热参数 670 行 | WtEngine 模板方法基类：三引擎只写差异（`WtCore/WtEngine.cpp:358`）；纯配置装配 main 无业务（`WtRunner/WtRunner.cpp:161-641`） | **落后（最大差距）** |
+| 事件模型 | 三线程格局：回调只入队 + worker 单写者（README.md:266-290） | 引擎单线程事件循环，策略层无锁 | **已对齐/互有千秋** |
+| 执行分层 | 报价级完备（OQM/CTG/OrderGateway）；对冲执行仅 `DeltaHedgeExecutor` 单点 | 目标仓位语义 + ExecuteUnit 拆单算法插件化（`Includes/ExecuteDefs.h:148,261`），TWAP/VWAP/MinImpact 可替换 | **落后（对冲/减仓侧）** |
+| 风控架构 | RiskFilterChain + RiskLimitsEx + TradingStateArbiter 单写者，severity 已有 | IRiskMonFact 风控工厂（`WtEngine.cpp:1120`）+ WtFilterMgr 过滤表（静态，框架弱项） | **部分领先**（热更新领先；缺统一风险源注册链） |
+| 数据层 | tick-only；GARCH 用 tick EWMA（C7 在册）；信号 kappa 耦合 print 率 | DataManager 订阅式 + WTSDataFactory 唯一重采样中心（`WTSTools/WTSDataFactory.h:15`） | **落后** |
+| 事件外发 | 五出口散装：WTSLogger 单 category 343 处 + UiBridge + AttributePublisher + OptionValueWriter + AnalysisRecorder | EventNotifier 单出口六类事件（`WtCore/EventNotifier.cpp:111-395`）；动态日志分类（`WTSTools/WTSLogger.cpp:35` DYN_PATTERN） | **落后** |
+| 回测/实盘同构 | replay 引擎级 golden（`replay/`），但撮合沿用框架 MatchEngine（限价+撤单概率，无排队位置） | Mocker 即 ctx（`WtBtCore/CtaMocker.h:66`）保证同构；但框架撮合对 MM 也不够用 | **同构有、保真无** |
+| 配置体系 | OptionConfigLoader + ConfigValidator schema 校验（B33）——**领先** | WTSVariant 静默失败（拼错 key 返回 NULL，`WTSVariant.hpp:158-334`）——**反面教材** | **领先，需扩面** |
+| 热更新 | 自建 CommandBus + 参数注册表 + HotParamStore + UI 回写——完整 GUI 级体系 | 仅 HFT 有 ShareManager 2s 轮询（`WtRunner.cpp:601`） | **大幅领先（保持）** |
+| 时钟语义 | OptionTimeService 连续时间线（框架秒-of-day 午夜回绕是历史事故源） | 框架自身不解决（08-24 诊断记录在案） | **领先（补两缺口即可）** |
+| 持仓 | PositionBook 权威簿 + 成交桥接 | TraderAdapter 昨/今快照 | **领先（自建正确）** |
+| 插件化 | Signals/Scanners/DirectionPredictor 三处工厂——但定价器二选一硬编码（`_pricerType`） | 接口+工厂+动态库三级解耦贯穿全部模块 | **部分** |
+| 测试 | 13 个 ctest + golden 回放——**框架引擎层零单测，本项目大幅领先**；但定价核心无直接单测 | TestUnits 仅工具层 | **领先（补定价单测）** |
+| 内存 | shared_ptr + 不可变值快照 | WTSObject 手动引用计数（retain/release 人肉配对，`WTSObject.hpp:75` 自认析构顺序坑） | **领先（不采纳框架）** |
+
+**总体结论**：本项目"业务纵深"（报价/持仓/风控/热参数/时钟/测试）全面深于框架，**"结构纪律"**（装配分层、执行分层、事件外发、数据分层）落后于框架的架构模式。提升方向 = 用框架的结构模式重组本项目的业务资产，同时明确拒绝框架的六个反面模式（§3.7 黑名单）。
+
+---
+
+## 1. 业务架构维度
+
+### 1.1 上帝类解体：装配层 vs 组件层（对标 WtEngine 模板方法）
+
+**借鉴**：`WtEngine` 把"公共生命周期"（session 切换、数据落地、风控初始化）留在基类，三个引擎只写差异；策略只见 ctx 接口（`CtaStraBaseCtx.cpp:670` → `CtaStraContext.cpp:34` 一跳转发）。公共逻辑不复制，差异逻辑有归属。
+
+**现状**：`HftOptionStrategy` 同时扮演引擎（回调路由/状态机）、装配器（2400 行 setup*）、组件（对冲/flatten/保证金）三种角色。六大分区中只有"框架回调薄壳"（:4061-4128，68 行）是对的，其余都是待拆组件。
+
+**目标形态**（行为等价重组，非重写）：
+
+```
+HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 + 组件编排）
+├── ChannelRecoveryController   ← setupAsyncCallbacks 的 channel/session/恢复状态机（:4129-4203）
+├── QuotePipelineHost           ← tick→grid→pricer→CTG 的批处理编排（:1939-3712 的行情侧）
+├── SignalHost                  ← setupSignals/setupPredictor + 派发 + setSignalTime 时钟注入
+├── HedgeController             ← 对冲/收盘 flatten（:5774-5878）+ OptionHedgeCoordinator 归口
+├── ParamRegistry（独立类）      ← 热参数注册表+持久化+SETPARAM（:5105-5773，670 行整体迁出）
+├── RiskController              ← 保证金/PnL/限额/fill 检查归口（:4544-4679）+ severity 出口
+└── （已有组件不动）OQM/CTG/PositionBook/Registry/UiBridge…
+```
+
+**收益**：①单一职责后每个组件可独立单测（现在 HftOptionStrategy 整体无单测）；②`nm -D` 可审计面缩小；③新成员定位成本从"读 6454 行"降到"读目录"。
+**风险控制**：逐分区搬迁、每次搬迁后 replay golden 全 diff 通过才进下一步（golden 基线已有：`replay/golden/default.golden`）。
+
+### 1.2 执行分层：目标仓位语义 + 可插拔执行算法（对标 Executer 体系）
+
+**借鉴**：`ExecuteDefs.h:148` ExecuteUnit 工厂（`WtExeFact` 内 TWAP/VWAP/MinImpact），策略输出目标仓位、拆单算法插件可换；`WtLocalExecuter.cpp:107-127` 多路复用 + 下单线程池。
+
+**现状差距**：报价执行完备，但**库存处置执行**只有 `DeltaHedgeExecutor` 一个算法点；到期 flatten（`OptionExpiryLifecycle`）、A1 类遗留库存清理、vega 超限减仓（A3）目前都是"一次性逻辑写死在策略里"。
+
+**落点**：
+- 新增 `IHedgeExecuteUnit`（目标仓位/目标风险输入 → 订单序列输出），`DeltaHedgeExecutor` 成为首个实现；
+- 到期 flatten、遗留库存清理、vega 减仓各自成为 ExecuteUnit（TWAP 化、最小冲击化），复用 `OrderGateway` 出口与 `RiskFilterChain` 前置；
+- 执行算法注册进既有 `SignalFactory` 同款工厂模式，配置驱动选择（对齐"一切配置驱动"原则）。
+**直接受益在册项**：live-pressure-review ②"可平量即预留(50)根治"（执行器可见可用量语义）、A1 遗留持仓平仓工具化。
+
+### 1.3 风控架构：统一风险源注册链（对标 IRiskMonFact，超越 WtFilterMgr）
+
+**借鉴**：`WtEngine.cpp:1120` 风控从动态库工厂加载、`_stopped/_limited` 熔断语义与引擎解耦；**反面**：`WtFilterMgr.cpp:13` 过滤规则静态加载不可热启停——本项目热参数体系已领先，不照搬。
+
+**落点**：panic 源目前散在 RiskSignals（Toxicity/PnlLimit）、FillPriceChecker、feedPanic（待升级，C4）三处，scanner panic 门又各自实现。统一为 `IRiskSource` 注册链：
+- 每个 risk source 声明 `severity()`，单一出口对接 `TradingStateArbiter` 与 `_riskSeverity`（C6 前端展示顺带解决）；
+- 可配置的 panic 信号类型扩展（C5）从此只是"注册新实现"，不动策略主体；
+- 保留现有单写者/单向闩不变量（TradingStateArbiter 已是正确形态）。
+
+### 1.4 数据与事件架构：单出口 telemetry + bar 重采样层
+
+**借鉴**：
+- `EventNotifier.cpp:111-395` 六类事件（LOG/TRD_NOTIFY/TRD_TRADE/TRD_ORDER/CHART_INDEX/STRA_TRADE）单出口外发，通道（MQ DLL）与业务解耦——**但框架无 QoS（publisher 空即静默丢，:135-136），本项目要带序号与断流检测，做得比框架好**；
+- `WtDtMgr.cpp:416-455` 订阅式 tick→多周期 K 线增量合成，消费按需订阅非全量广播。
+
+**落点 A（事件总线）**：UiBridge / AttributePublisher / OptionValueWriter / AnalysisRecorder / pushUiAlert 五出口收敛为统一 `TelemetryBus`：带全局序号（解决 multilayer §4.1 unknown-live 可观测性）、latest-wins 语义沿用 UiBridge 既有界队列、UI 端检测序号断流即告警。
+**落点 B（bar 层）**：分钟 bar 重采样中心（复用框架 `WTSDataFactory::extractKlineData` 的 session 对齐逻辑，或 60 行自实现）挂在 tick batch 尾部——GARCH-lite 改分钟收益序列（C7 关闭）、信号 kappa 的 print 率耦合（12-04 alpha 评审发现）用"单位时间流量"量纲解决、ExpirationSimulator 的 session 级统计同源受益。
+
+### 1.5 回测/实盘同构与撮合保真（对标 Mocker-as-ctx，补框架 MatchEngine 的不足）
+
+**借鉴**：`CtaMocker.h:66` 回测撮合器实现与实盘同一 ctx 接口——"同一份策略代码"由结构保证，本项目 replay 已经吃到了这个红利（策略零改动跑 golden）。
+**框架明确不够用的部分**：`MatchEngine.h:57` 只有限价+撤单概率，无排队位置/部分成交/改单往返模拟——对报价型做市商，回测失真主要在**成交质量与逆向选择**，这正是标定 alpha 最需要的量。
+
+**落点**：期权 MM 专用 matcher（回放驱动器旁挂，非改框架）：
+- 排队位置估计（tick 盘口量 + 我方挂单档位）、quote 改单往返延迟模型、部分成交模型；
+- 输出 MM 专属回放指标：adverse selection（成交后 markout）、fill quality、theo 落带率分级（沿用 roadmap-quantbox 的口径教训：出界率不能单独当拟合质量指标）；
+- 与 `PredictionEvaluator` 闭环对接（§2.7 标定管线）。
+
+### 1.6 引擎宿主评估：HFT vs UFT（借鉴 UftEngine 精简链，只评估不承诺）
+
+**事实**：`WtUftEngine.h:58` 砍基类直投 context（`WtUftEngine.cpp:229-276`），回调一跳直达（`UftStraContext.cpp:93`），模块 ~8k 行；本项目自研的 TradeIdDedup/CloseFreezeLedger 已在 UftCore 内验证过该路径。而 option MM 的批处理模型（tick batch + worker 单写者）在 HFT 引擎上运行良好，当前瓶颈不在引擎链路。
+**动作**：用现成 `WtLatencyHFT`/`WtLatencyUFT` 基建做一次同数据延迟对比，产出评估报告；**除非 p50 差距显著且可归因，否则不迁移**（迁移会丢 HFT 引擎的 executer/落地设施，收益存疑）。列为 P3 评估项。
+
+### 1.7 多策略组合展望（框架引擎互斥是弱项，不重蹈）
+
+`WtRunner.cpp:404-416` 单 `_engine` 三选一，CTA+SEL 混跑靠 router 硬挂——组合能力是框架公认短板。本项目**不需要**多引擎：期权做市的对冲腿、扫描器组合单、到期 flatten 都在策略内闭环。展望（P3）：若出现"期权 MM + 独立 CTA 信号"需求，走"单引擎多策略实例 + OptionScanCoordinator 分发"路线，与 `WtFilterMgr` 式全局过滤配套（策略级/合约级两张表，但**热装载**）。
+
+---
+
+## 2. 功能提升维度（每项：借鉴来源 → 本项目落点 → 验收）
+
+### 2.1 日志动态分类改造 【P0，成本最低收益最快】
+- **现状**：343 处 `log_by_cat("strategy")` 单分类，全项目只能整体调级别；排查 quote 环节只能靠 grep。
+- **借鉴**：DYN_PATTERN 是框架**现成能力**（`WTSLogger.cpp:35`，log_dyn 按实例名懒注册 :219），logcfg.yaml 即可分级——零框架改动。
+- **落点**：按子系统拆分类别：`optionmm/quote`、`optionmm/fit`、`optionmm/signal`、`optionmm/hedge`、`optionmm/risk`、`optionmm/cmd`、`optionmm/recovery`（AlphaDiag/DirPredictor/MarketReadiness 等诊断各归其类）。纯机械替换 + logcfg 样例更新。
+- **验收**：logcfg 可单独把 `optionmm/fit` 调到 debug 其余 info，生产日志量不变。
+
+### 2.2 启动显式对账（journal 化）【P0】
+- **借鉴**：`TraderAdapter.h:303-304` 每日订单/成交文本日志用于重启对账——框架"对账靠解析日志"很糙，但"**每日留痕可对账**"的原则正确。
+- **落点**：OQM/IssuedOrderRegistry 写滚动 journal（` journals/ORDERS_YYYYMMDD.jsonl`：localid/code/side/qty/px/状态流转带时间戳）；启动时 ` stra_qry_orders` 比对柜台在途单，差异 → 显式 WARN + UI unknown-live 面板（吸收 multilayer §4.1/4.2/4.3 三项，**同时关闭 live-pressure ④ 撤单计数持久化**：日撤单计数随 journal 恢复）。
+- **验收**：模拟"重启时交易所残留挂单"场景，UI 显示 unknown-live 且计数正确；正常重启无差异告警。
+
+### 2.3 状态持久化与崩溃恢复【P2】
+- **借鉴**：`WtEngine.cpp:358` session begin 先 `save_datas` 再切日——崩溃恢复边界清晰的原则。
+- **落点**：策略级 checkpoint（session begin/定时）：PnlTracker（防 `_pnlInited` 跨重启归零）、alpha EMA warmup 状态（live-multilayer 在册"重启后 alpha EMA 无 warmup"）、PositionBook 快照交叉校验、GARCH-lite 状态。
+- **验收**：重启后 30s 内 alpha 通道不经 warmup 直达可用（或明确配置为必须重新 warmup——两档都要有，默认保守档）。
+
+### 2.4 信号输入升级：bar 重采样层【P1】
+见 §1.4-落点 B。验收：GARCH A/B（C1）用分钟收益序列跑完 replay 对比并出报告；VegaFlow/DeltaFlow 增加 per-time 归一选项，回放对比 print 率耦合敏感度。
+
+### 2.5 风控信号链工厂化【P1】
+见 §1.3。验收：新增一个 panic 源类型（如 C5 波动跳变）只需注册类 + 配置段，HftOptionStrategy 零改动；`_riskSeverity` 出现在 UI 快照（C6 关闭）。
+
+### 2.6 过滤器热装载【P2】
+- **借鉴反面**：`WtFilterMgr.cpp:13` 静态加载不可盘中启停——本项目热参数体系已领先，补一个"合约级紧急停报"热命令（现有 EXPIRYENABLE 已接近，扩展到任意合约集合）。
+- **验收**：盘中一键停报单合约（如 P.84000 撤单率过高场景，A4 运营工具化），无需重启。
+
+### 2.7 回放标定闭环（alpha P4 前置 + MM 指标）【P2】
+- **落点**：§1.5 的 matcher 指标 + `PredictionEvaluator` 扩展（markout/命中率/MAE，alpha-dimension §9-P4 口径）→ 一条命令产出标定报告；ema_slope（fast_sec/min_conf/kappa 全参数 grid）在报告上选点。
+- **验收**：AtmSig 灰度（max_abs_bps 1-2 起步）前报告齐备；标定可复现（golden 数据集固定）。
+
+### 2.8 插件 ABI/版本戳【P2】
+- **借鉴反面**：`ParserCTP.cpp:40` 裸 C 指针无版本协商，混载直接崩。
+- **落点**：`SignalFactory`/`IScanModule`/`createDirectionPredictor`/新 HedgeExecuteUnit 工厂统一加 `API_VERSION` 常量 + 启动时校验打印；`.so` 策略工厂加同款。
+- **验收**：旧测试二进制对新 `.so` 报明确版本错而非玄学 abort（呼应 AGENTS.md ABI 假阴性条目）。
+
+### 2.9 配置 fail-fast 扩面【P0】
+- **借鉴反面**：WTSVariant 静默失败（错 key → 0 值参数）是框架最难排查的坑；本项目 ConfigValidator（B33）已领先但未覆盖新面。
+- **落点**：schema 补 `signals.alpha[]`（含 12-04 新参数 kappa/max_*）、`predictor.underlying_direction`、`alpha.mode/caps`；拼错/越界启动即拒；顺带实现 alpha 评审建议：`parseAlphaMode` 用 `strcasecmp`（"Signals" 不应被当 junk）。
+- **验收**：构造 3 类坏配置（错 key/越界/类型错）启动均被 validator 拒绝并给行号级提示。
+
+### 2.10 UI/监控 QoS（超越框架）【P1，随事件总线】
+- **借鉴反面**：EventNotifier 无 QoS，监控端丢事件不自知。
+- **落点**：TelemetryBus 全局序号 → UI snapshot 带 `seq`，断流显示"丢了 N 帧"；告警事件（pushUiAlert）走总线后保留 2s 限频。
+- **验收**：杀掉 IO 线程 3s 再恢复，UI 正确显示 gap 而非静默。
+
+---
+
+## 3. 代码优化维度
+
+### 3.1 HftOptionStrategy 分解路线（行为等价搬迁）
+§1.1 目标形态。执行顺序（每步一 commit，golden diff 通过才进下一步）：
+1. ParamRegistry 迁出（670 行，最独立）→ 2. ChannelRecoveryController（状态机自成体系）→ 3. HedgeController（对冲/flatten）→ 4. SignalHost → 5. QuotePipelineHost（最大，最后动）。
+预期最终主文件 <1500 行（装配 + 薄壳），组件各 <800 行。
+
+### 3.2 热点路径优化
+- `OptionGrid` 的 `std::shared_mutex`：读远多于写（报价遍历 vs 行情写入），确认读侧无锁不阻塞 worker 后**保持现状**；若 profile 显示写阻塞读，改 seqlock 或双 buffer 交换（框架 ShmCaster 零拷贝思路，`WtDtCore/ShmCaster.h`）。
+- tick batch 内 std::string code 查 map（OptionGrid::get）：高频路径维持 `const std::string&` 传参避免临时构造；新增 string_view 入口（`find(std::string_view)`）供派发点使用——**只在 profile 证实收益后做**（框架"字符串热点 map"是反面教材，但我们的批处理密度低于框架引擎）。
+- OpenMP（`use_parallel`）维持关闭（C10 决策不变），SLOW 通道与 Stress 已有 SingleFlightTaskRunner 异步化；comprehensive-review P1"SLOW/Stress 移出热路径"随 §3.1-5 一起收口。
+
+### 3.3 测试补强
+- **定价核心直接单测**（当前唯一靠 golden 间接覆盖的骨架）：OptionPricer2（B76 解析 vs 数值、IV 往返、GVV 拟合收敛/象限门）、CompositeOptionPricer（FAST/SLOW 调度、alpha cap 命中、effectiveAlphaMode 矩阵）、GvvVolCurve（β=0 退化、翼外推）——各一个 test_*.cpp，纯值断言不依赖引擎。
+- **ASan/UBSan 常态**：框架有 build_asan 但非默认——本项目 ctest 全量加 ASan 变体（CI/发布前跑一次），dv 上的开发机不跑（慢）。
+- **回归门禁固化**：改公共头 → 全量 `cmake --build` → ctest 13/13 + replay golden，写入 §4 每期 Definition of Done。
+
+### 3.4 时间语义统一收口（12-04 alpha 评审结论落地）
+- flow 类信号（Vega/Delta/RollEma/Skew/AtmvFlow）补"距上次有效 update ≤ N 秒"时效门（复用 alphaEmaReady 加一个条件）——当前停摆时 flow alpha 冻结不归零，与设计原则不符；
+- OptionTimeService 回绕检测缺口：夜盘 00:00–01:00 无成交时次日 09:00 判不出回绕 → 时间线倒退 19h、EMA 全日冻结。修法：last raw >20:00 且新 raw ∈(01:00,20:00) 也加 offset（宽窗检测）；
+- alpha caps 生产武装（`alpha.caps.{vega,delta,total}_max_price` 非零）+ 灰度 checklist 写入 alpha-dimension §9-P4。
+以上三项为 **P0**，是 alpha 重启用的硬前置。
+
+### 3.5 "文档即代码"不变量推广
+WtUftCore 的 TradeIdDedup/CloseFreezeLedger（头注释写不变量与用户裁定）是本项目自己长出的好模式。推广到：PositionBook（昨/今桶不变量）、IssuedOrderRegistry（exactly-once 语义）、TradingStateArbiter（单写者）、OptionTimeService（连续时间线公理）。每处 20-40 行头注释，验收 = 新人只读头文件即可安全改。
+
+### 3.6 错误处理分级
+框架 `WtRunner.cpp:611-618` catch(...) 只打栈不分级。本项目 worker 循环已有异常隔离，补齐：
+- 组件级 recoverable（单合约定价失败 → 跳过该合约 + 计数，已有雏形）/ fatal（worker 线程异常 → 显式 panic 而非半死不活）分级表；
+- panic 后的"只撤不报 + 状态落地"路径显式化（当前依赖 TradingStateArbiter，正确，补一条崩溃演练）。
+
+### 3.7 明确不采纳清单（框架反面模式黑名单）
+| # | 框架做法 | 不采纳理由 |
+|---|---|---|
+| 1 | WTSObject 手动 retain/release | shared_ptr + 值快照已是正确形态，人肉计数=泄漏/双释放温床 |
+| 2 | WTSVariant 静默失败 | ConfigValidator fail-fast 是明确优势，只扩面不回退 |
+| 3 | WtFilterMgr 静态过滤 | 我们有热参数体系，过滤器必须热装载 |
+| 4 | 裸 C 工厂无版本协商 | §2.8 版本戳补齐 |
+| 5 | 引擎单例三选一 | 我们单引擎多组件即可，多引擎组合是伪需求 |
+| 6 | 上帝类靠注释分区 | §3.1 结构化分解，不复制 CtaStraBaseCtx 的 3000 行模式 |
+
+---
+
+## 4. 分期路线图
+
+### P0 — 止损与前置（1-2 周，生产安全导向）
+| 项 | 内容 | 出处 |
+|---|---|---|
+| P0-1 | flow 时效门 + TimeService 回绕宽窗 + alpha caps 生产武装 | 12-04 alpha 评审 |
+| P0-2 | 日志动态分类（7 个子系统 category + logcfg 样例） | §2.1 |
+| P0-3 | 启动显式对账 journal（ORDERS jsonl + unknown-live 面板 + 撤单计数恢复） | §2.2 / multilayer §4.1-4.3 |
+| P0-4 | 配置校验扩面（signals/predictor/caps schema + strcasecmp） | §2.9 |
+- **DoD**：ctest 13/13 + golden diff 零变化（P0-2/4 允许日志文本 diff）+ 生产部署后 journal/分类各验证一个交易日。
+- **回滚**：每项独立 `.so` 可单独回退备份。
+
+### P1 — 架构夯实（1-2 月）
+§3.1 分解步 1-3（ParamRegistry/ChannelRecovery/Hedge 迁出）、HedgeExecuteUnit 工厂化（§1.2）、IRiskSource 注册链（§1.3）、TelemetryBus + UI QoS（§1.4/§2.10）、bar 重采样层 + GARCH 分钟化（§1.4B，关 C1/C7）、SLOW/Stress 出热路径（comprehensive-review P1）。
+- **DoD**：HftOptionStrategy.cpp <4000 行；新增组件各有直接单测；风控新增源零策略改动；GARCH A/B 报告出炉。
+
+### P2 — 能力扩展（2-3 月）
+MM 保真 matcher + 回放指标（§1.5）、alpha 标定闭环 + AtmSig 灰度上线（§2.7，依赖 P0-1）、状态持久化 checkpoint（§2.3）、过滤器热装载（§2.6）、插件版本戳（§2.8）、分解步 4-5（SignalHost/QuotePipelineHost）。
+- **DoD**：标定报告可复现；重启恢复演练通过；主文件 <1500 行。
+
+### P3 — 展望（评估后立项）
+UFT 宿主延迟对比（§1.6）、多策略实例架构（§1.7）、跨市场行权价 finder 泛化（现 Cffex/Dce 特化之外）、实盘柜台自动对账。
+
+### 排期原则
+- P0 的四项**不与 alpha 灰度耦合**（灰度前置项只有 P0-1）；
+- P1/P2 每项独立可回滚，生产发布仍走"rsync → 全量 → ctest → golden → scp .new 校验 → 备份 → 分步 SSH 部署"流程；
+- 任何一项遇生产事故优先级让位（事故复盘沉淀进对应 analysis 文档，如 12-04 三连）。
+
+---
+
+## 5. 与既有在册工作的衔接映射（避免双轨）
+
+| 在册条目 | 出处 | 本方案承接 |
+|---|---|---|
+| unknown-live 可观测性 / 撤单三分账 / 显式 reconcile | multilayer-order-fix-plan §4.1-4.3 | **P0-3**（一次性收口） |
+| alpha 信号重标定 | multilayer §4.4 + alpha-dimension §9-P4 | **P0-1（前置）+ P2-标定闭环** |
+| 可平量即预留(50)根治 / presumed-dead sweep | live-pressure-review ②③ | **P1-HedgeExecuteUnit** |
+| SLOW/Stress 出热路径、hot_params schema 去 wgt | comprehensive-review P1×2 | P1（schema 去 wgt 随 P0-4 一并做） |
+| vega shift 迁 vol 空间 | comprehensive-review | **已由 12-04 alpha 重构关闭** |
+| GARCH A/B（C1）/ 分钟 bar（C7） | outstanding-items | **P1-bar 层** |
+| feedPanic 升级（C4）/ panic 链扩展（C5）/ severity 前端（C6） | outstanding-items | **P1-IRiskSource 注册链** |
+| panic_backoff 参数化（C8） | outstanding-items | P1-ParamRegistry 迁出时顺带 |
+| alpha 运行时归因（C9） | outstanding-items | P2-标定闭环 |
+| OpenMP（C10） | outstanding-items | 维持关闭（决策不变） |
+| 重启后 alpha EMA 无 warmup/持久化 | live-multilayer §5-6 | **P2-checkpoint** |
+| AtmSig setAtmSig 无调用者 | live-multilayer | **已由 8890a70c 关闭** |
+| quantbox 借鉴线（GVV 四小修、扫描器调优、sticky/depth） | roadmap-quantbox 2026-11-19 | 独立线继续，本方案不重复 |
+| UI 迁移 v2.1 | ui-migration-design | 独立线；TelemetryBus 序号对前端是增量 |
+
+---
+
+## 6. 风险与守护措施
+
+| 风险 | 守护 |
+|---|---|
+| 分解搬迁引入行为回归 | golden diff 逐步骤门禁 + 每步独立 commit 可回退 |
+| 生产窗口叠加改动 | 每期最多一个 `.so` 语义变更点；P0 各项互不依赖可分批上 |
+| 测试二进制 ABI 假阴性 | 全期执行"公共头改动 → 全量重编 → ctest"纪律（AGENTS.md） |
+| 框架升级冲突 | 借鉴的是模式不是代码；唯一直接复用（WTSDataFactory 重采样逻辑）以源码内联吸收并注明出处，不建立对框架内部的运行时依赖 |
+| 方案本身过时 | 每期开期时以当时生产复盘为准修订优先级（本文件是活文档） |
+
+---
+
+*调研底账：框架模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/Share/Runner/插件体系，2026-12-04 会话内完成）+ WtOptionCore 现状底账（43,200 行 82 头 48 源文件、13 测试、54 文档、在册债务全量梳理）。文中行号以 2026-12-04 master（1330ca85）为准。*
