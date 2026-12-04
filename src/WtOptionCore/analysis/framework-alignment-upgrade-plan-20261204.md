@@ -1,4 +1,4 @@
-# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.3：HFT 宿主决策确认）
+# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.4 全量证据复核版）
 
 > **v1.1（同日复核）**：补全 `ui/optiontrader-ui/` 交互层分析（新增 §2.11，UI-1~UI-8 八项）；
 > 修正 §2.10——快照 seq 水位三层早已存在（UiBridge seq / middleware snapshotAgeMs / 前端
@@ -12,6 +12,19 @@
 > **v1.3（架构事实更正）**：WtOptionCore 宿主为 **HFT 引擎**（`HftOptionStrategy : HftStrategy`），
 > 不是 UFT——UFT 是兄弟套利系统（WtUftRunner/coordinator_ec）的宿主。§1.6 由"宿主迁移
 > 评估"改写为"宿主决策记录"，P3 撤销 UFT 延迟对比项，§3.5 模式出处更正。
+>
+> **v1.4（全量证据复核）**：逐条核对方案全部事实性论断的源码/日志/在册文档依据，修正 7 处：
+> ①log_by_cat 计数 343→**336**（实测）；②ShareManager 引用 :601→**:602**（`if(_is_hft)` 分支）；
+> ③**save_datas 在 on_session_end（WtEngine.cpp:354）而非 session begin**（:358 为空壳）；
+> ④分区行数校准（回调主体 :1942-3722 ≈1780 / 热参数 :5108-5773 ≈665）；⑤**§7-7 更正：
+> middleware 实际在运行**（11-23 起，token 闸实测 403，经历 12-04 两次策略重启重连验证）；
+> ⑥§1.3 panic 源清单对齐 live-pressure ⑫（feedPanic 为 C4 候选而非已实现源）；⑦p50 出处
+> 改为 12-01/12-04 batch 日志实测，§3.4/§1.3 补精确行号（AlphaSignals.cpp:24-30、
+> OptionValues.h:80-105、HftOptionStrategy.cpp:2177）。
+> 复核方法：框架引用逐条 sed 到行核验（WtEngine/WtRunner/EventNotifier/WTSLogger/
+> MatchEngine/CtaMocker/ExecuteDefs/WtFilterMgr/TraderAdapter/ParserCTP/WTSObject/
+> WTSDataFactory/UftStraContext/WtLocalExecuter），WtOptionCore 侧 grep 计数与分区边界核验，
+> 远端 ss/curl 实测。
 >
 > **定位**：本方案是"框架级"总纲。方法为两轮对照调研：
 > ①框架本体优秀模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/基础库/Runner/插件体系，含"框架自身做得不好的部分"清单）；
@@ -30,15 +43,15 @@
 
 | 领域 | 本项目现状 | 框架标杆（出处） | 差距判定 |
 |---|---|---|---|
-| 装配/生命周期 | `HftOptionStrategy.cpp` 6454 行上帝类，init 500 行 + setupPricer 570 行 + 回调主体 1770 行 + 热参数 670 行 | WtEngine 模板方法基类：三引擎只写差异（`WtCore/WtEngine.cpp:358`）；纯配置装配 main 无业务（`WtRunner/WtRunner.cpp:161-641`） | **落后（最大差距）** |
+| 装配/生命周期 | `HftOptionStrategy.cpp` 6454 行上帝类，init 500 行 + setupPricer ~570 行（:1125-1695） + 回调主体 ~1780 行（:1942-3722）+ 热参数 ~665 行（:5108-5773） | WtEngine 模板方法基类：三引擎只写差异（`WtCore/WtEngine.cpp:358`）；纯配置装配 main 无业务（`WtRunner/WtRunner.cpp:161-641`） | **落后（最大差距）** |
 | 事件模型 | 三线程格局：回调只入队 + worker 单写者（README.md:266-290） | 引擎单线程事件循环，策略层无锁 | **已对齐/互有千秋** |
 | 执行分层 | 报价级完备（OQM/CTG/OrderGateway）；对冲执行仅 `DeltaHedgeExecutor` 单点 | 目标仓位语义 + ExecuteUnit 拆单算法插件化（`Includes/ExecuteDefs.h:148,261`），TWAP/VWAP/MinImpact 可替换 | **落后（对冲/减仓侧）** |
 | 风控架构 | RiskFilterChain + RiskLimitsEx + TradingStateArbiter 单写者，severity 已有 | IRiskMonFact 风控工厂（`WtEngine.cpp:1120`）+ WtFilterMgr 过滤表（静态，框架弱项） | **部分领先**（热更新领先；缺统一风险源注册链） |
 | 数据层 | tick-only；GARCH 用 tick EWMA（C7 在册）；信号 kappa 耦合 print 率 | DataManager 订阅式 + WTSDataFactory 唯一重采样中心（`WTSTools/WTSDataFactory.h:15`） | **落后** |
-| 事件外发 | 五出口散装：WTSLogger 单 category 343 处 + UiBridge + AttributePublisher + OptionValueWriter + AnalysisRecorder | EventNotifier 单出口六类事件（`WtCore/EventNotifier.cpp:111-395`）；动态日志分类（`WTSTools/WTSLogger.cpp:35` DYN_PATTERN） | **落后** |
+| 事件外发 | 五出口散装：WTSLogger 单 category 336 处（实测计数） + UiBridge + AttributePublisher + OptionValueWriter + AnalysisRecorder | EventNotifier 单出口六类事件（`WtCore/EventNotifier.cpp:111-395`）；动态日志分类（`WTSTools/WTSLogger.cpp:35` DYN_PATTERN） | **落后** |
 | 回测/实盘同构 | replay 引擎级 golden（`replay/`），但撮合沿用框架 MatchEngine（限价+撤单概率，无排队位置） | Mocker 即 ctx（`WtBtCore/CtaMocker.h:66`）保证同构；但框架撮合对 MM 也不够用 | **同构有、保真无** |
 | 配置体系 | OptionConfigLoader + ConfigValidator schema 校验（B33）——**领先** | WTSVariant 静默失败（拼错 key 返回 NULL，`WTSVariant.hpp:158-334`）——**反面教材** | **领先，需扩面** |
-| 热更新 | 自建 CommandBus + 参数注册表 + HotParamStore + UI 回写——完整 GUI 级体系 | 仅 HFT 有 ShareManager 2s 轮询（`WtRunner.cpp:601`） | **大幅领先（保持）** |
+| 热更新 | 自建 CommandBus + 参数注册表 + HotParamStore + UI 回写——完整 GUI 级体系 | 仅 HFT 有 ShareManager 2s 轮询（`WtRunner.cpp:602`（`if(_is_hft)` 分支内）） | **大幅领先（保持）** |
 | 时钟语义 | OptionTimeService 连续时间线（框架秒-of-day 午夜回绕是历史事故源） | 框架自身不解决（08-24 诊断记录在案） | **领先（补两缺口即可）** |
 | 持仓 | PositionBook 权威簿 + 成交桥接 | TraderAdapter 昨/今快照 | **领先（自建正确）** |
 | 插件化 | Signals/Scanners/DirectionPredictor 三处工厂——但定价器二选一硬编码（`_pricerType`） | 接口+工厂+动态库三级解耦贯穿全部模块 | **部分** |
@@ -63,10 +76,10 @@
 ```
 HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 + 组件编排）
 ├── ChannelRecoveryController   ← setupAsyncCallbacks 的 channel/session/恢复状态机（:4129-4203）
-├── QuotePipelineHost           ← tick→grid→pricer→CTG 的批处理编排（:1939-3712 的行情侧）
+├── QuotePipelineHost           ← tick→grid→pricer→CTG 的批处理编排（:1942-3722）
 ├── SignalHost                  ← setupSignals/setupPredictor + 派发 + setSignalTime 时钟注入
 ├── HedgeController             ← 对冲/收盘 flatten（:5774-5878）+ OptionHedgeCoordinator 归口
-├── ParamRegistry（独立类）      ← 热参数注册表+持久化+SETPARAM（:5105-5773，670 行整体迁出）
+├── ParamRegistry（独立类）      ← 热参数注册表+持久化+SETPARAM（:5108-5773，~665 行整体迁出）
 ├── RiskController              ← 保证金/PnL/限额/fill 检查归口（:4544-4679）+ severity 出口
 └── （已有组件不动）OQM/CTG/PositionBook/Registry/UiBridge…
 ```
@@ -90,7 +103,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 
 **借鉴**：`WtEngine.cpp:1120` 风控从动态库工厂加载、`_stopped/_limited` 熔断语义与引擎解耦；**反面**：`WtFilterMgr.cpp:13` 过滤规则静态加载不可热启停——本项目热参数体系已领先，不照搬。
 
-**落点**：panic 源目前散在 RiskSignals（Toxicity/PnlLimit）、FillPriceChecker、feedPanic（待升级，C4）三处，scanner panic 门又各自实现。统一为 `IRiskSource` 注册链：
+**落点**：已实现 panic 源仅两族三处（live-pressure-review ⑫ 核实：Toxicity/PnlLimit（RiskSignals，`HftOptionStrategy.cpp:2177` panic 链）+ fill-price（FillPriceChecker）；feedPanic **尚未是 panic 源**——行情 stale 目前只停刷新，升级为 panic 源是 C4 待评估项）。统一为 `IRiskSource` 注册链：
 - 每个 risk source 声明 `severity()`，单一出口对接 `TradingStateArbiter` 与 `_riskSeverity`（C6 前端展示顺带解决）；
 - 可配置的 panic 信号类型扩展（C5）从此只是"注册新实现"，不动策略主体；
 - 保留现有单写者/单向闩不变量（TradingStateArbiter 已是正确形态）。
@@ -123,11 +136,11 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 **为何 HFT 是正确宿主（决策依据，防止未来误议）**：
 - **完整 ctx 回调面**：on_order/on_trade/on_entrust/on_position + channel 事件 + `stra_quote`（`HftStraBaseCtx.h:122`）——报价单、撤单、持仓桥接全套都在（UftStraContext 虽也有 `stra_quote`（`:220`），但其砍掉引擎基类/数据缓存的取舍面向"单策略直连"场景）；
 - **落地数据设施**：`IBaseDataMgr`（日历/合约表）由 HftStraContext 注入，回测为 null 优雅降级——到期日历、行权价列表依赖它；
-- **框架热更新通道**：ShareManager 共享内存参数是框架 **HFT 独有**设施（`WtRunner.cpp:601`），本项目自建热参数体系（sync_param+CommandBus）与之共生；
+- **框架热更新通道**：ShareManager 共享内存参数是框架 **HFT 独有**设施（`WtRunner.cpp:602`（`if(_is_hft)` 分支内）），本项目自建热参数体系（sync_param+CommandBus）与之共生；
 - **批处理模型已适配**：tick batch + AEP 只入队 + worker 单写者，在 HFT 引擎的单线程事件循环上运行良好（§7-0：12-04 两次重启行为一致，无引擎层瓶颈证据）。
 
 **从 UFT 借鉴什么（不迁移，只借思想）**：精简回调链的取向（`UftStraContext.cpp:93` 一跳直达 vs HFT 的 ticker 线程中转）已体现在本项目"AEP 只入队、worker 单写者"——中转层级已经自己砍掉了；UFT 侧兄弟系统长出的 TradeIdDedup/CloseFreezeLedger"文档即代码"不变量模式是 §3.5 的推广对象（见更正后的出处表述）。
-**不迁移的理由**：迁移丢 HFT 的 executer/落地/热更新设施，换不来可归因的延迟收益（当前批处理 p50=18-22μs，§7-0/12-01 实测，瓶颈不在引擎链路）。**P3 的"UFT 宿主延迟对比"评估项撤销。**
+**不迁移的理由**：迁移丢 HFT 的 executer/落地/热更新设施，换不来可归因的延迟收益（当前批处理 p50=18-22μs——12-01 run_stdout 与 12-04 21:21:44 batch 日志实测，瓶颈不在引擎链路）。**P3 的"UFT 宿主延迟对比"评估项撤销。**
 
 ### 1.7 多策略组合展望（框架引擎互斥是弱项，不重蹈）
 
@@ -138,7 +151,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 ## 2. 功能提升维度（每项：借鉴来源 → 本项目落点 → 验收）
 
 ### 2.1 日志动态分类改造 【P0，成本最低收益最快】
-- **现状**：343 处 `log_by_cat("strategy")` 单分类，全项目只能整体调级别；排查 quote 环节只能靠 grep。
+- **现状**：336 处 `log_by_cat("strategy")` 单分类（实测计数），全项目只能整体调级别；排查 quote 环节只能靠 grep。
 - **借鉴**：DYN_PATTERN 是框架**现成能力**（`WTSLogger.cpp:35`，log_dyn 按实例名懒注册 :219），logcfg.yaml 即可分级——零框架改动。
 - **落点**：按子系统拆分类别：`optionmm/quote`、`optionmm/fit`、`optionmm/signal`、`optionmm/hedge`、`optionmm/risk`、`optionmm/cmd`、`optionmm/recovery`（AlphaDiag/DirPredictor/MarketReadiness 等诊断各归其类）。纯机械替换 + logcfg 样例更新。
 - **验收**：logcfg 可单独把 `optionmm/fit` 调到 debug 其余 info，生产日志量不变。
@@ -150,7 +163,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 - **验收**：模拟"重启时交易所残留挂单"场景，UI 显示 unknown-live 且计数正确；正常重启无差异告警。
 
 ### 2.3 状态持久化与崩溃恢复【P2】
-- **借鉴**：`WtEngine.cpp:358` session begin 先 `save_datas` 再切日——崩溃恢复边界清晰的原则。
+- **借鉴**：`WtEngine.cpp:354` **on_session_end** 内调用 `save_datas()` 落地当日数据（on_session_begin（:358）为空壳）——session 边界处数据先落盘再进入新交易日，崩溃恢复边界清晰的原则。
 - **落点**：策略级 checkpoint（session begin/定时）：PnlTracker（防 `_pnlInited` 跨重启归零）、alpha EMA warmup 状态（live-multilayer 在册"重启后 alpha EMA 无 warmup"）、PositionBook 快照交叉校验、GARCH-lite 状态。
 - **验收**：重启后 30s 内 alpha 通道不经 warmup 直达可用（或明确配置为必须重新 warmup——两档都要有，默认保守档）。
 
@@ -224,7 +237,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 
 ### 3.1 HftOptionStrategy 分解路线（行为等价搬迁）
 §1.1 目标形态。执行顺序（每步一 commit，golden diff 通过才进下一步）：
-1. ParamRegistry 迁出（670 行，最独立）→ 2. ChannelRecoveryController（状态机自成体系）→ 3. HedgeController（对冲/flatten）→ 4. SignalHost → 5. QuotePipelineHost（最大，最后动）。
+1. ParamRegistry 迁出（~665 行，最独立）→ 2. ChannelRecoveryController（状态机自成体系）→ 3. HedgeController（对冲/flatten）→ 4. SignalHost → 5. QuotePipelineHost（最大，最后动）。
 预期最终主文件 <1500 行（装配 + 薄壳），组件各 <800 行。
 
 ### 3.2 热点路径优化
@@ -239,7 +252,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 - **回归门禁固化**：改公共头 → 全量 `cmake --build` → ctest 13/13 + replay golden，写入 §4 每期 Definition of Done。
 
 ### 3.4 时间语义统一收口（12-04 alpha 评审结论落地）
-- flow 类信号（Vega/Delta/RollEma/Skew/AtmvFlow）补"距上次有效 update ≤ N 秒"时效门（复用 alphaEmaReady 加一个条件）——当前停摆时 flow alpha 冻结不归零，与设计原则不符；
+- flow 类信号（Vega/Delta/RollEma/Skew/AtmvFlow）补"距上次有效 update ≤ N 秒"时效门（复用 `alphaEmaReady`（`AlphaSignals.cpp:24-30`）加一个条件）——源码证据：该门控只查 isOK/样本数/跨度，且 `EMAFilter::update`（`OptionValues.h:80-105`）的衰减仅在**有新 update 时**计算，停更后 `getMean()` 冻结在旧值 → flow alpha 停摆时不归零，与设计原则不符；
 - OptionTimeService 回绕检测缺口：夜盘 00:00–01:00 无成交时次日 09:00 判不出回绕 → 时间线倒退 19h、EMA 全日冻结。修法：last raw >20:00 且新 raw ∈(01:00,20:00) 也加 offset（宽窗检测）；
 - alpha caps 生产武装（`alpha.caps.{vega,delta,total}_max_price` 非零）+ 灰度 checklist 写入 alpha-dimension §9-P4。
 以上三项为 **P0**，是 alpha 重启用的硬前置。
@@ -386,9 +399,11 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 可能原因：夜盘报价范围配置/风险门/到期滚动节奏，**未定性，列入观察**——
 若属预期（如夜盘只做近月）应在配置注释中写明，否则是 MarketReadiness 之外的新盲区。
 
-**§7-7 UI 中间件未运行**：本机 8710 可直连（UiBridge 正常出快照），middleware :8002
-未见监听——夜盘处于"桥正常、Web UI 未起"状态，UI-4（守护化）与 P0-6 的守护对象
-应包含 middleware。运维纪律：当前 UI 需人工起 start_ui.sh，无守护。
+**§7-7 UI middleware 实况（v1.4 更正：在运行且经历实战验证）**：middleware 自 **11-23 14:19**
+连续运行至今（11 天，`0.0.0.0:8002` + token 闸生效——无 token 请求实测 403），期间经历
+12-04 两次策略重启（14:33/21:21），其 UiBridge 断线重连退避机制实战验证通过。原稿"未在运行"
+为未实测的错误推断，已更正。UI-4（守护化）关注点**保留**：middleware 仍是裸进程
+（无 systemd/守护、无日志轮转），连续 11 天健康属侥幸而非设计。
 
 **§7-8 CONFIG-AUDIT 死键检测已在 UFT 侧存在**：20:40 重启日志见
 `[CONFIG-AUDIT] source=coordinator_ec.yaml UNKNOWN key '…' -- 配了但无读取点（拼错? 死键?）`。
