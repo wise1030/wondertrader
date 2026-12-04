@@ -1,5 +1,11 @@
 #!/usr/bin/env bash
 # P1 UI middleware 启动（运维纪律与 dist/start.sh 一致：setsid nohup + kill -9 停止）
+#
+# P0-5 前端改动纪律：frontend/ 源码改动后、部署 dist 前必须
+#   cd frontend && npm run typecheck && npm run test && npm run build
+# （typecheck=tsc -b；根 tsconfig 是 project-references 壳，裸 `tsc --noEmit`
+#  恒 rc=0 什么都不查——11-22 曾因此让未定义标识符流到线上。dist 为
+#  gitignore 构建产物，服务器侧需同步重建。）
 set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PIDFILE="$DIR/middleware.pid"

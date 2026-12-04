@@ -44,6 +44,18 @@ upstream: WtOptionClient | None = None
 connected_websockets: set[WebSocket] = set()
 # P2 (audit 11-23): REST POST /api/param ack correlation — cmdSeq -> Future
 _pending_acks: dict[int, asyncio.Future] = {}
+# P0-5 (framework-alignment-upgrade-plan-20261204 §2.11 UI-6): single
+# monotonic cmdSeq domain.  Previously every browser connect sent a hardcoded
+# {"cmd":"refresh","cmdSeq":1} (audit/ack collisions across browsers) and
+# /api/param used time%1e9 while the frontend used Date.now()%1e5 — two
+# disjoint sequences.  One counter shared by refresh and REST param commands.
+_cmd_seq = 0
+
+
+def _next_cmd_seq() -> int:
+    global _cmd_seq
+    _cmd_seq += 1
+    return _cmd_seq
 # Audit 11-22: the UI footer's "bridge" lamp used to be fed by a conn_state
 # frame that was NEVER produced (only browser->middleware diagnostics were
 # logged), so it showed a permanent red "unknown".  Track and broadcast the
@@ -213,7 +225,7 @@ async def websocket_endpoint(websocket: WebSocket):
     logger.info(f"WS client connected (total {len(connected_websockets)})")
     if upstream:
         # New browser: force a fresh snapshot + fills history upstream.
-        await upstream.send('{"cmd":"refresh","cmdSeq":1}')
+        await upstream.send(json.dumps({"cmd": "refresh", "cmdSeq": _next_cmd_seq()}))
     try:
         while True:
             data = await websocket.receive_text()
@@ -250,7 +262,7 @@ async def api_param(body: dict):
         value = float(body["value"])
     except (KeyError, TypeError, ValueError):
         return JSONResponse({"ok": False, "err": "numeric value required"}, status_code=400)
-    cmd_seq = int(time.time() * 1000) % 1000000000
+    cmd_seq = _next_cmd_seq()
     loop = asyncio.get_running_loop()
     fut = loop.create_future()
     _pending_acks[cmd_seq] = fut
