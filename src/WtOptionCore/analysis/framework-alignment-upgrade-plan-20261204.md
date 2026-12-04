@@ -1,4 +1,4 @@
-# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.4 全量证据复核版）
+# WonderTrader 框架对齐·全面提升方案（2026-12-04，v1.5 源码级证据终审版）
 
 > **v1.1（同日复核）**：补全 `ui/optiontrader-ui/` 交互层分析（新增 §2.11，UI-1~UI-8 八项）；
 > 修正 §2.10——快照 seq 水位三层早已存在（UiBridge seq / middleware snapshotAgeMs / 前端
@@ -26,6 +26,24 @@
 > WTSDataFactory/UftStraContext/WtLocalExecuter），WtOptionCore 侧 grep 计数与分区边界核验，
 > 远端 ss/curl 实测。
 >
+> **v1.5（源码级证据终审）**：对 v1.4 遗留的"仅调研报告/在册文档背书、未亲验源码"的论断
+> 补做逐条源码核验，推翻/修正 3 处：
+> ①**MatchEngine 有基础排队位置模型**（`_queue` 一档量初始化 :249/282、挂单时一次性
+> 撤单率扣减 :254、价格相等按 tick 量消耗队列 :91-106、部分成交逐笔 handle_trade）——
+> 原"无排队位置"论断（源自调研报告）错误，§1.5/§0 改为精确缺口（单档深度/静态撤单率/
+> 无改单延迟）；②**panic 链行号过期**：live-pressure ⑫ 的 :2177 已漂移，实际四族五触发点
+> （:603/:2301-2319/:4921/:6142 + pricer checkRiskSignals/isPanicked），§1.3 重写；
+> ③底账文件统计 82头/48源→实测 **100头/76源/43,178行**。
+> 本轮新增亲验项（此前仅有文档背书）：三引擎继承结构（WtCtaEngine.h:22/WtSelEngine.h:43/
+> WtHftEngine.h:23）、WtRunner main.cpp 60 行纯装配、WtExeFact 算法单元清单（TWAP/VWAP/
+> MinImpact）、WtLocalExecuter 线程池（threadpool.hpp+poolsize 日志）、extractKlineData
+> 签名（:43，session 对齐参数）、AEP `std::thread _worker`（:208）+ on_tick 只入队
+> （enqueue_tick 首行）、GarchLite RiskMetrics EWMA（头注释+λ=0.94）、UiBridge FIFO 256
+> （:78）+ 命令 CAP 1024（:136）+ latest-wins 快照槽（:122-124）、add_test=13、
+> PredictionEvaluator.h 存在、ConfigValidator 覆盖面（signals 在册 :33/:157，
+> predictor/caps 未覆盖——§2.9 论断成立）、AEP worker try/catch（:496）、
+> IBaseDataMgr 实盘注入/回测 null（:1017-1024）。
+>
 > **定位**：本方案是"框架级"总纲。方法为两轮对照调研：
 > ①框架本体优秀模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/基础库/Runner/插件体系，含"框架自身做得不好的部分"清单）；
 > ②本项目现状底账（模块清单、框架接缝、线程模型、测试、在册技术债、54 篇 analysis 文档脉络）。
@@ -49,7 +67,7 @@
 | 风控架构 | RiskFilterChain + RiskLimitsEx + TradingStateArbiter 单写者，severity 已有 | IRiskMonFact 风控工厂（`WtEngine.cpp:1120`）+ WtFilterMgr 过滤表（静态，框架弱项） | **部分领先**（热更新领先；缺统一风险源注册链） |
 | 数据层 | tick-only；GARCH 用 tick EWMA（C7 在册）；信号 kappa 耦合 print 率 | DataManager 订阅式 + WTSDataFactory 唯一重采样中心（`WTSTools/WTSDataFactory.h:15`） | **落后** |
 | 事件外发 | 五出口散装：WTSLogger 单 category 336 处（实测计数） + UiBridge + AttributePublisher + OptionValueWriter + AnalysisRecorder | EventNotifier 单出口六类事件（`WtCore/EventNotifier.cpp:111-395`）；动态日志分类（`WTSTools/WTSLogger.cpp:35` DYN_PATTERN） | **落后** |
-| 回测/实盘同构 | replay 引擎级 golden（`replay/`），但撮合沿用框架 MatchEngine（限价+撤单概率，无排队位置） | Mocker 即 ctx（`WtBtCore/CtaMocker.h:66`）保证同构；但框架撮合对 MM 也不够用 | **同构有、保真无** |
+| 回测/实盘同构 | replay 引擎级 golden（`replay/`，`run_option_replay.sh`），撮合沿用框架 MatchEngine（v1.5 核实：有一档排队位置+部分成交，缺多档深度/动态撤单流/改单往返延迟） | Mocker 即 ctx（`WtBtCore/CtaMocker.h:66`）保证同构；框架撮合对 MM 精度不够用（缺口见 §1.5） | **同构有、保真精度不足** |
 | 配置体系 | OptionConfigLoader + ConfigValidator schema 校验（B33）——**领先** | WTSVariant 静默失败（拼错 key 返回 NULL，`WTSVariant.hpp:158-334`）——**反面教材** | **领先，需扩面** |
 | 热更新 | 自建 CommandBus + 参数注册表 + HotParamStore + UI 回写——完整 GUI 级体系 | 仅 HFT 有 ShareManager 2s 轮询（`WtRunner.cpp:602`（`if(_is_hft)` 分支内）） | **大幅领先（保持）** |
 | 时钟语义 | OptionTimeService 连续时间线（框架秒-of-day 午夜回绕是历史事故源） | 框架自身不解决（08-24 诊断记录在案） | **领先（补两缺口即可）** |
@@ -103,7 +121,12 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 
 **借鉴**：`WtEngine.cpp:1120` 风控从动态库工厂加载、`_stopped/_limited` 熔断语义与引擎解耦；**反面**：`WtFilterMgr.cpp:13` 过滤规则静态加载不可热启停——本项目热参数体系已领先，不照搬。
 
-**落点**：已实现 panic 源仅两族三处（live-pressure-review ⑫ 核实：Toxicity/PnlLimit（RiskSignals，`HftOptionStrategy.cpp:2177` panic 链）+ fill-price（FillPriceChecker）；feedPanic **尚未是 panic 源**——行情 stale 目前只停刷新，升级为 panic 源是 C4 待评估项）。统一为 `IRiskSource` 注册链：
+**落点**：已实现 panic 源**四族五触发点**（v1.5 源码核实，行号为 2026-12-04 master）：
+- risk-signal 族（Toxicity/PnlLimit）：pricer 侧 `checkRiskSignals()`（`CompositeOptionPricer.cpp:2114`）→ `isPanicked()`（:1992）→ 策略侧 OR 链（`HftOptionStrategy.cpp:2301-2319`：`_fillPriceChecker->isPanicked() || _pricer->isPanicked()` → "Auto-panic triggered by market risk signal"）；
+- fill-price 族：`setState(Panic, "fill_price_deviation")`（:603）；
+- stress 族：`setState(Panic, "stress_limit")`（:4921，AsyncStress 越限）；
+- hotcmd 族：`setState(Panic, "hotcmd_panic")`（:6142，UI/命令触发）。
+feedPanic **尚未是 panic 源**——行情 stale 目前只停刷新（marketFresh 门），升级为 panic 源是 C4 待评估项；`_limitsBreached` 闩不进上述任何一路（见 §7-1）。统一为 `IRiskSource` 注册链：
 - 每个 risk source 声明 `severity()`，单一出口对接 `TradingStateArbiter` 与 `_riskSeverity`（C6 前端展示顺带解决）；
 - 可配置的 panic 信号类型扩展（C5）从此只是"注册新实现"，不动策略主体；
 - 保留现有单写者/单向闩不变量（TradingStateArbiter 已是正确形态）。
@@ -122,7 +145,7 @@ HftOptionStrategy（装配层，只保留：框架回调薄壳 + on_init 装配 
 ### 1.5 回测/实盘同构与撮合保真（对标 Mocker-as-ctx，补框架 MatchEngine 的不足）
 
 **借鉴**：`CtaMocker.h:66` 回测撮合器实现与实盘同一 ctx 接口——"同一份策略代码"由结构保证，本项目 replay 已经吃到了这个红利（策略零改动跑 golden）。
-**框架明确不够用的部分**：`MatchEngine.h:57` 只有限价+撤单概率，无排队位置/部分成交/改单往返模拟——对报价型做市商，回测失真主要在**成交质量与逆向选择**，这正是标定 alpha 最需要的量。
+**框架撮合的真实能力与缺口（v1.5 源码复核更正）**：`MatchEngine.cpp:85-160` 实际已实现——限价单排队位置撮合（`ordInfo._queue` 挂单时以**一档量**初始化（:249/282）、按 `_cancelrate` **挂单时一次性**扣减（:254）、价格相等时按 tick 成交量消耗队列（:91-106））、部分成交（`min(volume,_left)` 逐笔 `handle_trade`）。**真实缺口**（对 MM）：单档深度（无多档）、撤单率为静态一次性扣减（无动态撤单流）、改单=撤+重挂无往返延迟建模、tick 驱动即时成交无延迟。对报价型做市商，回测失真主要在**成交质量与逆向选择**的精度，这正是标定 alpha 最需要的量。
 
 **落点**：期权 MM 专用 matcher（回放驱动器旁挂，非改框架）：
 - 排队位置估计（tick 盘口量 + 我方挂单档位）、quote 改单往返延迟模型、部分成交模型；
@@ -412,4 +435,4 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 ---
 
-*调研底账：框架模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/Share/Runner/插件体系，2026-12-04 会话内完成）+ WtOptionCore 现状底账（43,200 行 82 头 48 源文件、13 测试、54 文档、在册债务全量梳理）。文中行号以 2026-12-04 master（1330ca85）为准。*
+*调研底账：框架模式盘点（WtCore/WtUftCore/WtBtCore/WtDtCore/Share/Runner/插件体系，2026-12-04 会话内完成）+ WtOptionCore 现状底账（43,178 行 / 100 头文件 / 76 源文件（含 tests/，实测 find+wc）、13 个 add_test、54 文档、在册债务全量梳理）。文中行号以 2026-12-04 master（1330ca85）为准。*
