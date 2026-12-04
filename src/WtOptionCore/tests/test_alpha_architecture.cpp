@@ -162,8 +162,13 @@ void test_alpha_mode_parsing()
     ASSERT_TRUE(parseAlphaMode("off", m) && m == AlphaMode::Off);
     ASSERT_TRUE(parseAlphaMode("signals", m) && m == AlphaMode::Signals);
     ASSERT_TRUE(parseAlphaMode("legacy", m) && m == AlphaMode::Legacy);
+    // P0-4: mixed case must parse (was silently treated as junk -> alpha off).
+    ASSERT_TRUE(parseAlphaMode("Signals", m) && m == AlphaMode::Signals);
+    ASSERT_TRUE(parseAlphaMode("LEGACY", m) && m == AlphaMode::Legacy);
+    ASSERT_TRUE(parseAlphaMode("oFF", m) && m == AlphaMode::Off);
     ASSERT_TRUE(!parseAlphaMode("", m));
     ASSERT_TRUE(!parseAlphaMode("auto", m));
+    ASSERT_TRUE(!parseAlphaMode("signal", m));   // prefix is not enough
     ASSERT_TRUE(!parseAlphaMode(nullptr, m));
 
     // auto (0): signals.alpha section present -> Signals (all-disabled MUST

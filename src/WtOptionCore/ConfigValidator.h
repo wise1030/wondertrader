@@ -34,7 +34,17 @@ public:
                     "pricerType","wgt_vegaflow","wgt_frontfut_skew","wgt_deltaflow",
                     "wgt_atmsig","wgt_rollema","sticky_base","improve_retreat_ratio",
                     "gammascalp","delta_hedge","fillAttribution","scannerThrottle","ui",
-                    "panic","positionGuard" } },
+                    "panic","positionGuard","alpha","predictor" } },
+            // P0-4: explicit alpha architecture (alpha.mode/caps) + P3 predictor —
+            // without these the validator flagged its own new config as UNKNOWN.
+            { "alpha", { "mode","caps","wgt_vegaflow","wgt_frontfut_skew","wgt_deltaflow",
+                         "wgt_atmsig","wgt_rollema","wgt_exp_ddelta" } },
+            { "alpha.caps", { "vega_max_price","delta_max_price","total_max_price" } },
+            { "predictor", { "underlying_direction" } },
+            { "predictor.underlying_direction", { "enable","type","params" } },
+            { "predictor.underlying_direction.params", { "fast_sec","warmup_sec","min_samples",
+                         "max_abs_bps","min_confidence","min_signal_bps","noise_floor_bps",
+                         "stale_sec","horizon_sec" } },
             { "panic", { "enable_fill_price_checker" } },
             { "positionGuard", { "tolerance","alertCooldownSec","disableOnBreach",
                                  "staleFreezeSec","clampLimit","undoWindowSec" } },
@@ -137,6 +147,73 @@ public:
                     "CONFIG-STRUCTURE: required section '{}' MISSING — keys below it "
                     "are silently demoted into the previous section. Fix the YAML "
                     "(the section header was likely dropped by a config patch).", sec);
+            }
+        }
+    }
+
+    /// P0-4: per-signal-type parameter whitelist.  The generic walker skips
+    /// `signals` as a dynamic (plugin) section, so a typo'd param key
+    /// (e.g. "kappp" for "kappa") was silently ignored and the signal ran on
+    /// defaults — the WTSVariant silent-failure class.  Validate the item
+    /// structure (type/enable/params) and the params against the registered
+    /// whitelist per signal type.
+    static const std::unordered_map<std::string, std::unordered_set<std::string>>&
+    signalParamSchema() {
+        static const std::unordered_map<std::string, std::unordered_set<std::string>> s = {
+            { "VegaFlow",      { "weight","window_sec","kappa","max_vol_shift",
+                                 "min_samples","warmup_sec","stale_sec" } },
+            { "DeltaFlow",     { "weight","window_sec","kappa","max_pressure_bps",
+                                 "delta_ref","min_samples","warmup_sec","stale_sec" } },
+            { "AtmSig",        { "weight","max_pred_bps" } },
+            { "RollEma",       { "weight","window_sec","max_underlying_move",
+                                 "min_samples","warmup_sec","stale_sec" } },
+            { "FrontFutSkew",  { "weight","window_sec","max_skew_bps",
+                                 "min_samples","warmup_sec","stale_sec" } },
+            { "FrontAtmvFlow", { "weight","window_sec","max_vol_pts",
+                                 "min_samples","warmup_sec","stale_sec" } },
+            { "Toxicity",      { "max_adverse_fills","window_sec","widen_factor",
+                                 "recovery_sec","max_fill_rate_per_min","panic_adverse_fills" } },
+            { "PnlLimit",      { "max_daily_loss" } },
+        };
+        return s;
+    }
+
+    static void validateSignals(wtp::WTSVariant* cfg) {
+        if (!cfg) return;
+        wtp::WTSVariant* sigCfg = cfg->get("signals");
+        if (!sigCfg) return;
+        const auto& sch = signalParamSchema();
+        for (const char* group : {"alpha", "risk"}) {
+            wtp::WTSVariant* arr = sigCfg->get(group);
+            if (!arr || !arr->isArray()) continue;
+            for (uint32_t i = 0; i < arr->size(); ++i) {
+                wtp::WTSVariant* item = arr->get(i);
+                if (!item || item->type() != wtp::WTSVariant::VT_Object) continue;
+                if (!item->has("type")) {
+                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                        "ConfigValidator: signals.{}[{}] has no 'type' key", group, i);
+                    continue;
+                }
+                const char* type = item->getCString("type");
+                auto sit = sch.find(type ? type : "");
+                if (sit == sch.end()) {
+                    // Unknown types are also caught by setupSignals (factory);
+                    // warn here so the config review sees it at validation time.
+                    WTSLogger::log_by_cat("strategy", LL_WARN,
+                        "ConfigValidator: signals.{}[{}] unknown signal type '{}' "
+                        "(not in validator whitelist — new plugin or typo?)", group, i, type);
+                    continue;
+                }
+                wtp::WTSVariant* params = item->get("params");
+                if (!params || params->type() != wtp::WTSVariant::VT_Object) continue;
+                for (const auto& name : params->memberNames()) {
+                    if (sit->second.count(name) == 0) {
+                        WTSLogger::log_by_cat("strategy", LL_WARN,
+                            "ConfigValidator: UNKNOWN param '{}' for signal '{}' "
+                            "(signals.{}[{}]) — silently ignored by the loader (typo?)",
+                            name, type, group, i);
+                    }
+                }
             }
         }
     }

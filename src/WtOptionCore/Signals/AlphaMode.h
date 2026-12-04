@@ -43,12 +43,27 @@ inline const char* alphaModeName(AlphaMode m) {
     return "unknown";
 }
 
+/// Case-insensitive ASCII compare (portable; avoids strcasecmp/_stricmp
+/// platform split).  P0-4: "Signals"/"oFF" must parse — an exact-case-only
+/// parser silently treats a mixed-case config as junk -> alpha off.
+inline bool alphaModeIequals(const char* a, const char* b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        char ca = *a, cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) return false;
+        ++a; ++b;
+    }
+    return *a == *b;
+}
+
 /// Parse "off"/"signals"/"legacy" (case-insensitive). Returns false on junk.
 inline bool parseAlphaMode(const char* s, AlphaMode& out) {
     if (!s || !*s) return false;
-    if (std::strcmp(s, "off") == 0 || std::strcmp(s, "OFF") == 0) { out = AlphaMode::Off; return true; }
-    if (std::strcmp(s, "signals") == 0 || std::strcmp(s, "SIGNALS") == 0) { out = AlphaMode::Signals; return true; }
-    if (std::strcmp(s, "legacy") == 0 || std::strcmp(s, "LEGACY") == 0) { out = AlphaMode::Legacy; return true; }
+    if (alphaModeIequals(s, "off"))     { out = AlphaMode::Off; return true; }
+    if (alphaModeIequals(s, "signals")) { out = AlphaMode::Signals; return true; }
+    if (alphaModeIequals(s, "legacy"))  { out = AlphaMode::Legacy; return true; }
     return false;
 }
 

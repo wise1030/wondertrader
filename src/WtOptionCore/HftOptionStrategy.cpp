@@ -635,8 +635,11 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
 
     // R-B33: startup config schema validation — unknown keys WARN loudly
     // 2026-11-25: plus required-section structural check (dropped `pricer:` header).
+    // P0-4: plus per-signal-type param whitelist (signals is a dynamic section
+    // the generic walker skips).
     wt_option::ConfigValidator::validateStructure(cfg);
     wt_option::ConfigValidator::validate(cfg);
+    wt_option::ConfigValidator::validateSignals(cfg);
     return true;
 }
 
