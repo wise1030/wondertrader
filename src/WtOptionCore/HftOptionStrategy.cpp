@@ -2287,48 +2287,22 @@ void HftOptionStrategy::setupAsyncCallbacks()
         }
 
         // v4.1: panic propagation — UNGATED (was inside shouldCompute; the
-        // debounce skip left breaches unevaluated).
-        // Trigger sources (analysis/panic-source-evaluation-failstreak.md —
-        // aligned with the original: panic is for MARKET shocks, level-
-        // triggered, auto-recovering; position risk NEVER panics):
-        //   1. pricerPanic  — toxicity/PnL signals (config `signals.risk[]`)
-        //   2. checkerPanic — fill-price deviation (config `panic.enable_fill_price_checker`)
-        // The reducing-channel failure (failStreak) is NOT a panic source:
-        // its root cause is account/ops state (funds, riskmon), it may never
-        // self-recover, and suspending quotes punishes the healthy MM
-        // business without fixing anything. It surfaces as a persistent
-        // rate-limited OPERATOR ALERT instead (below), while the futures
-        // bail-out tier and directional suppression keep managing the risk.
+        // debounce skip left breaches unevaluated). §3.1 step 5f: delegated
+        // to QuotePipelineHost (panic is for MARKET shocks, level-triggered,
+        // auto-recovering; position risk NEVER panics).
         {
-            const bool checkerPanic = _panicCheckerEnable && _fillPriceChecker
-                && _fillPriceChecker->isPanicked();
-            const bool pricerPanic = _pricer ? _pricer->isPanicked() : false;
-            const bool wantPanic = pricerPanic || checkerPanic;
-            if (_traderCtx) {
-                const bool wasPanicked = _traderCtx->panicked;
-                if (wantPanic && _tstate.type != wt_option::TradingStateType::Disabled) {
-                    setState(wt_option::TradingStateType::Panic,
-                             checkerPanic ? "fill_price_deviation" : "risk_signal");
-                    // v4 P1d: scanners fall silent for the blackout (original
-                    // `scanner->onPanic` parity).
-                    _scanCoord.stopAll();
-                } else if (!wantPanic && _tstate.type == wt_option::TradingStateType::Panic
-                           && !pricerPanic && !checkerPanic) {
-                    setState(wt_option::TradingStateType::Normal, "blackout_expired");
-                    _scanCoord.startAll();
-                }
-                if (_traderCtx->panicked && !wasPanicked) {
-                    WTSLogger::log_by_cat("om_recovery", LL_ERROR,
-                        "Auto-panic triggered by market risk signal{}",
-                        checkerPanic ? " (fill price deviation)" : "");
-                    pushUiAlert(2, "PANIC: quoting suspended — market risk signal"
-                        " (blackout, auto-recovery)");
-                } else if (!_traderCtx->panicked && wasPanicked) {
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "Panic blackout expired, resuming");
-                    pushUiAlert(1, "Panic cleared — quoting resumed");
-                }
-            }
+            wt_option::QuotePipelineHost::PanicCtx pc;
+            pc.traderCtxValid = (_traderCtx != nullptr);
+            pc.panicCheckerEnable = _panicCheckerEnable;
+            pc.fillPriceChecker = _fillPriceChecker.get();
+            pc.pricer = _pricer.get();
+            pc.currentState = [this]() { return _tstate.type; };
+            pc.traderPanicked = [this]() { return _traderCtx && _traderCtx->panicked; };
+            pc.setState = [this](wt_option::TradingStateType t, const std::string& r) { setState(t, r); };
+            pc.scannersStop = [this]() { _scanCoord.stopAll(); };
+            pc.scannersStart = [this]() { _scanCoord.startAll(); };
+            pc.uiAlert = [this](uint8_t lvl, const std::string& msg) { pushUiAlert(lvl, msg); };
+            wt_option::QuotePipelineHost::propagatePanic(pc);
         }
 
         // v4.1: reducing-channel failure = persistent OPERATOR ALERT (not a

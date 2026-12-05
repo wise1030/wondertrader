@@ -14,6 +14,9 @@
 
 #include "AnalysisRecorder.h"
 #include "CompositeOptionPricer.h"
+#include "FillPriceChecker.h"
+#include "IOptionPricer.h"
+#include "TradingState.h"
 #include "Signals/RiskSignals.h"
 
 #include "WTSLogger.h"
@@ -262,6 +265,58 @@ public:
                 if (pnlSig->isEnabled())
                     pnlSig->onBatchEnd();
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Increment 5f: panic propagation (v4.1), extracted verbatim from
+    // on_batch_complete.  Panic is for MARKET shocks (toxicity/PnL signals,
+    // fill-price deviation), level-triggered and auto-recovering; position
+    // risk NEVER panics.
+    // ------------------------------------------------------------------
+    struct PanicCtx {
+        bool traderCtxValid = false;          // _traderCtx != nullptr
+        bool panicCheckerEnable = false;
+        FillPriceChecker* fillPriceChecker = nullptr;
+        IOptionPricer* pricer = nullptr;
+        std::function<TradingStateType()> currentState;
+        std::function<bool()> traderPanicked;   // read pre+post setState
+        std::function<void(TradingStateType, const std::string&)> setState;
+        std::function<void()> scannersStop;
+        std::function<void()> scannersStart;
+        std::function<void(uint8_t, const std::string&)> uiAlert;
+    };
+
+    /// v4.1 panic propagation — UNGATED.  Trigger sources: pricerPanic
+    /// (toxicity/PnL signals) and checkerPanic (fill-price deviation).  The
+    /// reducing-channel failure is NOT a panic source (account/ops state).
+    static void propagatePanic(PanicCtx& c) {
+        const bool checkerPanic = c.panicCheckerEnable && c.fillPriceChecker
+            && c.fillPriceChecker->isPanicked();
+        const bool pricerPanic = c.pricer ? c.pricer->isPanicked() : false;
+        const bool wantPanic = pricerPanic || checkerPanic;
+        if (!c.traderCtxValid) return;
+        const bool wasPanicked = c.traderPanicked();
+        if (wantPanic && c.currentState() != TradingStateType::Disabled) {
+            c.setState(TradingStateType::Panic,
+                       checkerPanic ? "fill_price_deviation" : "risk_signal");
+            // v4 P1d: scanners fall silent for the blackout.
+            c.scannersStop();
+        } else if (!wantPanic && c.currentState() == TradingStateType::Panic
+                   && !pricerPanic && !checkerPanic) {
+            c.setState(TradingStateType::Normal, "blackout_expired");
+            c.scannersStart();
+        }
+        if (c.traderPanicked() && !wasPanicked) {
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                "Auto-panic triggered by market risk signal{}",
+                checkerPanic ? " (fill price deviation)" : "");
+            c.uiAlert(2, "PANIC: quoting suspended — market risk signal"
+                " (blackout, auto-recovery)");
+        } else if (!c.traderPanicked() && wasPanicked) {
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "Panic blackout expired, resuming");
+            c.uiAlert(1, "Panic cleared — quoting resumed");
         }
     }
 };
