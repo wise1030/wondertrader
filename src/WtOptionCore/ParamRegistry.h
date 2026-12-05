@@ -95,6 +95,20 @@ public:
         const std::function<bool(const std::string&)>& isExpiredMonth,
         const std::function<bool(const std::string&, double, std::string&)>& setParam);
 
+    // ------------------------------------------------------------------
+    // Engine (§3.1 increment 1c) — audit trail + PARAMRESET.
+    // ------------------------------------------------------------------
+    /// Append one operator-action row to generated/param_audit.log
+    /// (size-capped rotation at 5MB, single generation).
+    void appendParamAudit(const std::string& key, double oldV, double newV);
+    /// PARAMRESET: drop one per-expiry hot override and re-push the config
+    /// default.  Global keys are refused (their baseline follows config at
+    /// restart).  onParamChanged marks the strategy's hot-update pending;
+    /// uiAlert surfaces the change (suppressed during replay).
+    bool resetHotParam(const std::string& key, std::string& err, uint32_t sessionDate,
+                       const std::function<void()>& onParamChanged,
+                       const std::function<void(uint8_t, const std::string&)>& uiAlert);
+
 private:
     std::vector<ParamDesc> m_entries;
     std::map<std::string, hotparam::HotParamStamp> m_stamps;

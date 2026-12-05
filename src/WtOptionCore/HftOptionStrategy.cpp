@@ -5335,22 +5335,8 @@ const HftOptionStrategy::ParamDesc* HftOptionStrategy::findParamDesc(
 
 void HftOptionStrategy::appendParamAudit(const std::string& key, double oldV, double newV)
 {
-    // Batch 3 (§E): size-capped rotation — param_audit.log.1 keeps the
-    // previous generation (single generation is enough for an operator-
-    // action trail; the SETPARAM cadence is seconds apart at most).
-    std::error_code fsEc;
-    if (std::filesystem::exists("generated/param_audit.log", fsEc)) {
-        const auto sz = std::filesystem::file_size("generated/param_audit.log", fsEc);
-        if (!fsEc && sz > 5 * 1024 * 1024)
-            std::filesystem::rename("generated/param_audit.log",
-                "generated/param_audit.log.1", fsEc);
-    }
-    std::ofstream out("generated/param_audit.log", std::ios::app);
-    if (!out.is_open()) return;
-    const std::time_t t = std::time(nullptr);
-    char buf[32] = {0};
-    std::strftime(buf, sizeof buf, "%F %T", std::localtime(&t));
-    out << buf << "," << key << "," << oldV << "," << newV << "\n";
+    // §3.1 increment 1c: delegated to the ParamRegistry component.
+    _paramReg.appendParamAudit(key, oldV, newV);
 }
 
 // ============================================================================
@@ -5456,29 +5442,11 @@ void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
 // ============================================================================
 bool HftOptionStrategy::resetHotParam(const std::string& key, std::string& err)
 {
-    uint32_t exp = 0;
-    const ParamDesc* d = findParamDesc(key, exp);
-    if (!d) { err = "key not hot-adjustable: " + key; return false; }
-    if (!d->perExpiry || !d->erase) {
-        // Global keys: the baseline (fallback member) is restored at restart
-        // anyway; without a PARAMRESET channel they simply keep the tuned
-        // value — documented in the plan §D-3.
-        err = "PARAMRESET supports per-expiry keys only (globals follow config at restart)";
-        return false;
-    }
-    const double oldV = d->read(exp);
-    d->erase(exp);
-    _paramReg.stamps().erase(key);
-    _hotUpdatePending.store(true, std::memory_order_release);
-    const double newV = d->read(exp);   // config default (hot map entry gone)
-    if (d->persist) writeHotParams();   // key already erased from _paramReg.stamps()
-    appendParamAudit("RESET:" + key, oldV, newV);
-    WTSLogger::log_by_cat("om_cmd", LL_INFO,
-        "PARAMRESET: {} {} -> {} (config default)", key, oldV, newV);
-    if (!_paramReg.replaying())
-        pushUiAlert(0, fmt::format("PARAMRESET {}: {} -> {} (config default)",
-            key, oldV, newV));
-    return true;
+    // §3.1 increment 1c: delegated to the ParamRegistry component; the
+    // strategy-side effects (hot-update pending, UI alert) are injected.
+    return _paramReg.resetHotParam(key, err, _curSessionDate,
+        [this]() { _hotUpdatePending.store(true, std::memory_order_release); },
+        [this](uint8_t lvl, const std::string& msg) { pushUiAlert(lvl, msg); });
 }
 
 // ============================================================================
