@@ -13,6 +13,10 @@
 #pragma once
 
 #include "AnalysisRecorder.h"
+#include "CompositeOptionPricer.h"
+#include "Signals/RiskSignals.h"
+
+#include "WTSLogger.h"
 #include "ComboOrders.h"
 #include "IOptionPricer.h"
 #include "OptionData.h"
@@ -206,6 +210,59 @@ public:
         }
         c.dirtyOptions->clear();
         return portfolioPnl;
+    }
+
+    // ------------------------------------------------------------------
+    // Increment 5e: post-PnL risk telemetry — PnL-chain divergence diagnostic
+    // + PnlLimitSignal feed, extracted verbatim from on_batch_complete.
+    // ------------------------------------------------------------------
+    struct RiskTelemetryCtx {
+        OptionGrid* grid = nullptr;
+        OptionTradingGrid* otg = nullptr;
+        double maxLossPerDay = 0;
+        double* pnlDiagLastSec = nullptr;   // read + write (60s rate limit)
+    };
+
+    /// ⑤ diag (live-pressure-test): PnL chain reconciliation, 60s rate
+    /// limited.  Surfaces stale-mark divergence components so the source is
+    /// visible without a UI.
+    static void pnlChainDiag(double now, double portfolioPnl, RiskTelemetryCtx& c) {
+        if (!c.otg || !c.pnlDiagLastSec) return;
+        if (!(now - *c.pnlDiagLastSec >= 60.0
+              && std::fabs(portfolioPnl) > c.maxLossPerDay * 0.8)) return;
+        *c.pnlDiagLastSec = now;
+        size_t staleUtd = 0, staleOpt = 0;
+        for (const auto& kv : c.otg->getAllUnderlyingTradingData()) {
+            if (!kv.second) continue;
+            if (kv.second->getPnlTracker()->getPosition() != 0 &&
+                !(kv.second->getBid() > 0 && kv.second->getAsk() > 0))
+                ++staleUtd;
+        }
+        for (const auto& od2 : c.grid->getAllOptions()) {
+            if (!od2 || !od2->getTradingData()) continue;
+            const auto& pt = od2->getTradingData()->getPnlTracker();
+            if (pt && pt->getPosition() != 0 &&
+                !(od2->getBid() > 0 && od2->getAsk() > 0))
+                ++staleOpt;
+        }
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "PnL chain diag: portfolioPnl={:.0f} (PnlLimit gate {:.0f}) staleUnderlyingPos={} staleOptionPos={}",
+            portfolioPnl, c.maxLossPerDay, staleUtd, staleOpt);
+    }
+
+    /// Feed PnlLimitSignal with portfolio PnL. L3 (live-pressure-test-review
+    /// 12-01): evaluated every gated batch (not only inside the debounced
+    /// computeValues); onBatchEnd is an idempotent Panic latch.
+    static void feedPnlLimitSignal(CompositeOptionPricer* pricer, double portfolioPnl) {
+        if (!pricer) return;
+        for (auto& sig : pricer->getRiskSignals()) {
+            auto pnlSig = std::dynamic_pointer_cast<PnlLimitSignal>(sig);
+            if (pnlSig) {
+                pnlSig->setPortfolioPnl(portfolioPnl);
+                if (pnlSig->isEnabled())
+                    pnlSig->onBatchEnd();
+            }
+        }
     }
 };
 

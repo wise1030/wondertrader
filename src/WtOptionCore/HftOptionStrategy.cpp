@@ -2373,29 +2373,14 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
 
             // ⑤ diag (live-pressure-test): PnL chain reconciliation, 60s rate
-            // limited. On 11-30 the UI showed a -368k portfolio loss while
-            // PnlLimit never breached — surface the divergence components
-            // (stale marks) so the source is visible without a UI.
-            if (_otg && now - _pnlDiagLastSec >= 60.0 &&
-                std::fabs(portfolioPnl) > _riskLimitsEx.maxLossPerDay * 0.8) {
-                _pnlDiagLastSec = now;
-                size_t staleUtd = 0, staleOpt = 0;
-                for (const auto& kv : _otg->getAllUnderlyingTradingData()) {
-                    if (!kv.second) continue;
-                    if (kv.second->getPnlTracker()->getPosition() != 0 &&
-                        !(kv.second->getBid() > 0 && kv.second->getAsk() > 0))
-                        ++staleUtd;
-                }
-                for (const auto& od2 : _grid->getAllOptions()) {
-                    if (!od2 || !od2->getTradingData()) continue;
-                    const auto& pt = od2->getTradingData()->getPnlTracker();
-                    if (pt && pt->getPosition() != 0 &&
-                        !(od2->getBid() > 0 && od2->getAsk() > 0))
-                        ++staleOpt;
-                }
-                WTSLogger::log_by_cat("om_recovery", LL_WARN,
-                    "PnL chain diag: portfolioPnl={:.0f} (PnlLimit gate {:.0f}) staleUnderlyingPos={} staleOptionPos={}",
-                    portfolioPnl, _riskLimitsEx.maxLossPerDay, staleUtd, staleOpt);
+            // limited. §3.1 step 5e: delegated to QuotePipelineHost.
+            {
+                wt_option::QuotePipelineHost::RiskTelemetryCtx rc;
+                rc.grid = _grid.get();
+                rc.otg = _otg.get();
+                rc.maxLossPerDay = _riskLimitsEx.maxLossPerDay;
+                rc.pnlDiagLastSec = &_pnlDiagLastSec;
+                wt_option::QuotePipelineHost::pnlChainDiag(now, portfolioPnl, rc);
             }
 
             // Scanner grid-level dispatch
@@ -2410,23 +2395,9 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
 
             // Feed PnlLimitSignal with portfolio PnL. L3 (live-pressure-test
-            // -review 12-01): the feed used to be evaluated only inside the
-            // pricer's computeValues → checkRiskSignals, which is debounced
-            // by shouldCompute — a loss spike between compute passes floated
-            // past PnlLimit for up to a whole compute interval. Evaluate the
-            // latch HERE, every gated batch; onBatchEnd is an idempotent
-            // Panic latch, and the next checkRiskSignals consumes it via
-            // getAction() as before.
-            if (_compositePricer) {
-                for (auto& sig : _compositePricer->getRiskSignals()) {
-                    auto pnlSig = std::dynamic_pointer_cast<wt_option::PnlLimitSignal>(sig);
-                    if (pnlSig) {
-                        pnlSig->setPortfolioPnl(portfolioPnl);
-                        if (pnlSig->isEnabled())
-                            pnlSig->onBatchEnd();
-                    }
-                }
-            }
+            // -review 12-01): evaluated every gated batch (idempotent Panic
+            // latch). §3.1 step 5e: delegated to QuotePipelineHost.
+            wt_option::QuotePipelineHost::feedPnlLimitSignal(_compositePricer.get(), portfolioPnl);
 
             // Stress results are published only after the generic panic
             // propagation/recovery block above. Publishing beside async volfit
