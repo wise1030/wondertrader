@@ -3205,6 +3205,26 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // wipe carried positions to 0.
         _snapshotPos[code] = static_cast<int32_t>(pos);
 
+        // §2.3 follow-up: cross-check the checkpoint-restored position against
+        // the first broker snapshot after a same-day restart.  A mismatch means
+        // fills happened while we were down (or the checkpoint is stale) —
+        // alert loudly; the PositionBook (broker truth) already holds the
+        // authoritative value, this only makes the divergence visible.
+        {
+            auto rcIt = _pnlRestoredPos.find(code);
+            if (rcIt != _pnlRestoredPos.end()) {
+                const int32_t restoredPos = rcIt->second;
+                _pnlRestoredPos.erase(rcIt);
+                if (restoredPos != static_cast<int32_t>(pos))
+                    WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                        "PnL checkpoint cross-check MISMATCH: {} restored={} broker={} — book (broker truth) wins",
+                        code, restoredPos, static_cast<int32_t>(pos));
+                else
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                        "PnL checkpoint cross-check OK: {} pos={}", code, restoredPos);
+            }
+        }
+
         if (_risk) {
             // Initialize option RiskData from the broker snapshot as well as
             // hedge data; otherwise restart/overnight option Greeks are empty.
@@ -3377,6 +3397,7 @@ void HftOptionStrategy::restorePnlCheckpoint()
         if (it == states.end() || !pt) return;
         pt->restoreState(it->second);
         _pnlInited.insert(code);   // broker snapshot must not re-init and wipe it
+        _pnlRestoredPos[code] = it->second.position;   // §2.3 follow-up: cross-check
         ++restored;
     };
     if (_otg) {

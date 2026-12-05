@@ -598,6 +598,9 @@ private:
     wt_option::PredictionEvaluator _dirPredEvaluator;
     // §1.5: MM metrics (markout adverse-selection + fill quality), side-car.
     wt_option::MmMetrics _mmMetrics;
+    // §2.3 follow-up: positions restored from the PnL checkpoint, awaiting
+    // cross-check against the first broker snapshot (one-shot per contract).
+    std::unordered_map<std::string, int32_t> _pnlRestoredPos;
 
     // Phase 2: scenario stress (delta-gamma-vega-theta) on the portfolio book
     wt_option::StressAnalyzer _stress;       // immutable scenario source after init
