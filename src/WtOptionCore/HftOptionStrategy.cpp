@@ -2233,31 +2233,20 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // checkRiskLimitsEx runs off position greeks (fresh after the
         // unconditional update above).
         const double nowUngated = _timeService.nowSeconds(_ctx);
-        // 12-03 (live-pressure-test): mark carried positions BEFORE the risk
-        // checks read getCurPnl(). The gated block's marking is suspended
-        // whenever marketFresh is false (SimNow option MD is chronically
-        // stale — "fresh again" fired once all day), which froze carried
-        // pnl at 0 and hid it from both the UI and max_loss_per_day. Mark
-        // here, ungated, whenever a bid/ask is available: an approximate
-        // mark on the last quote is strictly better than 0 for risk
-        // visibility. Quoting/pricing stay in the gated block (they SHOULD
-        // wait for fresh markets); only the PnL mark moves out.
-        markCarriedPositions();
-        checkRiskLimitsEx();
-        checkMarginLimits(nowUngated);
-        // P0 fix (2026-11-24): the hedge ORDER path — unlike the risk checks
-        // above — must run only while the state machine says trading is on.
-        // Overnight (SessionStopped/OFF, broker TCP still alive) it fired 1 Hz
-        // × 2 legs × 10 lots for 8 hours: 59,280 "not in trading time"
-        // rejects, none of them visible to the strategy (the adapter's
-        // trading-hours guard returns silently before any event). The risk
-        // checks stay ungated on purpose: a breach must be caught exactly
-        // when the channel/session is down.
-        if (_tstate.channelReady &&
-            !_channelDown.load(std::memory_order_acquire) &&
-            _traderCtx && _traderCtx->enabled &&
-            !_sessionStopped)
-            checkDeltaHedge(nowUngated);
+        // §3.1 step 5j: periodic risk checks orchestration delegated to
+        // QuotePipelineHost (checks UNGATED; hedge ORDER path gated on the
+        // trading state — the P0 2026-11-24 fix).
+        {
+            wt_option::QuotePipelineHost::RiskCheckCtx rc;
+            rc.markCarriedPositions = [this]() { markCarriedPositions(); };
+            rc.checkRiskLimitsEx = [this]() { checkRiskLimitsEx(); };
+            rc.checkMarginLimits = [this](double now) { checkMarginLimits(now); };
+            rc.checkDeltaHedge = [this](double now) { checkDeltaHedge(now); };
+            rc.hedgeGateOpen = _tstate.channelReady &&
+                !_channelDown.load(std::memory_order_acquire) &&
+                _traderCtx && _traderCtx->enabled && !_sessionStopped;
+            wt_option::QuotePipelineHost::runRiskChecks(nowUngated, rc);
+        }
 
         // v3-GARCH-lite: refresh the second ATM-vol anchor (O(1) per batch,
         // worker-owned estimator; garch_weight=0 keeps the fitted atmVol).

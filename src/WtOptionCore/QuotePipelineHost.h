@@ -288,6 +288,33 @@ public:
     };
 
     // ------------------------------------------------------------------
+    // Increment 5j: periodic risk checks orchestration, extracted verbatim
+    // from on_batch_complete.  The risk checks run UNGATED (a breach must be
+    // caught exactly when the channel/session is down); the hedge ORDER path
+    // is gated on the trading state (the P0 2026-11-24 fix).
+    // ------------------------------------------------------------------
+    struct RiskCheckCtx {
+        std::function<void()> markCarriedPositions;
+        std::function<void()> checkRiskLimitsEx;
+        std::function<void(double)> checkMarginLimits;
+        std::function<void(double)> checkDeltaHedge;
+        bool hedgeGateOpen = false;   // channelReady && !channelDown && enabled && !sessionStopped
+    };
+
+    static void runRiskChecks(double nowUngated, RiskCheckCtx& c) {
+        // 12-03 (live-pressure-test): mark carried positions BEFORE the risk
+        // checks read getCurPnl() — an approximate mark on the last quote is
+        // strictly better than 0 for risk visibility.
+        c.markCarriedPositions();
+        c.checkRiskLimitsEx();
+        c.checkMarginLimits(nowUngated);
+        // P0 fix (2026-11-24): the hedge ORDER path runs only while the state
+        // machine says trading is on; the risk checks stay ungated on purpose.
+        if (c.hedgeGateOpen)
+            c.checkDeltaHedge(nowUngated);
+    }
+
+    // ------------------------------------------------------------------
     // Increment 5i: broker-position sync to OptionData/OQM, extracted
     // verbatim from on_batch_complete.  Position truth is not market-state
     // dependent — runs unconditionally (the P1 UI-pos fix).
