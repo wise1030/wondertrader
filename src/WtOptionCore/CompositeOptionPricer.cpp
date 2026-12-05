@@ -345,13 +345,25 @@ bool CompositeOptionPricer::computeValues(OptionGrid* grid) {
     initValuesCompute(grid);
 
     double tv_diff = getTime() - m_tvLastSlowCompute;
-    m_bReprice = m_bReprice || (tv_diff > config().slow_compute_interval);
+    // SLOW/Stress 出热路径 (§3.2): underlying-driven SLOW scheduling.  When
+    // enabled, SLOW also fires on a significant underlying move (more
+    // responsive vol refits in moving markets); the interval stays as the
+    // backstop.  Default (off) = fixed timer, unchanged behavior.
+    bool slowDue = tv_diff > config().slow_compute_interval;
+    if (config().slow_compute_underlying_driven
+        && config().slow_compute_move_threshold > 0
+        && m_lastSlowRefPrice > 0) {
+        const double move = std::fabs(refpx - m_lastSlowRefPrice) / m_lastSlowRefPrice;
+        if (move > config().slow_compute_move_threshold) slowDue = true;
+    }
+    m_bReprice = m_bReprice || slowDue;
 
     if (!m_bReprice) {
         computeValues_FAST(grid);
     } else {
         m_bReprice = false;
         m_tvLastSlowCompute = getTime();
+        m_lastSlowRefPrice = refpx;
         computeValues_SLOW(grid);
     }
     return true;

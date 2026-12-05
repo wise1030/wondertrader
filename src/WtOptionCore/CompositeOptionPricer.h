@@ -188,6 +188,13 @@ public:
 
     // compute cadence
     double slow_compute_interval   = 15.0;
+    // SLOW/Stress 出热路径 (§3.2, comprehensive-review): underlying-driven
+    // SLOW scheduling.  false (default) = fixed timer (slow_compute_interval).
+    // true = SLOW also fires when the underlying moved more than
+    // slow_compute_move_threshold since the last SLOW (more responsive vol
+    // refits in moving markets; the interval stays as the backstop).
+    bool   slow_compute_underlying_driven = false;
+    double slow_compute_move_threshold    = 0.0;   // underlying move fraction (0=off)
     double trade_shock_interval    = 60.0;
     double panic_blackout_interval = 300.0;
 
@@ -568,6 +575,7 @@ private:
     double m_refPrice = 0;
     double m_tvLastCompute = 0;
     double m_tvLastSlowCompute = 0;
+    double m_lastSlowRefPrice = 0;   // underlying price at the last SLOW compute
     double m_time = 0;
     uint64_t m_marketNowMs = 0;
     uint64_t m_marketStaleTimeoutMs = 0;

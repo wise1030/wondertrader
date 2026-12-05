@@ -82,6 +82,10 @@ OptionConfigLoader::Result OptionConfigLoader::load(wtp::WTSVariant* cfg) {
         r.values.slowComputeInterval = pricer->getDouble("slow_compute_interval");
         if (!std::isfinite(r.values.slowComputeInterval) || r.values.slowComputeInterval < 0)
             r.errors.push_back("pricer.slow_compute_interval must be >= 0");
+        if (pricer->has("slow_compute_underlying_driven"))
+            r.values.slowComputeUnderlyingDriven = pricer->getBoolean("slow_compute_underlying_driven");
+        if (pricer->has("slow_compute_move_threshold"))
+            r.values.slowComputeMoveThreshold = pricer->getDouble("slow_compute_move_threshold");
     }
     setEff(r, "pricer.slow_compute_interval", num(r.values.slowComputeInterval));
 

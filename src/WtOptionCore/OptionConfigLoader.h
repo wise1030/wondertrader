@@ -28,6 +28,8 @@ public:
         double minComputeInterval = 0.02;
         uint64_t marketFreshTimeoutMs = 3000;
         double slowComputeInterval = 15.0;
+        bool slowComputeUnderlyingDriven = false;
+        double slowComputeMoveThreshold = 0.0;
         PositionGuard::Config positionGuard;
     };
 

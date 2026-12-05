@@ -1429,6 +1429,8 @@ void HftOptionStrategy::setupPricer()
         // --- CompositeOptionPricer (default: market making) ---
         wt_option::CompositeOptionPricerConfig copCfg;
         copCfg.slow_compute_interval = _configLoad.values.slowComputeInterval;
+        copCfg.slow_compute_underlying_driven = _configLoad.values.slowComputeUnderlyingDriven;
+        copCfg.slow_compute_move_threshold = _configLoad.values.slowComputeMoveThreshold;
         copCfg.wgt_vegaflow      = pCfg->has("wgt_vegaflow") ? pCfg->getDouble("wgt_vegaflow") :
             (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_vegaflow") : 0.0);
         copCfg.wgt_frontfut_skew = pCfg->has("wgt_frontfut_skew") ? pCfg->getDouble("wgt_frontfut_skew") :

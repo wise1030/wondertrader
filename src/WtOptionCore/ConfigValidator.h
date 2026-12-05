@@ -57,7 +57,7 @@ public:
                           "gammascalp","trade_shock_ticks","trade_shock_interval",
                           "panic_blackout_interval",
                           "fast_use_gamma_correction","fast_full_reprice_forward_step",
-                          "slow_compute_interval",
+                          "slow_compute_interval","slow_compute_underlying_driven","slow_compute_move_threshold",
                           "risk_prem_opt","risk_prem_vega","wgt_exp_ddelta",
                           "risk_shift_distort_delta","risk_shift_max_delta",
                           "risk_shift_distort_vega","risk_shift_max_vega",
