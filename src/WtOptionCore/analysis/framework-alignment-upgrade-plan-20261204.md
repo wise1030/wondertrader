@@ -559,6 +559,9 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 | UI-1 可见性面板(P1) | ✅ | 5a48895b（HealthPanel 加 severity/guard/reconcile 行 + ExpirySummary curves 灯 + 快照 guardNotOk/guardTotal；§7-2 PositionGuard 短禁停现可见） |
 | golden 基线拷回 | ✅ | 基线 re-baseline 写 ~/wt_src 被 rsync 还原的教训——已拷回 /mnt/d 提交（同 P0-2 教训） |
 | §2.6 过滤器热装载 | ✅ 已实现(既有) | QMODES 命令(code,mode)+setQModeOne 接线完整(OptionCommandHandlers.cpp:84)，单码紧急停报(A4 P.84000 场景)可用；任意集合逐码下发即可 |
+| §2.10 alert webhook QoS | ✅ | 87dc79af（重试 1 次+失败计数+快照注入 alertWebhook+HealthPanel 行；mock 测试通过）；协议守护抓到 alertWebhook 未白名单并修复(8356e0cc)——守护价值实证 |
+
+**目标驱动阶段小结（2026-12-05）**：本轮完成 8 项（UI-5/UI-4/UI-2/golden确定性/per-time归一/UI-1-P1/§2.6确认/§2.10），全部 ctest 14/14 + golden 三配置 + npm run check 验证。协议守护(UI-2)实证抓到 2 个真漂移(reconcile/curvesReady、alertWebhook)。**剩余均为大型/高风险项**：§3.1 五步分解(god-class)、SLOW/Stress 出热路径(worker 状态耦合)、TelemetryBus 统一序号域、IRiskSource 注册链(**限位行动语义需用户拍板**)、HedgeExecuteUnit(对冲路径走 OptionHedgeCoordinator 多腿+risk-tier+flatten, 非薄包装)、P2 的 MM matcher/alpha 标定/checkpoint/插件版本戳、P3 全部——需专项多轮推进，不宜在长回合尾声仓促动生产关键路径。
 
 **P1 剩余（大型/需专注）**：§3.1 分解(ParamRegistry/ChannelRecovery/Hedge/SignalHost/QuotePipelineHost 五步)、SLOW/Stress 出热路径(20-70ms p90 尖峰, 需快照化后台化)、TelemetryBus+事件QoS、IRiskSource 注册链(含限位行动语义拍板——**需用户决策**)、HedgeExecuteUnit 工厂化。
 **P2/P3**：MM 保真 matcher、alpha 标定闭环+AtmSig 灰度、UI-1 alpha 面板、checkpoint、插件版本戳、分解步 4-5、UI-7、多策略、跨市场 finder、实盘对账。
