@@ -73,6 +73,38 @@ public:
     // B5/C5: dump session fill ledger (FIFO pairs) as CSV. Returns rows written.
     size_t dumpLedgerCsv(const std::string& path) const;
 
+    // §2.3 (framework-alignment-upgrade-plan-20261204): PnL state checkpoint.
+    // The intra-day realized PnL / cost basis / turnover / fill count are
+    // persisted so a same-day restart restores them instead of re-initializing
+    // to zero (which would hide pre-restart losses from the daily-loss limit).
+    struct Checkpoint {
+        double realizedPnl = 0;
+        int32_t position = 0;
+        double costBasis = 0;      // last fill price
+        double turnover = 0;
+        uint32_t fillsz = 0;
+    };
+    Checkpoint checkpointState() const {
+        return Checkpoint{m_lastpnl, m_lastpos, m_lastfillpx, m_curturnover, m_fillsz};
+    }
+    /// Restore a checkpoint (same-day restart).  On a restart the position
+    /// book is empty until the broker snapshot arrives, so the position is
+    /// restored from the checkpoint too (no fills can happen during the
+    /// downtime, so it matches the broker); the caller marks the tracker
+    /// inited so the broker snapshot does NOT re-initialize and wipe the
+    /// restored realized PnL / cost basis.  FIFO ledgers are not checkpointed
+    /// (the incremental aggregate path carries the realized total).
+    void restoreState(const Checkpoint& cp) {
+        m_lastpnl = cp.realizedPnl;
+        m_lastpos = cp.position;
+        m_lastfillpx = cp.costBasis;
+        m_curturnover = cp.turnover;
+        m_fillsz = cp.fillsz;
+        m_curpnl = cp.realizedPnl;   // unrealized recomputed on next price update
+        m_wavgEntryQty = static_cast<double>(cp.position);
+        m_wavgEntryPx = cp.position != 0 ? cp.costBasis : 0.0;
+    }
+
 private:
     struct FillRec { double px; uint32_t qty; };
     void fifoMatch(bool isBuy, uint32_t qty, double price);

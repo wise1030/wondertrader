@@ -15,6 +15,7 @@
 #include "../RiskLimitsEx.h"
 #include "../OptionQuoteManager.h"
 #include "../PnlTracker.h"
+#include "../PnlCheckpoint.h"
 #include "../PowerVolCurve.h"
 #include "../GvvVolCurve.h"
 #include "../TradingState.h"
@@ -2682,6 +2683,57 @@ void test_pnl_tracker_session_reset() {
 }
 
 // ============================================================================
+// §2.3: PnL state checkpoint — write/read round-trip + restoreState
+// ============================================================================
+void test_pnl_checkpoint() {
+    std::cout << "=== test_pnl_checkpoint ===" << std::endl;
+    const std::string dir = "/tmp/test_pnl_checkpoint";
+    ::system(("rm -rf " + dir + " && mkdir -p " + dir).c_str());
+
+    // Build a tracker with realized PnL + position.
+    PnlTracker t(300.0);
+    t.resetSession(0, 0.0);
+    t.onFill(true, 2, 10.0);          // long 2 @ 10
+    t.onFill(false, 1, 12.0);         // sell 1 @ 12 -> realized +2*300=600
+    t.onPriceUpdate(12.0, 12.0);
+    const double realized = t.getRealizedPnl();
+    ASSERT_TRUE(realized > 0.0);
+    const auto cp = t.checkpointState();
+    ASSERT_EQ(cp.position, 1);
+    ASSERT_TRUE(cp.realizedPnl == realized);
+    ASSERT_TRUE(cp.costBasis == 12.0);   // last fill price
+
+    // write/read round-trip
+    wt_option::PnlCheckpoint::StateMap states;
+    states["SHFE.cu2701.C.92000"] = cp;
+    states["SHFE.cu2701.P.92000"] = PnlTracker::Checkpoint{ -50.0, -3, 8.0, 1000.0, 5 };
+    const std::string path = dir + "/pnl_checkpoint_20261205.json";
+    ASSERT_TRUE(wt_option::PnlCheckpoint::write(path, states));
+    auto loaded = wt_option::PnlCheckpoint::read(path);
+    ASSERT_EQ(loaded.size(), (size_t)2);
+    ASSERT_TRUE(loaded["SHFE.cu2701.C.92000"].realizedPnl == realized);
+    ASSERT_EQ(loaded["SHFE.cu2701.C.92000"].position, 1);
+    ASSERT_TRUE(loaded["SHFE.cu2701.P.92000"].realizedPnl == -50.0);
+    ASSERT_EQ(loaded["SHFE.cu2701.P.92000"].position, -3);
+
+    // restoreState on a fresh tracker (simulating a restart): realized PnL,
+    // position, cost basis all reinstated (the daily-loss limit keeps the
+    // pre-restart loss).
+    PnlTracker t2(300.0);
+    t2.resetSession(0, 0.0);
+    ASSERT_EQ(t2.getRealizedPnl(), 0.0);
+    t2.restoreState(loaded["SHFE.cu2701.C.92000"]);
+    ASSERT_TRUE(t2.getRealizedPnl() == realized);
+    ASSERT_EQ(t2.getPosition(), 1);
+    ASSERT_TRUE(t2.getLastFillPrice() == 12.0);
+
+    // missing file -> empty map (first run of the day)
+    auto empty = wt_option::PnlCheckpoint::read(dir + "/nonexistent.json");
+    ASSERT_TRUE(empty.empty());
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
 // R10: DeltaHedgeExecutor::decide pure logic
 // ============================================================================
 void test_delta_hedge_decide() {
@@ -3946,6 +3998,7 @@ int main() {
     test_option_config_loader();
     test_optiongrid_market_freshness();
     test_pnl_tracker_session_reset();
+    test_pnl_checkpoint();
     test_spread_combo_state();
     test_syn_combo_unwind_lifecycle();
     test_simul_combo_order();

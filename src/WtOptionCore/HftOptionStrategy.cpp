@@ -2164,6 +2164,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 _lastOqmDumpT = nowDump;
                 _otg->dumpCountersCsv(fmt::format(
                     "outputs_option/oqm_counters_{}.csv", _curSessionDate));
+                checkpointPnlState();   // §2.3: same 300s cadence
             }
         }
 
@@ -3309,6 +3310,60 @@ wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecov
 // §3.1 step 2b: build the SessionHooks — each callback maps 1:1 to a
 // pre-extraction session begin/end operation block (behavior-preserving).
 // ============================================================================
+
+// ============================================================================
+// §2.3: PnL state checkpoint — periodic persist + session-begin restore.
+// ============================================================================
+void HftOptionStrategy::checkpointPnlState()
+{
+    if (_curSessionDate == 0) return;
+    wt_option::PnlCheckpoint::StateMap states;
+    if (_otg) {
+        for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
+            if (pair.second && pair.second->getPnlTracker())
+                states[pair.first] = pair.second->getPnlTracker()->checkpointState();
+        }
+    }
+    if (_grid) {
+        for (const auto& od : _grid->getAllOptions()) {
+            if (od && od->getTradingData() && od->getTradingData()->getPnlTracker())
+                states[od->getCode()] = od->getTradingData()->getPnlTracker()->checkpointState();
+        }
+    }
+    if (!states.empty())
+        wt_option::PnlCheckpoint::write(
+            fmt::format("generated/pnl_checkpoint_{}.json", _curSessionDate), states);
+}
+
+void HftOptionStrategy::restorePnlCheckpoint()
+{
+    if (_curSessionDate == 0) return;
+    auto states = wt_option::PnlCheckpoint::read(
+        fmt::format("generated/pnl_checkpoint_{}.json", _curSessionDate));
+    if (states.empty()) return;
+    size_t restored = 0;
+    auto restoreOne = [&](const std::string& code, wt_option::PnlTrackerPtr pt) {
+        auto it = states.find(code);
+        if (it == states.end() || !pt) return;
+        pt->restoreState(it->second);
+        _pnlInited.insert(code);   // broker snapshot must not re-init and wipe it
+        ++restored;
+    };
+    if (_otg) {
+        for (const auto& pair : _otg->getAllUnderlyingTradingData())
+            if (pair.second) restoreOne(pair.first, pair.second->getPnlTracker());
+    }
+    if (_grid) {
+        for (const auto& od : _grid->getAllOptions())
+            if (od && od->getTradingData())
+                restoreOne(od->getCode(), od->getTradingData()->getPnlTracker());
+    }
+    if (restored > 0)
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "PnL checkpoint restored: {} contracts (same-day restart, realized PnL preserved)",
+            restored);
+}
+
 wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessionHooks()
 {
     namespace wt = wt_option;
@@ -3411,6 +3466,11 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
             (void)instrumentPos;
             _pnlPendingInit.insert(posCode);
         }
+        // §2.3: restore the PnL checkpoint AFTER the resetSession loops — the
+        // reset zeroes realized PnL (carried=0 on an empty restart book); the
+        // restore reinstates realized/costBasis/position and marks the
+        // trackers inited so the broker snapshot does not re-initialize.
+        restorePnlCheckpoint();
     };
     H.archiveOrderAnomalies = [this]() {
         // B2: archive the anomaly counters of the session that just ended.

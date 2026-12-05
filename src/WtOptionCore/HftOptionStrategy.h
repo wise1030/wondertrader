@@ -10,6 +10,7 @@
 #include "HftStrategyDefs.h"
 #include "HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
 #include "ParamRegistry.h"      // §3.1: hot-param registry component
+#include "PnlCheckpoint.h"         // §2.3: PnL state checkpoint
 #include "ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
 #include "HedgeController.h"              // §3.1 step 3: delta-hedge orchestration
 #include "SignalHost.h"                   // §3.1 step 4: signal/predictor host
@@ -760,6 +761,12 @@ private:
     wt_option::ChannelRecoveryController _channelRecovery;
     wt_option::ChannelRecoveryController::Hooks buildChannelRecoveryHooks();
     wt_option::ChannelRecoveryController::SessionHooks buildSessionHooks();
+
+    // §2.3: PnL state checkpoint — periodic persist (300s) + session-begin
+    // restore so a same-day restart keeps the intra-day realized PnL (the
+    // daily-loss limit loses pre-restart losses otherwise).
+    void checkpointPnlState();
+    void restorePnlCheckpoint();
 
     // §3.1 step 3: delta-hedge orchestration component.  The strategy injects
     // config/state/data via buildHedgeCtx(); the controller orchestrates
