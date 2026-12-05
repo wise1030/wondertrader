@@ -309,6 +309,19 @@ public:
     }
 
     // ------------------------------------------------------------------
+    // Increment 5l: misc pipeline tasks — attribute publish, prediction
+    // evaluator, value writer, trigger engine, CTG drain.  Thin extractions
+    // (each 1-5 lines) completing the on_batch_complete decomposition; the
+    // subsystem calls are injected so the host stays type-light.
+    // ------------------------------------------------------------------
+    static void publishAttributes(const std::function<void()>& f) { if (f) f(); }
+    static void runPredEvaluatorReport(const std::function<void()>& f) { if (f) f(); }
+    static void resolvePredScannerMid(const std::function<void()>& f) { if (f) f(); }
+    static void runValueWriter(const std::function<void()>& f) { if (f) f(); }
+    static void runTriggerEngine(const std::function<void()>& f) { if (f) f(); }
+    static void drainCtgQuotes(const std::function<void()>& f) { if (f) f(); }
+
+    // ------------------------------------------------------------------
     // Increment 5j: periodic risk checks orchestration, extracted verbatim
     // from on_batch_complete.  The risk checks run UNGATED (a breach must be
     // caught exactly when the channel/session is down); the hedge ORDER path

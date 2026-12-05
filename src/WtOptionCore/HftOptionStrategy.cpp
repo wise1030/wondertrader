@@ -2378,12 +2378,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
 
             // B7: Publish attributes (already collected in fused pass above)
-            if (_attrPub) {
-                _attrPub->publish(now);
-            }
+            // §3.1 step 5l: delegated to QuotePipelineHost.
+            wt_option::QuotePipelineHost::publishAttributes(
+                [this, now]() { if (_attrPub) _attrPub->publish(now); });
 
             // R-P1: periodic accuracy report
-            _predEvaluator.maybeReport(60.0);
+            wt_option::QuotePipelineHost::runPredEvaluatorReport(
+                [this]() { _predEvaluator.maybeReport(60.0); });
             // P1 batch-6.0: analysis sidecars (self-throttled to 1 row/min)
             // §3.1 step 5b: delegated to QuotePipelineHost.
             {
@@ -2413,34 +2414,40 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
 
             // P1 batch-6.4: resolve due scanner predictions against the ATM mid
-            if (_grid) {
-                for (const auto& kv : _grid->expiries()) {
-                    const auto atm = _grid->getAtmStrike(kv.first);
-                    if (atm && atm->call()) {
-                        const double mid = atm->call()->getMid();
-                        if (mid > 0) { _predEvaluator.onScannerMid(mid); break; }
+            // §3.1 step 5l: delegated to QuotePipelineHost.
+            wt_option::QuotePipelineHost::resolvePredScannerMid([this]() {
+                if (_grid) {
+                    for (const auto& kv : _grid->expiries()) {
+                        const auto atm = _grid->getAtmStrike(kv.first);
+                        if (atm && atm->call()) {
+                            const double mid = atm->call()->getMid();
+                            if (mid > 0) { _predEvaluator.onScannerMid(mid); break; }
+                        }
                     }
                 }
-            }
+            });
 
             // B10: Write option values to CSV if configured
-            if (_valWriter && _grid) {
-                if (_valWriter->shouldWrite(now)) {
+            // §3.1 step 5l: delegated to QuotePipelineHost.
+            wt_option::QuotePipelineHost::runValueWriter([this, now]() {
+                if (_valWriter && _grid && _valWriter->shouldWrite(now))
                     _valWriter->writeValues(_grid.get(), now);
-                }
-            }
+            });
 
             // B11: Trigger predictor updates
-            if (_triggerEngine) {
-                double now = _timeService.nowSeconds(_ctx);
-                _triggerEngine->onTick(now);
-            }
+            // §3.1 step 5l: delegated to QuotePipelineHost.
+            wt_option::QuotePipelineHost::runTriggerEngine([this]() {
+                if (_triggerEngine)
+                    _triggerEngine->onTick(_timeService.nowSeconds(_ctx));
+            });
 
             // Check combo order timeouts and clean up completed
             // §3.1 step 5a: delegated to QuotePipelineHost.
             wt_option::QuotePipelineHost::manageComboTimeouts(_activeCombos);
 
-            if (_ctg) _ctg->drainPendingQuotes();
+            // §3.1 step 5l: delegated to QuotePipelineHost.
+            wt_option::QuotePipelineHost::drainCtgQuotes(
+                [this]() { if (_ctg) _ctg->drainPendingQuotes(); });
         }
 
         // P1 UI snapshot tail — LAMBDA LEVEL, deliberately OUTSIDE the
