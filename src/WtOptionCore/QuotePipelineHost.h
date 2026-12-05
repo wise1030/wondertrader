@@ -19,8 +19,13 @@
 #include "OptionGrid.h"
 #include "OptionRisk.h"
 #include "OptionTradingData.h"
+#include "AttributePublisher.h"
+#include "OptionScanCoordinator.h"
 #include "OptionTradingGrid.h"
+#include "PositionBook.h"
 #include "UnderlyingTradingData.h"
+
+#include <unordered_set>
 
 #include <memory>
 #include <vector>
@@ -143,6 +148,64 @@ public:
             }
         }
         c.recorder->maybeFlush(now, c.curSessionDate);
+    }
+
+    // ------------------------------------------------------------------
+    // Increment 5d: fused PnL/marking pass (underlying + option loops),
+    // extracted verbatim from on_batch_complete.  Returns the portfolio PnL.
+    // ------------------------------------------------------------------
+    struct PnlMarkCtx {
+        OptionGrid* grid = nullptr;
+        OptionTradingGrid* otg = nullptr;
+        PositionBook* positionBook = nullptr;
+        std::unordered_set<std::string>* dirtyOptions = nullptr;  // read + cleared
+        OptionScanCoordinator* scanCoord = nullptr;
+        AttributePublisher* attrPub = nullptr;
+        bool collectAttrs = false;
+    };
+
+    /// P5 fused pass: mark PnL trackers (position-aware, not just active) and
+    /// accumulate the portfolio PnL; dirty-gated scanner dispatch + attribute
+    /// collection ride the same single pass.  Returns the portfolio PnL.
+    static double markAndComputePnl(PnlMarkCtx& c) {
+        double portfolioPnl = 0;
+
+        // Single pass over underlyings: PnlTracker update + portfolio PnL
+        if (c.otg) {
+            for (const auto& pair : c.otg->getAllUnderlyingTradingData()) {
+                auto utd = pair.second;
+                if (!utd) continue;
+                // ⑤ (live-pressure-test): mark whenever the hedge leg holds a
+                // position — the isActive() gate froze carried futures PnL.
+                if ((utd->isActive() || c.positionBook->net(pair.first) != 0) &&
+                    utd->getBid() > 0 && utd->getAsk() > 0)
+                    utd->getPnlTracker()->onPriceUpdate(utd->getBid(), utd->getAsk());
+                portfolioPnl += utd->getPnlTracker()->getCurPnl();
+            }
+        }
+
+        // Option loop: full portfolio PnL still needs every tracker's last
+        // value, but expensive mark/scanner/attribute work is dirty-gated.
+        const auto& allOpts = c.grid->getAllOptions();
+        for (const auto& od : allOpts) {
+            if (!od) continue;
+            auto otd = od->getTradingData();
+            if (!otd) continue;
+            const bool dirty = c.dirtyOptions->count(od->getCode()) > 0;
+
+            // 2026-11-27 (pnl fix): mark whenever the contract holds a
+            // position; keep the dirty optimization for flat quoting contracts.
+            if ((dirty || otd->getPosition() != 0) && od->getBid() > 0 && od->getAsk() > 0)
+                otd->getPnlTracker()->onPriceUpdate(od->getBid(), od->getAsk());
+            portfolioPnl += otd->getPnlTracker()->getCurPnl();
+
+            if (dirty && od->isActive() && c.scanCoord)
+                c.scanCoord->dispatchOption(od.get());
+            if (c.collectAttrs && c.attrPub)
+                c.attrPub->collectOption(od->getCode(), otd.get(), od.get());
+        }
+        c.dirtyOptions->clear();
+        return portfolioPnl;
     }
 };
 

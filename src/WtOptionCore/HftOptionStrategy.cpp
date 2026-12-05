@@ -2354,52 +2354,23 @@ void HftOptionStrategy::setupAsyncCallbacks()
 
             // P5: Fuse multiple getAllOptions/getAllUnderlyingTradingData passes
             // into a single pass each. Previously 4+ separate loops.
+            // §3.1 step 5d: the fused pass is delegated to QuotePipelineHost;
+            // `now`/`collectAttrs` are still needed by the blocks below.
             double portfolioPnl = 0;
 
             double now = _timeService.nowSeconds(_ctx);
             const bool collectAttrs = _attrPub && _attrPub->shouldCollect(now);
-
-            // Single pass over underlyings: PnlTracker update + portfolio PnL
-            if (_otg) {
-                for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
-                    auto utd = pair.second;
-                    if (!utd) continue;
-                    // ⑤ (live-pressure-test): mark whenever the hedge leg
-                    // holds a position — the isActive() gate froze carried
-                    // futures PnL exactly like the option-leg bug fixed
-                    // on 11-27 (same family, futures side was missed).
-                    if ((utd->isActive() || _positionBook.net(pair.first) != 0) &&
-                        utd->getBid() > 0 && utd->getAsk() > 0)
-                        utd->getPnlTracker()->onPriceUpdate(utd->getBid(), utd->getAsk());
-                    portfolioPnl += utd->getPnlTracker()->getCurPnl();
-                }
+            {
+                wt_option::QuotePipelineHost::PnlMarkCtx pc;
+                pc.grid = _grid.get();
+                pc.otg = _otg.get();
+                pc.positionBook = &_positionBook;
+                pc.dirtyOptions = &_dirtyOptions;
+                pc.scanCoord = &_scanCoord;
+                pc.attrPub = _attrPub.get();
+                pc.collectAttrs = collectAttrs;
+                portfolioPnl = wt_option::QuotePipelineHost::markAndComputePnl(pc);
             }
-
-            // Option loop: full portfolio PnL still needs every tracker's last
-            // value, but expensive mark/scanner/attribute work is dirty-gated.
-            const auto& allOpts = _grid->getAllOptions();
-            for (const auto& od : allOpts) {
-                if (!od) continue;
-                auto otd = od->getTradingData();
-                if (!otd) continue;
-                const bool dirty = _dirtyOptions.count(od->getCode()) > 0;
-
-                // 2026-11-27 (pnl fix): the dirty gate froze unrealized PnL for
-                // any contract without quote activity — exactly the contracts
-                // whose positions most need marking (risk-excluded / qmode
-                // OFF).  Mark whenever the contract holds a position, keep the
-                // dirty optimization for flat quoting contracts, and do NOT
-                // gate on isActive() (OFF-with-position must still mark).
-                if ((dirty || otd->getPosition() != 0) && od->getBid() > 0 && od->getAsk() > 0)
-                    otd->getPnlTracker()->onPriceUpdate(od->getBid(), od->getAsk());
-                portfolioPnl += otd->getPnlTracker()->getCurPnl();
-
-                if (dirty && od->isActive())
-                    _scanCoord.dispatchOption(od.get());
-                if (collectAttrs)
-                    _attrPub->collectOption(od->getCode(), otd.get(), od.get());
-            }
-            _dirtyOptions.clear();
 
             // ⑤ diag (live-pressure-test): PnL chain reconciliation, 60s rate
             // limited. On 11-30 the UI showed a -368k portfolio loss while
