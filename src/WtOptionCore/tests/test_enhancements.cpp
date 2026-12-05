@@ -45,6 +45,7 @@
 #include "../CompositeOptionPricer.h"   // P0-① min_strikes_for_synthetic default
 #include "../PredictionEvaluator.h"
 #include "../MmMetrics.h"
+#include "../ListedStrikeFinder.h"
 #include "../CffexIOStrikeFinder.h"
 #include "../DceMOStrikeFinder.h"
 #include "../HftOptionStrategy.h"
@@ -1679,6 +1680,51 @@ void test_prediction_evaluator() {
     now += 6.0;
     ev.onRealized(100.5);                 // predicted up but went down
     ASSERT_EQ(ev.resolvedCount(), (uint32_t)2);
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// P3: ListedStrikeFinder — data-driven strike grid (cross-exchange
+// generalization) + raw option code parsing
+// ============================================================================
+void test_listed_strike_finder() {
+    std::cout << "=== test_listed_strike_finder ===" << std::endl;
+    // cu2607-like listed grid: 2000 interval around 100k (unsorted input).
+    wt_option::ListedStrikeFinder f({106000, 100000, 104000, 102000, 100000});
+    ASSERT_EQ(f.size(), (size_t)4);   // deduped
+
+    // Nearest listed strike.
+    ASSERT_TRUE(f.getStrike(100400) == 100000);
+    ASSERT_TRUE(f.getStrike(101100) == 102000);   // 1100 > 1000 -> up
+    ASSERT_TRUE(f.getStrike(101000) == 102000);   // exact midpoint -> hi
+    ASSERT_TRUE(f.getStrike(99000) == 100000);    // below range -> edge
+    ASSERT_TRUE(f.getStrike(107500) == 106000);   // above range -> edge
+
+    // Local interval (bracketing gap / edge gap).
+    ASSERT_EQ(f.getStrikeInterval(101000), (uint32_t)2000);
+    ASSERT_EQ(f.getStrikeInterval(99000), (uint32_t)2000);
+    ASSERT_EQ(f.getStrikeInterval(107000), (uint32_t)2000);
+
+    // Empty finder degrades gracefully.
+    wt_option::ListedStrikeFinder fe({});
+    ASSERT_TRUE(fe.getStrike(123.0) == 123.0);
+    ASSERT_EQ(fe.getStrikeInterval(123.0), (uint32_t)0);
+
+    // Raw code parsing: SHFE 4-digit month.
+    uint32_t yymm = 0; double strike = 0.0;
+    ASSERT_TRUE(wt_option::ListedStrikeFinder::parseRawOptionCode("cu2607C100000", yymm, strike));
+    ASSERT_EQ(yymm, (uint32_t)2607);
+    ASSERT_TRUE(strike == 100000.0);
+    ASSERT_TRUE(wt_option::ListedStrikeFinder::parseRawOptionCode("cu2607P92000", yymm, strike));
+    ASSERT_TRUE(strike == 92000.0);
+    // CFFEX dashed form.
+    ASSERT_TRUE(wt_option::ListedStrikeFinder::parseRawOptionCode("IO2607-C-4000", yymm, strike));
+    ASSERT_EQ(yymm, (uint32_t)2607);
+    ASSERT_TRUE(strike == 4000.0);
+    // CZCE 3-digit month unsupported.
+    ASSERT_TRUE(!wt_option::ListedStrikeFinder::parseRawOptionCode("SR701C5800", yymm, strike));
+    // Garbage.
+    ASSERT_TRUE(!wt_option::ListedStrikeFinder::parseRawOptionCode("cu2607", yymm, strike));
     std::cout << "  PASS" << std::endl;
 }
 
@@ -4078,6 +4124,7 @@ int main() {
     test_prediction_evaluator();
     test_dir_pred_calibration();
     test_mm_metrics();
+    test_listed_strike_finder();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

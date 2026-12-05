@@ -47,6 +47,7 @@
 #include "Signals/RiskSignals.h"
 #include "CffexIOStrikeFinder.h"
 #include "DceMOStrikeFinder.h"
+#include "ListedStrikeFinder.h"
 #include "TradingStateArbiter.h"
 
 #include <rapidjson/document.h>
@@ -1199,25 +1200,52 @@ void HftOptionStrategy::wireStrikeFinders()
 
     const bool useCffex = (_exchange == "CFFEX");
     const bool useDceTiered = (_exchange == "DCE");
-    if (!useCffex && !useDceTiered) return;
 
     std::vector<uint32_t> exps;
     for (const auto& [exp, ec] : _expiryConfigs)
         if (ec.enable) exps.push_back(exp);
     std::sort(exps.begin(), exps.end());
 
-    for (size_t i = 0; i < exps.size(); ++i) {
-        auto type = (i < 2) ? wt_option::IStrikeFinder::MONTHLY
-                            : wt_option::IStrikeFinder::QUARTERLY;
-        if (useCffex)
-            _grid->setStrikeFinder(exps[i],
-                std::make_shared<wt_option::CffexIOStrikeFinder>(type));
-        else
-            _grid->setStrikeFinder(exps[i],
-                std::make_shared<wt_option::DceMOStrikeFinder>(type));
+    if (useCffex || useDceTiered) {
+        for (size_t i = 0; i < exps.size(); ++i) {
+            auto type = (i < 2) ? wt_option::IStrikeFinder::MONTHLY
+                                : wt_option::IStrikeFinder::QUARTERLY;
+            if (useCffex)
+                _grid->setStrikeFinder(exps[i],
+                    std::make_shared<wt_option::CffexIOStrikeFinder>(type));
+            else
+                _grid->setStrikeFinder(exps[i],
+                    std::make_shared<wt_option::DceMOStrikeFinder>(type));
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
+                "StrikeFinder wired: exp={} type={}", exps[i],
+                type == wt_option::IStrikeFinder::MONTHLY ? "MONTHLY" : "QUARTERLY");
+        }
+        return;
+    }
+
+    // P3 (framework-alignment-upgrade-plan-20261204): cross-exchange
+    // generalization — build a data-driven ListedStrikeFinder per expiry from
+    // the DISCOVERED contracts (ground truth, no per-exchange rules).  Only
+    // wired when >=2 strikes parsed for that expiry; otherwise the expiry
+    // keeps the legacy no-finder behaviour.
+    std::map<uint32_t, std::vector<double>> strikesByExp;
+    for (const auto& stdCode : _optionCodes) {
+        std::string raw = stdCode;
+        const auto dot = raw.find('.');
+        if (dot != std::string::npos) raw = raw.substr(dot + 1);
+        uint32_t yymm = 0; double strike = 0.0;
+        if (!wt_option::ListedStrikeFinder::parseRawOptionCode(raw, yymm, strike))
+            continue;   // CZCE 3-digit months etc. — unsupported, skip
+        strikesByExp[200000 + yymm].push_back(strike);
+    }
+    for (uint32_t exp : exps) {
+        auto it = strikesByExp.find(exp);
+        if (it == strikesByExp.end()) continue;
+        auto finder = std::make_shared<wt_option::ListedStrikeFinder>(it->second);
+        if (finder->empty()) continue;
+        _grid->setStrikeFinder(exp, finder);
         WTSLogger::log_by_cat("om_fit", LL_INFO,
-            "StrikeFinder wired: exp={} type={}", exps[i],
-            type == wt_option::IStrikeFinder::MONTHLY ? "MONTHLY" : "QUARTERLY");
+            "ListedStrikeFinder wired: exp={} strikes={}", exp, finder->size());
     }
 }
 
