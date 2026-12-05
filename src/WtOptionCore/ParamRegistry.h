@@ -109,6 +109,27 @@ public:
                        const std::function<void()>& onParamChanged,
                        const std::function<void(uint8_t, const std::string&)>& uiAlert);
 
+    // ------------------------------------------------------------------
+    // Engine (§3.1 increment 1d) — SETPARAM validation + routing.
+    // ------------------------------------------------------------------
+    /// Strategy-side dependencies of the SETPARAM route, injected so the
+    /// component stays strategy-agnostic.  All callbacks are required except
+    /// where noted; they mirror the pre-extraction hook's behavior exactly.
+    struct SetParamHooks {
+        std::function<bool(uint32_t)> expiryConfigured;   // expiry in config?
+        std::function<double(uint32_t)> minQuoteQty;      // obligation floor (expiry configured)
+        std::function<std::string(const ParamDesc&, uint32_t, double)> sanityMsg;  // C1 warn-only
+        std::function<double(uint32_t)> futuresTick;      // impact estimate (0=unknown)
+        std::function<void()> onParamChanged;             // hot-update pending
+        std::function<void(uint8_t, const std::string&)> uiAlert;         // echo/sanity toast
+        uint32_t sessionDate = 0;                         // for persistHotParam
+    };
+    /// SETPARAM: validate (finite/known/in-range/obligation-floor), apply via
+    /// the entry's write, mark changed, persist, audit, echo.  Behavior is
+    /// verbatim the pre-extraction hook (replay suppresses sanity/echo).
+    bool setHotParam(const std::string& key, double value, std::string& err,
+                     const SetParamHooks& hooks);
+
 private:
     std::vector<ParamDesc> m_entries;
     std::map<std::string, hotparam::HotParamStamp> m_stamps;

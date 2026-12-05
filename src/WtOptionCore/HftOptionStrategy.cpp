@@ -5565,88 +5565,24 @@ void HftOptionStrategy::registerCommands()
     // Audit 11-23 (P1): hot writes route through the ParamRegistry — one
     // table drives validation, routing, persistence, the snapshot
     // values/schema echo and the audit trail.  See buildParamRegistry().
-    hooks.setHotParam = [this](const std::string& key, double value, std::string& err) -> bool {        if (!std::isfinite(value)) { err = "value not finite"; return false; }
-        uint32_t exp = 0;
-        const ParamDesc* d = findParamDesc(key, exp);
-        if (!d) {
-            // differentiate "unknown key" from "known base, bad :suffix"
-            const size_t colon = key.find(':');
-            if (colon != std::string::npos) {
-                const std::string base = key.substr(0, colon);
-                for (const auto& dd : _paramReg.entries())
-                    if (dd.perExpiry && dd.base == base) {
-                        err = "bad expiry suffix in " + key;
-                        return false;
-                    }
-            }
-            err = "key not hot-adjustable: " + key;
-            return false;
-        }
-        if (key == "risk_shift_distort_vega" || key == "risk_shift_max_vega")
-            WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                "SETPARAM {} is deprecated; use {}_vol", key, key.c_str());
-        if (d->perExpiry && _expiryConfigs.count(exp) == 0) {
-            err = "expiry not configured: " + std::to_string(exp);
-            return false;
-        }
-        if (value < d->min || value > d->max) {
-            err = fmt::format("{} out of range [{},{}]", key, d->min, d->max);
-            return false;
-        }
-        // C1 (hot-params-alignment-plan §C, 2026-11-28): dimensional sanity
-        // warning — warn-only, the value still applies below.  Replay is
-        // exempt here: persisted values were operator-approved when set,
-        // ctx/tick lookups may be unbound during startup, and toasts are
-        // suppressed anyway — replay only range-clamps.
-        if (!_paramReg.replaying()) {
-            const std::string warn = hotParamSanityMsg(*d, exp, value);
-            if (!warn.empty()) {
-                WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                    "hot-param sanity: {}", warn);
-                pushUiAlert(0, "hot-param sanity: " + warn);
-            }
-            // C1 hard reject (batch 2, plan §C): the ONE hard-reject case —
-            // quote size may never drop below the obligation floor.
-            // (Replay-exempt: persisted values were operator-approved when
-            // set, under the same rule.)
-            if (d->base == "max_qsize") {
-                auto ecIt = _expiryConfigs.find(exp);
-                if (ecIt != _expiryConfigs.end()
-                    && value < ecIt->second.min_quote_qty) {
-                    err = fmt::format("max_qsize {} < min_quote_qty {} "
-                        "(obligation floor) — rejected",
-                        value, ecIt->second.min_quote_qty);
-                    WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                        "hot-param reject: {} — {}", key, err);
-                    return false;
-                }
-            }
-        }
-        const double oldValue = d->read(exp);
-        d->write(exp, value);
-        _hotUpdatePending.store(true, std::memory_order_release);
-        WTSLogger::log_by_cat("om_cmd", LL_INFO,
-            "{}: {} = {} (was {})",
-            _paramReg.replaying() ? "hot-param replay" : "UI SETPARAM",
-            key, value, oldValue);
-        if (d->persist) persistHotParam(key, value);   // P1 batch-5.4
-        appendParamAudit(key, oldValue, value);
-        // P2: explicit UI回显 — toast via the existing alert frame (startup
-        // replay stays silent to avoid a burst of stale notifications).
-        if (!_paramReg.replaying()) {
-            // C4 (batch 3, plan §C4): coarse impact estimate in the echo —
-            // spread params in FUTURES ticks (口径约定见方案 §B).
-            std::string impact;
-            if (d->perExpiry && exp != 0
-                && (d->base == "sprd_fwd" || d->base == "sprd_fut")) {
-                const double tick = futuresPriceTick(exp);
-                if (tick > 0)
-                    impact = fmt::format(" [={:.2f} fut ticks]", value / tick);
-            }
-            pushUiAlert(0, fmt::format("SETPARAM {}: {} -> {}{}",
-                key, oldValue, value, impact));
-        }
-        return true;
+    hooks.setHotParam = [this](const std::string& key, double value, std::string& err) -> bool {
+        // §3.1 increment 1d: the SETPARAM route lives in the ParamRegistry
+        // component; the strategy injects its side-effecting dependencies
+        // (expiry config, sanity, UI alert, hot-update pending, futures tick).
+        wt_option::ParamRegistry::SetParamHooks H;
+        H.expiryConfigured = [this](uint32_t exp) { return _expiryConfigs.count(exp) > 0; };
+        H.minQuoteQty = [this](uint32_t exp) {
+            auto it = _expiryConfigs.find(exp);
+            return it != _expiryConfigs.end() ? it->second.min_quote_qty : 0.0;
+        };
+        H.sanityMsg = [this](const wt_option::ParamRegistry::ParamDesc& d, uint32_t exp, double v) {
+            return hotParamSanityMsg(d, exp, v);
+        };
+        H.futuresTick = [this](uint32_t exp) { return futuresPriceTick(exp); };
+        H.onParamChanged = [this]() { _hotUpdatePending.store(true, std::memory_order_release); };
+        H.uiAlert = [this](uint8_t lvl, const std::string& msg) { pushUiAlert(lvl, msg); };
+        H.sessionDate = _curSessionDate;
+        return _paramReg.setHotParam(key, value, err, H);
     };
     // P3: single-code quote mode — same CTG entry the grid-wide hook uses.
     hooks.resetHotParam = [this](const std::string& key, std::string& err) -> bool {

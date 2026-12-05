@@ -7,6 +7,7 @@
 
 #include "WTSLogger.h"
 
+#include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +62,92 @@ bool ParamRegistry::resetHotParam(const std::string& key, std::string& err, uint
     if (!m_replaying && uiAlert)
         uiAlert(0, fmt::format("PARAMRESET {}: {} -> {} (config default)",
             key, oldV, newV));
+    return true;
+}
+
+bool ParamRegistry::setHotParam(const std::string& key, double value, std::string& err,
+                                const SetParamHooks& H)
+{
+    if (!std::isfinite(value)) { err = "value not finite"; return false; }
+    uint32_t exp = 0;
+    const ParamDesc* d = find(key, exp);
+    if (!d) {
+        // differentiate "unknown key" from "known base, bad :suffix"
+        const size_t colon = key.find(':');
+        if (colon != std::string::npos) {
+            const std::string base = key.substr(0, colon);
+            for (const auto& dd : m_entries)
+                if (dd.perExpiry && dd.base == base) {
+                    err = "bad expiry suffix in " + key;
+                    return false;
+                }
+        }
+        err = "key not hot-adjustable: " + key;
+        return false;
+    }
+    if (key == "risk_shift_distort_vega" || key == "risk_shift_max_vega")
+        WTSLogger::log_by_cat("om_cmd", LL_WARN,
+            "SETPARAM {} is deprecated; use {}_vol", key, key.c_str());
+    if (d->perExpiry && !H.expiryConfigured(exp)) {
+        err = "expiry not configured: " + std::to_string(exp);
+        return false;
+    }
+    if (value < d->min || value > d->max) {
+        err = fmt::format("{} out of range [{},{}]", key, d->min, d->max);
+        return false;
+    }
+    // C1 (hot-params-alignment-plan §C, 2026-11-28): dimensional sanity
+    // warning — warn-only, the value still applies below.  Replay is
+    // exempt here: persisted values were operator-approved when set,
+    // ctx/tick lookups may be unbound during startup, and toasts are
+    // suppressed anyway — replay only range-clamps.
+    if (!m_replaying) {
+        const std::string warn = H.sanityMsg(*d, exp, value);
+        if (!warn.empty()) {
+            WTSLogger::log_by_cat("om_cmd", LL_WARN,
+                "hot-param sanity: {}", warn);
+            H.uiAlert(0, "hot-param sanity: " + warn);
+        }
+        // C1 hard reject (batch 2, plan §C): the ONE hard-reject case —
+        // quote size may never drop below the obligation floor.
+        // (Replay-exempt: persisted values were operator-approved when
+        // set, under the same rule.)
+        if (d->base == "max_qsize") {
+            const double minQ = H.minQuoteQty(exp);
+            if (minQ > 0 && value < minQ) {
+                err = fmt::format("max_qsize {} < min_quote_qty {} "
+                    "(obligation floor) — rejected",
+                    value, minQ);
+                WTSLogger::log_by_cat("om_cmd", LL_WARN,
+                    "hot-param reject: {} — {}", key, err);
+                return false;
+            }
+        }
+    }
+    const double oldValue = d->read(exp);
+    d->write(exp, value);
+    if (H.onParamChanged) H.onParamChanged();
+    WTSLogger::log_by_cat("om_cmd", LL_INFO,
+        "{}: {} = {} (was {})",
+        m_replaying ? "hot-param replay" : "UI SETPARAM",
+        key, value, oldValue);
+    if (d->persist) persistHotParam(key, value, H.sessionDate);   // P1 batch-5.4
+    appendParamAudit(key, oldValue, value);
+    // P2: explicit UI回显 — toast via the existing alert frame (startup
+    // replay stays silent to avoid a burst of stale notifications).
+    if (!m_replaying) {
+        // C4 (batch 3, plan §C4): coarse impact estimate in the echo —
+        // spread params in FUTURES ticks (口径约定见方案 §B).
+        std::string impact;
+        if (d->perExpiry && exp != 0
+            && (d->base == "sprd_fwd" || d->base == "sprd_fut")) {
+            const double tick = H.futuresTick(exp);
+            if (tick > 0)
+                impact = fmt::format(" [={:.2f} fut ticks]", value / tick);
+        }
+        H.uiAlert(0, fmt::format("SETPARAM {}: {} -> {}{}",
+            key, oldValue, value, impact));
+    }
     return true;
 }
 
