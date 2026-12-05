@@ -590,6 +590,8 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **§2.3 PnL 状态 checkpoint（afbc2849）**：PnlTracker 新增 Checkpoint{realizedPnl,position,costBasis,turnover,fillsz}+checkpointState/restoreState（position 从 checkpoint 恢复并标记 _pnlInited 防柜台快照抹掉）；PnlCheckpoint 组件（rapidjson 序列化到 generated/pnl_checkpoint_<tdate>.json）；策略周期 checkpoint（300s）+ session begin restore——解决日亏限额跨重启丢失盘前亏损（12-04 事故族）。test_pnl_checkpoint（round-trip/restore/缺文件）+ ctest 14/14 + golden 验证。后续：GARCH/alpha EMA checkpoint、PositionBook 交叉校验。
 
+**§2.7 后续·ema_slope 参数 grid 标定（2026-12-05）**：标定工具 `test_ema_slope_calibration`（数据依赖型非 pass/fail ctest，EMA_CALIB_CSV 驱动）+ 报告 `analysis/ema-slope-calibration-report-20261205.md`（含完整 CSV）——cu2607 四日 185,355 ticks（DSB action_time 缺失按 SHFE 500ms/tick 合成时间戳），27 组参数网格经 §2.7 PredictionEvaluator 评分：命中率 55.1%~58.2% 稳定高于随机基线（方向边缘真实），fast_sec=40 双优（58%/74% 覆盖），max_abs_bps 只影响 MAE 不影响方向，MAE>预测幅度证实**边缘在方向不在幅度**（AtmSig 应用方向+小固定偏斜）。灰度推荐 fast=40/conf=0.6/cap=3bps + 实盘门（命中率≥53% 放大、<51% 两日回退 cap=0）。
+
 **UI-7 快照增量订阅评估（2026-12-05，已关闭）**：实测+文档数据评估（`analysis/ui7-snapshot-subscription-evaluation-20261205.md`）——交易时段快照 ~69KB×1Hz≈552kbps、行限 4MB 余量 58×，且"快照低频全量+事件高频增量"既有架构已实质分层。**结论：当前单品种 4-5 链规模不需要增量订阅**；触发阈值（多品种>500KB / >5Hz / 弱网 / 余量<10×）达成时按报告推荐设计（订阅裁剪/快照分层）启动。
 
 **§1.5 MM 保真指标（2258e494）**：MmMetrics 旁挂组件（非改框架）——onFill 记录 fill+fill 时 mid 即时算 fill quality（sign×(mid-px)/mid bps），onMid 按 5s/30s horizon 解析 markout（sign×(mid_now-mid_fill)/mid_fill bps，正=有利/负=adverse selection）；快照加 mmFillCount/mmMarkout5sBps/mmMarkout30sBps/mmFillQualityBps（前端同步）——alpha 标定报告与 AtmSig 灰度门读取。test_mm_metrics（价内/ adverse/对称/剪枝）+ ctest 14/14 + npm run check + golden 验证。后续：改单往返延迟模型接入回放驱动器（更大专项）。

@@ -387,6 +387,12 @@ add_test(NAME test_alpha_architecture COMMAND test_alpha_architecture)
 add_executable(test_replay_benchmark tests/test_replay_benchmark.cpp)
 target_link_libraries(test_replay_benchmark PRIVATE WtOptionCore)
 
+# ema_slope parameter-grid calibration tool (§2.7 follow-up; data-dependent,
+# not a pass/fail ctest).  Reads EMA_CALIB_CSV, outputs a calibration report.
+add_executable(test_ema_slope_calibration tests/test_ema_slope_calibration.cpp)
+target_link_libraries(test_ema_slope_calibration PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
+target_include_directories(test_ema_slope_calibration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
 # P1 UI bridge: builder/encoder unit tests + loopback integration test
 add_executable(test_uibridge tests/test_uibridge.cpp)
 target_link_libraries(test_uibridge PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
