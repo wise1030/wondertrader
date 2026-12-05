@@ -9,6 +9,7 @@
 
 #include "HftStrategyDefs.h"
 #include "HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
+#include "ParamRegistry.h"      // §3.1: hot-param registry component
 #include "IHftStraCtx.h"
 #include "WTSVariant.hpp"
 #include "WTSSessionInfo.hpp"
@@ -738,28 +739,12 @@ private:
     // for validation, routing, persistence, snapshot echo/schema and the
     // audit trail.  setHotParam/applyHotParams/persistHotParams/replay all
     // consult it; the UI renders from the schema it publishes.
+    // §3.1 decomposition step 1: storage + lookup extracted to ParamRegistry;
+    // the strategy keeps the engine (setParam/persist/replay) and the entry
+    // definitions (buildParamRegistry lambdas capture strategy state).
     // ------------------------------------------------------------------
-    struct ParamDesc {
-        std::string base;                // "wgt_vegaflow" / "targ_delta"
-        double min = 0, max = 0;
-        bool perExpiry = false;          // key form "base:YYYYMM"
-        bool persist = true;             // -> generated/hot_params.json
-        const char* expField = nullptr;  // per-expiry echo field (targDelta/...)
-        std::function<void(uint32_t exp, double)> write;  // global: exp ignored
-        std::function<double(uint32_t exp)> read;         // effective value
-        // Batch 3 (§D-3/§E): drop the hot override for one expiry (hot map
-        // erase, fallback to the config default) and the config baseline
-        // itself (snapshot defaults for the UI diff badge).  erase is null
-        // for global keys (their baseline lives in the fallback member).
-        std::function<void(uint32_t exp)> erase;
-        std::function<double(uint32_t exp)> defaultRead;
-    };
-    std::vector<ParamDesc> _paramRegistry;
-    bool _replayingHotParams = false;    // P2: suppress alert toasts on replay
-    /// Batch 3 (§D-3/§E): provenance of every persisted hot value — fed to
-    /// the snapshot meta echo and serialized into hot_params.json v2
-    /// ({"v","ts","by"}; decode tolerates v1 bare numbers).
-    std::map<std::string, wt_option::hotparam::HotParamStamp> _hotStamps;
+    using ParamDesc = wt_option::ParamRegistry::ParamDesc;
+    wt_option::ParamRegistry _paramReg;
     void buildParamRegistry();
     /// Batch 3 (§C3): override mk/mkExp [lo,hi] from config `param_ranges`
     /// (object of base -> [lo,hi] | {min,max}) — per-product ranges without
