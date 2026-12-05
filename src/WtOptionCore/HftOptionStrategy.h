@@ -11,6 +11,7 @@
 #include "HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
 #include "ParamRegistry.h"      // §3.1: hot-param registry component
 #include "ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
+#include "HedgeController.h"              // §3.1 step 3: delta-hedge orchestration
 #include "IHftStraCtx.h"
 #include "WTSVariant.hpp"
 #include "WTSSessionInfo.hpp"
@@ -755,6 +756,12 @@ private:
     wt_option::ChannelRecoveryController _channelRecovery;
     wt_option::ChannelRecoveryController::Hooks buildChannelRecoveryHooks();
     wt_option::ChannelRecoveryController::SessionHooks buildSessionHooks();
+
+    // §3.1 step 3: delta-hedge orchestration component.  The strategy injects
+    // config/state/data via buildHedgeCtx(); the controller orchestrates
+    // _hedgeCoord (risk-tier, close-flatten pricing, multi-leg rebalance).
+    wt_option::HedgeController _hedgeController;
+    wt_option::HedgeController::Ctx buildHedgeCtx();
     /// Batch 3 (§C3): override mk/mkExp [lo,hi] from config `param_ranges`
     /// (object of base -> [lo,hi] | {min,max}) — per-product ranges without
     /// code changes.  Unknown keys warn and are ignored.

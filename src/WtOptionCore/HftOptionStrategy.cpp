@@ -5611,25 +5611,9 @@ void HftOptionStrategy::registerCommands()
 // ============================================================================
 double HftOptionStrategy::resolveDeltaPerLot()
 {
-    if (_otg && !_primaryHedgeCode.empty()) {
-        auto utd = _otg->getUnderlyingTradingData(_primaryHedgeCode);
-        if (utd && utd->getContractSize() > 0)
-            return utd->getContractSize();
-    }
-    if (_ctx && !_primaryHedgeCode.empty()) {
-        auto ci = CodeHelper::extractStdCode(_primaryHedgeCode.c_str(), nullptr);
-        std::string prodKey = fmt::format("{}.{}", ci._exchg, ci._product);
-        WTSCommodityInfo* cinfo = _ctx->stra_get_comminfo(prodKey.c_str());
-        if (cinfo && cinfo->getVolScale() > 0)
-            return cinfo->getVolScale();
-    }
-    if (!_deltaHedgeLotWarned) {
-        _deltaHedgeLotWarned = true;
-        WTSLogger::log_by_cat("om_hedge", LL_ERROR,
-            "DeltaHedger: cannot resolve delta_per_lot for hedge code '{}'; hedge disabled until configured",
-            _primaryHedgeCode);
-    }
-    return 0.0;
+    // §3.1 step 3: delegated to the HedgeController component.
+    auto c = buildHedgeCtx();
+    return _hedgeController.resolveDeltaPerLot(c);
 }
 
 // ============================================================================
@@ -5655,12 +5639,9 @@ bool HftOptionStrategy::isInQuotableZone(uint32_t curSec,
 
 void HftOptionStrategy::disarmCloseFlatten()
 {
-    _closeFlattenActive = false;
-    // Cancel any hedge order that did not fill in the close window — an
-    // unfilled flatten order resting through the break would fill later at a
-    // stale level, becoming an unintended directional position.
-    for (uint32_t id : _hedgeCoord.inflightIds())
-        executeCancel(id);
+    // §3.1 step 3: delegated to the HedgeController component.
+    auto c = buildHedgeCtx();
+    _hedgeController.disarmCloseFlatten(c);
 }
 
 // ============================================================================
@@ -5673,42 +5654,84 @@ void HftOptionStrategy::disarmCloseFlatten()
 // ============================================================================
 void HftOptionStrategy::computeCloseSectionEnds()
 {
+    // §3.1 step 3: delegated to the HedgeController component; the session
+    // sections are converted to seconds-of-day pairs here.
     _closeSectionEndsComputed = true;
-    _closeSectionEnds.clear();
-    if (!_sessionInfo) return;
-
-    std::vector<std::pair<uint32_t, uint32_t>> secs;   // (startSec, endSecNorm)
-    for (const auto& sec : _sessionInfo->getTradingSections()) {
-        uint32_t s = (sec.first_raw / 100) * 3600 + (sec.first_raw % 100) * 60;
-        uint32_t e = (sec.second_raw / 100) * 3600 + (sec.second_raw % 100) * 60;
-        if (e <= s) e += 86400;      // cross-midnight section (e.g. 2100-0100)
-        secs.emplace_back(s, e);
+    std::vector<std::pair<uint32_t, uint32_t>> sections;
+    if (_sessionInfo) {
+        for (const auto& sec : _sessionInfo->getTradingSections()) {
+            uint32_t s = (sec.first_raw / 100) * 3600 + (sec.first_raw % 100) * 60;
+            uint32_t e = (sec.second_raw / 100) * 3600 + (sec.second_raw % 100) * 60;
+            sections.emplace_back(s, e);
+        }
     }
-    if (secs.empty()) return;
-    std::sort(secs.begin(), secs.end());
+    auto c = buildHedgeCtx();
+    _hedgeController.computeCloseSectionEnds(sections, c);
+}
 
-    if (secs.size() == 1) {
-        _closeSectionEnds.insert(secs[0].second % 86400);
-        return;
-    }
-
-    std::vector<uint32_t> gaps;
-    gaps.reserve(secs.size());
-    for (size_t i = 0; i + 1 < secs.size(); ++i)
-        gaps.push_back(secs[i + 1].first - secs[i].second);
-    gaps.push_back(secs.front().first + 86400 - secs.back().second);   // wrap
-
-    std::vector<uint32_t> sorted = gaps;
-    std::sort(sorted.begin(), sorted.end());
-    const uint32_t median = sorted[sorted.size() / 2];
-
-    for (size_t i = 0; i < secs.size(); ++i) {
-        if (gaps[i] >= median)
-            _closeSectionEnds.insert(secs[i].second % 86400);
-    }
-    WTSLogger::log_by_cat("om_hedge", LL_INFO,
-        "Close flatten: {} daily close(s) from session sections (median gap {}s)",
-        _closeSectionEnds.size(), median);
+// ============================================================================
+// §3.1 step 3: build the HedgeController Ctx — config/state by value, data and
+// writebacks via callbacks (behavior-preserving).
+// ============================================================================
+wt_option::HedgeController::Ctx HftOptionStrategy::buildHedgeCtx()
+{
+    namespace wt = wt_option;
+    wt::HedgeController::Ctx c;
+    c.deltaHedgeEnable = _deltaHedgeEnable;
+    c.hedgeCfg = _hedgeCfg;
+    c.primaryHedgeCode = _primaryHedgeCode;
+    c.hedgeLegs = _hedgeLegs;
+    c.sharedHedgeCode = _sharedHedgeCode;
+    c.hedgeBailPgn = _hedgeBailPgn;
+    c.hedgeBailThreshold = _hedgeBailThreshold;
+    c.closeFlattenActive = _closeFlattenActive;
+    c.flattenAggrTicks = _flattenAggrTicks;
+    c.portfolioDelta = [this]() { return _risk ? _risk->getPortfolioDelta() : 0.0; };
+    c.expiryNetDelta = [this](uint32_t exp) {
+        auto eg = _risk ? _risk->getExpiryGreeks(exp) : nullptr;
+        if (!eg) return 0.0;
+        // v3: net the per-expiry target (same anchor as the L3 shift).
+        auto t = _hotTargDelta.find(exp);
+        return eg->totalDelta() - (t != _hotTargDelta.end() ? t->second : 0.0);
+    };
+    c.portfolioTargDelta = [this]() {
+        double targ = 0.0;
+        for (const auto& [exp, tv] : _hotTargDelta) {
+            auto ecIt = _expiryConfigs.find(exp);
+            if (ecIt != _expiryConfigs.end() && ecIt->second.enable) targ += tv;
+        }
+        return targ;
+    };
+    c.riskTolDelta = [this]() { return _compositePricer ? _compositePricer->riskTolDelta() : 10.0; };
+    c.underlying = [this](const std::string& code) {
+        wt::HedgeController::UnderlyingData ud;
+        if (_otg) {
+            auto utd = _otg->getUnderlyingTradingData(code);
+            if (utd) {
+                ud.bid = utd->getBid();
+                ud.ask = utd->getAsk();
+                ud.mid = utd->getMid();
+                ud.tick = utd->getTickSize();
+                ud.contractSize = utd->getContractSize();
+            }
+        }
+        return ud;
+    };
+    c.comminfoVolScale = [this](const std::string& code) {
+        if (!_ctx || code.empty()) return 0.0;
+        auto ci = CodeHelper::extractStdCode(code.c_str(), nullptr);
+        std::string prodKey = fmt::format("{}.{}", ci._exchg, ci._product);
+        WTSCommodityInfo* cinfo = _ctx->stra_get_comminfo(prodKey.c_str());
+        return (cinfo && cinfo->getVolScale() > 0) ? cinfo->getVolScale() : 0.0;
+    };
+    c.coord = &_hedgeCoord;
+    c.setDeltaPerLot = [this](double v) { _hedgeCfg.deltaPerLot = v; };
+    c.setCloseFlattenActive = [this](bool v) { _closeFlattenActive = v; };
+    c.setCloseSectionEnds = [this](const std::set<uint32_t>& ends) { _closeSectionEnds = ends; };
+    c.executeCancel = [this](uint32_t id) { return executeCancel(id); };
+    c.lotWarned = [this]() { return _deltaHedgeLotWarned; };
+    c.markLotWarned = [this]() { _deltaHedgeLotWarned = true; };
+    return c;
 }
 
 // ============================================================================
@@ -5754,86 +5777,9 @@ void HftOptionStrategy::noteReducingReject()
 
 void HftOptionStrategy::checkDeltaHedge(double nowSec)
 {
-    if (!_deltaHedgeEnable || !_risk) return;
-
-    if (_hedgeCfg.deltaPerLot <= 0) {
-        _hedgeCfg.deltaPerLot = resolveDeltaPerLot();
-        if (_hedgeCfg.deltaPerLot <= 0) return;
-    }
-    _hedgeCoord.setHedgeCode(_primaryHedgeCode);
-    _hedgeCoord.setDeltaPerLot(_hedgeCfg.deltaPerLot);
-    // P1 (2026-11-18): multi-leg rebalancing — one exclusive leg per enabled
-    // expiry hedging totalDelta(exp) (option + that month's exclusive hedge
-    // legs; shared legs excluded), plus the optional shared residual leg.
-    _hedgeCoord.setLegs(_hedgeLegs);
-    _hedgeCoord.setSharedLeg(_sharedHedgeCode);
-
-    // v3 risk-tier (quote-shift-design-proposal-v3.md §4): futures hedge is
-    // the bail-out tier. Below bail_pgn the quote-shift channel owns delta —
-    // disarm the hedger (huge threshold). At/above it, arm with the bail
-    // threshold. pgn_d uses the SAME normalization as the pricer
-    // (risk_prem_opt), so |pgn_d| ≥ 1.0 coincides with RiskLimitsEx breach.
-    double portfolioTarg = 0.0;
-    for (const auto& [exp, t] : _hotTargDelta) {
-        auto ecIt = _expiryConfigs.find(exp);
-        if (ecIt != _expiryConfigs.end() && ecIt->second.enable) portfolioTarg += t;
-    }
-    _hedgeCoord.setPortfolioTargetDelta(portfolioTarg);
-    const double riskTolD = _compositePricer ? _compositePricer->riskTolDelta() : 10.0;
-    const double pgnD = (riskTolD > 0)
-        ? (_risk->getPortfolioDelta() - portfolioTarg) / riskTolD : 0.0;
-    if (_hedgeBailPgn > 0) {
-        const double effTh = (std::fabs(pgnD) >= _hedgeBailPgn)
-            ? _hedgeBailThreshold
-            : 1e12;   // disarm — quote-shift owns delta inside the band
-        _hedgeCoord.setEffectiveThreshold(effTh);
-    } else {
-        _hedgeCoord.setEffectiveThreshold(0);   // legacy (no tiering)
-    }
-
-    if (_closeFlattenActive) {        // Close-phase flatten: half-lot deadband (excess >= 0.5 lot rounds up
-        // to one lot), target 0, fast cooldown. Self-terminating because
-        // getPortfolioDelta() includes the futures hedge leg (m_pfuDelta).
-        // Pricing CROSSES the spread with flatten_aggr_ticks of aggression:
-        // the HftMocker fills a limit only when the opposite quote stays at
-        // or better than it on a later tick (zero queue priority), and the
-        // close-window tape runs away within one tick — passive mid limits
-        // were filled 0/8 in replay, leaving stale orders resting through the
-        // break. +N ticks fills on the very next tick; the slippage is the
-        // honest cost of an aggressive flatten (same idea as WtFutuCore
-        // closeout paying the spread).
-        wt_option::DeltaHedgeExecutor::Config fcfg = _hedgeCfg;
-        fcfg.thresholdDelta = 0.5 * _hedgeCfg.deltaPerLot;
-        fcfg.targetDelta = 0;
-        fcfg.cooldownSec = std::min(_hedgeCfg.cooldownSec, 1.0);
-        const double pd = _risk->getPortfolioDelta();
-        const double excess = pd - fcfg.targetDelta;
-        double px = 0;
-        if (std::fabs(excess) >= fcfg.thresholdDelta && _otg) {
-            auto utd = _otg->getUnderlyingTradingData(_primaryHedgeCode);
-            if (utd) {
-                const double tick = utd->getTickSize() > 0 ? utd->getTickSize() : 0;
-                const double aggr = _flattenAggrTicks * tick;
-                px = (excess < 0)
-                    ? (utd->getAsk() > 0 ? utd->getAsk() + aggr : utd->getMid())
-                    : (utd->getBid() > 0 ? utd->getBid() - aggr : utd->getMid());
-            }
-        }
-        _hedgeCoord.check(fcfg, nowSec, pd, px);
-        return;
-    }
-    _hedgeCoord.checkMulti(nowSec,
-        [this](uint32_t exp) {
-            auto eg = _risk ? _risk->getExpiryGreeks(exp) : nullptr;
-            if (!eg) return 0.0;
-            // v3: net the per-expiry target (same anchor as the L3 shift) —
-            // the leg hedges the GAP to targ, decide() stays target-0.
-            auto t = _hotTargDelta.find(exp);
-            return eg->totalDelta() - (t != _hotTargDelta.end() ? t->second : 0.0);
-        },
-        [this, portfolioTarg](uint32_t) {
-            return _risk ? _risk->getPortfolioDelta() - portfolioTarg : 0.0;
-        });
+    // §3.1 step 3: delegated to the HedgeController component.
+    auto c = buildHedgeCtx();
+    _hedgeController.checkDeltaHedge(nowSec, c);
 }
 
 // ============================================================================
