@@ -288,6 +288,38 @@ public:
     };
 
     // ------------------------------------------------------------------
+    // Increment 5h: market freshness gate, extracted verbatim from
+    // on_batch_complete.  Stale quotes are pulled once and no new quote is
+    // generated until the underlying and option feeds are both fresh.
+    // ------------------------------------------------------------------
+    struct FreshnessCtx {
+        bool traderEnabled = false;
+        bool* marketStaleActive = nullptr;   // read + write
+        double marketStaleTimeoutMs = 0;
+        std::function<bool(uint64_t)> isMarketFresh;
+        std::function<void()> ctgRefreshDrain;   // refresh (stages CANCEL) + drain
+        std::function<void()> markNeedsRefresh;  // _needsRefresh=_underlyingChanged=true
+    };
+
+    /// Returns marketFresh (consumed by the gated quote section below).
+    static bool applyMarketFreshnessGate(uint64_t nowMs, FreshnessCtx& c) {
+        const bool marketFresh = c.isMarketFresh(nowMs);
+        if (!marketFresh && c.traderEnabled && !*c.marketStaleActive) {
+            *c.marketStaleActive = true;
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                "Market data stale (>{} ms); cancelling desired quotes and suspending refresh",
+                c.marketStaleTimeoutMs);
+            c.ctgRefreshDrain();
+        } else if (marketFresh && *c.marketStaleActive) {
+            *c.marketStaleActive = false;
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "Market data fresh again; resuming quote refresh");
+            c.markNeedsRefresh();
+        }
+        return marketFresh;
+    }
+
+    // ------------------------------------------------------------------
     // Increment 5g: underlying-driven compute scheduling (quantbox design),
     // extracted verbatim from on_batch_complete.
     // ------------------------------------------------------------------

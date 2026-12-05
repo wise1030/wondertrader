@@ -2187,24 +2187,21 @@ void HftOptionStrategy::setupAsyncCallbacks()
 
         // Market freshness gate: stale quotes are pulled once and no new quote
         // is generated until the underlying and option feeds are both fresh.
+        // §3.1 step 5h: delegated to QuotePipelineHost (returns marketFresh).
         const uint64_t nowMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
-        const bool marketFresh = isMarketFresh(nowMs);
-        if (!marketFresh && _traderCtx && _traderCtx->enabled && !_marketStaleActive) {
-            _marketStaleActive = true;
-            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
-                "Market data stale (>{} ms); cancelling desired quotes and suspending refresh",
-                _marketStaleTimeoutMs);
-            if (_ctg) {
-                _ctg->refresh();             // enabled=true here, so refresh stages CANCEL
-                _ctg->drainPendingQuotes();  // unconditional drain sends those cancels
-            }
-        } else if (marketFresh && _marketStaleActive) {
-            _marketStaleActive = false;
-            WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                "Market data fresh again; resuming quote refresh");
-            _needsRefresh = true;
-            _underlyingChanged = true;
+        bool marketFresh = false;
+        {
+            wt_option::QuotePipelineHost::FreshnessCtx fc;
+            fc.traderEnabled = _traderCtx && _traderCtx->enabled;
+            fc.marketStaleActive = &_marketStaleActive;
+            fc.marketStaleTimeoutMs = _marketStaleTimeoutMs;
+            fc.isMarketFresh = [this](uint64_t ms) { return isMarketFresh(ms); };
+            fc.ctgRefreshDrain = [this]() {
+                if (_ctg) { _ctg->refresh(); _ctg->drainPendingQuotes(); }
+            };
+            fc.markNeedsRefresh = [this]() { _needsRefresh = true; _underlyingChanged = true; };
+            marketFresh = wt_option::QuotePipelineHost::applyMarketFreshnessGate(nowMs, fc);
         }
 
         // P1 audit fix (UI pos): broker-restored positions must reach the
