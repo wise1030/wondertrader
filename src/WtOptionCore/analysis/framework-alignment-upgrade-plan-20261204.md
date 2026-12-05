@@ -590,6 +590,8 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **§2.3 PnL 状态 checkpoint（afbc2849）**：PnlTracker 新增 Checkpoint{realizedPnl,position,costBasis,turnover,fillsz}+checkpointState/restoreState（position 从 checkpoint 恢复并标记 _pnlInited 防柜台快照抹掉）；PnlCheckpoint 组件（rapidjson 序列化到 generated/pnl_checkpoint_<tdate>.json）；策略周期 checkpoint（300s）+ session begin restore——解决日亏限额跨重启丢失盘前亏损（12-04 事故族）。test_pnl_checkpoint（round-trip/restore/缺文件）+ ctest 14/14 + golden 验证。后续：GARCH/alpha EMA checkpoint、PositionBook 交叉校验。
 
+**§2.3 后续·GARCH-lite checkpoint（c2799b5a）**：GarchLiteEstimator 新增 Checkpoint{var,annVol,samples,lastPrice,lastSampleTs}+checkpointState/restoreState（config 不恢复仅状态）；策略 300s checkpoint + session begin restore——同日重启 GARCH vol 锚免冷启动（复用 PnlCheckpoint 模式）。test_garch_checkpoint（restore 即出 vol+递归继续）+ ctest 14/14 + golden 验证。注：GARCH 生产 garch_weight=0，本 checkpoint 为启用后重启连续性兜底。§2.3 剩余：alpha EMA checkpoint（信号未启用，moot）、PositionBook 交叉校验。
+
 **§1.2 后续·TwapHedgeExecuteUnit（89f54bec）**：时间切片对冲算法——每次决策只对当前 excess 的 sliceFraction（默认 0.25）下单，完整对冲经 coordinator 重复调用（冷却间隔）时间切片完成，降低市场冲击；无状态设计。工厂注册 "twap"，setExecuteUnit 即切换。test_hedge_coordinator 新增 TWAP 用例（1500delta→3 lots vs 全量 5 lots 明确区分）+ 工厂解析，ctest 14/14 + golden 验证。后续：min-impact/flatten/减仓 ExecuteUnit。
 
 **SLOW/Stress 出热路径·选项 a（ebaf8550）**：underlying-driven SLOW 调度（config `slow_compute_underlying_driven`+`slow_compute_move_threshold`，默认关=固定 timer 行为不变）——移动市中 SLOW 在底层移动超阈值时也触发（vol 重拟合更及时），interval 兜底；FAST 已处理逐笔衰减，SLOW 独特成本是 computeImpliedValues(IV 反解)+曲线重拟合。OptionConfigLoader/setupPricer/validator 全链路。ctest 14/14 + golden 验证。**选项 b（SLOW 异步化到 SingleFlightTaskRunner 后台线程，真正消除 p90 尖峰）是更大定价路径重构（快照+版本化发布+theo 值验证），为后续专项；生产启用选项 a 前需回放标定阈值。**
