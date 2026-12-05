@@ -12,6 +12,7 @@
 #include "ParamRegistry.h"      // §3.1: hot-param registry component
 #include "ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
 #include "HedgeController.h"              // §3.1 step 3: delta-hedge orchestration
+#include "SignalHost.h"                   // §3.1 step 4: signal/predictor host
 #include "IHftStraCtx.h"
 #include "WTSVariant.hpp"
 #include "WTSSessionInfo.hpp"
@@ -178,8 +179,10 @@ private:
     // P3: strategy-owned underlying-direction predictor (anti-feedback input:
     // underlying prices only).  Pushes a bounded, horizon-expiring bps
     // forecast into the grid slot consumed by AtmSigSignal.  Null = disabled.
-    wt_option::DirectionPredictorPtr _dirPredictor;
-    double _dirPredictorLastLogSec = -1e9;
+    // §3.1 step 4: signal/predictor host — owns the direction predictor and
+    // the forecast-publish throttle; signal loading is config-driven into the
+    // pricer.  See SignalHost.h.
+    wt_option::SignalHost _signalHost;
     // Audit 11-22 (round 3): global GVV blend weight (0=secondary curve,
     // 1=fitted main curve). UI-hot-adjustable via SETPARAM "volcurve_weight";
     // per-expiry overrides in expiries[].volcurve_weight still win.

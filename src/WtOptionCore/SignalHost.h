@@ -1,0 +1,176 @@
+/*!
+ * \file SignalHost.h
+ * \brief Alpha/risk signal + direction-predictor host (§3.1 decomposition
+ *        step 4, framework-alignment-upgrade-plan-20261204).
+ *
+ * Extracted from HftOptionStrategy (setupSignals / setupPredictor /
+ * publishDirectionForecast).  The host owns the direction predictor and the
+ * forecast-publish throttle; signal loading is config-driven into the
+ * CompositeOptionPricer.  Logic is verbatim the pre-extraction functions
+ * (behavior-preserving).
+ *
+ * Anti-feedback (alpha-dimension-design-revision-20261204 §8.3): the
+ * predictor is fed GLOBAL underlying prices only (never per-expiry
+ * underlyings, option theo, quote center or own orders).
+ */
+#pragma once
+
+#include "CompositeOptionPricer.h"
+#include "OptionGrid.h"
+#include "Signals/DirectionPredictor.h"
+#include "Signals/SignalFactory.h"
+
+#include "WTSLogger.h"
+#include "WTSVariant.hpp"
+
+#include <cmath>
+#include <memory>
+#include <string>
+
+namespace wt_option {
+
+class SignalHost {
+public:
+    /// Load alpha/risk signals from `signals.alpha[]` / `signals.risk[]` into
+    /// the pricer.  P1 rules (alpha-dimension-design-revision-20261204):
+    /// an enabled-but-uncreatable signal under signals.strict (default true)
+    /// degrades alpha EXPLICITLY to off (forceAlphaOff), never a silent
+    /// fallback to legacy; an all-disabled section means alpha OFF.
+    void setupSignals(wtp::WTSVariant* cfg, CompositeOptionPricer* pricer) {
+        if (!pricer || !cfg) return;
+
+        WTSVariant* sigCfg = cfg->get("signals");
+        if (!sigCfg) {
+            WTSLogger::log_by_cat("om_signal", LL_INFO,
+                "No signals config (alpha.mode resolves per config; legacy wgt_* "
+                "path stays available)");
+            return;
+        }
+
+        std::vector<IAlphaSignal::Ptr> alphaSignals;
+        WTSVariant* alphaArr = sigCfg->get("alpha");
+        if (alphaArr && alphaArr->isArray()) {
+            const bool strict = sigCfg->has("strict") ? sigCfg->getBoolean("strict") : true;
+            for (uint32_t i = 0; i < alphaArr->size(); i++) {
+                WTSVariant* s = alphaArr->get(i);
+                if (!s->getBoolean("enable")) continue;
+                std::string type = s->getCString("type");
+                auto sig = SignalFactory::instance().createAlpha(type);
+                if (sig) {
+                    sig->init(s->get("params"));
+                    alphaSignals.push_back(sig);
+                    WTSLogger::log_by_cat("om_signal", LL_INFO,
+                        "Alpha signal loaded: {} weight={}", type, sig->getWeight());
+                } else {
+                    WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                        "Alpha signal NOT FOUND: {} — config asks for an enabled "
+                        "signal that does not exist", type);
+                    if (strict) {
+                        // Explicit degrade to OFF; never fall back to legacy alpha.
+                        alphaSignals.clear();
+                        pricer->forceAlphaOff();
+                        WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                            "Alpha degraded to OFF (signals.strict=true): refuse "
+                            "to run with a partially-loaded signal set");
+                        break;
+                    }
+                }
+            }
+            if (alphaSignals.empty()
+                    && pricer->effectiveAlphaMode() == AlphaMode::Signals) {
+                WTSLogger::log_by_cat("om_signal", LL_INFO,
+                    "signals.alpha present but no signal enabled/loaded — alpha is OFF "
+                    "(signals mode never falls back to legacy alpha)");
+            }
+        }
+
+        std::vector<IRiskSignal::Ptr> riskSignals;
+        WTSVariant* riskArr = sigCfg->get("risk");
+        if (riskArr && riskArr->isArray()) {
+            for (uint32_t i = 0; i < riskArr->size(); i++) {
+                WTSVariant* s = riskArr->get(i);
+                if (!s->getBoolean("enable")) continue;
+                std::string type = s->getCString("type");
+                auto sig = SignalFactory::instance().createRisk(type);
+                if (sig) {
+                    sig->init(s->get("params"));
+                    riskSignals.push_back(sig);
+                    WTSLogger::log_by_cat("om_signal", LL_INFO, "Risk signal loaded: {}", type);
+                } else {
+                    WTSLogger::log_by_cat("om_signal", LL_WARN,
+                        "Risk signal not found: {}", type);
+                }
+            }
+        }
+
+        pricer->setAlphaSignals(std::move(alphaSignals));
+        pricer->setRiskSignals(std::move(riskSignals));
+    }
+
+    /// Load the underlying-direction predictor from `predictor.
+    /// underlying_direction` (default off).  Owns the predictor instance.
+    void setupPredictor(wtp::WTSVariant* cfg) {
+        if (!cfg) return;
+
+        WTSVariant* predCfg = cfg->get("predictor");
+        WTSVariant* udCfg = predCfg ? predCfg->get("underlying_direction") : nullptr;
+        if (!udCfg) {
+            WTSLogger::log_by_cat("om_signal", LL_INFO,
+                "No predictor.underlying_direction config — AtmSig forecast slot "
+                "stays empty (AtmSig alpha contributes 0)");
+            return;
+        }
+        if (!udCfg->getBoolean("enable")) {
+            WTSLogger::log_by_cat("om_signal", LL_INFO,
+                "predictor.underlying_direction.enable=false — AtmSig forecast "
+                "slot stays empty");
+            return;
+        }
+
+        std::string type = udCfg->getCString("type");
+        auto pred = createDirectionPredictor(type);
+        if (!pred) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "predictor.underlying_direction type '{}' not found — no "
+                "forecast will be published (AtmSig alpha stays 0)", type);
+            return;
+        }
+        pred->init(udCfg->get("params"));
+        m_dirPredictor = std::move(pred);
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
+            "Direction predictor loaded: {} (forecast slot live; AtmSigSignal "
+            "consumes it with its own max_pred_bps clamp)", type);
+    }
+
+    bool hasPredictor() const { return m_dirPredictor != nullptr; }
+
+    /// Feed the predictor with the GLOBAL underlying price (tick path).
+    void onUnderlyingTick(double nowSec, double price) {
+        if (m_dirPredictor && price > 0)
+            m_dirPredictor->onUnderlyingTick(nowSec, price);
+    }
+
+    /// Publish the bounded forecast into the grid's AtmSig slot (tick path).
+    /// Even a zero/0-confidence forecast is published: it overwrites the slot
+    /// and (with the horizon expiry) guarantees a stalled predictor can never
+    /// leave a stale directional alpha in the quote center.
+    void publishForecast(double nowSec, OptionGrid* grid) {
+        if (!m_dirPredictor || !grid) return;
+
+        const auto fc = m_dirPredictor->forecast(nowSec);
+        grid->setAtmSigForecast(fc.expected_move_bps, nowSec, fc.horizon_sec);
+
+        if (nowSec - m_dirPredictorLastLogSec >= 30.0) {
+            m_dirPredictorLastLogSec = nowSec;
+            WTSLogger::log_by_cat("om_signal", LL_INFO,
+                "DirPredictor: bps={} conf={} ready={} horizon={}s",
+                fc.expected_move_bps, fc.confidence, fc.ready, fc.horizon_sec);
+        }
+    }
+
+private:
+    DirectionPredictorPtr m_dirPredictor;
+    double m_dirPredictorLastLogSec = -1e9;
+};
+
+} // namespace wt_option

@@ -2036,10 +2036,10 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 // price only (never per-expiry underlyings — one series per
                 // predictor), then publish the bounded forecast to the grid
                 // slot consumed by AtmSigSignal.
-                if (_dirPredictor && isUnderlying && tick.price > 0 && _ctx) {
+                if (_signalHost.hasPredictor() && isUnderlying && tick.price > 0 && _ctx) {
                     const double nowSec = _timeService.nowSeconds(_ctx);
-                    _dirPredictor->onUnderlyingTick(nowSec, tick.price);
-                    publishDirectionForecast(nowSec);
+                    _signalHost.onUnderlyingTick(nowSec, tick.price);
+                    _signalHost.publishForecast(nowSec, _grid.get());
                 }
 
                 // Recovery gate: after channel ready/restart we stay in
@@ -3728,76 +3728,9 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
 // ============================================================================
 void HftOptionStrategy::setupSignals()
 {
-    if (!_pricer || !cfgPtr_) return;
-
-    WTSVariant* sigCfg = cfgPtr_->get("signals");
-    if (!sigCfg) {
-        WTSLogger::log_by_cat("om_signal", LL_INFO,
-            "No signals config (alpha.mode resolves per config; legacy wgt_* "
-            "path stays available)");
-        return;
-    }
-
-    std::vector<wt_option::IAlphaSignal::Ptr> alphaSignals;
-    WTSVariant* alphaArr = sigCfg->get("alpha");
-    if (alphaArr && alphaArr->isArray()) {
-        const bool strict = sigCfg->has("strict") ? sigCfg->getBoolean("strict") : true;
-        for (uint32_t i = 0; i < alphaArr->size(); i++) {
-            WTSVariant* s = alphaArr->get(i);
-            if (!s->getBoolean("enable")) continue;
-            std::string type = s->getCString("type");
-            auto sig = wt_option::SignalFactory::instance().createAlpha(type);
-            if (sig) {
-                sig->init(s->get("params"));
-                alphaSignals.push_back(sig);
-                WTSLogger::log_by_cat("om_signal", LL_INFO,
-                    "Alpha signal loaded: {} weight={}", type, sig->getWeight());
-            } else {
-                WTSLogger::log_by_cat("om_signal", LL_ERROR,
-                    "Alpha signal NOT FOUND: {} — config asks for an enabled "
-                    "signal that does not exist", type);
-                if (strict && _compositePricer) {
-                    // Explicit degrade to OFF; never fall back to legacy alpha.
-                    alphaSignals.clear();
-                    _compositePricer->forceAlphaOff();
-                    WTSLogger::log_by_cat("om_signal", LL_ERROR,
-                        "Alpha degraded to OFF (signals.strict=true): refuse "
-                        "to run with a partially-loaded signal set");
-                    break;
-                }
-            }
-        }
-        if (alphaSignals.empty() && _compositePricer
-                && _compositePricer->effectiveAlphaMode() == wt_option::AlphaMode::Signals) {
-            WTSLogger::log_by_cat("om_signal", LL_INFO,
-                "signals.alpha present but no signal enabled/loaded — alpha is OFF "
-                "(signals mode never falls back to legacy alpha)");
-        }
-    }
-
-    std::vector<wt_option::IRiskSignal::Ptr> riskSignals;
-    WTSVariant* riskArr = sigCfg->get("risk");
-    if (riskArr && riskArr->isArray()) {
-        for (uint32_t i = 0; i < riskArr->size(); i++) {
-            WTSVariant* s = riskArr->get(i);
-            if (!s->getBoolean("enable")) continue;
-            std::string type = s->getCString("type");
-            auto sig = wt_option::SignalFactory::instance().createRisk(type);
-            if (sig) {
-                sig->init(s->get("params"));
-                riskSignals.push_back(sig);
-                WTSLogger::log_by_cat("om_signal", LL_INFO, "Risk signal loaded: {}", type);
-            } else {
-                WTSLogger::log_by_cat("om_signal", LL_WARN,
-                    "Risk signal not found: {}", type);
-            }
-        }
-    }
-
-    if (_compositePricer) {
-        _compositePricer->setAlphaSignals(std::move(alphaSignals));
-        _compositePricer->setRiskSignals(std::move(riskSignals));
-    }
+    // §3.1 step 4: delegated to the SignalHost component.
+    if (!_pricer) return;
+    _signalHost.setupSignals(cfgPtr_, _compositePricer.get());
 }
 
 // ============================================================================
@@ -3827,54 +3760,14 @@ void HftOptionStrategy::setupSignals()
 // ============================================================================
 void HftOptionStrategy::setupPredictor()
 {
-    if (!cfgPtr_) return;
-
-    WTSVariant* predCfg = cfgPtr_->get("predictor");
-    WTSVariant* udCfg = predCfg ? predCfg->get("underlying_direction") : nullptr;
-    if (!udCfg) {
-        WTSLogger::log_by_cat("om_signal", LL_INFO,
-            "No predictor.underlying_direction config — AtmSig forecast slot "
-            "stays empty (AtmSig alpha contributes 0)");
-        return;
-    }
-    if (!udCfg->getBoolean("enable")) {
-        WTSLogger::log_by_cat("om_signal", LL_INFO,
-            "predictor.underlying_direction.enable=false — AtmSig forecast "
-            "slot stays empty");
-        return;
-    }
-
-    std::string type = udCfg->getCString("type");
-    auto pred = wt_option::createDirectionPredictor(type);
-    if (!pred) {
-        WTSLogger::log_by_cat("om_signal", LL_ERROR,
-            "predictor.underlying_direction type '{}' not found — no "
-            "forecast will be published (AtmSig alpha stays 0)", type);
-        return;
-    }
-    pred->init(udCfg->get("params"));
-    _dirPredictor = std::move(pred);
-    WTSLogger::log_by_cat("om_signal", LL_INFO,
-        "Direction predictor loaded: {} (forecast slot live; AtmSigSignal "
-        "consumes it with its own max_pred_bps clamp)", type);
+    // §3.1 step 4: delegated to the SignalHost component (owns the predictor).
+    _signalHost.setupPredictor(cfgPtr_);
 }
 
 void HftOptionStrategy::publishDirectionForecast(double nowSec)
 {
-    if (!_dirPredictor || !_grid) return;
-
-    const auto fc = _dirPredictor->forecast(nowSec);
-    // Even a zero/0-confidence forecast is published: it overwrites the slot
-    // and (with the horizon expiry) guarantees a stalled predictor can never
-    // leave a stale directional alpha in the quote center.
-    _grid->setAtmSigForecast(fc.expected_move_bps, nowSec, fc.horizon_sec);
-
-    if (nowSec - _dirPredictorLastLogSec >= 30.0) {
-        _dirPredictorLastLogSec = nowSec;
-        WTSLogger::log_by_cat("om_signal", LL_INFO,
-            "DirPredictor: bps={} conf={} ready={} horizon={}s",
-            fc.expected_move_bps, fc.confidence, fc.ready, fc.horizon_sec);
-    }
+    // §3.1 step 4: delegated to the SignalHost component.
+    _signalHost.publishForecast(nowSec, _grid.get());
 }
 
 
