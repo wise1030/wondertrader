@@ -2380,44 +2380,27 @@ void HftOptionStrategy::setupAsyncCallbacks()
 
             // Underlying-driven compute scheduling (quantbox design):
             // Only reprice when the underlying book changed AND the debounce
-            // interval has elapsed. Option-only ticks update market snapshots
-            // but skip the expensive computeValues pass.
-            // drainPendingQuotes still runs every batch to update quotes
-            // based on the latest market data.
-            bool shouldCompute = _underlyingChanged && (now - _lastComputeTime) >= _minComputeInterval;
-            // Also compute if a trade/position/order event marked _needsRefresh
-            // and the debounce interval has elapsed (even without underlying tick).
-            if (_needsRefresh && !shouldCompute && (now - _lastComputeTime) >= _minComputeInterval) {
-                shouldCompute = true;
-            }
-            if (shouldCompute) {
-                _lastComputeTime = now;
-                _underlyingChanged = false;
-                _needsRefresh = false;
-
-                // B13: worker only captures a small value snapshot. Scenario
-                // evaluation runs on the independent AsyncStress thread.
-                submitAsyncStress(now);
-
-                if (_compositePricer)
-                    _compositePricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
-                // P1 batch-3.2: push per-expiry intensity spread multipliers.
-                if (_intensityEnable && _compositePricer) {
-                    for (const auto& [exp, est] : _intensity)
-                        _compositePricer->setIntensityMultiplier(exp, est.spreadMultiplier());
-                }
-                _grid->computeValues(_pricer.get());
-
-                // (v3: the panic propagation block moved OUT of this
-                // shouldCompute branch — see the ungated copy right after
-                // checkRiskLimitsEx. Its old position left the breach latch
-                // unevaluated whenever the underlying-book debounce skipped a
-                // compute pass; observed 0 Panic transitions across 4
-                // production days with vega pinned at 1.7× the limit.)
-
-                // A2: periodic Greeks / daily-loss limits (non-hot-path)
-                // refresh() is auto-triggered by OptionGrid::__notifyComputeCompleted
-                // -> CTG::onComputeValuesCompleted -> refresh(). No explicit call needed.
+            // interval has elapsed. §3.1 step 5g: delegated to QuotePipelineHost.
+            {
+                wt_option::QuotePipelineHost::ComputeCtx cc;
+                cc.underlyingChanged = &_underlyingChanged;
+                cc.needsRefresh = &_needsRefresh;
+                cc.lastComputeTime = &_lastComputeTime;
+                cc.minComputeInterval = _minComputeInterval;
+                cc.submitAsyncStress = [this, now]() { submitAsyncStress(now); };
+                cc.setMarketTime = [this, nowMs]() {
+                    if (_compositePricer)
+                        _compositePricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
+                };
+                cc.pushIntensityMultipliers = [this]() {
+                    // P1 batch-3.2: push per-expiry intensity spread multipliers.
+                    if (_intensityEnable && _compositePricer) {
+                        for (const auto& [exp, est] : _intensity)
+                            _compositePricer->setIntensityMultiplier(exp, est.spreadMultiplier());
+                    }
+                };
+                cc.computeValues = [this]() { _grid->computeValues(_pricer.get()); };
+                wt_option::QuotePipelineHost::runComputeValues(now, cc);
             }
 
             // B7: Publish attributes (already collected in fused pass above)

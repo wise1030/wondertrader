@@ -287,6 +287,43 @@ public:
         std::function<void(uint8_t, const std::string&)> uiAlert;
     };
 
+    // ------------------------------------------------------------------
+    // Increment 5g: underlying-driven compute scheduling (quantbox design),
+    // extracted verbatim from on_batch_complete.
+    // ------------------------------------------------------------------
+    struct ComputeCtx {
+        bool* underlyingChanged = nullptr;   // read + write
+        bool* needsRefresh = nullptr;        // read + write
+        double* lastComputeTime = nullptr;   // read + write
+        double minComputeInterval = 0;
+        std::function<void()> submitAsyncStress;
+        std::function<void()> setMarketTime;
+        std::function<void()> pushIntensityMultipliers;
+        std::function<void()> computeValues;
+    };
+
+    /// Reprice only when the underlying book changed AND the debounce elapsed
+    /// (or a trade/position/order event marked needsRefresh).  Returns true
+    /// when a compute pass ran.  drainPendingQuotes runs every batch regardless.
+    static bool runComputeValues(double now, ComputeCtx& c) {
+        bool shouldCompute = *c.underlyingChanged
+            && (now - *c.lastComputeTime) >= c.minComputeInterval;
+        if (*c.needsRefresh && !shouldCompute
+            && (now - *c.lastComputeTime) >= c.minComputeInterval)
+            shouldCompute = true;
+        if (!shouldCompute) return false;
+        *c.lastComputeTime = now;
+        *c.underlyingChanged = false;
+        *c.needsRefresh = false;
+        // B13: worker only captures a small value snapshot; scenario
+        // evaluation runs on the independent AsyncStress thread.
+        c.submitAsyncStress();
+        c.setMarketTime();
+        c.pushIntensityMultipliers();
+        c.computeValues();
+        return true;
+    }
+
     /// v4.1 panic propagation — UNGATED.  Trigger sources: pricerPanic
     /// (toxicity/PnL signals) and checkerPanic (fill-price deviation).  The
     /// reducing-channel failure is NOT a panic source (account/ops state).
