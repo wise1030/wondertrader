@@ -590,6 +590,8 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **§2.3 PnL 状态 checkpoint（afbc2849）**：PnlTracker 新增 Checkpoint{realizedPnl,position,costBasis,turnover,fillsz}+checkpointState/restoreState（position 从 checkpoint 恢复并标记 _pnlInited 防柜台快照抹掉）；PnlCheckpoint 组件（rapidjson 序列化到 generated/pnl_checkpoint_<tdate>.json）；策略周期 checkpoint（300s）+ session begin restore——解决日亏限额跨重启丢失盘前亏损（12-04 事故族）。test_pnl_checkpoint（round-trip/restore/缺文件）+ ctest 14/14 + golden 验证。后续：GARCH/alpha EMA checkpoint、PositionBook 交叉校验。
 
+**§2.7 alpha 标定闭环（c95ebd7c，AtmSig 灰度前置）**：独立 _dirPredEvaluator 专评估 DirectionPredictor forecast（与 naive/scanner 喂入分离，指标干净）；SignalHost::publishForecast 喂 onPrediction(underlying×(1+bps×1e-4), horizon)，tick 喂 onRealized，60s 校准报告；快照加 dirPredResolved/dirPredHitRate/dirPredMae（前端同步）——AtmSig 灰度门读这些指标。test_dir_pred_calibration（方向命中/MAE/hitRate）+ ctest 14/14 + npm run check + golden 验证。后续：ema_slope 参数 grid 回放标定报告（灰度上线前专项）。
+
 **§2.3 后续·GARCH-lite checkpoint（c2799b5a）**：GarchLiteEstimator 新增 Checkpoint{var,annVol,samples,lastPrice,lastSampleTs}+checkpointState/restoreState（config 不恢复仅状态）；策略 300s checkpoint + session begin restore——同日重启 GARCH vol 锚免冷启动（复用 PnlCheckpoint 模式）。test_garch_checkpoint（restore 即出 vol+递归继续）+ ctest 14/14 + golden 验证。注：GARCH 生产 garch_weight=0，本 checkpoint 为启用后重启连续性兜底。§2.3 剩余：alpha EMA checkpoint（信号未启用，moot）、PositionBook 交叉校验。
 
 **§1.2 后续·TwapHedgeExecuteUnit（89f54bec）**：时间切片对冲算法——每次决策只对当前 excess 的 sliceFraction（默认 0.25）下单，完整对冲经 coordinator 重复调用（冷却间隔）时间切片完成，降低市场冲击；无状态设计。工厂注册 "twap"，setExecuteUnit 即切换。test_hedge_coordinator 新增 TWAP 用例（1500delta→3 lots vs 全量 5 lots 明确区分）+ 工厂解析，ctest 14/14 + golden 验证。后续：min-impact/flatten/减仓 ExecuteUnit。
