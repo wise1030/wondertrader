@@ -63,6 +63,7 @@ export interface ExpiryView {
   fwd: number | null;
   fwdReady: boolean;
   fitReady: boolean;
+  curvesReady?: boolean;   // MarketReadiness curve-confirmation (startup-confirm)
   underlyingValid: boolean;
   atmVol: number | null;
   atmVolSprd: number | null;
@@ -129,6 +130,13 @@ export interface RiskView {
   sessionStopInSec: number | null;
   liveByTag?: number[];    // per-source live orders (batch-4.3)
   fillsByTag?: number[];   // per-source today's fills
+  severity?: number;       // C6: worst |exposure|/limit ratio (panel pending)
+  // P0-3: order-journal reconcile (unknown-live observability)
+  reconcile?: {
+    expectedLive: number;      // journal expected-live at session begin
+    knownSurvivor: number;     // broker survivors reconciled to the journal
+    unknownLive: number;       // broker orders with NO journal record
+  };
 }
 
 export interface PredView {

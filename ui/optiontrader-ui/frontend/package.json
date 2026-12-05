@@ -8,6 +8,7 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
     "test": "vitest run",
+    "check": "npm run typecheck && npm run test && python3 ../check_protocol_sync.py",
     "lint": "eslint .",
     "preview": "vite preview"
   },
