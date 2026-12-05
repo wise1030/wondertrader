@@ -40,8 +40,16 @@ grep "session_end:" "$LOG" | strip | grep "total_ticks"
 # "session open" BLOCK family only (per-session gating is structural); the
 # "insufficient valid market points" flavor is fit-conditioned and observed
 # to vary run-to-run even under error_rate=0 — excluded.
+# P0-7 follow-up (2026-12-05): the per-expiry "BLOCKED — session open"
+# TRANSITION lines are ALSO fit-conditioned — setExpiryFitReady logs only on
+# a true->false transition, so the count equals the number of expiries the
+# ASYNC vol fit happened to complete last session (worker-backlog timing
+# noise, observed 3 vs 2 across identical-.so runs).  Exclude them and keep
+# the deterministic per-session summary ("N expiries blocked at session
+# open", emitted unconditionally once per session open).
 grep "MarketReadiness" "$LOG" | strip \
     | grep "session open" \
+    | grep -v "BLOCKED" \
     | sed -E 's/expiry [0-9]+ /expiry N /'
 # --- queue integrity ------------------------------------------------------
 # From the CSV sidecar (deterministic, survives the exit race) when present;
