@@ -576,6 +576,8 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **步 2 进展（f26f49e5，增量 2a）**：ChannelRecoveryController 组件已抽取 channel 回调（channel_ready/channel_lost 恢复编排：状态转换/sweep/OTG 计数重置/guard 重置/OQM 计数恢复），Hooks 注入 13 个策略依赖，编排与日志逐字保留（含 P1-2026-11-19/P0-2026-11-24/④c/L2b 修复语义），ctest 14/14 + golden 验证行为等价。
 
+**步 2 完成（f352bb18，增量 2b）**：session begin/end 处理器（~280 行、~27 操作）已迁入 ChannelRecoveryController——SessionHooks 27 个分组高级回调（clock/journal/state/grid/OTG/guards/analysis/OQM/PnL/orderRegistry/hotParams/duty/readiness/riskSignals/scanners/expSim/attrPub/valWriter/quoteStats/dailyOpen + end 分支全量），onSessionBegin/onSessionEnd 编排方法逐字保留全部修复语义（B07/B20/B20b/P1-5/P0-2026-11-25/P1-audit/L2b）与日志。ctest 14/14 + golden（session 生命周期行为等价）验证。**§3.1 步 2 完成**：ChannelRecoveryController 拥有 channel 回调(2a)+session 编排(2b)。
+
 **步 2b（session 处理器）规模评估（诚实）**：session begin/end 处理器（:3326-3530+，~200 行）触及 ~25 个子系统（timeService/order journal/setState/grid/ExpiryLifecycle/OTG/guards/backoff/analysisRecorder/PnL trackers/positionBook/orderRegistry/hotParams/duty/AEP/readiness/riskSignals/scanners/expSim/attrPub/valWriter/quoteStats/dailyOpen + end 分支），是分解中最大单块，需 ~25 回调注入。session 边界行为（PnL 重置/计数恢复/readiness 门）生产关键，宜以独立专项谨慎推进（非长回合尾声）。
 
 **步 2（ChannelRecovery）复杂度评估（诚实）**：远比 ParamRegistry 纠缠——channel 回调（:3694-3761）触及 _tstate/_positionBook/setState/stra_cancel_all sweep/_channelDown/_otg->onChannelReady/_positionGuards/_forbiddenBackoff/_oqmCountersRestored，加上 session 处理器与 recovery_first_underlying_tick 状态机（:2033-2051），全部深植生产关键恢复/报价门路径。抽取需 10+ 回调且风险高（恢复流程是 12-04 事故修复的核心路径），宜以独立专项谨慎推进（非长回合尾声）。
