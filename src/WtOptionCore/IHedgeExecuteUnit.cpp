@@ -9,6 +9,8 @@ namespace wt_option {
 HedgeExecuteUnitPtr createHedgeExecuteUnit(const std::string& type) {
     if (type == "delta_threshold" || type.empty())
         return std::make_shared<DeltaHedgeExecuteUnit>();
+    if (type == "twap")
+        return std::make_shared<TwapHedgeExecuteUnit>();
     return nullptr;
 }
 

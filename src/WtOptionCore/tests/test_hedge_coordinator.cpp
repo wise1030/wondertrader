@@ -1,5 +1,6 @@
 // Phase 2: DeltaHedgeCoordinator in-flight/cooldown acceptance.
 #include "../OptionHedgeCoordinator.h"
+#include "../IHedgeExecuteUnit.h"
 #include <iostream>
 #include <cstdlib>
 
@@ -94,6 +95,31 @@ int main()
         ASSERT_TRUE(hc2.check(2.0, -150.0));
         ASSERT_EQ(sentPx, 92440.0);
         hc2.onTerminal(nid - 1);
+    }
+
+    // §1.2: TWAP execute unit — fires a FRACTION of the excess per call
+    // (time-sliced), vs delta_threshold's full-excess single shot.
+    {
+        int sent2 = 0;
+        uint32_t lastQty2 = 0;
+        OptionHedgeCoordinator hc3;
+        hc3.configure(cfg, 300.0, "IF",
+            [&](const std::string&, bool, double, uint32_t qty) {
+                ++sent2; lastQty2 = qty; return std::vector<uint32_t>{900 + sent2};
+            },
+            [](const std::string&) { return 4000.0; });
+        auto twap = std::make_shared<TwapHedgeExecuteUnit>(0.5);
+        hc3.setExecuteUnit(twap);
+        // excess 1500 delta = 5 lots full; TWAP slice 0.5 -> 750 delta -> ceil(2.5)=3 lots.
+        ASSERT_TRUE(hc3.check(100.0, 1500.0));
+        ASSERT_EQ(sent2, 1);
+        ASSERT_EQ(lastQty2, 3u);   // delta_threshold would fire 5 (capped)
+        // Factory: "twap" resolves to a TwapHedgeExecuteUnit.
+        auto u = createHedgeExecuteUnit("twap");
+        ASSERT_TRUE(u && u->getName() == "twap");
+        auto d = createHedgeExecuteUnit("delta_threshold");
+        ASSERT_TRUE(d && d->getName() == "delta_threshold");
+        ASSERT_TRUE(createHedgeExecuteUnit("nope") == nullptr);
     }
 
     std::cout << "  PASS" << std::endl;
