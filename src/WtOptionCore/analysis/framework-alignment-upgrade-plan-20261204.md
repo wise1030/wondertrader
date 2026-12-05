@@ -590,6 +590,8 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **§2.3 PnL 状态 checkpoint（afbc2849）**：PnlTracker 新增 Checkpoint{realizedPnl,position,costBasis,turnover,fillsz}+checkpointState/restoreState（position 从 checkpoint 恢复并标记 _pnlInited 防柜台快照抹掉）；PnlCheckpoint 组件（rapidjson 序列化到 generated/pnl_checkpoint_<tdate>.json）；策略周期 checkpoint（300s）+ session begin restore——解决日亏限额跨重启丢失盘前亏损（12-04 事故族）。test_pnl_checkpoint（round-trip/restore/缺文件）+ ctest 14/14 + golden 验证。后续：GARCH/alpha EMA checkpoint、PositionBook 交叉校验。
 
+**§1.5 后续·回放改单往返延迟模型（0d6d57a2，§1.5 全部关闭）**：HftMocker（期权 MM 回放路径）+MatchEngine（执行器回测路径）双路 `order_latency_ms` 门——下单盖 unix-ms 时间戳，撮合前跳过未达延迟的订单（on_order 确认仍即时）；默认 0=legacy 全既有回测零变化。验证：ctest 14/14 + golden 双配置基线一致 + 功能验证（2000ms 门使首笔成交 21:05:49→21:06:43 且成交集变化，端到端生效）。MM 回测保真度可按需开启（如 order_latency_ms=500 模拟柜台往返）。
+
 **P3·跨市场 finder 泛化（94b49312）**：ListedStrikeFinder 数据驱动行权价网格（从发现合约解析，构造即真值，免疫规则变更/新挂牌，全交易所通用）+ parseRawOptionCode（SHFE/DCE/INE/GFEX/CFFEX 4 位月，CZCE 3 位月跳过）；wireStrikeFinders 泛化——CFFEX/DCE 保留规则 finder，其余交易所按到期月构建（≥2 档才接线），SHFE cu 冷启动 refPrice 吸附确定性。测试最近档/区间/解析/退化 + ctest 14/14 + golden。
 
 **P3·实盘对账（4b5677a9，关闭）**：三层对账体系核查——订单级（P0-3 journal reconcile）+持仓级（PositionGuard internal-vs-broker tolerance/clamp/disable 已全接线喂入）+重启级（§2.3 checkpoint 交叉校验）均在；唯一缺口 PositionGuard::setDiscrepancyCallback 生产未接线（分叉只进 om_risk 日志）——wirePositionGuardAlert 三处创建点统一接 discrepancy→om_recovery ERROR+pushUiAlert(level 2) UI 告警。ctest 14/14 + golden。**P3 仅剩多策略实例（方案明确'只登记不实施'）。**
