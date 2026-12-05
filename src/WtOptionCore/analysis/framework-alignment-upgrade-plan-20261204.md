@@ -586,7 +586,7 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 - 5a（073d76bd）：combo 订单超时扫描+生命周期修剪 → manageComboTimeouts。
 - 5b（e8d9f837）：analysis sidecar 记录（vol 序列+组合希腊/PnL）→ recordAnalysis。
 - 5c（7e393381）：qstream 捕获（期权簿+期货簿）→ recordQstream。
-每增量 ctest 14/14 + golden 验证。已抽出 6 块：5a combo 超时、5b analysis 记录、5c qstream 记录、5d PnL/marking 融合循环（markAndComputePnl）、5e PnL 链诊断+PnlLimit 喂入（pnlChainDiag/feedPnlLimitSignal）、5f 恐慌传播（propagatePanic，v4.1 MARKET 冲击电平触发自动恢复语义逐字保留）。剩余核心块：computeValues 编排（shouldCompute 门+submitAsyncStress+setMarketTime+intensity+computeValues）、CTG refresh/drain、checkRiskLimitsEx/checkMarginLimits、market freshness 门、position 同步、属性发布——深度纠缠，为后续增量。
+每增量 ctest 14/14 + golden 验证。已抽出 6 块：5a combo 超时、5b analysis 记录、5c qstream 记录、5d PnL/marking 融合循环（markAndComputePnl）、5e PnL 链诊断+PnlLimit 喂入（pnlChainDiag/feedPnlLimitSignal）、5f 恐慌传播（propagatePanic，v4.1 MARKET 冲击电平触发自动恢复语义逐字保留）。已抽出 11 块：5a combo 超时、5b analysis 记录、5c qstream 记录、5d PnL/marking 融合循环、5e PnL 链诊断+PnlLimit 喂入、5f 恐慌传播、5g computeValues 编排（runComputeValues）、5h market freshness 门（applyMarketFreshnessGate）、5i position 同步（syncPositions）、5j 风险检查编排（runRiskChecks）、5k GARCH blend（runGarchBlend）。每增量 ctest 14/14 + golden 验证。剩余均为 1-5 行小块（属性发布/predEvaluator/valWriter/triggerEngine/CTG drain）或已组件化（UI 命令/热参数/异步拟合压力）或深纠缠（reducing alert/OQM dump/批指标/UI 快照尾）——增量价值递减，on_batch_complete 已从 ~510 行降至 ~200 行。
 
 **步 2b（session 处理器）规模评估（诚实）**：session begin/end 处理器（:3326-3530+，~200 行）触及 ~25 个子系统（timeService/order journal/setState/grid/ExpiryLifecycle/OTG/guards/backoff/analysisRecorder/PnL trackers/positionBook/orderRegistry/hotParams/duty/AEP/readiness/riskSignals/scanners/expSim/attrPub/valWriter/quoteStats/dailyOpen + end 分支），是分解中最大单块，需 ~25 回调注入。session 边界行为（PnL 重置/计数恢复/readiness 门）生产关键，宜以独立专项谨慎推进（非长回合尾声）。
 
