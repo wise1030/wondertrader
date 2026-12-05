@@ -2250,9 +2250,14 @@ void HftOptionStrategy::setupAsyncCallbacks()
 
         // v3-GARCH-lite: refresh the second ATM-vol anchor (O(1) per batch,
         // worker-owned estimator; garch_weight=0 keeps the fitted atmVol).
-        if (_blackPricer && _grid) {
-            _blackPricer->setGarchBlend(_garchWeight,
-                _garchEstimator.update(nowUngated, _grid->getUnderlyingPrice()));
+        // §3.1 step 5k: delegated to QuotePipelineHost.
+        {
+            wt_option::QuotePipelineHost::GarchCtx gc;
+            gc.blackPricer = _blackPricer.get();
+            gc.estimator = &_garchEstimator;
+            gc.garchWeight = _garchWeight;
+            gc.underlyingPrice = _grid ? _grid->getUnderlyingPrice() : 0.0;
+            wt_option::QuotePipelineHost::runGarchBlend(nowUngated, gc);
         }
 
         // v4.1: panic propagation — UNGATED (was inside shouldCompute; the

@@ -27,6 +27,8 @@
 #include "OptionRisk.h"
 #include "OptionTradingData.h"
 #include "AttributePublisher.h"
+#include "GarchLiteEstimator.h"
+#include "OptionPricer2.h"
 #include "OptionScanCoordinator.h"
 #include "OptionTradingGrid.h"
 #include "PositionBook.h"
@@ -286,6 +288,25 @@ public:
         std::function<void()> scannersStart;
         std::function<void(uint8_t, const std::string&)> uiAlert;
     };
+
+    // ------------------------------------------------------------------
+    // Increment 5k: GARCH-lite second ATM-vol anchor refresh, extracted
+    // verbatim from on_batch_complete (v3-GARCH-lite, borrow plan §1).
+    // ------------------------------------------------------------------
+    struct GarchCtx {
+        OptionPricer2* blackPricer = nullptr;   // OptionPricer2::setGarchBlend
+        GarchLiteEstimator* estimator = nullptr;
+        double garchWeight = 0;      // 0 = keep the fitted atmVol
+        double underlyingPrice = 0;
+    };
+
+    /// Refresh the second ATM-vol anchor (O(1) per batch, worker-owned
+    /// estimator); garch_weight=0 keeps the fitted atmVol.
+    static void runGarchBlend(double nowSec, GarchCtx& c) {
+        if (c.blackPricer && c.estimator)
+            c.blackPricer->setGarchBlend(c.garchWeight,
+                c.estimator->update(nowSec, c.underlyingPrice));
+    }
 
     // ------------------------------------------------------------------
     // Increment 5j: periodic risk checks orchestration, extracted verbatim
