@@ -11,6 +11,7 @@ set(OPTION_CORE_SOURCES
     # Skeleton
     HftOptionStrategy.cpp
     HftOptionStraFact.cpp
+    AbiVersion.cpp
     OptionAsyncEventProcessor.cpp
     OptionScanCoordinator.cpp
     OptionHedgeCoordinator.cpp
@@ -111,6 +112,7 @@ set(OPTION_CORE_SOURCES
 
 set(OPTION_CORE_HEADERS
     HftOptionStrategy.h
+    WtOptionCoreVersion.h
     OptionScanCoordinator.h
     OptionHedgeCoordinator.h
     OptionExpiryLifecycle.h
@@ -202,6 +204,22 @@ set(OPTION_CORE_HEADERS
 )
 
 add_library(WtOptionCore SHARED ${OPTION_CORE_SOURCES} ${OPTION_CORE_HEADERS})
+
+# ABI version stamp (P2/§2.8, framework-alignment-upgrade-plan-20261204):
+# hash of the public headers, computed at configure time and compiled into
+# BOTH the .so and the test binaries (PUBLIC definition propagates to linked
+# test targets).  The .so exports it (AbiVersion.cpp); a stale test binary
+# linked against a rebuilt .so detects the mismatch at startup with a clear
+# "rebuild tests" error instead of a cryptic ABI abort (AGENTS.md 假阴性/假阳性).
+# Re-configure picks up header changes (the deploy flow always re-configures).
+set(_abi_hash_input "")
+foreach(_h ${OPTION_CORE_HEADERS})
+    file(SHA256 "${CMAKE_CURRENT_SOURCE_DIR}/${_h}" _h_hash)
+    string(APPEND _abi_hash_input "${_h_hash}")
+endforeach()
+string(SHA256 WT_OPTIONCORE_ABI_HASH "${_abi_hash_input}")
+target_compile_definitions(WtOptionCore PUBLIC WT_OPTIONCORE_ABI_HASH="${WT_OPTIONCORE_ABI_HASH}")
+message(STATUS "WtOptionCore ABI hash: ${WT_OPTIONCORE_ABI_HASH}")
 
 # Warnings (audit 2026-11-13 v2 T1-7): full -Wall/-Wextra on the library in
 # every build type.  Two deliberate, documented relaxations:
@@ -373,3 +391,15 @@ target_link_libraries(test_uibridge PRIVATE WtOptionCore WtCore WTSTools WTSUtil
 target_include_directories(test_uibridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_uibridge COMMAND test_uibridge)
 target_include_directories(test_replay_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# ABI self-check (P2/§2.8): force-include the startup verifier into every
+# test binary so a stale test binary (public headers changed, .so rebuilt,
+# tests not) aborts at startup with a clear "rebuild tests" message instead
+# of a cryptic ABI failure.  See WtOptionCoreAbiCheck.h.
+get_property(_option_core_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t ${_option_core_targets})
+    if(_t MATCHES "^test_")
+        target_compile_options(${_t} PRIVATE
+            -include ${CMAKE_CURRENT_SOURCE_DIR}/WtOptionCoreAbiCheck.h)
+    endif()
+endforeach()
