@@ -815,6 +815,9 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
 
     // R-P1: prediction accuracy loop closure + R9 command bus
     _predEvaluator.setGetTimeFn([this]() { return _ctx ? _timeService.nowSeconds(_ctx) : 0.0; });
+    // §2.7: direction-predictor calibration evaluator (separate instance).
+    _dirPredEvaluator.setGetTimeFn([this]() { return _ctx ? _timeService.nowSeconds(_ctx) : 0.0; });
+    _signalHost.setPredictionEvaluator(&_dirPredEvaluator);
     registerCommands();
 
     setupGrid();
@@ -2042,6 +2045,8 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     const double nowSec = _timeService.nowSeconds(_ctx);
                     _signalHost.onUnderlyingTick(nowSec, tick.price);
                     _signalHost.publishForecast(nowSec, _grid.get());
+                    // §2.7: resolve due direction forecasts against the realized underlying.
+                    _dirPredEvaluator.onRealized(tick.price);
                 }
 
                 // Recovery gate: after channel ready/restart we stay in
@@ -2389,6 +2394,8 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // R-P1: periodic accuracy report
             wt_option::QuotePipelineHost::runPredEvaluatorReport(
                 [this]() { _predEvaluator.maybeReport(60.0); });
+            // §2.7: direction-predictor calibration report (separate metrics).
+            if (_signalHost.hasPredictor()) _dirPredEvaluator.maybeReport(60.0);
             // P1 batch-6.0: analysis sidecars (self-throttled to 1 row/min)
             // §3.1 step 5b: delegated to QuotePipelineHost.
             {
@@ -5911,6 +5918,10 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.predHitRate = _predEvaluator.hitRate();
     v.predMae = _predEvaluator.meanAbsError();
     v.scanResolved = _predEvaluator.scanResolvedCount();
+    // §2.7: direction-predictor calibration metrics
+    v.dirPredResolved = _dirPredEvaluator.resolvedCount();
+    v.dirPredHitRate = _dirPredEvaluator.hitRate();
+    v.dirPredMae = _dirPredEvaluator.meanAbsError();
     v.scanHitRate = _predEvaluator.scanHitRate();
     v.scanIc = _predEvaluator.scanIC();
 

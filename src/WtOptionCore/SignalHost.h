@@ -17,6 +17,7 @@
 
 #include "CompositeOptionPricer.h"
 #include "OptionGrid.h"
+#include "PredictionEvaluator.h"
 #include "Signals/DirectionPredictor.h"
 #include "Signals/SignalFactory.h"
 
@@ -144,6 +145,12 @@ public:
 
     bool hasPredictor() const { return m_dirPredictor != nullptr; }
 
+    /// §2.7 alpha 标定闭环: feed the direction predictor's forecasts to a
+    /// PredictionEvaluator so ema_slope accuracy (hit rate / MAE) can be
+    /// calibrated before the AtmSig gray release.  The evaluator resolves
+    /// against the realized underlying price.
+    void setPredictionEvaluator(PredictionEvaluator* pe) { m_predEval = pe; }
+
     /// Feed the predictor with the GLOBAL underlying price (tick path).
     void onUnderlyingTick(double nowSec, double price) {
         if (m_dirPredictor && price > 0)
@@ -160,6 +167,17 @@ public:
         const auto fc = m_dirPredictor->forecast(nowSec);
         grid->setAtmSigForecast(fc.expected_move_bps, nowSec, fc.horizon_sec);
 
+        // §2.7: score the forecast (predictedForward = und * (1 + bps*1e-4))
+        // against the realized underlying for the calibration report.
+        if (m_predEval) {
+            const double und = grid->getUnderlyingPrice();
+            if (und > 0) {
+                const double predictedForward = und * (1.0 + fc.expected_move_bps * 1e-4);
+                m_predEval->onPrediction(predictedForward,
+                                         fc.horizon_sec > 0 ? fc.horizon_sec : 30.0);
+            }
+        }
+
         if (nowSec - m_dirPredictorLastLogSec >= 30.0) {
             m_dirPredictorLastLogSec = nowSec;
             WTSLogger::log_by_cat("om_signal", LL_INFO,
@@ -171,6 +189,7 @@ public:
 private:
     DirectionPredictorPtr m_dirPredictor;
     double m_dirPredictorLastLogSec = -1e9;
+    PredictionEvaluator* m_predEval = nullptr;   // §2.7 (not owned)
 };
 
 } // namespace wt_option

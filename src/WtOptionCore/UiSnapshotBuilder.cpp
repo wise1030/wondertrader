@@ -403,6 +403,10 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("scanResolved"); w.Uint(v.scanResolved);
     w.numOrNull("scanHitRate", v.scanHitRate);
     w.numOrNull("scanIc", v.scanIc);
+    // §2.7: direction-predictor calibration metrics
+    w.key("dirPredResolved"); w.Uint(v.dirPredResolved);
+    w.numOrNull("dirPredHitRate", v.dirPredHitRate);
+    w.numOrNull("dirPredMae", v.dirPredMae);
     w.EndObject();
     w.key("perf"); w.StartObject();
     w.key("batchP50"); w.numOrNull(v.batchP50);

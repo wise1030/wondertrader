@@ -229,6 +229,10 @@ struct UiSnapshotView
     // P1 batch-6.4: prediction accuracy (forward 30s + scanner convergence)
     uint32_t predResolved = 0, scanResolved = 0;
     double predHitRate = 0, predMae = 0, scanHitRate = 0, scanIc = 0;
+    // §2.7: DirectionPredictor (ema_slope) calibration metrics — the AtmSig
+    // gray-release gate reads these (hit rate / MAE of the direction forecast).
+    uint32_t dirPredResolved = 0;
+    double dirPredHitRate = 0, dirPredMae = 0;
 
     // Health
     double batchP50 = 0, batchP95 = 0, batchP99 = 0;   // microseconds

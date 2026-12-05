@@ -1682,6 +1682,38 @@ void test_prediction_evaluator() {
 }
 
 // ============================================================================
+// §2.7: direction-predictor calibration — forecast (bps) -> predictedForward
+// scored against the realized underlying (the AtmSig gray-release gate metric)
+// ============================================================================
+void test_dir_pred_calibration() {
+    std::cout << "=== test_dir_pred_calibration ===" << std::endl;
+    wt_option::PredictionEvaluator ev;
+    double now = 100.0;
+    ev.setGetTimeFn([&]{ return now; });
+
+    // ema_slope forecasts +5 bps on underlying 90000 -> predictedForward up.
+    const double und = 90000.0;
+    const double bps = 5.0;
+    ev.onRealized(und);
+    ev.onPrediction(und * (1.0 + bps * 1e-4), 30.0);   // +5bps over 30s
+
+    now += 31.0;
+    ev.onRealized(und * 1.0004);          // realized +4bps (up) -> direction hit
+    ASSERT_EQ(ev.resolvedCount(), (uint32_t)1);
+    ASSERT_TRUE(ev.hitRate() > 99.0);     // 1/1 hit
+    // MAE = |realized - predicted| = |90036 - 90045| = 9
+    ASSERT_TRUE(std::fabs(ev.meanAbsError() - 9.0) < 1e-6);
+
+    // A down forecast that realizes down -> another hit.
+    ev.onPrediction(und * (1.0 - 3.0 * 1e-4), 30.0);   // -3bps
+    now += 31.0;
+    ev.onRealized(und * 0.9998);          // realized -2bps (down) -> hit
+    ASSERT_EQ(ev.resolvedCount(), (uint32_t)2);
+    ASSERT_TRUE(ev.hitRate() > 99.0);     // 2/2
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
 // R9: CommandBus dispatch
 // ============================================================================
 void test_command_bus() {
@@ -4010,6 +4042,7 @@ int main() {
     test_gvv_closed_form();
     test_gvv_general_alpha_round_trip();
     test_prediction_evaluator();
+    test_dir_pred_calibration();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

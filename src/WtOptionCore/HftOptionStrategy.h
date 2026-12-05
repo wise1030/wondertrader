@@ -592,6 +592,9 @@ private:
 
     // R-P1: prediction accuracy loop closure
     wt_option::PredictionEvaluator _predEvaluator;
+    // §2.7: dedicated evaluator for the DirectionPredictor's forecasts (clean
+    // ema_slope calibration metrics, separate from the naive/scanner feed).
+    wt_option::PredictionEvaluator _dirPredEvaluator;
 
     // Phase 2: scenario stress (delta-gamma-vega-theta) on the portfolio book
     wt_option::StressAnalyzer _stress;       // immutable scenario source after init

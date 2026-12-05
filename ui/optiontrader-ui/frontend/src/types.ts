@@ -149,6 +149,10 @@ export interface PredView {
   scanResolved: number;
   scanHitRate: number | null;
   scanIc: number | null;
+  // §2.7: DirectionPredictor (ema_slope) calibration metrics
+  dirPredResolved?: number;
+  dirPredHitRate?: number | null;
+  dirPredMae?: number | null;
 }
 
 export interface PerfView {
