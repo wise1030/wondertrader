@@ -574,6 +574,10 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **分解步 1 完成（5a947931）**：setHotParam 路由已迁入（SetParamHooks bundle 注入 7 回调），ParamRegistry 组件现拥有 存储+查找+持久化+审计+PARAMRESET+SETPARAM 全引擎（~500 行迁出 HftOptionStrategy）。hot-param 全套测试 + golden 验证行为等价。applyHotParams（消费者）与 applyParamRangesFromConfig 留策略（后续增量）。
 
+**步 2 进展（f26f49e5，增量 2a）**：ChannelRecoveryController 组件已抽取 channel 回调（channel_ready/channel_lost 恢复编排：状态转换/sweep/OTG 计数重置/guard 重置/OQM 计数恢复），Hooks 注入 13 个策略依赖，编排与日志逐字保留（含 P1-2026-11-19/P0-2026-11-24/④c/L2b 修复语义），ctest 14/14 + golden 验证行为等价。
+
+**步 2b（session 处理器）规模评估（诚实）**：session begin/end 处理器（:3326-3530+，~200 行）触及 ~25 个子系统（timeService/order journal/setState/grid/ExpiryLifecycle/OTG/guards/backoff/analysisRecorder/PnL trackers/positionBook/orderRegistry/hotParams/duty/AEP/readiness/riskSignals/scanners/expSim/attrPub/valWriter/quoteStats/dailyOpen + end 分支），是分解中最大单块，需 ~25 回调注入。session 边界行为（PnL 重置/计数恢复/readiness 门）生产关键，宜以独立专项谨慎推进（非长回合尾声）。
+
 **步 2（ChannelRecovery）复杂度评估（诚实）**：远比 ParamRegistry 纠缠——channel 回调（:3694-3761）触及 _tstate/_positionBook/setState/stra_cancel_all sweep/_channelDown/_otg->onChannelReady/_positionGuards/_forbiddenBackoff/_oqmCountersRestored，加上 session 处理器与 recovery_first_underlying_tick 状态机（:2033-2051），全部深植生产关键恢复/报价门路径。抽取需 10+ 回调且风险高（恢复流程是 12-04 事故修复的核心路径），宜以独立专项谨慎推进（非长回合尾声）。
 
 **P1 剩余（大型/需专注）**：§3.1 分解(ParamRegistry/ChannelRecovery/Hedge/SignalHost/QuotePipelineHost 五步)、SLOW/Stress 出热路径(20-70ms p90 尖峰, 需快照化后台化)、TelemetryBus+事件QoS、IRiskSource 注册链(含限位行动语义拍板——**需用户决策**)、HedgeExecuteUnit 工厂化。
