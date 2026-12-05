@@ -20,6 +20,7 @@
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <string>
@@ -45,6 +46,12 @@ public:
             w.EndObject();
         }
         w.EndObject();
+        // 2026-12-05 replay review: the generated/ dir does not exist in
+        // every runner environment (replay dist) — create it instead of
+        // failing silently (the checkpoint was a no-op there).
+        std::error_code ec;
+        const auto parent = std::filesystem::path(path).parent_path();
+        if (!parent.empty()) std::filesystem::create_directories(parent, ec);
         std::ofstream out(path, std::ios::trunc);
         if (!out.is_open()) return false;
         out << sb.GetString();

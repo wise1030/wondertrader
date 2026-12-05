@@ -3529,9 +3529,14 @@ void HftOptionStrategy::checkpointPnlState()
                 states[od->getCode()] = od->getTradingData()->getPnlTracker()->checkpointState();
         }
     }
-    if (!states.empty())
-        wt_option::PnlCheckpoint::write(
-            fmt::format("generated/pnl_checkpoint_{}.json", _curSessionDate), states);
+    if (!states.empty()) {
+        const std::string path =
+            fmt::format("generated/pnl_checkpoint_{}.json", _curSessionDate);
+        if (!wt_option::PnlCheckpoint::write(path, states))
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "PnL checkpoint write failed: {}", path);
+    }
+    // (write now creates generated/ itself; a false return is logged)
 }
 
 void HftOptionStrategy::restorePnlCheckpoint()
@@ -3581,9 +3586,13 @@ void HftOptionStrategy::checkpointGarchState()
     w.Key("lastPrice");   w.Double(cp.lastPrice);
     w.Key("lastSampleTs"); w.Double(cp.lastSampleTs);
     w.EndObject();
-    std::ofstream out(fmt::format("generated/garch_checkpoint_{}.json", _curSessionDate),
-                      std::ios::trunc);
+    const std::string gpath = fmt::format("generated/garch_checkpoint_{}.json", _curSessionDate);
+    std::error_code ec;
+    std::filesystem::create_directories("generated", ec);
+    std::ofstream out(gpath, std::ios::trunc);
     if (out.is_open()) out << sb.GetString();
+    else WTSLogger::log_by_cat("om_recovery", LL_WARN,
+        "GARCH checkpoint write failed: {} (dir missing?)", gpath);
 }
 
 void HftOptionStrategy::restoreGarchCheckpoint()

@@ -1839,6 +1839,13 @@ void test_listed_strike_finder() {
     ASSERT_TRUE(wt_option::ListedStrikeFinder::parseRawOptionCode("IO2607-C-4000", yymm, strike));
     ASSERT_EQ(yymm, (uint32_t)2607);
     ASSERT_TRUE(strike == 4000.0);
+    // WT std dot form (what _optionCodes actually carries — the 2026-12-05
+    // replay review found this silently failed every code).
+    ASSERT_TRUE(wt_option::ListedStrikeFinder::parseRawOptionCode("SHFE.cu2607.C.110000", yymm, strike));
+    ASSERT_EQ(yymm, (uint32_t)2607);
+    ASSERT_TRUE(strike == 110000.0);
+    ASSERT_TRUE(wt_option::ListedStrikeFinder::parseRawOptionCode("cu2607.P.102000", yymm, strike));
+    ASSERT_TRUE(strike == 102000.0);
     // CZCE 3-digit month unsupported.
     ASSERT_TRUE(!wt_option::ListedStrikeFinder::parseRawOptionCode("SR701C5800", yymm, strike));
     // Garbage.

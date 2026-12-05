@@ -68,13 +68,21 @@ public:
         return static_cast<uint32_t>(*it - *(it - 1));
     }
 
-    /// Parse a raw option code into (YYMM month digits, strike).  Handles
-    /// SHFE/DCE/INE/GFEX/CFFEX 4-digit months: "cu2607C100000",
-    /// "IO2607-C-4000".  Returns false for 3-digit CZCE months ("SR701C5800"
-    /// — decade-ambiguous) and anything unparseable.
-    static bool parseRawOptionCode(const std::string& raw,
+    /// Parse an option code into (YYMM month digits, strike).  Accepts both
+    /// the raw exchange form ("cu2607C100000", "IO2607-C-4000") and the WT
+    /// std dot form ("cu2607.C.110000" / "SHFE.cu2607.C.110000") — dots are
+    /// stripped before parsing (the 2026-12-05 replay review found the std
+    /// form silently failed every code, so no finder ever wired).  Handles
+    /// SHFE/DCE/INE/GFEX/CFFEX 4-digit months; returns false for 3-digit
+    /// CZCE months ("SR701C5800" — decade-ambiguous) and anything
+    /// unparseable.
+    static bool parseRawOptionCode(const std::string& rawIn,
                                    uint32_t& yymmOut, double& strikeOut)
     {
+        std::string raw;
+        raw.reserve(rawIn.size());
+        for (char c : rawIn)
+            if (c != '.') raw.push_back(c);   // std dot form -> raw form
         // Locate the right marker: the LAST 'C' or 'P' followed by digits
         // (CFFEX dashes tolerated: "IO2607-C-4000").
         size_t marker = std::string::npos;
