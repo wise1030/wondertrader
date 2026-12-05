@@ -578,6 +578,12 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **步 2 完成（f352bb18，增量 2b）**：session begin/end 处理器（~280 行、~27 操作）已迁入 ChannelRecoveryController——SessionHooks 27 个分组高级回调（clock/journal/state/grid/OTG/guards/analysis/OQM/PnL/orderRegistry/hotParams/duty/readiness/riskSignals/scanners/expSim/attrPub/valWriter/quoteStats/dailyOpen + end 分支全量），onSessionBegin/onSessionEnd 编排方法逐字保留全部修复语义（B07/B20/B20b/P1-5/P0-2026-11-25/P1-audit/L2b）与日志。ctest 14/14 + golden（session 生命周期行为等价）验证。**§3.1 步 2 完成**：ChannelRecoveryController 拥有 channel 回调(2a)+session 编排(2b)。
 
+**步 3 完成（f059b612）**：HedgeController 抽取——checkDeltaHedge（v3 risk-tier bail-out 门 + close-flatten 跨价激进定价 + 多腿再平衡）/resolveDeltaPerLot/disarmCloseFlatten/computeCloseSectionEnds 迁入，Ctx 注入配置/数据/回写回调，coord 注入 _hedgeCoord。reducingChannelFailed/noteReducing* 属 IRiskSource 域留策略。ctest 14/14（含 test_hedge_coordinator）+ golden 验证。
+
+**步 4 完成（c2270985）**：SignalHost 抽取——setupSignals（config 驱动信号加载 + strict 降级）/setupPredictor（组件拥有预测器）/onUnderlyingTick/publishForecast 迁入，_dirPredictor 成员迁入组件。ctest 14/14 + golden 验证。
+
+**步 5（QuotePipelineHost）**：tick→grid→pricer→CTG 批处理编排，是分解中最大最纠缠的一块（核心报价管线），宜以独立专项谨慎推进。
+
 **步 2b（session 处理器）规模评估（诚实）**：session begin/end 处理器（:3326-3530+，~200 行）触及 ~25 个子系统（timeService/order journal/setState/grid/ExpiryLifecycle/OTG/guards/backoff/analysisRecorder/PnL trackers/positionBook/orderRegistry/hotParams/duty/AEP/readiness/riskSignals/scanners/expSim/attrPub/valWriter/quoteStats/dailyOpen + end 分支），是分解中最大单块，需 ~25 回调注入。session 边界行为（PnL 重置/计数恢复/readiness 门）生产关键，宜以独立专项谨慎推进（非长回合尾声）。
 
 **步 2（ChannelRecovery）复杂度评估（诚实）**：远比 ParamRegistry 纠缠——channel 回调（:3694-3761）触及 _tstate/_positionBook/setState/stra_cancel_all sweep/_channelDown/_otg->onChannelReady/_positionGuards/_forbiddenBackoff/_oqmCountersRestored，加上 session 处理器与 recovery_first_underlying_tick 状态机（:2033-2051），全部深植生产关键恢复/报价门路径。抽取需 10+ 回调且风险高（恢复流程是 12-04 事故修复的核心路径），宜以独立专项谨慎推进（非长回合尾声）。
