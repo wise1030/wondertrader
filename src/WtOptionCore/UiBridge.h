@@ -76,7 +76,7 @@ public:
     void publishSnapshot(UiSnapshotView view);
 
     /// Bounded FIFO (default 256); overflow drops oldest and counts.
-    void pushEvent(const UiEventFrame& ev);
+    void pushEvent(UiEventFrame ev);   // assigns the monotonic eventSeq (§2.10)
 
     /// One-shot message (fills history on refresh/reconnect), sent to all
     /// current clients right after the next snapshot.
@@ -84,6 +84,7 @@ public:
 
     // ---- observability ------------------------------------------------------
     uint64_t eventDrops() const { return _eventDrops.load(std::memory_order_relaxed); }
+    uint64_t eventSeq() const { return _eventSeqCounter.load(std::memory_order_relaxed); }
     uint64_t snapshotCoalesced() const { return _snapshotCoalesced.load(std::memory_order_relaxed); }
     uint64_t clientDrops() const { return _clientDrops.load(std::memory_order_relaxed); }
     uint64_t cmdsAccepted() const { return _cmdsAccepted.load(std::memory_order_relaxed); }
@@ -168,6 +169,7 @@ private:
 
     // stats
     std::atomic<uint64_t> _eventDrops{0};
+    std::atomic<uint64_t> _eventSeqCounter{0};   // §2.10 monotonic event sequence
     std::atomic<uint64_t> _snapshotCoalesced{0};
     std::atomic<uint64_t> _clientDrops{0};
     std::atomic<uint64_t> _cmdsAccepted{0};

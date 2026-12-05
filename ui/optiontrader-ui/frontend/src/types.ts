@@ -160,6 +160,7 @@ export interface PerfView {
   mdOverflow: number;
   traderDepth: number;
   eventDrops: number;
+  eventSeq?: number;   // §2.10 latest monotonic event sequence (watermark)
   snapshotCoalesced: number;
 }
 
@@ -213,6 +214,7 @@ export interface Snapshot {
 
 export interface OrderEvent {
   type: 'order';
+  eventSeq?: number;   // §2.10 monotonic event sequence (gap = dropped events)
   seq: number;
   ts: number;
   id: number;
@@ -227,6 +229,7 @@ export interface OrderEvent {
 
 export interface TradeEvent {
   type: 'trade';
+  eventSeq?: number;   // §2.10 monotonic event sequence (gap = dropped events)
   seq: number;
   ts: number;
   id: number;
@@ -239,6 +242,7 @@ export interface TradeEvent {
 
 export interface RejectEvent {
   type: 'reject';
+  eventSeq?: number;   // §2.10 monotonic event sequence (gap = dropped events)
   seq: number;
   ts: number;
   id: number;
@@ -254,6 +258,7 @@ export interface AckEvent {
 
 export interface AlertEvent {
   type: 'alert';
+  eventSeq?: number;   // §2.10 monotonic event sequence (gap = dropped events)
   seq: number;
   ts: number;
   level: number;   // 0=info 1=warn 2=error

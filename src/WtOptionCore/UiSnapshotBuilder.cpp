@@ -413,6 +413,7 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("mdOverflow"); w.Uint64(v.mdOverflow);
     w.key("traderDepth"); w.Uint64(v.traderDepth);
     w.key("eventDrops"); w.Uint64(v.eventDrops);
+    w.key("eventSeq"); w.Uint64(v.eventSeq);
     w.key("snapshotCoalesced"); w.Uint64(v.snapshotCoalesced);
     w.EndObject();
 
@@ -607,6 +608,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
     case UiEventType::Trade:
         w.key("type"); w.String("trade");
         w.key("seq"); w.Uint64(ev.seq);
+        w.key("eventSeq"); w.Uint64(ev.eventSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("id"); w.Uint(ev.id);
         w.key("code"); w.String(ev.code.c_str());
@@ -618,6 +620,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
     case UiEventType::Order:
         w.key("type"); w.String("order");
         w.key("seq"); w.Uint64(ev.seq);
+        w.key("eventSeq"); w.Uint64(ev.eventSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("id"); w.Uint(ev.id);
         w.key("code"); w.String(ev.code.c_str());
@@ -631,6 +634,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
     case UiEventType::Alert:
         w.key("type"); w.String("alert");
         w.key("seq"); w.Uint64(ev.seq);
+        w.key("eventSeq"); w.Uint64(ev.eventSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("level"); w.Uint(ev.level);
         w.key("msg"); w.String(ev.msg.c_str());
@@ -638,6 +642,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
     case UiEventType::Reject:
         w.key("type"); w.String("reject");
         w.key("seq"); w.Uint64(ev.seq);
+        w.key("eventSeq"); w.Uint64(ev.eventSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("id"); w.Uint(ev.id);
         w.key("ok"); w.Bool(false);

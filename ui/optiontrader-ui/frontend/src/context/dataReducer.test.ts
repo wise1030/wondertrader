@@ -81,3 +81,26 @@ describe('command ack error surfacing (audit 11-22: rejected command must be vis
         expect(s.lastAckError?.msg).toBe('readonly');           // not cleared by a later ok
     });
 });
+
+describe('event-domain gap detection (§2.10 TelemetryBus)', () => {
+    it('accumulates gaps when eventSeq jumps (dropped bridge events)', () => {
+        let s = stateWith(100, 20261204);
+        s = reducer(s, { type: 'TRADE', ev: { seq: 101, eventSeq: 1, code: 'X', buy: true, px: 10, qty: 1, ts: 0, tag: 0 } });
+        expect(s.eventGapCount).toBe(0);
+        expect(s.lastEventSeq).toBe(1);
+        s = reducer(s, { type: 'TRADE', ev: { seq: 102, eventSeq: 2, code: 'X', buy: true, px: 10, qty: 1, ts: 0, tag: 0 } });
+        expect(s.eventGapCount).toBe(0);   // contiguous
+        // eventSeq 3 dropped (FIFO overflow) — next event is 4
+        s = reducer(s, { type: 'TRADE', ev: { seq: 103, eventSeq: 4, code: 'X', buy: true, px: 10, qty: 1, ts: 0, tag: 0 } });
+        expect(s.eventGapCount).toBe(1);   // one event lost
+        expect(s.lastEventSeq).toBe(4);
+    });
+
+    it('ignores duplicate/out-of-order eventSeq (watermark discipline)', () => {
+        let s = stateWith(100, 20261204);
+        s = reducer(s, { type: 'TRADE', ev: { seq: 101, eventSeq: 5, code: 'X', buy: true, px: 10, qty: 1, ts: 0, tag: 0 } });
+        s = reducer(s, { type: 'TRADE', ev: { seq: 102, eventSeq: 5, code: 'X', buy: true, px: 10, qty: 1, ts: 0, tag: 0 } });
+        expect(s.eventGapCount).toBe(0);   // duplicate, no false gap
+        expect(s.lastEventSeq).toBe(5);
+    });
+});

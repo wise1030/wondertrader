@@ -400,15 +400,20 @@ void UiBridge::publishSnapshot(UiSnapshotView view)
     _slotPending = true;
 }
 
-void UiBridge::pushEvent(const UiEventFrame& ev)
+void UiBridge::pushEvent(UiEventFrame ev)
 {
+    // §2.10/TelemetryBus: stamp the monotonic per-event sequence BEFORE
+    // enqueueing so a FIFO drop shows up as a gap in the consumer's eventSeq
+    // watermark (the batch-count seq is shared by all events of a batch and
+    // cannot reveal a drop).
+    ev.eventSeq = _eventSeqCounter.fetch_add(1, std::memory_order_relaxed) + 1;
     std::lock_guard<std::mutex> lk(_evtMtx);
     if (_events.size() >= EVENT_CAP)
     {
         _events.pop_front();
         _eventDrops.fetch_add(1, std::memory_order_relaxed);
     }
-    _events.push_back(ev);
+    _events.push_back(std::move(ev));
 }
 
 void UiBridge::publishAuxJson(std::string json)

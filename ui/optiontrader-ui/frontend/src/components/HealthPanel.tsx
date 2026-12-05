@@ -5,7 +5,7 @@ import { useNowMs, liveAgeMs } from '../hooks/useNow';
 const fmt = (v: number | null | undefined, d = 0) => (v == null ? '-' : v.toFixed(d));
 
 export const HealthPanel: React.FC = () => {
-    const { snapshot, snapshotArrivalMs, connectionStatus } = useData();
+    const { snapshot, snapshotArrivalMs, connectionStatus, eventGapCount } = useData();
     const nowMs = useNowMs(1000);
     const perf = snapshot?.perf;
     const risk = snapshot?.risk;
@@ -44,6 +44,8 @@ export const HealthPanel: React.FC = () => {
                 <Item k="reconcile unknownLive" v={fmt(risk?.reconcile?.unknownLive)} warn={!!risk && (risk.reconcile?.unknownLive ?? 0) > 0} />
                 {/* P1/§2.10: alert webhook health (broken external monitor is visible) */}
                 <Item k="alert webhook fails" v={fmt(snapshot?.alertWebhook?.failures)} warn={!!snapshot && (snapshot.alertWebhook?.failures ?? 0) > 0} />
+                {/* §2.10: event-domain gap detection (dropped bridge events) */}
+                <Item k="event gaps (dropped)" v={fmt(eventGapCount)} warn={eventGapCount > 0} />
             </div>
         </div>
     );

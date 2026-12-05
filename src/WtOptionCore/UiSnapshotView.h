@@ -235,6 +235,7 @@ struct UiSnapshotView
     uint64_t aepEvents = 0, queueDrops = 0;
     uint64_t mdOverflow = 0, traderDepth = 0;
     uint64_t eventDrops = 0, snapshotCoalesced = 0;
+    uint64_t eventSeq = 0;   // §2.10: latest monotonic event sequence (watermark)
 
     std::vector<UiExpiryView> expiries;
     std::vector<UiOrderView> orders;                      // live orders only
@@ -274,6 +275,10 @@ struct UiEventFrame
 {
     UiEventType type = UiEventType::Order;
     uint64_t seq = 0;         // worker _batchCount at push time
+    // §2.10/TelemetryBus: monotonic PER-EVENT sequence (assigned by the
+    // UiBridge at push) — a gap in eventSeq tells the consumer events were
+    // dropped (FIFO overflow), which the batch-count seq cannot show.
+    uint64_t eventSeq = 0;
     uint64_t tsWallMs = 0;
 
     // order/trade/reject payload

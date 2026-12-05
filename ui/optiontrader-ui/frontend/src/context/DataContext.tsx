@@ -46,7 +46,7 @@ export const DataProvider: React.FC<{ children: React.ReactNode }> = ({ children
                 case 'reject': pending.current.push({ type: 'REJECT', ev: frame }); break;
                 case 'ack': pending.current.push({ type: 'ACK', ev: frame }); break;
                 case 'fills': pending.current.push({ type: 'FILLS', items: frame.items ?? [] }); break;
-                case 'alert': pending.current.push({ type: 'ALERT', level: frame.level ?? 0, msg: frame.msg ?? '', ms: Date.now() }); break;
+                case 'alert': pending.current.push({ type: 'ALERT', level: frame.level ?? 0, msg: frame.msg ?? '', ms: Date.now(), eventSeq: frame.eventSeq }); break;
                 case 'conn_state': pending.current.push({ type: 'CONN_STATE', status: frame.status ?? 'unknown' }); break;
                 default: break;
             }

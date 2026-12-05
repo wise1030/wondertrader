@@ -37,6 +37,11 @@ export interface DataState {
     // entry form had already toasted "sent" — the operator could believe a
     // dead order was working.
     lastAckError: { msg: string; ms: number } | null;
+    // §2.10/TelemetryBus: event-domain gap detection.  The bridge stamps a
+    // monotonic eventSeq on every event; a jump > 1 means events were dropped
+    // (FIFO overflow) — surfaced so a silent event loss is visible.
+    lastEventSeq: number;
+    eventGapCount: number;
 }
 
 const MAX_LOGS = 200;
@@ -46,6 +51,16 @@ const now = () => new Date().toLocaleTimeString('en-GB', { hour12: false });
 
 function log(state: DataState, type: string, content: string): Partial<DataState> {
     return { msgLogs: [...state.msgLogs.slice(-(MAX_LOGS - 1)), { time: now(), type, content }] };
+}
+
+// §2.10: track the monotonic eventSeq and accumulate gaps (dropped events).
+function trackEventSeq(state: DataState, eventSeq: number | undefined): Partial<DataState> {
+    if (!eventSeq || eventSeq <= 0 || eventSeq <= state.lastEventSeq) return {};
+    const gap = state.lastEventSeq > 0 ? eventSeq - state.lastEventSeq - 1 : 0;
+    return {
+        lastEventSeq: eventSeq,
+        eventGapCount: state.eventGapCount + (gap > 0 ? gap : 0),
+    };
 }
 
 export const initialState: DataState = {
@@ -64,6 +79,8 @@ export const initialState: DataState = {
     bridgeConn: 'unknown',
     lastAlert: null,
     lastAckError: null,
+    lastEventSeq: 0,
+    eventGapCount: 0,
 };
 
 export type Action =
@@ -75,7 +92,7 @@ export type Action =
     | { type: 'REJECT'; ev: any }
     | { type: 'ACK'; ev: AckEvent }
     | { type: 'FILLS'; items: FillView[] }
-    | { type: 'ALERT'; level: number; msg: string; ms: number }
+    | { type: 'ALERT'; level: number; msg: string; ms: number; eventSeq?: number }
     | { type: 'CONN_STATE'; status: string };
 
 export function reducer(state: DataState, a: Action): DataState {
@@ -130,7 +147,7 @@ export function reducer(state: DataState, a: Action): DataState {
             const done = ev.canceled || ev.left <= 0;
             if (done) delete orders[ev.id];
             else orders[ev.id] = { id: ev.id, code: ev.code, buy: ev.buy, px: ev.px, qty: ev.qty, filled: Math.max(0, ev.qty - ev.left), t: ev.ts / 1000, tag: ev.tag };
-            return { ...state, orders };
+            return { ...state, orders, ...trackEventSeq(state, ev.eventSeq) };
         }
         case 'TRADE': {
             const ev = a.ev;
@@ -138,7 +155,8 @@ export function reducer(state: DataState, a: Action): DataState {
             const fills = [...state.fills, { code: ev.code, buy: ev.buy, px: ev.px, qty: ev.qty, t: ev.ts / 1000, tag: ev.tag }];
             sound.trade();
             return { ...state, fills: fills.slice(-MAX_FILLS),
-                     flash: { ...state.flash, [ev.code]: Date.now() } };
+                     flash: { ...state.flash, [ev.code]: Date.now() },
+                     ...trackEventSeq(state, ev.eventSeq) };
         }
         case 'REJECT': {
             // Same watermark discipline as ORDER/TRADE — a stale reject must
@@ -146,7 +164,7 @@ export function reducer(state: DataState, a: Action): DataState {
             if (a.ev.seq < state.lastSnapshotSeq) return state;
             const orders = { ...state.orders };
             delete orders[a.ev.id];
-            return { ...state, orders, ...log(state, 'reject', `id=${a.ev.id} (entrust failed)`) };
+            return { ...state, orders, ...log(state, 'reject', `id=${a.ev.id} (entrust failed)`), ...trackEventSeq(state, a.ev.eventSeq) };
         }
         case 'ACK':
             return {
@@ -174,7 +192,8 @@ export function reducer(state: DataState, a: Action): DataState {
         case 'ALERT': {
             // graded: level>=2 surfaces as an error line + toast trigger
             return { ...state, lastAlert: { level: a.level, msg: a.msg, ms: a.ms },
-                     ...log(state, a.level >= 2 ? 'error' : 'info', `alert[${a.level}]: ${a.msg}`) };
+                     ...log(state, a.level >= 2 ? 'error' : 'info', `alert[${a.level}]: ${a.msg}`),
+                     ...trackEventSeq(state, a.eventSeq) };
         }
         case 'CONN_STATE':
             return { ...state, bridgeConn: a.status };

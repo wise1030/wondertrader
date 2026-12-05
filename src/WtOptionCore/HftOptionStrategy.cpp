@@ -5815,6 +5815,7 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.traderDepth = _async ? _async->traderDepth() : 0;
     v.eventDrops = _uiBridge ? _uiBridge->eventDrops() : 0;
     v.snapshotCoalesced = _uiBridge ? _uiBridge->snapshotCoalesced() : 0;
+    v.eventSeq = _uiBridge ? _uiBridge->eventSeq() : 0;
 
     // Expiries (peek-only risk reads: never lazy-create expiry aggregates)
     if (_grid && _pricer) {
