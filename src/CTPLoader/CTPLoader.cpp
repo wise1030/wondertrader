@@ -243,7 +243,11 @@ int run(const char* cfgfile, bool bAsync = false, bool isFile = true)
 	g_ctpCreator = (CTPCreator)DLLHelper::get_symbol(dllInst, "_ZN19CThostFtdcTraderApi19CreateFtdcTraderApiEPKc");
 #endif
 	if (g_ctpCreator == NULL)
+	{
+		// 2026-12-05: was print-and-continue -> null call segfault; fail fast.
 		printf("Loading CreateFtdcTraderApi failed\r\n");
+		return 0;
+	}
 
 	std::string flowPath = fmtutil::format("./CTPFlow/{}/{}/", BROKER_ID, INVESTOR_ID);
 	boost::filesystem::create_directories(flowPath.c_str());
