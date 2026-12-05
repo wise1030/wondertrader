@@ -163,9 +163,13 @@ async def _push_to_all(frame: dict):
 
 
 app = FastAPI(lifespan=lifespan)
+# P1/UI-5 (framework-alignment-upgrade-plan-20261204 §2.11): CORS is only
+# needed for the vite dev server (cross-origin :5173 -> :8002); the production
+# deployment is same-origin and needs no CORS.  Restrict to the dev origins
+# instead of "*" — wildcard with allow_credentials=True is a dangerous combo.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -185,9 +189,15 @@ async def _token_guard(request: Request, call_next):
         # not query params — so the browser must visit ?token= first)
         if request.url.path == "/ws":
             return PlainTextResponse("unauthorized: open /?token=... first", 403)
-        resp = RedirectResponse(url="/", status_code=302) \
-            if request.url.path != "/" else await call_next(request)
-        resp.set_cookie(TOKEN_COOKIE, UI_TOKEN, max_age=7 * 86400, httponly=True)
+        # P1/UI-5: ALWAYS redirect to a clean URL after planting the cookie —
+        # previously path "/" served the index WITH the cookie but kept
+        # ?token= in the address bar and browser history.  The redirect makes
+        # the token leave the URL; the cookie (now SameSite=Strict, Secure on
+        # HTTPS) carries subsequent requests.
+        resp = RedirectResponse(url=request.url.path, status_code=302)
+        resp.set_cookie(TOKEN_COOKIE, UI_TOKEN, max_age=7 * 86400,
+                        httponly=True, samesite="strict",
+                        secure=(request.url.scheme == "https"))
         return resp
     cookie = request.cookies.get(TOKEN_COOKIE, "")
     if cookie and secrets.compare_digest(cookie, UI_TOKEN):
