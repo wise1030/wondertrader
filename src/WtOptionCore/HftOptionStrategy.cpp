@@ -3323,288 +3323,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
     };
 
     // Session callback
+    // Session callback — §3.1 step 2b: the session begin/end orchestration
+    // lives in ChannelRecoveryController; the strategy injects its subsystem
+    // operations via buildSessionHooks().
     cbs.on_session = [this](uint32_t tdate, bool isBegin) {
-        if (isBegin) {
-            WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                "HftOptionStrategy session begin: {}", tdate);
-            // Rebase the continuous clock at the session boundary.  Overnight
-            // sessions keep the same trading date, so the wrap detector in
-            // OptionTimeService is responsible for the actual midnight jump.
-            _timeService.reset();
-            _tstate.underlyingReady = false;
-            // P0-3: open today's order journal and load the previous run's
-            // reconcile view (expected-live + all-issued).  A mid-day restart
-            // appends to the same file, so the survivor set is exact.
-            {
-                const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
-                if (!_orderJournal.open("journals", tdate)) {
-                    WTSLogger::log_by_cat("om_recovery", LL_WARN,
-                        "P0-3: order journal open failed for tdate={} — reconcile degraded", tdate);
-                }
-                auto rc = wt_option::OrderJournal::loadReconcile(_orderJournal.path());
-                _journalLiveExpected = std::move(rc.live);
-                _journalAllIssued = std::move(rc.allIssued);
-                if (!_journalLiveExpected.empty() || !_journalAllIssued.empty()) {
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "P0-3 journal reconcile: tdate={} expectedLive={} allIssued={} (from previous run)",
-                        tdate, _journalLiveExpected.size(), _journalAllIssued.size());
-                }
-            }
-            setState(_tstate.channelReady ? wt_option::TradingStateType::Recovering
-                                          : wt_option::TradingStateType::Disabled,
-                     "session_begin");
-            if (_grid) {
-                _grid->setCurrentDate(tdate);
-                // Refresh days-to-expiration for all expiries (fixes stale maturity)
-                // Phase 2: ExpiryLifecycle owns refresh/purge/roll.
-                wt_option::OptionExpiryLifecycle::onSessionBegin(*_grid);
-            }
-            // B07 fix: reset OQM lifetime counters — without this, MaxCancel /
-            // MaxNewOrders / hard_flat thresholds permanently lock all quoting
-            if (_otg) _otg->onSessionBegin();
-
-            // P0 fix (2026-11-25): boundary reset (NOT reconcile) — guards
-            // re-baseline from the next broker snapshot. reconcile() here
-            // stamped brokerPos=0 into fresh guards and the first snapshot
-            // disabled 24+ contracts (observed 00:35:22 2026-11-25).
-            for (auto& [gcode, guard] : _positionGuards)
-                if (guard) guard->reset();
-            _forbiddenBackoff.clear();
-
-            // P1 audit fix: re-ingest the same day's analysis series so the
-            // truncate-rewrite flush keeps pre-restart history (append mode
-            // used to duplicate every pre-restart minute).
-            if (_analysisEnable && _curSessionDate != 0) {
-                const size_t nSeeded = _analysisRecorder.loadDay(_curSessionDate);
-                if (nSeeded > 0)
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "AnalysisRecorder: {} rows re-ingested for {} (same-day restart)",
-                        nSeeded, _curSessionDate);
-            }
-
-            // P1 follow-up (audit #4): same-day restart restores the OQM
-            // counters the session-end dump wrote (dumpCountersCsv exported
-            // them all along; only the restore half was missing).  Cross-day
-            // starts find no file and begin at zero — the exchange counts
-            // per trading day, so that is exactly right.
-            if (_otg && _curSessionDate != 0) {
-                std::string oqmPath = fmt::format(
-                    "outputs_option/oqm_counters_{}.csv", _curSessionDate);
-                const size_t n = _otg->restoreCountersFrom(oqmPath);
-                if (n > 0)
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "OQM counters restored from {} ({} codes, same-day restart)",
-                        oqmPath, n);
-            }
-
-            // B20b: reset per-instrument PnL ledgers at the session boundary.
-            // Signal latches alone are not enough; otherwise a long-running
-            // process carries yesterday's realized PnL into today's limit.
-            // P1-5: seed the carried position + last known preClose so fills
-            // that arrive BEFORE the first tick of the day realize against
-            // the overnight basis instead of 0.
-            if (_otg) {
-                for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
-                    if (pair.second) {
-                        const int32_t carried = static_cast<int32_t>(_positionBook.net(pair.first));
-                        _pnlPendingInit.insert(pair.first);
-                        double basis = 0.0;
-                        auto pcIt = _preCloseCache.find(pair.first);
-                        if (pcIt != _preCloseCache.end()) basis = pcIt->second;
-                        pair.second->getPnlTracker()->resetSession(carried, basis);
-                    }
-                }
-            }
-            if (_grid) {
-                for (const auto& od : _grid->getAllOptions()) {
-                    if (od && od->getTradingData()) {
-                        const int32_t carried = static_cast<int32_t>(_positionBook.net(od->getCode()));
-                        _pnlPendingInit.insert(od->getCode());
-                        double basis = 0.0;
-                        auto pcIt = _preCloseCache.find(od->getCode());
-                        if (pcIt != _preCloseCache.end()) basis = pcIt->second;
-                        od->getTradingData()->getPnlTracker()->resetSession(carried, basis);
-                    }
-                }
-            }
-            // Re-arm every broker-known code too (including codes not currently
-            // in grid/OTG). Known zero-position instruments were inserted by
-            // the two resetSession loops above, preserving legacy coverage
-            // without operator[] silently inserting them into the position book.
-            for (const auto& [posCode, instrumentPos] : _positionBook.view()) {
-                (void)instrumentPos;
-                _pnlPendingInit.insert(posCode);
-            }
-
-            // B2: archive the anomaly counters of the session that just
-            // ended, then clear them.  ORDER RECORDS ARE NOT RESET at the
-            // boundary anymore — exportFillAttribution marks them exported
-            // and the grace-window purge (session begin + timer) reclaims
-            // them later, so late fills keep their attribution instead of
-            // degrading to "unknown".
-            if (_curSessionDate != 0) {
-                WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                    "OrderAnomaly: session {} closed with unknown={} lateAfterDone={} overfill={}",
-                    _curSessionDate, _orderRegistry.unknownFillCount(),
-                    _orderRegistry.lateAfterDoneCount(), _orderRegistry.overfillCount());
-            }
-            _orderRegistry.resetCounters();
-            _orderRegistry.purgeDone(_attrKeepMaxRecs, static_cast<double>(_attrGraceSec));
-            // From here on, new order records belong to the new session
-            // (late fills arriving before this point stay attributed to the
-            // session that just ended).
-            _curSessionDate = tdate;
-            // B2: startup replay precedes the session callback, so its rewrite
-            // necessarily had tdate=0. Normalize once now that the trading day
-            // is authoritative; expired per-expiry keys are filtered again.
-            persistHotParamsForSession();
-            // QuoteDuty window resets: the denominator is derived at session
-            // end from the FIRST/LAST timer payload times of the session
-            // (tick-active window) — both payload-based, so the ratio is
-            // reproducible across runs.
-            {
-                _dutyWinStartT = 0;
-                _dutyWinEndT = 0;
-                _dutyLastSimT = 0;      // numerator restarts at the first timer event
-                _dutyLastSecOfDay = 0;  // (wrap detector reset; epoch base carries)
-                // T0-3: snapshot queue drops for the per-session delta logged
-                // at session end (queue integrity as a measured quantity).
-                _aepDropsSessionStart = _async ? _async->queueDrops() : 0;
-            }
-
-            // Market-readiness: yesterday's curves are stale for today's
-            // market.  Clear fit-ready on every expiry until a fresh fit with
-            // sufficient live points publishes — the pricer turns this into
-            // priced=false, so no theo-based quoting/scanning happens on
-            // stale/default curves at the open.
-            if (_grid) {
-                _expFitPublishT.clear();   // yesterday's publish times are irrelevant
-                disarmCloseFlatten();      // defensive: disarm across the boundary
-                size_t n = 0;
-                for (const auto& [exp, ed] : _grid->expiries())
-                    if (ed) { setExpiryFitReady(exp, false, "session open — awaiting first fit"); ++n; }
-                if (n > 0)
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "MarketReadiness: {} expiries blocked at session open (awaiting first vol fit)", n);
-            }
-            // B20 fix: clear risk-signal latches (PnlLimit panic used to
-            // survive across sessions until process restart)
-            if (_compositePricer) {
-                for (auto& sig : _compositePricer->getRiskSignals())
-                    sig->reset();
-            }
-            // A6: Start scanners
-            _scanCoord.startAll();
-            // B9: Clear expiration simulator / attribute maps for new session
-            if (_expSim) _expSim->clear();
-            if (_attrPub) _attrPub->clear();
-            // B10: Initialize value writer for new session
-            if (_valWriter) _valWriter->init(tdate);
-            // QuoteStatistics: reset for new session
-            _quoteStats.onSessionBegin(tdate);
-            _dailyOpenByExp.clear();   // P1 batch-4.4: per-trading-day opening budget
-        } else {
-            WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                "HftOptionStrategy session end: {}", tdate);
-            _curSessionDate = tdate;   // records issued between here and the
-                                       // next begin still belong to this session
-            setState(wt_option::TradingStateType::Disabled, "session_end");
-            // Phase 2: ExpiryLifecycle owns the session-end hard stop.
-            // Compatibility adapter at this once-per-session boundary keeps
-            // the existing Σ|net| alert semantics (not long+short gross).
-            std::unordered_map<std::string, double> sessionNet;
-            for (const auto& [posCode, instrumentPos] : _positionBook.view())
-                sessionNet.emplace(posCode, instrumentPos.net());
-            wt_option::OptionExpiryLifecycle::onSessionEnd(_ctx, sessionNet,
-                [](double gross, size_t codes) {
-                    WTSLogger::log_by_cat("om_recovery", LL_ERROR,
-                        "HftOptionStrategy session_end: non-zero gross position {:.0f} lots across {} codes (manual/next-session closeout required)",
-                        gross, codes);
-                });
-            // A6: Stop scanners
-            _scanCoord.stopAll();
-            // B9: ExpirationSimulator — run the daily settlement before the
-            // summary so it has data (was permanently "0 day results"):
-            // settlement PnL for contracts that expired today, mark-to-mid
-            // for still-open ones; trading PnL comes from recorded fills.
-            // P2-4: pass per-expiry underlying prices (multi-series setups
-            // settled non-front expiries off the GLOBAL underlying before).
-            if (_expSim) {
-                _expSim->checkExpiration(tdate,
-                    _grid ? _grid->getUnderlyingPrice() : 0.0,
-                    _grid ? &_grid->expiries() : nullptr);
-                _expSim->printSummary();
-            }
-            // 3.6: export fill-quality attribution (append-only delta rows;
-            // records survive the boundary and are reclaimed by the
-            // grace-window purge at the next session begin).
-            if (_attrEnable)
-                exportFillAttribution(tdate);
-            // B10: Close value writer at session end
-            if (_valWriter) _valWriter->close();
-            // QuoteStatistics: print session summary
-            _quoteStats.onSessionEnd();
-            _analysisRecorder.flush(_timeService.nowSeconds(_ctx), _curSessionDate);   // P1 batch-6.0
-            // P2: quoting-duty — enabled sim-seconds (pipeline running, panic
-            // included by design) vs the session's tick-active window
-            // (first→last timer payload time).  Low duty WITH visible risk
-            // blocks is expected; low duty WITHOUT blocks means the quote
-            // pipeline itself stalls.
-            {
-                const double winSec = (_dutyWinEndT > _dutyWinStartT)
-                    ? (_dutyWinEndT - _dutyWinStartT) : 0.0;
-                const double pct = winSec > 0 ? 100.0 * _dutyAccumSec / winSec : 0.0;
-                WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                    "QuoteDuty session {}: enabled {:.1f}s of {:.1f}s tick-active ({:.1f}%)",
-                    tdate, _dutyAccumSec, winSec, pct);
-            }
-            _dutyAccumSec = 0;
-            _dutyWinStartT = 0;
-            _dutyWinEndT = 0;
-            // T0-3: queue-integrity metrics, one line per session. Event
-            // reliability is a continuously MEASURED quantity from here on
-            // (drops/depths), not only a one-time design argument; batch
-            // latency percentiles are cumulative since strategy start.
-            if (_async) {
-                const uint64_t totalEv = _async->totalEvents();
-                const uint64_t dropsDelta = _async->queueDrops() - _aepDropsSessionStart;
-                const size_t ovfDepth = _async->mdOverflowDepth();
-                const size_t trdDepth = _async->traderDepth();
-                const double p50 = _batchLatencyUs.p50();
-                const double p95 = _batchLatencyUs.p95();
-                WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                    "AEP session {}: events={} dropsDelta={} mdOverflowDepth={} traderQueueDepth={} batchLatency p50={:.0f}us p95={:.0f}us",
-                    tdate, totalEv, dropsDelta, ovfDepth, trdDepth, p50, p95);
-                // CSV sidecar: the log line above can race process exit
-                // (spdlog flush_every(2s), no flush API exposed) and lose the
-                // FINAL session's row.  An ofstream with explicit close is
-                // deterministic, and the append-only ledger accumulates
-                // across sessions for run-over-run comparison.  The replay
-                // script clears it per run, same as the Runner logs.
-                const char* csvPath = "outputs_bt/aep_metrics.csv";
-                {
-                    std::ifstream probe(csvPath);
-                    const bool needHeader = !probe.good();
-                    probe.close();
-                    std::ofstream csv(csvPath, std::ios::app);
-                    if (csv) {
-                        if (needHeader)
-                            csv << "tdate,totalEvents,dropsDelta,mdOverflowDepth,traderQueueDepth,batchP50Us,batchP95Us\n";
-                        csv << tdate << ',' << totalEv << ',' << dropsDelta << ','
-                            << ovfDepth << ',' << trdDepth << ','
-                            << static_cast<uint64_t>(p50 + 0.5) << ','
-                            << static_cast<uint64_t>(p95 + 0.5) << '\n';
-                    }
-                }
-            }
-            // C5: dump OQM lifetime counters for exchange-report reconciliation
-            if (_otg) {
-                std::string path = fmt::format("outputs_option/oqm_counters_{}.csv", tdate);
-                _otg->dumpCountersCsv(path);
-                WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                    "OQM counters dumped to {}", path);
-            }
-        }
+        auto H = buildSessionHooks();
+        if (isBegin) _channelRecovery.onSessionBegin(tdate, H);
+        else         _channelRecovery.onSessionEnd(tdate, H);
     };
 
     // A1: Position callback — full four-tuple now flows through the async
@@ -3749,6 +3474,245 @@ wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecov
     H.otgDisableAll = [this]() { if (_otg) _otg->disableAll(); };
     H.ctgRefreshDrain = [this]() {
         if (_ctg) { _ctg->refresh(); _ctg->drainPendingQuotes(); }
+    };
+    return H;
+}
+
+// ============================================================================
+// §3.1 step 2b: build the SessionHooks — each callback maps 1:1 to a
+// pre-extraction session begin/end operation block (behavior-preserving).
+// ============================================================================
+wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessionHooks()
+{
+    namespace wt = wt_option;
+    wt::ChannelRecoveryController::SessionHooks H;
+
+    H.resetClock = [this]() {
+        // Rebase the continuous clock at the session boundary.  Overnight
+        // sessions keep the same trading date, so the wrap detector in
+        // OptionTimeService is responsible for the actual midnight jump.
+        _timeService.reset();
+        _tstate.underlyingReady = false;
+    };
+    H.openOrderJournal = [this](uint32_t tdate) {
+        // P0-3: open today's order journal and load the previous run's
+        // reconcile view (expected-live + all-issued).  A mid-day restart
+        // appends to the same file, so the survivor set is exact.
+        if (!_orderJournal.open("journals", tdate)) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "P0-3: order journal open failed for tdate={} — reconcile degraded", tdate);
+        }
+        auto rc = wt::OrderJournal::loadReconcile(_orderJournal.path());
+        _journalLiveExpected = std::move(rc.live);
+        _journalAllIssued = std::move(rc.allIssued);
+        if (!_journalLiveExpected.empty() || !_journalAllIssued.empty()) {
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "P0-3 journal reconcile: tdate={} expectedLive={} allIssued={} (from previous run)",
+                tdate, _journalLiveExpected.size(), _journalAllIssued.size());
+        }
+    };
+    H.enterSessionState = [this]() {
+        setState(_tstate.channelReady ? wt::TradingStateType::Recovering
+                                      : wt::TradingStateType::Disabled,
+                 "session_begin");
+    };
+    H.gridSessionBegin = [this](uint32_t tdate) {
+        if (_grid) {
+            _grid->setCurrentDate(tdate);
+            // Refresh days-to-expiration for all expiries (fixes stale maturity)
+            wt::OptionExpiryLifecycle::onSessionBegin(*_grid);
+        }
+    };
+    H.otgSessionBegin = [this]() {
+        // B07 fix: reset OQM lifetime counters
+        if (_otg) _otg->onSessionBegin();
+        // P0 fix (2026-11-25): boundary reset (NOT reconcile)
+        for (auto& [gcode, guard] : _positionGuards)
+            if (guard) guard->reset();
+        _forbiddenBackoff.clear();
+    };
+    H.analysisLoadDay = [this](uint32_t tdate) {
+        // P1 audit fix: re-ingest the same day's analysis series
+        if (_analysisEnable && _curSessionDate != 0) {
+            const size_t nSeeded = _analysisRecorder.loadDay(_curSessionDate);
+            if (nSeeded > 0)
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                    "AnalysisRecorder: {} rows re-ingested for {} (same-day restart)",
+                    nSeeded, _curSessionDate);
+        }
+    };
+    H.restoreOqmCounters = [this]() {
+        // P1 follow-up (audit #4): same-day restart restores the OQM counters
+        if (_otg && _curSessionDate != 0) {
+            std::string oqmPath = fmt::format(
+                "outputs_option/oqm_counters_{}.csv", _curSessionDate);
+            const size_t n = _otg->restoreCountersFrom(oqmPath);
+            if (n > 0)
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                    "OQM counters restored from {} ({} codes, same-day restart)",
+                    oqmPath, n);
+        }
+    };
+    H.resetPnlTrackers = [this]() {
+        // B20b: reset per-instrument PnL ledgers at the session boundary.
+        // P1-5: seed the carried position + last known preClose.
+        if (_otg) {
+            for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
+                if (pair.second) {
+                    const int32_t carried = static_cast<int32_t>(_positionBook.net(pair.first));
+                    _pnlPendingInit.insert(pair.first);
+                    double basis = 0.0;
+                    auto pcIt = _preCloseCache.find(pair.first);
+                    if (pcIt != _preCloseCache.end()) basis = pcIt->second;
+                    pair.second->getPnlTracker()->resetSession(carried, basis);
+                }
+            }
+        }
+        if (_grid) {
+            for (const auto& od : _grid->getAllOptions()) {
+                if (od && od->getTradingData()) {
+                    const int32_t carried = static_cast<int32_t>(_positionBook.net(od->getCode()));
+                    _pnlPendingInit.insert(od->getCode());
+                    double basis = 0.0;
+                    auto pcIt = _preCloseCache.find(od->getCode());
+                    if (pcIt != _preCloseCache.end()) basis = pcIt->second;
+                    od->getTradingData()->getPnlTracker()->resetSession(carried, basis);
+                }
+            }
+        }
+        for (const auto& [posCode, instrumentPos] : _positionBook.view()) {
+            (void)instrumentPos;
+            _pnlPendingInit.insert(posCode);
+        }
+    };
+    H.archiveOrderAnomalies = [this]() {
+        // B2: archive the anomaly counters of the session that just ended.
+        if (_curSessionDate != 0) {
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "OrderAnomaly: session {} closed with unknown={} lateAfterDone={} overfill={}",
+                _curSessionDate, _orderRegistry.unknownFillCount(),
+                _orderRegistry.lateAfterDoneCount(), _orderRegistry.overfillCount());
+        }
+        _orderRegistry.resetCounters();
+        _orderRegistry.purgeDone(_attrKeepMaxRecs, static_cast<double>(_attrGraceSec));
+    };
+    H.setSessionDate = [this](uint32_t tdate) { _curSessionDate = tdate; };
+    H.persistHotParamsForSession = [this]() { persistHotParamsForSession(); };
+    H.resetDutyWindow = [this]() {
+        _dutyWinStartT = 0;
+        _dutyWinEndT = 0;
+        _dutyLastSimT = 0;
+        _dutyLastSecOfDay = 0;
+        _aepDropsSessionStart = _async ? _async->queueDrops() : 0;
+    };
+    H.resetMarketReadiness = [this]() {
+        // Market-readiness: yesterday's curves are stale for today's market.
+        if (_grid) {
+            _expFitPublishT.clear();
+            disarmCloseFlatten();
+            size_t n = 0;
+            for (const auto& [exp, ed] : _grid->expiries())
+                if (ed) { setExpiryFitReady(exp, false, "session open — awaiting first fit"); ++n; }
+            if (n > 0)
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                    "MarketReadiness: {} expiries blocked at session open (awaiting first vol fit)", n);
+        }
+    };
+    H.resetRiskSignals = [this]() {
+        // B20 fix: clear risk-signal latches
+        if (_compositePricer) {
+            for (auto& sig : _compositePricer->getRiskSignals())
+                sig->reset();
+        }
+    };
+    H.scannersStart = [this]() { _scanCoord.startAll(); };
+    H.sessionBeginMisc = [this](uint32_t tdate) {
+        if (_expSim) _expSim->clear();
+        if (_attrPub) _attrPub->clear();
+        if (_valWriter) _valWriter->init(tdate);
+        _quoteStats.onSessionBegin(tdate);
+        _dailyOpenByExp.clear();
+    };
+
+    // ---- session end ----
+    H.enterDisabledState = [this]() {
+        setState(wt::TradingStateType::Disabled, "session_end");
+    };
+    H.expiryLifecycleSessionEnd = [this]() {
+        // Phase 2: ExpiryLifecycle owns the session-end hard stop.
+        std::unordered_map<std::string, double> sessionNet;
+        for (const auto& [posCode, instrumentPos] : _positionBook.view())
+            sessionNet.emplace(posCode, instrumentPos.net());
+        wt::OptionExpiryLifecycle::onSessionEnd(_ctx, sessionNet,
+            [](double gross, size_t codes) {
+                WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                    "HftOptionStrategy session_end: non-zero gross position {:.0f} lots across {} codes (manual/next-session closeout required)",
+                    gross, codes);
+            });
+    };
+    H.scannersStop = [this]() { _scanCoord.stopAll(); };
+    H.runExpirationSim = [this](uint32_t tdate) {
+        if (_expSim) {
+            _expSim->checkExpiration(tdate,
+                _grid ? _grid->getUnderlyingPrice() : 0.0,
+                _grid ? &_grid->expiries() : nullptr);
+            _expSim->printSummary();
+        }
+    };
+    H.exportAttribution = [this](uint32_t tdate) {
+        if (_attrEnable) exportFillAttribution(tdate);
+    };
+    H.closeValueWriter = [this]() { if (_valWriter) _valWriter->close(); };
+    H.quoteStatsSessionEnd = [this]() { _quoteStats.onSessionEnd(); };
+    H.analysisFlush = [this]() {
+        _analysisRecorder.flush(_timeService.nowSeconds(_ctx), _curSessionDate);
+    };
+    H.logQuoteDuty = [this](uint32_t tdate) {
+        const double winSec = (_dutyWinEndT > _dutyWinStartT)
+            ? (_dutyWinEndT - _dutyWinStartT) : 0.0;
+        const double pct = winSec > 0 ? 100.0 * _dutyAccumSec / winSec : 0.0;
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "QuoteDuty session {}: enabled {:.1f}s of {:.1f}s tick-active ({:.1f}%)",
+            tdate, _dutyAccumSec, winSec, pct);
+        _dutyAccumSec = 0;
+        _dutyWinStartT = 0;
+        _dutyWinEndT = 0;
+    };
+    H.dumpAepMetrics = [this](uint32_t tdate) {
+        if (_async) {
+            const uint64_t totalEv = _async->totalEvents();
+            const uint64_t dropsDelta = _async->queueDrops() - _aepDropsSessionStart;
+            const size_t ovfDepth = _async->mdOverflowDepth();
+            const size_t trdDepth = _async->traderDepth();
+            const double p50 = _batchLatencyUs.p50();
+            const double p95 = _batchLatencyUs.p95();
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "AEP session {}: events={} dropsDelta={} mdOverflowDepth={} traderQueueDepth={} batchLatency p50={:.0f}us p95={:.0f}us",
+                tdate, totalEv, dropsDelta, ovfDepth, trdDepth, p50, p95);
+            const char* csvPath = "outputs_bt/aep_metrics.csv";
+            {
+                std::ifstream probe(csvPath);
+                const bool needHeader = !probe.good();
+                probe.close();
+                std::ofstream csv(csvPath, std::ios::app);
+                if (csv) {
+                    if (needHeader)
+                        csv << "tdate,totalEvents,dropsDelta,mdOverflowDepth,traderQueueDepth,batchP50Us,batchP95Us\n";
+                    csv << tdate << ',' << totalEv << ',' << dropsDelta << ','
+                        << ovfDepth << ',' << trdDepth << ','
+                        << static_cast<uint64_t>(p50 + 0.5) << ','
+                        << static_cast<uint64_t>(p95 + 0.5) << '\n';
+                }
+            }
+        }
+    };
+    H.dumpOqmCounters = [this](uint32_t tdate) {
+        if (_otg) {
+            std::string path = fmt::format("outputs_option/oqm_counters_{}.csv", tdate);
+            _otg->dumpCountersCsv(path);
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "OQM counters dumped to {}", path);
+        }
     };
     return H;
 }

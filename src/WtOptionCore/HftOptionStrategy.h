@@ -754,6 +754,7 @@ private:
     // sweep, OQM counter restore, guard reset).
     wt_option::ChannelRecoveryController _channelRecovery;
     wt_option::ChannelRecoveryController::Hooks buildChannelRecoveryHooks();
+    wt_option::ChannelRecoveryController::SessionHooks buildSessionHooks();
     /// Batch 3 (§C3): override mk/mkExp [lo,hi] from config `param_ranges`
     /// (object of base -> [lo,hi] | {min,max}) — per-product ranges without
     /// code changes.  Unknown keys warn and are ignored.

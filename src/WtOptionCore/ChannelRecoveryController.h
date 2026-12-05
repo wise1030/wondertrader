@@ -82,6 +82,91 @@ public:
         H.otgDisableAll();
         H.ctgRefreshDrain();
     }
+
+    // ------------------------------------------------------------------
+    // Session lifecycle orchestration (§3.1 step 2b).  The session begin/end
+    // handlers touch ~25 subsystems; they are grouped into high-level hooks
+    // (each maps to a pre-extraction operation block, verbatim).  The
+    // component owns the orchestration order and the session log lines.
+    // ------------------------------------------------------------------
+    struct SessionHooks {
+        // ---- begin ----
+        std::function<void()> resetClock;                 // timeService.reset + underlyingReady=false
+        std::function<void(uint32_t)> openOrderJournal;   // P0-3 journal open + reconcile + logs
+        std::function<void()> enterSessionState;          // setState(channelReady?Recovering:Disabled, "session_begin")
+        std::function<void(uint32_t)> gridSessionBegin;   // grid setCurrentDate + ExpiryLifecycle::onSessionBegin
+        std::function<void()> otgSessionBegin;            // otg->onSessionBegin + guard reset + backoff clear
+        std::function<void(uint32_t)> analysisLoadDay;    // analysisRecorder.loadDay + log
+        std::function<void()> restoreOqmCounters;         // otg->restoreCountersFrom + log
+        std::function<void()> resetPnlTrackers;           // B20b/P1-5 resetSession loops + pendingInit
+        std::function<void()> archiveOrderAnomalies;      // orderRegistry anomaly log + resetCounters + purgeDone
+        std::function<void(uint32_t)> setSessionDate;     // _curSessionDate = tdate
+        std::function<void()> persistHotParamsForSession;
+        std::function<void()> resetDutyWindow;            // duty resets + aepDropsSessionStart
+        std::function<void()> resetMarketReadiness;       // expFitPublishT.clear + disarm + fitReady=false loop + log
+        std::function<void()> resetRiskSignals;           // risk-signal latches reset
+        std::function<void()> scannersStart;              // scanCoord.startAll
+        std::function<void(uint32_t)> sessionBeginMisc;   // expSim/attrPub clear + valWriter.init + quoteStats + dailyOpen clear
+        // ---- end ----
+        std::function<void()> enterDisabledState;         // setState(Disabled, "session_end")
+        std::function<void()> expiryLifecycleSessionEnd;  // position net + ExpiryLifecycle::onSessionEnd + alert
+        std::function<void()> scannersStop;               // scanCoord.stopAll
+        std::function<void(uint32_t)> runExpirationSim;   // expSim checkExpiration + printSummary
+        std::function<void(uint32_t)> exportAttribution;  // exportFillAttribution
+        std::function<void()> closeValueWriter;           // valWriter->close
+        std::function<void()> quoteStatsSessionEnd;       // quoteStats.onSessionEnd
+        std::function<void()> analysisFlush;              // analysisRecorder.flush
+        std::function<void(uint32_t)> logQuoteDuty;       // QuoteDuty log + duty resets
+        std::function<void(uint32_t)> dumpAepMetrics;     // AEP metrics log + CSV sidecar
+        std::function<void(uint32_t)> dumpOqmCounters;    // otg->dumpCountersCsv
+    };
+
+    /// session_begin orchestration (verbatim order from the pre-extraction
+    /// handler): clock rebase, journal reconcile, state entry, grid/OTG
+    /// session-begin, guard/backoff reset, analysis reload, OQM counter
+    /// restore, PnL reset, anomaly archive, hot-param normalize, duty reset,
+    /// readiness clear, risk-signal reset, scanner start, misc init.
+    void onSessionBegin(uint32_t tdate, const SessionHooks& H) {
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "HftOptionStrategy session begin: {}", tdate);
+        H.resetClock();
+        H.openOrderJournal(tdate);
+        H.enterSessionState();
+        H.gridSessionBegin(tdate);
+        H.otgSessionBegin();
+        H.analysisLoadDay(tdate);
+        H.restoreOqmCounters();
+        H.resetPnlTrackers();
+        H.archiveOrderAnomalies();
+        H.setSessionDate(tdate);
+        H.persistHotParamsForSession();
+        H.resetDutyWindow();
+        H.resetMarketReadiness();
+        H.resetRiskSignals();
+        H.scannersStart();
+        H.sessionBeginMisc(tdate);
+    }
+
+    /// session_end orchestration (verbatim order): state entry, expiry
+    /// lifecycle hard stop, scanner stop, expiration sim, attribution export,
+    /// value-writer close, quote-stats summary, analysis flush, QuoteDuty +
+    /// AEP metrics, OQM counter dump.
+    void onSessionEnd(uint32_t tdate, const SessionHooks& H) {
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "HftOptionStrategy session end: {}", tdate);
+        H.setSessionDate(tdate);
+        H.enterDisabledState();
+        H.expiryLifecycleSessionEnd();
+        H.scannersStop();
+        H.runExpirationSim(tdate);
+        H.exportAttribution(tdate);
+        H.closeValueWriter();
+        H.quoteStatsSessionEnd();
+        H.analysisFlush();
+        H.logQuoteDuty(tdate);
+        H.dumpAepMetrics(tdate);
+        H.dumpOqmCounters(tdate);
+    }
 };
 
 } // namespace wt_option
