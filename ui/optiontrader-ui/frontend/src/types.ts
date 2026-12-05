@@ -181,6 +181,8 @@ export interface Snapshot {
   ts: number;
   sid: string;
   snapshotAgeMs?: number | null;
+  // P1/§2.10: alert-webhook health injected by the middleware at forward time
+  alertWebhook?: { failures: number; lastError: string };
   state: StateView;
   greeks: GreeksView;
   pnl: PnlView;

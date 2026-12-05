@@ -68,14 +68,32 @@ _last_hello: dict | None = None   # most recent hello frame — replayed to new
 _loop: asyncio.AbstractEventLoop | None = None
 
 
+# P1/§2.10 (framework-alignment-upgrade-plan-20261204): alert webhook QoS —
+# the POST was fire-and-forget (failure only logged, the operator's external
+# monitor could silently miss alerts).  Now: one retry, cumulative failure
+# counter + last error, injected into the forwarded snapshot so the UI health
+# panel can surface a broken webhook.
+_alert_webhook_failures = 0
+_alert_webhook_last_error = ""
+
+
 async def _post_alert_webhook(frame: dict):
-    """Fire-and-forget POST of a graded alert to the operator webhook."""
+    """POST a graded alert to the operator webhook, with one retry and a
+    failure counter surfaced into the snapshot (§2.10 alert QoS)."""
+    global _alert_webhook_failures, _alert_webhook_last_error
     import httpx
-    try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
-            await client.post(ALERT_WEBHOOK_URL, json=frame)
-    except Exception as exc:
-        logger.warning("alert webhook POST failed: %s", exc)
+    for attempt in (1, 2):
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                await client.post(ALERT_WEBHOOK_URL, json=frame)
+            return
+        except Exception as exc:
+            if attempt == 2:
+                _alert_webhook_failures += 1
+                _alert_webhook_last_error = str(exc)[:200]
+                logger.warning("alert webhook POST failed (2 attempts): %s", exc)
+            else:
+                await asyncio.sleep(1.0)
 
 
 def _upstream_state(status: str):
@@ -102,6 +120,9 @@ def _broadcast(frame: dict):
     if frame.get("type") == "snapshot":
         ts = frame.get("ts")
         frame["snapshotAgeMs"] = (now_ms - ts) if isinstance(ts, (int, float)) else None
+        # P1/§2.10: surface alert-webhook health (consumer-side, like age).
+        frame["alertWebhook"] = {"failures": _alert_webhook_failures,
+                                 "lastError": _alert_webhook_last_error}
     elif frame.get("type") == "hello":
         _last_hello = frame
     elif frame.get("type") == "alert" and ALERT_WEBHOOK_URL:

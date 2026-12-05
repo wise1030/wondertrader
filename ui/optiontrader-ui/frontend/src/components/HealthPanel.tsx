@@ -42,6 +42,8 @@ export const HealthPanel: React.FC = () => {
                 <Item k="risk severity" v={fmt(risk?.severity, 2)} warn={!!risk && (risk.severity ?? 0) >= 1} />
                 <Item k="guard notOK/total" v={`${risk?.guardNotOk ?? '-'}/${risk?.guardTotal ?? '-'}`} warn={!!risk && (risk.guardNotOk ?? 0) > 0} />
                 <Item k="reconcile unknownLive" v={fmt(risk?.reconcile?.unknownLive)} warn={!!risk && (risk.reconcile?.unknownLive ?? 0) > 0} />
+                {/* P1/§2.10: alert webhook health (broken external monitor is visible) */}
+                <Item k="alert webhook fails" v={fmt(snapshot?.alertWebhook?.failures)} warn={!!snapshot && (snapshot.alertWebhook?.failures ?? 0) > 0} />
             </div>
         </div>
     );
