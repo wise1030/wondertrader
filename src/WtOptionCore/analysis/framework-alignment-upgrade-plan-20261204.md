@@ -572,7 +572,9 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 | §3.1 分解步 1b 持久化 | ✅ | db00aaad（persist/writeHotParams/persistForSession/replay 迁入 ParamRegistry.cpp，sessionDate/isExpired/setParam 注入） |
 | §3.1 分解步 1c 引擎 | ✅ | b526ec9d（appendParamAudit+resetHotParam 迁入，onParamChanged/uiAlert 注入） |
 
-**分解步 1 剩余**：setHotParam 路由（深度纠缠 hotParamSanityMsg/pushUiAlert/_expiryConfigs/pushExpiryHotAware，需 4+ 回调注入）+ applyParamRangesFromConfig + applyHotParams（消费者，留策略）。每增量均 ctest 14/14 + golden 验证行为等价。
+**分解步 1 完成（5a947931）**：setHotParam 路由已迁入（SetParamHooks bundle 注入 7 回调），ParamRegistry 组件现拥有 存储+查找+持久化+审计+PARAMRESET+SETPARAM 全引擎（~500 行迁出 HftOptionStrategy）。hot-param 全套测试 + golden 验证行为等价。applyHotParams（消费者）与 applyParamRangesFromConfig 留策略（后续增量）。
+
+**步 2（ChannelRecovery）复杂度评估（诚实）**：远比 ParamRegistry 纠缠——channel 回调（:3694-3761）触及 _tstate/_positionBook/setState/stra_cancel_all sweep/_channelDown/_otg->onChannelReady/_positionGuards/_forbiddenBackoff/_oqmCountersRestored，加上 session 处理器与 recovery_first_underlying_tick 状态机（:2033-2051），全部深植生产关键恢复/报价门路径。抽取需 10+ 回调且风险高（恢复流程是 12-04 事故修复的核心路径），宜以独立专项谨慎推进（非长回合尾声）。
 
 **P1 剩余（大型/需专注）**：§3.1 分解(ParamRegistry/ChannelRecovery/Hedge/SignalHost/QuotePipelineHost 五步)、SLOW/Stress 出热路径(20-70ms p90 尖峰, 需快照化后台化)、TelemetryBus+事件QoS、IRiskSource 注册链(含限位行动语义拍板——**需用户决策**)、HedgeExecuteUnit 工厂化。
 **P2/P3**：MM 保真 matcher、alpha 标定闭环+AtmSig 灰度、UI-1 alpha 面板、checkpoint、插件版本戳、分解步 4-5、UI-7、多策略、跨市场 finder、实盘对账。
