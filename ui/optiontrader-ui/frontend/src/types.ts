@@ -138,7 +138,9 @@ export interface RiskView {
     unknownLive: number;       // broker orders with NO journal record
   };
   // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
-  guardNotOk?: number;       // contracts whose guard is disabled/stale
+  guardNotOk?: number;
+  // §1.3: risk-source registry panel (name/severity/line)
+  riskSources?: { name: string; severity: number; line: string }[];       // contracts whose guard is disabled/stale
   guardTotal?: number;       // total per-contract guards
 }
 

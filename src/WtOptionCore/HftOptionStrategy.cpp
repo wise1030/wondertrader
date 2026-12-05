@@ -527,6 +527,26 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         _riskLimitsEx.maxShortPutPerSymbol = riskCfg->has("maxShortPutPerSymbol") ? riskCfg->getInt32("maxShortPutPerSymbol") : 0;
     }
 
+    // §1.3/§2.5: unified risk-source registry (限位行动语义 = 告警-only,
+    // 用户拍板 2026-12-05).  Sources read existing state; limit breaches
+    // alert via log + UI push, trading action stays with the existing gates
+    // (margin latch / quote-tier disposal) — the registry never panics.
+    {
+        _riskLimitsSource = std::make_shared<wt_option::StateFedRiskSource>("risk_limits_ex");
+        _riskGuardSource  = std::make_shared<wt_option::StateFedRiskSource>("position_guards");
+        _riskSources.add(_riskLimitsSource);
+        _riskSources.add(_riskGuardSource);
+        _riskSources.add(std::make_shared<wt_option::PanicLatchRiskSource>(
+            [this]() -> const wt_option::TradingState* { return &_tstate; }));
+        if (riskCfg && riskCfg->has("realert_sec"))
+            _riskSources.setRealertSec(riskCfg->getDouble("realert_sec"));   // default 300s
+        _riskSources.setAlertFn([this](uint8_t level, const std::string& msg) {
+            WTSLogger::log_by_cat("om_risk",
+                level >= 2 ? LL_ERROR : LL_WARN, "{}", msg);
+            pushUiAlert(level, msg);
+        });
+    }
+
     // B1: estimated-margin guard config
     if (cfg->has("margin")) {
         WTSVariant* mCfg = cfg->get("margin");
@@ -4689,7 +4709,30 @@ void HftOptionStrategy::checkRiskLimitsEx()
     severity = std::max(severity, sevOf(pg->vega(), _riskLimitsEx.maxVega));
     if (_riskLimitsEx.maxLossPerDay > 0)
         severity = std::max(severity, sevOf(pnlToday, _riskLimitsEx.maxLossPerDay));
-    _riskSeverity.store(severity, std::memory_order_relaxed);
+
+    // §1.3: feed the registry (sources are readers; the aggregate replaces
+    // the direct store so panic latches floor the panel severity at 1.0 and
+    // breaches fire the alarm-only path).
+    {
+        wt_option::RiskSourceState ls;
+        ls.severity = severity;
+        ls.breached = breach;
+        ls.line = fmt::format("{} (value={:.2f} limit={:.2f})",
+            rep.reason, rep.value, rep.limit);
+        _riskLimitsSource->setState(ls);
+
+        uint32_t guardNotOk = 0;
+        for (const auto& kv : _positionGuards)
+            if (kv.second && !kv.second->isOK()) ++guardNotOk;
+        wt_option::RiskSourceState gs;
+        gs.severity = guardNotOk > 0 ? 1.0 : 0.0;
+        gs.breached = guardNotOk > 0;
+        gs.line = fmt::format("notOK {}/{}", guardNotOk, _positionGuards.size());
+        _riskGuardSource->setState(gs);
+
+        const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+        _riskSeverity.store(_riskSources.evaluate(nowSec), std::memory_order_relaxed);
+    }
 }
 
 // ============================================================================
@@ -6065,6 +6108,14 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.limitsBreached = _limitsBreached.load(std::memory_order_relaxed);
     // 2026-11-25 follow-up: expose worst exposure/limit ratio to the UI.
     v.riskSeverity = _riskSeverity.load(std::memory_order_relaxed);
+    // §1.3: risk-source registry panel
+    for (const auto& s : _riskSources.sources()) {
+        wt_option::UiSnapshotView::RiskSourceView rv;
+        rv.name = s.name;
+        rv.severity = s.severity;
+        rv.line = s.line;
+        v.riskSources.push_back(std::move(rv));
+    }
     v.tpsMax = _maxTPS;
     v.tps = _ctg ? _ctg->getTransactionCount() : 0;
     // P0-3: order-journal reconcile counters (expected-live is reloaded at

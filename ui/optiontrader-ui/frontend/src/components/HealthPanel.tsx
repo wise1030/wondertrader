@@ -46,6 +46,16 @@ export const HealthPanel: React.FC = () => {
                 <Item k="alert webhook fails" v={fmt(snapshot?.alertWebhook?.failures)} warn={!!snapshot && (snapshot.alertWebhook?.failures ?? 0) > 0} />
                 {/* §2.10: event-domain gap detection (dropped bridge events) */}
                 <Item k="event gaps (dropped)" v={fmt(eventGapCount)} warn={eventGapCount > 0} />
+                {/* §1.3: risk-source registry — worst source line (aggregate
+                    severity is already shown above; this names the culprit). */}
+                {(risk?.riskSources ?? [])
+                    .filter((s) => s.severity > 0)
+                    .slice(0, 2)
+                    .map((s) => (
+                        <Item key={s.name} k={`risk src ${s.name}`}
+                              v={`${s.severity.toFixed(2)} · ${s.line || '-'}`}
+                              warn={s.severity >= 1} />
+                    ))}
                 {/* §2.10 落点 A: five-exit telemetry watermarks — a channel whose
                     age keeps growing while others advance is the stuck one. */}
                 {(perf?.telemetry ?? []).map((ch) => (

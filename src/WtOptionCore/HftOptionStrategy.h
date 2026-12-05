@@ -57,6 +57,7 @@
 #include "PredictionEvaluator.h"
 #include "ConfigValidator.h"
 #include "UiBridge.h"
+#include "RiskSourceRegistry.h"     // §1.3: IRiskSource 注册链(告警-only)
 #include "UiSnapshotView.h"
 #include "AsyncStress.h"
 
@@ -629,6 +630,15 @@ private:
     // is proven dead (no reducing fills, reject rate ≥ panic_fail_rate, for
     // panic_fail_streak_sec).
     std::atomic<double> _riskSeverity{0.0};
+    // §1.3/§2.5 (framework-alignment-upgrade-plan-20261204; 限位行动语义
+    // = 告警-only, 用户拍板 2026-12-05): unified risk-source registry.  All
+    // sources are READERS of existing state — the registry never writes the
+    // arbiter and never gates trading; limit breaches ALERT (log + UI push,
+    // episode onset + cooldown re-alert) and the aggregate severity floors at
+    // 1.0 while any panic latch is active.
+    wt_option::RiskSourceRegistry _riskSources;
+    std::shared_ptr<wt_option::StateFedRiskSource> _riskLimitsSource;
+    std::shared_ptr<wt_option::StateFedRiskSource> _riskGuardSource;
     double _panicFailStreakSec = 120.0;
     double _panicFailRate = 0.8;
     double _redLastFillSec = -1.0;       // last reducing-direction fill (-1 = none yet)

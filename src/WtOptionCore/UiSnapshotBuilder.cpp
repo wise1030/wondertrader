@@ -364,6 +364,16 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("risk"); w.StartObject();
     w.key("limitsBreached"); w.Bool(v.limitsBreached);
     w.key("severity"); w.Double(v.riskSeverity);
+    // §1.3: risk-source registry panel
+    w.key("riskSources"); w.StartArray();
+    for (const auto& rs : v.riskSources) {
+        w.StartObject();
+        w.key("name"); w.String(rs.name.c_str());
+        w.key("severity"); w.Double(rs.severity);
+        w.key("line"); w.String(rs.line.c_str());
+        w.EndObject();
+    }
+    w.EndArray();
     w.key("tps"); w.Int(v.tps);
     w.key("tpsMax"); w.Int(v.tpsMax);
     // P0-3: order-journal reconcile (unknown-live observability)

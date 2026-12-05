@@ -201,6 +201,10 @@ struct UiSnapshotView
     // greeks (delta/gamma/vega/daily loss). Consumed by the UI risk panel —
     // keeps _riskSeverity from being a write-only member.
     double riskSeverity = 0.0;
+    // §1.3: risk-source registry panel (name, severity, state line) — the
+    // aggregate is max across sources; alarm-only breaches stay visible here.
+    struct RiskSourceView { std::string name; double severity = 0; std::string line; };
+    std::vector<RiskSourceView> riskSources;
     // P0-3: startup order-journal reconcile (multilayer-order-fix-plan §4.1
     // unknown-live observability).  expectedLive = journal's expected-live at
     // session begin; knownSurvivor = broker orders reconciled to the journal;

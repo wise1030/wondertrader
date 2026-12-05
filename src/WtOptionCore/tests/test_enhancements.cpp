@@ -47,6 +47,8 @@
 #include "../MmMetrics.h"
 #include "../ListedStrikeFinder.h"
 #include "../TelemetryBus.h"
+#include "../RiskSourceRegistry.h"
+#include "../TradingState.h"
 #include "../CffexIOStrikeFinder.h"
 #include "../DceMOStrikeFinder.h"
 #include "../HftOptionStrategy.h"
@@ -1681,6 +1683,81 @@ void test_prediction_evaluator() {
     now += 6.0;
     ev.onRealized(100.5);                 // predicted up but went down
     ASSERT_EQ(ev.resolvedCount(), (uint32_t)2);
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// §1.3/§2.5: IRiskSource 注册链 — 告警-only 限位语义(用户拍板 2026-12-05)
+// ============================================================================
+void test_risk_source_registry() {
+    std::cout << "=== test_risk_source_registry ===" << std::endl;
+    using wt_option::RiskSourceRegistry;
+    using wt_option::StateFedRiskSource;
+    using wt_option::PanicLatchRiskSource;
+    using wt_option::RiskSourceState;
+    using wt_option::TradingState;
+    using wt_option::TradingStateType;
+
+    RiskSourceRegistry reg;
+    auto limits = std::make_shared<StateFedRiskSource>("risk_limits_ex");
+    auto guards = std::make_shared<StateFedRiskSource>("position_guards");
+    reg.add(limits);
+    reg.add(guards);
+
+    TradingState ts;   // Normal
+    reg.add(std::make_shared<PanicLatchRiskSource>(
+        [&ts]() -> const TradingState* { return &ts; }));
+
+    // Aggregate = max across fed sources (limits 1.07 worst).
+    limits->setState({1.07, false, "vega 10781/10000"});
+    guards->setState({0.0, false, ""});
+    double agg = reg.evaluate(100.0);
+    ASSERT_TRUE(std::fabs(agg - 1.07) < 1e-9);
+
+    // Alarm-only: breach onset fires ONE level-2 alert; cooldown gates
+    // re-alerts; clearing fires a level-1 notice; NO trading action of any
+    // kind (the registry has no state-changing API at all).
+    std::vector<std::pair<uint8_t, std::string>> alerts;
+    reg.setAlertFn([&](uint8_t lvl, const std::string& msg) {
+        alerts.push_back({lvl, msg});
+    });
+    reg.setRealertSec(300.0);
+    limits->setState({1.5, true, "GREEKS BREACH vega 15000/10000"});
+    reg.evaluate(200.0);
+    ASSERT_EQ(alerts.size(), (size_t)1);
+    ASSERT_EQ(alerts[0].first, (uint8_t)2);
+    ASSERT_TRUE(alerts[0].second.find("alarm-only") != std::string::npos);
+    // Still breached within cooldown -> no re-alert.
+    reg.evaluate(250.0);
+    ASSERT_EQ(alerts.size(), (size_t)1);
+    // Beyond cooldown -> exactly one re-alert.
+    reg.evaluate(510.0);
+    ASSERT_EQ(alerts.size(), (size_t)2);
+    ASSERT_EQ(alerts[1].first, (uint8_t)2);
+    // Breach clears -> level-1 notice, episode ends.
+    limits->setState({0.4, false, ""});
+    reg.evaluate(600.0);
+    ASSERT_EQ(alerts.size(), (size_t)3);
+    ASSERT_EQ(alerts[2].first, (uint8_t)1);
+    // No further alerts when quiet.
+    reg.evaluate(700.0);
+    ASSERT_EQ(alerts.size(), (size_t)3);
+
+    // Panic latch floors the aggregate at 1.0 (panel warn threshold) and
+    // reflects the arbiter reason — read-only, no state change.
+    limits->setState({0.3, false, ""});
+    ts = TradingState{}; ts.type = TradingStateType::Panic; ts.reason = "fill_price_deviation";
+    agg = reg.evaluate(800.0);
+    ASSERT_TRUE(std::fabs(agg - 1.0) < 1e-9);
+    bool sawPanicLine = false;
+    for (const auto& s : reg.sources())
+        if (s.name == "panic_latch" && s.line.find("fill_price_deviation") != std::string::npos)
+            sawPanicLine = true;
+    ASSERT_TRUE(sawPanicLine);
+    ASSERT_TRUE(ts.type == TradingStateType::Panic);   // untouched
+
+    // Source panel enumerates all three.
+    ASSERT_EQ(reg.sources().size(), (size_t)3);
     std::cout << "  PASS" << std::endl;
 }
 
@@ -4167,6 +4244,7 @@ int main() {
     test_mm_metrics();
     test_listed_strike_finder();
     test_telemetry_bus();
+    test_risk_source_registry();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();
