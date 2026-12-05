@@ -64,6 +64,31 @@ public:
     double vol() const { return m_annVol; }
     int32_t samples() const { return m_samples; }
 
+    // §2.3 (framework-alignment-upgrade-plan-20261204): GARCH state
+    // checkpoint.  Persisting the variance/sample state lets a restart skip
+    // the cold warmup (m_samples >= warmup already) so the GARCH vol anchor
+    // is available immediately instead of after `warmup` fresh samples.
+    struct Checkpoint {
+        double var = 0.0;
+        double annVol = 0.0;
+        int32_t samples = 0;
+        double lastPrice = 0.0;
+        double lastSampleTs = -1.0;
+    };
+    Checkpoint checkpointState() const {
+        return Checkpoint{m_var, m_annVol, m_samples, m_lastPrice, m_lastSampleTs};
+    }
+    /// Restore a checkpoint (config — lambda/sampleSec/warmup — is NOT
+    /// restored; it comes from the config as usual).  After restore the
+    /// estimator continues the recursion from the persisted variance.
+    void restoreState(const Checkpoint& cp) {
+        m_var = cp.var;
+        m_annVol = cp.annVol;
+        m_samples = cp.samples;
+        m_lastPrice = cp.lastPrice;
+        m_lastSampleTs = cp.lastSampleTs;
+    }
+
 private:
     Config m_cfg;
     double m_lastSampleTs = -1.0;

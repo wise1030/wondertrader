@@ -767,6 +767,8 @@ private:
     // daily-loss limit loses pre-restart losses otherwise).
     void checkpointPnlState();
     void restorePnlCheckpoint();
+    void checkpointGarchState();
+    void restoreGarchCheckpoint();
 
     // §3.1 step 3: delta-hedge orchestration component.  The strategy injects
     // config/state/data via buildHedgeCtx(); the controller orchestrates

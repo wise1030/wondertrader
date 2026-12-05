@@ -2165,6 +2165,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 _otg->dumpCountersCsv(fmt::format(
                     "outputs_option/oqm_counters_{}.csv", _curSessionDate));
                 checkpointPnlState();   // §2.3: same 300s cadence
+                checkpointGarchState();
             }
         }
 
@@ -3364,6 +3365,50 @@ void HftOptionStrategy::restorePnlCheckpoint()
             restored);
 }
 
+// ============================================================================
+// §2.3: GARCH-lite state checkpoint — the vol anchor skips the cold warmup
+// on a same-day restart (config comes from setupPricer; only state restored).
+// ============================================================================
+void HftOptionStrategy::checkpointGarchState()
+{
+    if (_curSessionDate == 0 || _garchWeight <= 0) return;
+    const auto cp = _garchEstimator.checkpointState();
+    rapidjson::StringBuffer sb;
+    rapidjson::Writer<rapidjson::StringBuffer> w(sb);
+    w.StartObject();
+    w.Key("var");         w.Double(cp.var);
+    w.Key("annVol");      w.Double(cp.annVol);
+    w.Key("samples");     w.Int(cp.samples);
+    w.Key("lastPrice");   w.Double(cp.lastPrice);
+    w.Key("lastSampleTs"); w.Double(cp.lastSampleTs);
+    w.EndObject();
+    std::ofstream out(fmt::format("generated/garch_checkpoint_{}.json", _curSessionDate),
+                      std::ios::trunc);
+    if (out.is_open()) out << sb.GetString();
+}
+
+void HftOptionStrategy::restoreGarchCheckpoint()
+{
+    if (_curSessionDate == 0 || _garchWeight <= 0) return;
+    std::ifstream in(fmt::format("generated/garch_checkpoint_{}.json", _curSessionDate));
+    if (!in.is_open()) return;
+    std::string text((std::istreambuf_iterator<char>(in)),
+                     std::istreambuf_iterator<char>());
+    rapidjson::Document doc;
+    doc.Parse(text.c_str());
+    if (doc.HasParseError() || !doc.IsObject()) return;
+    wt_option::GarchLiteEstimator::Checkpoint cp;
+    if (doc.HasMember("var"))          cp.var = doc["var"].GetDouble();
+    if (doc.HasMember("annVol"))       cp.annVol = doc["annVol"].GetDouble();
+    if (doc.HasMember("samples"))      cp.samples = doc["samples"].GetInt();
+    if (doc.HasMember("lastPrice"))    cp.lastPrice = doc["lastPrice"].GetDouble();
+    if (doc.HasMember("lastSampleTs")) cp.lastSampleTs = doc["lastSampleTs"].GetDouble();
+    _garchEstimator.restoreState(cp);
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+        "GARCH checkpoint restored: annVol={:.4f} samples={} (same-day restart, warm anchor)",
+        cp.annVol, cp.samples);
+}
+
 wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessionHooks()
 {
     namespace wt = wt_option;
@@ -3471,6 +3516,7 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         // restore reinstates realized/costBasis/position and marks the
         // trackers inited so the broker snapshot does not re-initialize.
         restorePnlCheckpoint();
+        restoreGarchCheckpoint();   // §2.3: GARCH vol anchor skips cold warmup
     };
     H.archiveOrderAnomalies = [this]() {
         // B2: archive the anomaly counters of the session that just ended.

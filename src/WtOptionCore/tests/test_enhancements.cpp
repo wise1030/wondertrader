@@ -3831,6 +3831,40 @@ void test_garch_lite_estimator()
 }
 
 // ============================================================================
+// §2.3: GARCH-lite state checkpoint — restore skips the cold warmup
+// ============================================================================
+void test_garch_checkpoint() {
+    std::cout << "=== test_garch_checkpoint ===" << std::endl;
+    wt_option::GarchLiteEstimator est;
+    wt_option::GarchLiteEstimator::Config cfg;
+    cfg.sampleSec = 60.0;
+    cfg.warmup = 3;
+    est.configure(cfg);
+    est.update(1000.0, 100.0);
+    est.update(1060.0, 100.0);
+    est.update(1120.0, 101.0);
+    est.update(1180.0, 102.0);
+    ASSERT_TRUE(est.vol() > 0.0);
+    const auto cp = est.checkpointState();
+    ASSERT_EQ(cp.samples, est.samples());
+    ASSERT_TRUE(cp.annVol == est.vol());
+    ASSERT_TRUE(cp.var > 0.0);
+
+    // A fresh estimator (simulating a restart) restores the state and emits
+    // vol IMMEDIATELY (no cold warmup) and continues the recursion.
+    wt_option::GarchLiteEstimator est2;
+    est2.configure(cfg);
+    ASSERT_TRUE(est2.vol() == 0.0);   // cold
+    est2.restoreState(cp);
+    ASSERT_TRUE(est2.vol() == cp.annVol);   // warm anchor available at once
+    ASSERT_EQ(est2.samples(), cp.samples);
+    // The recursion continues from the restored variance (next sample works).
+    est2.update(1240.0, 103.0);
+    ASSERT_TRUE(est2.vol() > 0.0);
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
 // P1 batch-6.0/6.5: analysis sidecars — vol/pf minute series + qstream
 // (throttled flush, day-keyed files, headers on creation).
 // ============================================================================
@@ -4028,6 +4062,7 @@ int main() {
     test_oqm_counter_restore();
     test_quote_risk_helpers();
     test_garch_lite_estimator();
+    test_garch_checkpoint();
 
     std::cout << std::endl << "========================================" << std::endl;
     std::cout << "ALL TESTS PASSED" << std::endl;
