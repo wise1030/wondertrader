@@ -40,6 +40,8 @@ export const ExpirySummaryView: React.FC<{ expiry: ExpiryView | null }> = ({ exp
             <span className="flex gap-1">
                 <Chip label="fwd" on={e.fwdReady} />
                 <Chip label="fit" on={e.fitReady} />
+                {/* P1/UI-1: MarketReadiness curve-confirmation detail (was a blind spot) */}
+                <Chip label="curves" on={e.curvesReady !== false} />
                 <Chip label="und" on={e.underlyingValid} />
             </span>
         </div>

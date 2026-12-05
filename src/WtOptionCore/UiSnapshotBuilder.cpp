@@ -372,6 +372,9 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("knownSurvivor"); w.Uint(v.reconcileKnownSurvivor);
     w.key("unknownLive"); w.Uint(v.reconcileUnknownLive);
     w.EndObject();
+    // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
+    w.key("guardNotOk"); w.Uint(v.guardNotOk);
+    w.key("guardTotal"); w.Uint(v.guardTotal);
     w.key("ordersSent"); w.Uint(v.ordersSent);
     {   // P1 batch-4.3 per-source buckets
         w.key("liveByTag"); w.StartArray();

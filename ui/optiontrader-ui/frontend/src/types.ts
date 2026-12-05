@@ -137,6 +137,9 @@ export interface RiskView {
     knownSurvivor: number;     // broker survivors reconciled to the journal
     unknownLive: number;       // broker orders with NO journal record
   };
+  // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
+  guardNotOk?: number;       // contracts whose guard is disabled/stale
+  guardTotal?: number;       // total per-contract guards
 }
 
 export interface PredView {

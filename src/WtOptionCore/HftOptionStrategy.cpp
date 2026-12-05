@@ -6341,6 +6341,12 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.reconcileExpectedLive = static_cast<uint32_t>(_journalLiveExpected.size());
     v.reconcileKnownSurvivor = _knownSurvivorCount;
     v.reconcileUnknownLive = _unknownLiveCount;
+    // P1/UI-1: PositionGuard health aggregate (per-contract guards).
+    v.guardTotal = static_cast<uint32_t>(_positionGuards.size());
+    uint32_t notOk = 0;
+    for (const auto& kv : _positionGuards)
+        if (kv.second && !kv.second->isOK()) ++notOk;
+    v.guardNotOk = notOk;
     const auto ss = _quoteStats.getSessionSummary();
     v.ordersSent = ss.totalOrders;
     v.fills = ss.totalFills;

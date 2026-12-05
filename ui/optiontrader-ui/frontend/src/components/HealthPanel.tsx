@@ -38,6 +38,10 @@ export const HealthPanel: React.FC = () => {
                 <Item k="TPS" v={`${risk?.tps ?? '-'}/${risk?.tpsMax ?? '-'}`} />
                 <Item k="orders/fills/cxl/rej" v={`${risk?.ordersSent ?? '-'}/${risk?.fills ?? '-'}/${risk?.cancels ?? '-'}/${risk?.rejects ?? '-'}`} />
                 <Item k="fillRatio / cancelRatio" v={`${fmt(risk?.fillRatio, 3)} / ${fmt(risk?.cancelRatio, 3)}`} />
+                {/* P1/UI-1: severity (C6) + PositionGuard health (§7-2) + journal reconcile (P0-3) */}
+                <Item k="risk severity" v={fmt(risk?.severity, 2)} warn={!!risk && (risk.severity ?? 0) >= 1} />
+                <Item k="guard notOK/total" v={`${risk?.guardNotOk ?? '-'}/${risk?.guardTotal ?? '-'}`} warn={!!risk && (risk.guardNotOk ?? 0) > 0} />
+                <Item k="reconcile unknownLive" v={fmt(risk?.reconcile?.unknownLive)} warn={!!risk && (risk.reconcile?.unknownLive ?? 0) > 0} />
             </div>
         </div>
     );

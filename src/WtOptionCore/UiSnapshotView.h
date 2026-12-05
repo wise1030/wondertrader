@@ -208,6 +208,11 @@ struct UiSnapshotView
     uint32_t reconcileExpectedLive = 0;
     uint32_t reconcileKnownSurvivor = 0;
     uint32_t reconcileUnknownLive = 0;
+    // P1/UI-1 (§7-2 实况): PositionGuard 健康聚合——guardNotOk = 处于
+    // disabled/stale 的合约守卫数(>0 即有合约被守卫停报, 此前只在日志可见,
+    // 22:22 fill 竞态短禁停 5s 自愈在 UI 上无任何痕迹)。
+    uint32_t guardNotOk = 0;
+    uint32_t guardTotal = 0;
     int32_t tps = 0, tpsMax = 0;
     // P1 batch-5.1: delta-hedge fire threshold — the hedge panel colours a
     // row red when |$Δ| exceeds it while Γ≠0 (a gamma-active expiry that the
