@@ -3690,90 +3690,67 @@ void HftOptionStrategy::setupAsyncCallbacks()
         _needsRefresh = true;
     };
 
-    // A3: Channel callback (processed in worker thread)
+    // A3: Channel callback (processed in worker thread) — §3.1 step 2: the
+    // recovery orchestration lives in ChannelRecoveryController; the strategy
+    // injects its state operations via buildChannelRecoveryHooks().
     cbs.on_channel = [this](bool isReady) {
-        if (isReady) {
-            WTSLogger::log_by_cat("om_recovery", LL_INFO, "channel_ready (worker)");
-            // Restart/reconnect recovery: do not quote immediately.  Wait for
-            // broker position snapshots and a fresh underlying tick, and sweep
-            // any orders that survived the restart before enabling trading.
-            _tstate.channelReady = true;
-            _tstate.underlyingReady = false;
-            _positionBook.clearAll();
-            // P1 (2026-11-19): a mid-break startup reconciles to SessionStopped
-            // BEFORE the trading channel finishes logging in. channel_ready
-            // must NOT downgrade that back to Recovering — the UI would show
-            // "recovering" through the whole break (observed 12:37:49 stop →
-            // 12:37:53 channel_ready -> Recovering). Session scheduling owns
-            // the state while stopped; 13:30 session_resume hands it to
-            // Recovering and the first tick completes recovery as usual.
-            if (_tstate.type != wt_option::TradingStateType::SessionStopped)
-                setState(wt_option::TradingStateType::Recovering, "channel_ready");
-            if (_ctx) {
-                _ctx->stra_cancel_all("");  // exchange-side recovery sweep
-                WTSLogger::log_by_cat("om_recovery", LL_WARN,
-                    "Recovery: exchange order sweep issued; waiting for broker snapshots and first underlying tick");
-            }
-            // D: recovery sweep issued — lift the fail-safe fence so quoting
-            // may resume once the state machine returns to Normal.
-            _channelDown = false;
-
-            // P0 fix (2026-11-24): on a mid-session restart the session-begin
-            // callback fires BEFORE any OTD/OQM exists, so the B07 counter
-            // reset never reached a single manager for the whole trading day
-            // (0 "counters reset" logs on 11-24) — every contract that ate 3
-            // entrust rejects stayed latched in REJECT-ONLY until the process
-            // restart, and day-session quoting ran at zero orders. Run the
-            // same reset HERE, when the OTDs exist, and reset the guards so
-            // a restart re-baselines them from the next broker snapshot
-            // (reset, NOT reconcile — see the session-begin hook).
-            // ④c (2026-12-01, live-pressure-test): guards ONLY — the per-DAY
-            // exchange-cancel mirror must survive a reconnect (10:16 reset
-            // granted a fresh 500 and P.86000 reached 684).
-            if (_otg)
-                _otg->onChannelReady();
-            for (auto& [gcode, guard] : _positionGuards)
-                if (guard) guard->reset();
-            _forbiddenBackoff.clear();   // recovery re-probes every code
-            WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                "channel_ready: OQM counters reset, {} position guards reset",
-                _positionGuards.size());
-            // L2b (live-pressure-test-review 12-01): the session-begin
-            // restoreCountersFrom is a silent no-op on a mid-day restart —
-            // OTDs/OQMs are created only after channel_ready (chain load),
-            // so the session-begin loop found zero managers and returned 0
-            // without logging (no "OQM counters restored" all day on 12-01,
-            // while C/P .92000 restarted from a fresh 500 budget and
-            // re-crossed the 470 gate at 609/590). Restore HERE instead, on
-            // the FIRST ready event, when the managers exist. Once per
-            // process: ④c keeps counters across reconnects, and re-restoring
-            // a ≤300s-stale CSV would clobber live counts on every
-            // reconnect.
-            if (_otg && !_oqmCountersRestored && _curSessionDate != 0) {
-                _oqmCountersRestored = true;
-                const std::string oqmPath = fmt::format(
-                    "outputs_option/oqm_counters_{}.csv", _curSessionDate);
-                const size_t n = _otg->restoreCountersFrom(oqmPath);
-                if (n > 0)
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "OQM counters restored from {} ({} codes, same-day restart)",
-                        oqmPath, n);
-            }
-        } else {
-            WTSLogger::log_by_cat("om_recovery", LL_WARN, "channel_lost (worker)");
-            _tstate.channelReady = false;
-            _tstate.underlyingReady = false;
-            setState(wt_option::TradingStateType::Disabled, "channel_lost");
-            if (_otg) _otg->disableAll();
-            // Cancel all existing quotes on channel loss
-            if (_ctg) {
-                _ctg->refresh();
-                _ctg->drainPendingQuotes();
-            }
-        }
+        auto H = buildChannelRecoveryHooks();
+        if (isReady) _channelRecovery.onChannelReady(H);
+        else         _channelRecovery.onChannelLost(H);
     };
 
+
     _async->setCallbacks(cbs);
+}
+
+// ============================================================================
+// §3.1 step 2: build the ChannelRecoveryController hooks — each maps 1:1 to a
+// pre-extraction strategy operation (behavior-preserving).
+// ============================================================================
+wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecoveryHooks()
+{
+    namespace wt = wt_option;
+    wt::ChannelRecoveryController::Hooks H;
+    H.setChannelReady = [this](bool v) { _tstate.channelReady = v; };
+    H.setUnderlyingReady = [this](bool v) { _tstate.underlyingReady = v; };
+    H.clearPositionBook = [this]() { _positionBook.clearAll(); };
+    H.currentState = [this]() { return _tstate.type; };
+    H.setState = [this](wt::TradingStateType t, const std::string& r) { setState(t, r); };
+    H.sweepExchangeOrders = [this]() {
+        if (_ctx) {
+            _ctx->stra_cancel_all("");  // exchange-side recovery sweep
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "Recovery: exchange order sweep issued; waiting for broker snapshots and first underlying tick");
+        }
+    };
+    H.setChannelDown = [this](bool v) { _channelDown = v; };
+    H.otgOnChannelReady = [this]() { if (_otg) _otg->onChannelReady(); };
+    H.resetPositionGuards = [this]() {
+        for (auto& [gcode, guard] : _positionGuards)
+            if (guard) guard->reset();
+        return _positionGuards.size();
+    };
+    H.clearForbiddenBackoff = [this]() { _forbiddenBackoff.clear(); };
+    H.restoreOqmCounters = [this]() {
+        // L2b (live-pressure-test-review 12-01): restore on the FIRST ready
+        // event when the managers exist; once per process (④c keeps counters
+        // across reconnects, re-restoring would clobber live counts).
+        if (_otg && !_oqmCountersRestored && _curSessionDate != 0) {
+            _oqmCountersRestored = true;
+            const std::string oqmPath = fmt::format(
+                "outputs_option/oqm_counters_{}.csv", _curSessionDate);
+            const size_t n = _otg->restoreCountersFrom(oqmPath);
+            if (n > 0)
+                WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                    "OQM counters restored from {} ({} codes, same-day restart)",
+                    oqmPath, n);
+        }
+    };
+    H.otgDisableAll = [this]() { if (_otg) _otg->disableAll(); };
+    H.ctgRefreshDrain = [this]() {
+        if (_ctg) { _ctg->refresh(); _ctg->drainPendingQuotes(); }
+    };
+    return H;
 }
 
 // ============================================================================

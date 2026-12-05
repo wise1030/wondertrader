@@ -10,6 +10,7 @@
 #include "HftStrategyDefs.h"
 #include "HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
 #include "ParamRegistry.h"      // §3.1: hot-param registry component
+#include "ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
 #include "IHftStraCtx.h"
 #include "WTSVariant.hpp"
 #include "WTSSessionInfo.hpp"
@@ -746,6 +747,13 @@ private:
     using ParamDesc = wt_option::ParamRegistry::ParamDesc;
     wt_option::ParamRegistry _paramReg;
     void buildParamRegistry();
+
+    // §3.1 step 2: channel/session recovery orchestration component.  The
+    // strategy injects its state operations via buildChannelRecoveryHooks();
+    // the component owns the recovery orchestration (state transitions,
+    // sweep, OQM counter restore, guard reset).
+    wt_option::ChannelRecoveryController _channelRecovery;
+    wt_option::ChannelRecoveryController::Hooks buildChannelRecoveryHooks();
     /// Batch 3 (§C3): override mk/mkExp [lo,hi] from config `param_ranges`
     /// (object of base -> [lo,hi] | {min,max}) — per-product ranges without
     /// code changes.  Unknown keys warn and are ignored.
