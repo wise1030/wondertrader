@@ -16,7 +16,14 @@
   且文件不存在时回退拼 `<bindir>traders/` 前缀——loader.ini 已修正；
 - ✅ wt_update_contracts.sh（生成+五重门禁+原子部署+MonSvr 告警）；
 - ✅ watchdog 加 CONTRACTS-STALE 检查（mtime>36h 告警，语法校验通过）；
-- ⏳ 首次生成联调中（SimNow 连接/查询阶段，周六晚间窗口）。
+- ✅ cron 已装（08:25/20:25 周一至五）+ 节假日守卫（holidays.json CHINA 跳过）；
+- ✅ **周六联调结论**：SimNow 前端周末维护（TCP connection refused 实测
+  182.254.243.31:30001）——loader 挂起为前端关闭的正常表现，脚本 timeout 300s
+  + 告警的失败路径正确；生产 runner 今日三次重启同样未 channel-ready（一致）。
+  首次真实生成待周一 08:25（前端恢复），验证锚点：更新日志 gate OK 行 +
+  08:40 重启后 `Auto-discovered N` 变化；
+- ✅ 部署过程附带修复：pkill -f 自杀陷阱（匹配 SSH 自身命令行）改精确进程名；
+  bash 运行期不可编辑脚本（字节偏移）——运维纪律记录。
 
 
 ## 1. 现状与影响分析
