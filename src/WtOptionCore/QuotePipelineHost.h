@@ -288,6 +288,44 @@ public:
     };
 
     // ------------------------------------------------------------------
+    // Increment 5i: broker-position sync to OptionData/OQM, extracted
+    // verbatim from on_batch_complete.  Position truth is not market-state
+    // dependent — runs unconditionally (the P1 UI-pos fix).
+    // ------------------------------------------------------------------
+    struct PositionSyncCtx {
+        bool traderCtxValid = false;
+        PositionBook* positionBook = nullptr;
+        OptionGrid* grid = nullptr;
+        OptionTradingGrid* otg = nullptr;
+    };
+
+    /// Sync broker-restored positions to OptionData and the option/future
+    /// OQMs unconditionally (the P1 UI-pos fix: gating this left the UI
+    /// showing pos=0 for real holdings while trading was off).
+    static void syncPositions(PositionSyncCtx& c) {
+        if (!c.traderCtxValid || !c.positionBook || !c.grid) return;
+        for (const auto& [code, instrumentPos] : c.positionBook->view()) {
+            const double pos = instrumentPos.net();
+            auto od = c.grid->get(code);
+            if (od) {
+                od->setPosition(pos);
+                // Sync option OQM position from broker position.
+                if (c.otg) {
+                    auto otd = c.otg->getTradingData(code);
+                    if (otd && otd->getQuoteManager())
+                        otd->getQuoteManager()->setPosition(static_cast<int32_t>(pos));
+                }
+            } else if (c.otg) {
+                // Broker snapshots may describe hedge/future instruments that
+                // are not OptionData entries; keep their OQM position live too.
+                auto utd = c.otg->getUnderlyingTradingData(code);
+                if (utd && utd->getQuoteManager())
+                    utd->getQuoteManager()->setPosition(static_cast<int32_t>(pos));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Increment 5h: market freshness gate, extracted verbatim from
     // on_batch_complete.  Stale quotes are pulled once and no new quote is
     // generated until the underlying and option feeds are both fresh.

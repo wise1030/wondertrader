@@ -2205,32 +2205,15 @@ void HftOptionStrategy::setupAsyncCallbacks()
         }
 
         // P1 audit fix (UI pos): broker-restored positions must reach the
-        // OptionData objects UNCONDITIONALLY.  This loop used to sit inside
-        // the enabled&&marketFresh gate, so while trading was off (overnight,
-        // channel down, pre-recovery) the snapshot-restored PositionBook never
-        // reached od->setPosition() and the UI showed pos=0 for real
-        // holdings.  Position truth is not market-state dependent; the gate
-        // below keeps only the market-driven work.
-        if (_traderCtx) {
-            for (const auto& [code, instrumentPos] : _positionBook.view()) {
-                const double pos = instrumentPos.net();
-                auto od = _grid->get(code);
-                if (od) {
-                    od->setPosition(pos);
-                    // Sync option OQM position from broker position.
-                    if (_otg) {
-                        auto otd = _otg->getTradingData(code);
-                        if (otd && otd->getQuoteManager())
-                            otd->getQuoteManager()->setPosition(static_cast<int32_t>(pos));
-                    }
-                } else if (_otg) {
-                    // Broker snapshots may describe hedge/future instruments that
-                    // are not OptionData entries; keep their OQM position live too.
-                    auto utd = _otg->getUnderlyingTradingData(code);
-                    if (utd && utd->getQuoteManager())
-                        utd->getQuoteManager()->setPosition(static_cast<int32_t>(pos));
-                }
-            }
+        // OptionData objects UNCONDITIONALLY. §3.1 step 5i: delegated to
+        // QuotePipelineHost.
+        {
+            wt_option::QuotePipelineHost::PositionSyncCtx pc;
+            pc.traderCtxValid = (_traderCtx != nullptr);
+            pc.positionBook = &_positionBook;
+            pc.grid = _grid.get();
+            pc.otg = _otg.get();
+            wt_option::QuotePipelineHost::syncPositions(pc);
         }
 
         // P1 audit fix (UI pos, part 2): greek recompute must also run
