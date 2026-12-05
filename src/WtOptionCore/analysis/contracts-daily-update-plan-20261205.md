@@ -24,6 +24,14 @@
   08:40 重启后 `Auto-discovered N` 变化；
 - ✅ 部署过程附带修复：pkill -f 自杀陷阱（匹配 SSH 自身命令行）改精确进程名；
   bash 运行期不可编辑脚本（字节偏移）——运维纪律记录。
+- ✅ 周末/节假日双守卫（周六手工运行实测 skip，RC=0）；失败路径实测
+  （前端关闭→快速失败→MonSvr 告警，目标文件不动）；验证门禁逻辑对生产
+  文件实测通过（838 总/836 期权/2 期货/300 未到期——另证实 536 个已过期
+  合约残留，陈旧度比预估更严重）。
+- ⏳ 周一 12-07 验证清单：① 08:25 首跑日志 `gate OK` + `update OK`；
+  ② 08:40 重启后 `Auto-discovered N option contracts` 数量变化 +
+  `ListedStrikeFinder wired` strikes 更新；③ 观察一个交易日无
+  CONTRACTS-STALE 误报。
 
 
 ## 1. 现状与影响分析
