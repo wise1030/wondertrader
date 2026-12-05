@@ -196,6 +196,10 @@ private:
 	bool			_use_newpx;
 	uint32_t		_error_rate;
 	bool			_match_this_tick;	//是否在当前tick撮合
+	// §1.5 (framework-alignment-upgrade-plan-20261204): requote round-trip
+	// latency — an order only becomes matchable order_latency_ms after its
+	// insert tick (config hft.order_latency_ms; 0 = legacy instant matching).
+	uint64_t		_order_latency_ms = 0;
 
 	typedef wt_hashmap<std::string, double> PriceMap;
 	PriceMap		_price_map;
@@ -242,6 +246,7 @@ private:
 		uint32_t	_localid;
 
 		bool	_proced_after_placed;	//下单后是否处理过			
+		uint64_t	_insert_ms;	//下单时的unix毫秒(order_latency_ms门用, §1.5)
 
 		_OrderInfo()
 		{

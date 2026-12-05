@@ -18,6 +18,7 @@ void MatchEngine::init(WTSVariant* cfg)
 		return;
 
 	_cancelrate = cfg->getDouble("cancelrate");
+	_order_latency_ms = (uint64_t)cfg->getDouble("order_latency_ms");	// §1.5: 0 = legacy
 }
 
 void MatchEngine::clear()
@@ -64,6 +65,11 @@ void MatchEngine::match_orders(WTSTickData* curTick, OrderIDs& to_erase)
 		}
 
 		if (ordInfo._state != 1 || curTick->volume() == 0)
+			continue;
+
+		// §1.5: requote latency — the order is not matchable until
+		// order_latency_ms has elapsed since its insert tick.
+		if (_order_latency_ms > 0 && curUnixTime < ordInfo._time_ms + _order_latency_ms)
 			continue;
 
 		if (ordInfo._buy)
@@ -253,6 +259,7 @@ OrderIDs MatchEngine::buy(const char* stdCode, double price, double qty, uint64_
 	//排队位置按照平均撤单率,撤销掉部分
 	ordInfo._queue -= (uint32_t)round(ordInfo._queue*_cancelrate);
 	ordInfo._time = curTime;
+	ordInfo._time_ms = (uint64_t)TimeUtils::makeTime(lastTick->actiondate(), lastTick->actiontime());
 
 	lastTick->release();
 
@@ -287,6 +294,7 @@ OrderIDs MatchEngine::sell(const char* stdCode, double price, double qty, uint64
 
 	ordInfo._queue -= (uint32_t)round(ordInfo._queue*_cancelrate);
 	ordInfo._time = curTime;
+	ordInfo._time_ms = (uint64_t)TimeUtils::makeTime(lastTick->actiondate(), lastTick->actiontime());
 
 	lastTick->release();
 

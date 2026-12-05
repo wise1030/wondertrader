@@ -91,6 +91,7 @@ private:
 		double		_price;
 		uint32_t	_state;
 		uint64_t	_time;
+		uint64_t	_time_ms;	// unix ms at insert (for order_latency_ms gate)
 		double		_queue;
 		bool		_positive;
 
@@ -133,6 +134,10 @@ private:
 	IMatchSink*	_sink;
 
 	double			_cancelrate;
+	// §1.5 (framework-alignment-upgrade-plan-20261204): requote round-trip
+	// latency model — an order only becomes matchable order_latency_ms after
+	// its insert tick (config matcher.order_latency_ms; 0 = legacy instant).
+	uint64_t		_order_latency_ms = 0;
 	WTSTickCache*	_tick_cache;
 };
 

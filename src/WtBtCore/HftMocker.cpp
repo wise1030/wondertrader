@@ -220,8 +220,9 @@ bool HftMocker::init_hft_factory(WTSVariant* cfg)
 	_use_newpx = cfg->getBoolean("use_newpx");
 	_error_rate = cfg->getUInt32("error_rate");
 	_match_this_tick = cfg->getBoolean("match_this_tick");
+	_order_latency_ms = (uint64_t)cfg->getDouble("order_latency_ms");	// §1.5: 0 = legacy
 
-	log_info("HFT match params: use_newpx-{}, error_rate-{}, match_this_tick-{}", _use_newpx, _error_rate, _match_this_tick);
+	log_info("HFT match params: use_newpx-{}, error_rate-{}, match_this_tick-{}, order_latency_ms-{}", _use_newpx, _error_rate, _match_this_tick, _order_latency_ms);
 
 	DllHandle hInst = DLLHelper::load_library(module);
 	if (hInst == NULL)
@@ -624,6 +625,8 @@ OrderIDs HftMocker::stra_buy(const char* stdCode, double price, double qty, cons
 	order->_price = price;
 	order->_total = qty;
 	order->_left = qty;
+	order->_insert_ms = (uint64_t)TimeUtils::makeTime(_replayer->get_date(),
+		_replayer->get_raw_time() * 100000 + _replayer->get_secs());
 
 	{
 		StdLocker<StdRecurMutex> lock(_mtx_ords);
@@ -734,6 +737,17 @@ bool HftMocker::procOrder(uint32_t localid)
 		ordInfo->_proced_after_placed = true;
 	}
 
+	// §1.5: requote latency — the order is not matchable until
+	// order_latency_ms has elapsed since its insert tick (the entrust
+	// confirm above still fires immediately; only matching is gated).
+	if (_order_latency_ms > 0)
+	{
+		const uint64_t nowMs = (uint64_t)TimeUtils::makeTime(_replayer->get_date(),
+			_replayer->get_raw_time() * 100000 + _replayer->get_secs());
+		if (nowMs < ordInfo->_insert_ms + _order_latency_ms)
+			return false;
+	}
+
 	WTSTickData* curTick = stra_get_last_tick(ordInfo->_code);
 	if (curTick == NULL)
 		return false;
@@ -834,6 +848,8 @@ OrderIDs HftMocker::stra_sell(const char* stdCode, double price, double qty, con
 	order->_price = price;
 	order->_total = qty;
 	order->_left = qty;
+	order->_insert_ms = (uint64_t)TimeUtils::makeTime(_replayer->get_date(),
+		_replayer->get_raw_time() * 100000 + _replayer->get_secs());
 
 	{
 		StdLocker<StdRecurMutex> lock(_mtx_ords);
