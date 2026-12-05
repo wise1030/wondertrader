@@ -590,6 +590,8 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **§2.3 PnL 状态 checkpoint（afbc2849）**：PnlTracker 新增 Checkpoint{realizedPnl,position,costBasis,turnover,fillsz}+checkpointState/restoreState（position 从 checkpoint 恢复并标记 _pnlInited 防柜台快照抹掉）；PnlCheckpoint 组件（rapidjson 序列化到 generated/pnl_checkpoint_<tdate>.json）；策略周期 checkpoint（300s）+ session begin restore——解决日亏限额跨重启丢失盘前亏损（12-04 事故族）。test_pnl_checkpoint（round-trip/restore/缺文件）+ ctest 14/14 + golden 验证。后续：GARCH/alpha EMA checkpoint、PositionBook 交叉校验。
 
+**UI-7 快照增量订阅评估（2026-12-05，已关闭）**：实测+文档数据评估（`analysis/ui7-snapshot-subscription-evaluation-20261205.md`）——交易时段快照 ~69KB×1Hz≈552kbps、行限 4MB 余量 58×，且"快照低频全量+事件高频增量"既有架构已实质分层。**结论：当前单品种 4-5 链规模不需要增量订阅**；触发阈值（多品种>500KB / >5Hz / 弱网 / 余量<10×）达成时按报告推荐设计（订阅裁剪/快照分层）启动。
+
 **§1.5 MM 保真指标（2258e494）**：MmMetrics 旁挂组件（非改框架）——onFill 记录 fill+fill 时 mid 即时算 fill quality（sign×(mid-px)/mid bps），onMid 按 5s/30s horizon 解析 markout（sign×(mid_now-mid_fill)/mid_fill bps，正=有利/负=adverse selection）；快照加 mmFillCount/mmMarkout5sBps/mmMarkout30sBps/mmFillQualityBps（前端同步）——alpha 标定报告与 AtmSig 灰度门读取。test_mm_metrics（价内/ adverse/对称/剪枝）+ ctest 14/14 + npm run check + golden 验证。后续：改单往返延迟模型接入回放驱动器（更大专项）。
 
 **§2.7 alpha 标定闭环（c95ebd7c，AtmSig 灰度前置）**：独立 _dirPredEvaluator 专评估 DirectionPredictor forecast（与 naive/scanner 喂入分离，指标干净）；SignalHost::publishForecast 喂 onPrediction(underlying×(1+bps×1e-4), horizon)，tick 喂 onRealized，60s 校准报告；快照加 dirPredResolved/dirPredHitRate/dirPredMae（前端同步）——AtmSig 灰度门读这些指标。test_dir_pred_calibration（方向命中/MAE/hitRate）+ ctest 14/14 + npm run check + golden 验证。后续：ema_slope 参数 grid 回放标定报告（灰度上线前专项）。
