@@ -2512,36 +2512,16 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // R-P1: periodic accuracy report
             _predEvaluator.maybeReport(60.0);
             // P1 batch-6.0: analysis sidecars (self-throttled to 1 row/min)
-            if (_analysisEnable && _grid) {
-                for (const auto& kv : _grid->expiries()) {
-                    const auto atmVol = _pricer ? _pricer->getATMVol(kv.first) : 0.0;
-                    if (atmVol > 0 && kv.second)
-                        _analysisRecorder.recordVol(kv.first, atmVol,
-                            kv.second->getForward(), kv.second->daysToExpiry());
-                }
-                if (_risk) {
-                    if (auto pg = _risk->getPositionGreeks()) {
-                        double atmFront = 0;
-                        for (const auto& kv : _grid->expiries()) {
-                            if (!_pricer) break;
-                            const auto atmVol = _pricer->getATMVol(kv.first);
-                            if (atmVol > 0) { atmFront = atmVol; break; }
-                        }
-                        // PnL mirrors the compute loop / buildUiSnapshot sum
-                        double pnl = 0;
-                        for (const auto& od : _grid->getAllOptions()) {
-                            if (!od) continue;
-                            auto otd = od->getTradingData();
-                            if (!otd) continue;
-                            auto pt = otd->getPnlTracker();
-                            if (pt) pnl += pt->getCurPnl();
-                        }
-                        const double spot = _grid->getUnderlyingPrice();
-                        _analysisRecorder.recordPf(pg->delta(), pg->gamma(),
-                            pg->vega(), pg->theta(), pnl, spot, atmFront);
-                    }
-                }
-                _analysisRecorder.maybeFlush(now, _curSessionDate);
+            // §3.1 step 5b: delegated to QuotePipelineHost.
+            {
+                wt_option::QuotePipelineHost::AnalysisCtx ac;
+                ac.enable = _analysisEnable;
+                ac.grid = _grid.get();
+                ac.pricer = _pricer.get();
+                ac.risk = _risk.get();
+                ac.recorder = &_analysisRecorder;
+                ac.curSessionDate = _curSessionDate;
+                wt_option::QuotePipelineHost::recordAnalysis(now, ac);
             }
 
             // P1 batch-6.5: quote stream capture (default off; own cadence).

@@ -12,7 +12,13 @@
  */
 #pragma once
 
+#include "AnalysisRecorder.h"
 #include "ComboOrders.h"
+#include "IOptionPricer.h"
+#include "OptionData.h"
+#include "OptionGrid.h"
+#include "OptionRisk.h"
+#include "OptionTradingData.h"
 
 #include <memory>
 #include <vector>
@@ -53,6 +59,53 @@ public:
             if (active) stillActive.push_back(combo);
         }
         activeCombos = std::move(stillActive);
+    }
+
+    // ------------------------------------------------------------------
+    // Increment 5b: analysis sidecar recording (vol series + portfolio
+    // greeks/pnl), extracted verbatim from on_batch_complete.
+    // ------------------------------------------------------------------
+    struct AnalysisCtx {
+        bool enable = false;
+        OptionGrid* grid = nullptr;
+        IOptionPricer* pricer = nullptr;
+        OptionRisk* risk = nullptr;
+        AnalysisRecorder* recorder = nullptr;
+        uint32_t curSessionDate = 0;
+    };
+
+    /// P1 batch-6.0: analysis sidecars (self-throttled to 1 row/min).
+    static void recordAnalysis(double now, AnalysisCtx& c) {
+        if (!c.enable || !c.grid || !c.recorder) return;
+        for (const auto& kv : c.grid->expiries()) {
+            const auto atmVol = c.pricer ? c.pricer->getATMVol(kv.first) : 0.0;
+            if (atmVol > 0 && kv.second)
+                c.recorder->recordVol(kv.first, atmVol,
+                    kv.second->getForward(), kv.second->daysToExpiry());
+        }
+        if (c.risk) {
+            if (auto pg = c.risk->getPositionGreeks()) {
+                double atmFront = 0;
+                for (const auto& kv : c.grid->expiries()) {
+                    if (!c.pricer) break;
+                    const auto atmVol = c.pricer->getATMVol(kv.first);
+                    if (atmVol > 0) { atmFront = atmVol; break; }
+                }
+                // PnL mirrors the compute loop / buildUiSnapshot sum
+                double pnl = 0;
+                for (const auto& od : c.grid->getAllOptions()) {
+                    if (!od) continue;
+                    auto otd = od->getTradingData();
+                    if (!otd) continue;
+                    auto pt = otd->getPnlTracker();
+                    if (pt) pnl += pt->getCurPnl();
+                }
+                const double spot = c.grid->getUnderlyingPrice();
+                c.recorder->recordPf(pg->delta(), pg->gamma(),
+                    pg->vega(), pg->theta(), pnl, spot, atmFront);
+            }
+        }
+        c.recorder->maybeFlush(now, c.curSessionDate);
     }
 };
 
