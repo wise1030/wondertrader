@@ -1,7 +1,23 @@
 # 生产期权挂牌合约每日更新方案（2026-12-05）
 
 > 问题：生产合约清单（`common/contracts.json`）为静态文件，无每日更新任务。
-> 本文给出分析与实施方案。**状态：待用户确认后实施。**
+> 本文给出分析与实施方案。**状态：实施中（2026-12-05 用户确认）。**
+
+## 0. 实施记录（2026-12-05）
+
+- ✅ loader 产物部署 `dist/monitor/loader/`（LoaderRunner + libCTPLoader.so +
+  product_map.ini + loader.ini）；
+- ✅ **选型更正**：CTPOptLoader 编译自 CTPOpt3.5.8（SOPT 期权 API）头文件，
+  配标准 thosttraderapi_se.so 会 ABI 不匹配段错误——改用 **CTPLoader**
+  （标准 CTP6.3.15 API，与生产 runner 同协议栈，同样支持期权 QryInstrument）；
+- ✅ **CTPLoader 崩溃修复**（52da33fb）：工厂符号解析失败原打印后继续→空指针
+  调用段错误，改快速失败；
+- ✅ ini 配置坑：CTPLoader ini 分支从 **[ctp] 段**读 module（非 [config]），
+  且文件不存在时回退拼 `<bindir>traders/` 前缀——loader.ini 已修正；
+- ✅ wt_update_contracts.sh（生成+五重门禁+原子部署+MonSvr 告警）；
+- ✅ watchdog 加 CONTRACTS-STALE 检查（mtime>36h 告警，语法校验通过）；
+- ⏳ 首次生成联调中（SimNow 连接/查询阶段，周六晚间窗口）。
+
 
 ## 1. 现状与影响分析
 
