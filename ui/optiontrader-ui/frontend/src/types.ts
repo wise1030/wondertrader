@@ -153,6 +153,11 @@ export interface PredView {
   dirPredResolved?: number;
   dirPredHitRate?: number | null;
   dirPredMae?: number | null;
+  // §1.5: MM metrics (markout adverse-selection + fill quality, bps)
+  mmFillCount?: number;
+  mmMarkout5sBps?: number | null;
+  mmMarkout30sBps?: number | null;
+  mmFillQualityBps?: number | null;
 }
 
 export interface PerfView {

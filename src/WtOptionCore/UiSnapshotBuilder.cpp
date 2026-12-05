@@ -407,6 +407,11 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("dirPredResolved"); w.Uint(v.dirPredResolved);
     w.numOrNull("dirPredHitRate", v.dirPredHitRate);
     w.numOrNull("dirPredMae", v.dirPredMae);
+    // §1.5: MM metrics
+    w.key("mmFillCount"); w.Uint(v.mmFillCount);
+    w.numOrNull("mmMarkout5sBps", v.mmMarkout5sBps);
+    w.numOrNull("mmMarkout30sBps", v.mmMarkout30sBps);
+    w.numOrNull("mmFillQualityBps", v.mmFillQualityBps);
     w.EndObject();
     w.key("perf"); w.StartObject();
     w.key("batchP50"); w.numOrNull(v.batchP50);

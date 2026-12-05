@@ -233,6 +233,10 @@ struct UiSnapshotView
     // gray-release gate reads these (hit rate / MAE of the direction forecast).
     uint32_t dirPredResolved = 0;
     double dirPredHitRate = 0, dirPredMae = 0;
+    // §1.5: MM metrics (markout adverse-selection + fill quality, bps signed
+    // by side; positive = favorable).  The alpha-calibration report reads these.
+    uint32_t mmFillCount = 0;
+    double mmMarkout5sBps = 0, mmMarkout30sBps = 0, mmFillQualityBps = 0;
 
     // Health
     double batchP50 = 0, batchP95 = 0, batchP99 = 0;   // microseconds

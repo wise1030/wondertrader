@@ -44,6 +44,7 @@
 #include "../AsyncVolFitter.h"
 #include "../CompositeOptionPricer.h"   // P0-① min_strikes_for_synthetic default
 #include "../PredictionEvaluator.h"
+#include "../MmMetrics.h"
 #include "../CffexIOStrikeFinder.h"
 #include "../DceMOStrikeFinder.h"
 #include "../HftOptionStrategy.h"
@@ -1678,6 +1679,39 @@ void test_prediction_evaluator() {
     now += 6.0;
     ev.onRealized(100.5);                 // predicted up but went down
     ASSERT_EQ(ev.resolvedCount(), (uint32_t)2);
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// §1.5: MM metrics — markout (adverse selection) + fill quality
+// ============================================================================
+void test_mm_metrics() {
+    std::cout << "=== test_mm_metrics ===" << std::endl;
+    wt_option::MmMetrics mm;
+
+    // Buy 1 @ 99.5 with mid 100 -> fill quality = (100-99.5)/100*1e4 = 50bps (good).
+    mm.onFill("C", true, 99.5, 100.0, 1000.0);
+    ASSERT_TRUE(mm.fillQualityBps() > 49.0 && mm.fillQualityBps() < 51.0);
+    ASSERT_EQ(mm.fillCount(), (uint32_t)1);
+
+    // 5s later mid drops to 99.0 -> 5s markout = (99-100)/100*1e4 * (+1 buy) = -100bps (adverse).
+    mm.onMid("C", 99.0, 1006.0);
+    ASSERT_EQ(mm.resolved5s(), (uint32_t)1);
+    ASSERT_TRUE(mm.markout5sBps() < -99.0 && mm.markout5sBps() > -101.0);
+
+    // 30s later mid 99.5 -> 30s markout = (99.5-100)/100*1e4 = -50bps.
+    mm.onMid("C", 99.5, 1031.0);
+    ASSERT_EQ(mm.resolved30s(), (uint32_t)1);
+    ASSERT_TRUE(mm.markout30sBps() < -49.0 && mm.markout30sBps() > -51.0);
+    ASSERT_EQ(mm.pendingCount(), (size_t)0);   // fully resolved, pruned
+
+    // Sell 1 @ 100.5 with mid 100 -> fill quality = (100-100.5)/100*1e4 * (-1 sell) = +50bps.
+    wt_option::MmMetrics mm2;
+    mm2.onFill("P", false, 100.5, 100.0, 1000.0);
+    ASSERT_TRUE(mm2.fillQualityBps() > 49.0 && mm2.fillQualityBps() < 51.0);
+    // 5s later mid rises to 101 -> 5s markout = (101-100)/100*1e4 * (-1 sell) = -100bps (adverse).
+    mm2.onMid("P", 101.0, 1006.0);
+    ASSERT_TRUE(mm2.markout5sBps() < -99.0 && mm2.markout5sBps() > -101.0);
     std::cout << "  PASS" << std::endl;
 }
 
@@ -4043,6 +4077,7 @@ int main() {
     test_gvv_general_alpha_round_trip();
     test_prediction_evaluator();
     test_dir_pred_calibration();
+    test_mm_metrics();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

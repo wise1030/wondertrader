@@ -11,6 +11,7 @@
 #include "HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
 #include "ParamRegistry.h"      // §3.1: hot-param registry component
 #include "PnlCheckpoint.h"         // §2.3: PnL state checkpoint
+#include "MmMetrics.h"              // §1.5: MM replay/live metrics (markout/fill quality)
 #include "ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
 #include "HedgeController.h"              // §3.1 step 3: delta-hedge orchestration
 #include "SignalHost.h"                   // §3.1 step 4: signal/predictor host
@@ -595,6 +596,8 @@ private:
     // §2.7: dedicated evaluator for the DirectionPredictor's forecasts (clean
     // ema_slope calibration metrics, separate from the naive/scanner feed).
     wt_option::PredictionEvaluator _dirPredEvaluator;
+    // §1.5: MM metrics (markout adverse-selection + fill quality), side-car.
+    wt_option::MmMetrics _mmMetrics;
 
     // Phase 2: scenario stress (delta-gamma-vega-theta) on the portfolio book
     wt_option::StressAnalyzer _stress;       // immutable scenario source after init

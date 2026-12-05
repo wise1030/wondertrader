@@ -2257,6 +2257,16 @@ void HftOptionStrategy::setupAsyncCallbacks()
             wt_option::QuotePipelineHost::runRiskChecks(nowUngated, rc);
         }
 
+        // §1.5: feed mids for contracts with pending markout resolutions.
+        if (_grid && _mmMetrics.pendingCount() > 0) {
+            const double nowSecMm = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+            for (const auto& code : _mmMetrics.pendingCodes()) {
+                auto od = _grid->get(code);
+                if (od && od->getMid() > 0)
+                    _mmMetrics.onMid(code, od->getMid(), nowSecMm);
+            }
+        }
+
         // v3-GARCH-lite: refresh the second ATM-vol anchor (O(1) per batch,
         // worker-owned estimator; garch_weight=0 keeps the fitted atmVol).
         // §3.1 step 5k: delegated to QuotePipelineHost.
@@ -2509,6 +2519,18 @@ void HftOptionStrategy::setupAsyncCallbacks()
             const double pv = pg ? pg->vega() : 0.0;
             if (wt_option::quote_risk::isReducingOrder(isBuy, pd, pv))
                 noteReducingFill(_timeService.nowSeconds(_ctx));
+        }
+
+        // §1.5: MM metrics — record the fill with the mid at fill time for
+        // markout (adverse selection) + fill-quality scoring.
+        if (_grid) {
+            auto od = _grid->get(code);
+            if (od) {
+                const double mid = od->getMid();
+                if (mid > 0)
+                    _mmMetrics.onFill(code, isBuy, price, mid,
+                                      _ctx ? _timeService.nowSeconds(_ctx) : 0.0);
+            }
         }
 
         // B2/3.3: classify the fill against the single per-order registry
@@ -5922,6 +5944,11 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.dirPredResolved = _dirPredEvaluator.resolvedCount();
     v.dirPredHitRate = _dirPredEvaluator.hitRate();
     v.dirPredMae = _dirPredEvaluator.meanAbsError();
+    // §1.5: MM metrics
+    v.mmFillCount = _mmMetrics.fillCount();
+    v.mmMarkout5sBps = _mmMetrics.markout5sBps();
+    v.mmMarkout30sBps = _mmMetrics.markout30sBps();
+    v.mmFillQualityBps = _mmMetrics.fillQualityBps();
     v.scanHitRate = _predEvaluator.scanHitRate();
     v.scanIc = _predEvaluator.scanIC();
 
