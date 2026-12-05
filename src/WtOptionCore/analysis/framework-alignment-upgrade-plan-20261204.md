@@ -563,6 +563,17 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **目标驱动阶段小结（2026-12-05）**：本轮完成 8 项（UI-5/UI-4/UI-2/golden确定性/per-time归一/UI-1-P1/§2.6确认/§2.10），全部 ctest 14/14 + golden 三配置 + npm run check 验证。协议守护(UI-2)实证抓到 2 个真漂移(reconcile/curvesReady、alertWebhook)。**剩余均为大型/高风险项**：§3.1 五步分解(god-class)、SLOW/Stress 出热路径(worker 状态耦合)、TelemetryBus 统一序号域、IRiskSource 注册链(**限位行动语义需用户拍板**)、HedgeExecuteUnit(对冲路径走 OptionHedgeCoordinator 多腿+risk-tier+flatten, 非薄包装)、P2 的 MM matcher/alpha 标定/checkpoint/插件版本戳、P3 全部——需专项多轮推进，不宜在长回合尾声仓促动生产关键路径。
 
+### 8.10 §2.8 ABI 版本戳 + §3.1 分解步 1（2026-12-05，目标驱动第二轮）
+
+| 项 | 状态 | commit/证据 |
+|---|---|---|
+| §2.8 ABI 版本戳 | ✅ | a50c1492（CMake 配置期公共头 SHA256 哈希→PUBLIC 定义编入 .so+测试；AbiVersion.cpp 导出；WtOptionCoreAbiCheck.h 启动自检弱符号；LD_DEBUG 证实真实测试二进制解析到 .so，ctest 14/14 无误中止，独立测试正确跳过） |
+| §3.1 分解步 1a 存储 | ✅ | da308777（ParamRegistry 组件抽取：ParamDesc+entries+stamps+replaying+find，30 处引用改经组件） |
+| §3.1 分解步 1b 持久化 | ✅ | db00aaad（persist/writeHotParams/persistForSession/replay 迁入 ParamRegistry.cpp，sessionDate/isExpired/setParam 注入） |
+| §3.1 分解步 1c 引擎 | ✅ | b526ec9d（appendParamAudit+resetHotParam 迁入，onParamChanged/uiAlert 注入） |
+
+**分解步 1 剩余**：setHotParam 路由（深度纠缠 hotParamSanityMsg/pushUiAlert/_expiryConfigs/pushExpiryHotAware，需 4+ 回调注入）+ applyParamRangesFromConfig + applyHotParams（消费者，留策略）。每增量均 ctest 14/14 + golden 验证行为等价。
+
 **P1 剩余（大型/需专注）**：§3.1 分解(ParamRegistry/ChannelRecovery/Hedge/SignalHost/QuotePipelineHost 五步)、SLOW/Stress 出热路径(20-70ms p90 尖峰, 需快照化后台化)、TelemetryBus+事件QoS、IRiskSource 注册链(含限位行动语义拍板——**需用户决策**)、HedgeExecuteUnit 工厂化。
 **P2/P3**：MM 保真 matcher、alpha 标定闭环+AtmSig 灰度、UI-1 alpha 面板、checkpoint、插件版本戳、分解步 4-5、UI-7、多策略、跨市场 finder、实盘对账。
 
