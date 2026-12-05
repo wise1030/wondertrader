@@ -740,6 +740,11 @@ private:
     /// registry can raise anomalies in bursts — e.g. one per unknown fill —
     /// and without the limit one incident spams hundreds of WS frames).
     void pushUiAlert(uint8_t level, const std::string& msg);
+    // P3 实盘对账: surface PositionGuard position discrepancies to the UI
+    // alert channel (they already gate trading + log om_risk; the callback
+    // was never wired).  Called once per guard at creation.
+    void wirePositionGuardAlert(const std::string& code,
+                                const wt_option::PositionGuardPtr& guard);
 
     void persistHotParam(const std::string& key, double value);
     // Rewrite the existing persistence file after the session date is known.

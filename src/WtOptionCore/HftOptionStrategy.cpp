@@ -867,6 +867,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
                     std::string stdCode = CodeHelper::rawFutOptCodeToStdCode(rawCode.c_str(), _exchange.c_str());
                     _optionCodes.emplace_back(stdCode);
                     _positionGuards[stdCode] = std::make_shared<wt_option::PositionGuard>(_positionGuardCfg);
+                    wirePositionGuardAlert(stdCode, _positionGuards[stdCode]);
                     _positionOffsets[stdCode] = std::make_shared<wt_option::PositionOffsetMgr>();
                 }
                 WTSLogger::log_by_cat("om_recovery", LL_INFO,
@@ -880,6 +881,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         // Create PositionGuard/PositionOffsetMgr for underlying (skip if index - not tradeable)
         if (!_underlyingCode.empty() && _underlyingType != "index") {
             _positionGuards[_underlyingCode] = std::make_shared<wt_option::PositionGuard>(_positionGuardCfg);
+            wirePositionGuardAlert(_underlyingCode, _positionGuards[_underlyingCode]);
             _positionOffsets[_underlyingCode] = std::make_shared<wt_option::PositionOffsetMgr>();
         }
     }
@@ -1078,8 +1080,10 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
             _hedgeCodes.insert(hedgeCode);
             // Ensure future OQMs created for per-expiry hedge codes also have
             // guard/offset objects available through the dynamic lookup.
-            if (!_positionGuards.count(hedgeCode))
+            if (!_positionGuards.count(hedgeCode)) {
                 _positionGuards[hedgeCode] = std::make_shared<wt_option::PositionGuard>(_positionGuardCfg);
+                wirePositionGuardAlert(hedgeCode, _positionGuards[hedgeCode]);
+            }
             if (!_positionOffsets.count(hedgeCode))
                 _positionOffsets[hedgeCode] = std::make_shared<wt_option::PositionOffsetMgr>();
         }
@@ -5094,6 +5098,23 @@ void HftOptionStrategy::setState(wt_option::TradingStateType t, const std::strin
 // ============================================================================
 // P1 batch-5.5: graded UI alert, 2s global rate limit.
 // ============================================================================
+// P3 实盘对账: wire the PositionGuard discrepancy callback — a position
+// divergence (missed/ghost fill vs the broker book) gates trading and logs
+// om_risk already; this surfaces it on the UI alert channel too so ops sees
+// it without ssh-ing into log files.
+void HftOptionStrategy::wirePositionGuardAlert(const std::string& code,
+                                               const wt_option::PositionGuardPtr& guard)
+{
+    if (!guard) return;
+    guard->setDiscrepancyCallback(
+        [this, code](const std::string& /*tag*/, int32_t diff) {
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                "PositionGuard discrepancy: {} diff={} (internal vs broker)",
+                code, diff);
+            pushUiAlert(2, fmt::format("Position discrepancy: {} diff={:+d}", code, diff));
+        });
+}
+
 void HftOptionStrategy::pushUiAlert(uint8_t level, const std::string& msg) {
     if (!_uiBridge) return;
     const double now = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
