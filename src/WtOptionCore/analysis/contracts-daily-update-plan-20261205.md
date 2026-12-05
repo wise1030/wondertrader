@@ -1,0 +1,134 @@
+# 生产期权挂牌合约每日更新方案（2026-12-05）
+
+> 问题：生产合约清单（`common/contracts.json`）为静态文件，无每日更新任务。
+> 本文给出分析与实施方案。**状态：待用户确认后实施。**
+
+## 1. 现状与影响分析
+
+### 1.1 数据流现状
+
+```
+contracts.json (静态, 2026-11-16 生成, 已陈旧 19 天)
+  → WtRunner 启动加载 basefiles (config.yaml: basefiles.contract)
+  → WTSBaseDataMgr → stra_get_comminfo("SHFE.cu_o")->getCodes()
+  → 策略 on_init 自动发现 (HftOptionStrategy.cpp:857)
+  → 订阅 + 报价 + ListedStrikeFinder 网格
+```
+
+- 生产 `contracts.json`：836 个 cu 期权（月份 2608-2704）+ 2 个 cu 期货（2612/2701），
+  最后修改 **11-16 10:09**；生产实际订阅 150 个期权（expiry 配置 202612-202704 过滤后）。
+- **合约只在 on_init 发现，盘中不热载**——更新合约 = 更新文件 + 重启进程。
+- 已有重启 cron：08:40 / 20:40（周一至五，`wt_restart_option.sh`）。
+
+### 1.2 陈旧文件的四个实际影响
+
+| 影响 | 说明 | 紧迫度 |
+|---|---|---|
+| 新挂行权价缺失 | 交易所随行权价覆盖规则**每日增挂**新行权价（cu 标的 10.5 万附近波动，11-16 后新增档位文件没有）→ 不可报价 = 丢 MM 机会；新 ListedStrikeFinder 的"挂牌真值"网格同步陈旧 | 高（每日累积） |
+| 新到期月缺失 | cu2612 期权 12 月上旬到期，front month 滚动至 2701；交易所已挂 2705/2706 新月份，文件止于 2704 | 高（本月内） |
+| 对冲期货缺口 | 文件仅 cu2612/cu2701 两个期货；hedge 滚动到 2702+ 时无合约数据 | 中（数周内） |
+| 过期合约残留 | B1 启动过滤（expiredate < 今日）兜底，但依赖文件内 expiredate 准确 | 低（有兜底） |
+
+### 1.3 已有设施（全部现成，零框架改动）
+
+| 设施 | 位置 | 状态 |
+|---|---|---|
+| **CTPOptLoader**（框架官方合约生成器） | `src/CTPOptLoader/`（CTP QryInstrument → contracts.json + commodities.json） | ✅ Linux 构建验证通过（`bin/Loader/LoaderRunner` + `libCTPOptLoader.so`） |
+| CTP API .so | 服务器 `dist/soptthosttraderapi_se.so` + 标准 `thosttraderapi_se.so`（MODULE_NAME 可配，QryInstrument 两者皆有） | ✅ 在服务器 |
+| 连接凭证 | 服务器 `tdtraders.yaml`（front/broker/user/pass/appid/authcode，SimNow） | ✅ 现成 |
+| 重启 cron | 08:40 / 20:40（更新任务排其前即可自动生效） | ✅ 已装 |
+| 告警生态 | MonSvr 推送 + watchdog 日志（channel_watchdog_option.sh 框架） | ✅ 现成 |
+
+## 2. 方案设计
+
+### 2.1 总体流程
+
+```
+cron 08:25 / 20:25 (周一至五, 重启前 15min)
+  └─ wt_update_contracts.sh
+       1. LoaderRunner -m libCTPOptLoader.so -c loader.yaml
+          → CTP QryInstrument 全市场查询(1-3min, CTP 流控)
+          → ONLYINCFG + map ini 过滤 cu/cu_o → contracts.json.new
+       2. 验证门禁(§2.3) —— 任一失败: 保留旧文件 + MonSvr 告警, 退出非零
+       3. 备份 contracts.json.bak-<ts> → mv contracts.json.new 就位
+       4. 写成功日志 + MonSvr info
+cron 08:40 / 20:40 (既有)
+  └─ wt_restart_option.sh → 新合约清单生效
+```
+
+**时序依据**：交易所新挂牌合约**次一交易日生效**；20:25 更新 + 20:40 重启覆盖夜盘
+（新交易日）挂牌，08:25 + 08:40 为日盘兜底。盘中不热载与策略发现机制
+（on_init）一致，无需改策略代码。
+
+### 2.2 生成配置
+
+- **loader.yaml**：ctp 段复用 tdtraders.yaml 的 SimNow 连接（front/broker/user/pass/
+  appid/authcode）；`config.path=dist/monitor/loader/out/`、`mask=3`（期货+期权）、
+  `onlyincfg=true`、`mapfiles=product_map.ini`、`module` 指向标准
+  `thosttraderapi_se.so`（与生产 runner 同协议栈，避免 SOPT 前端差异）。
+- **product_map.ini**（过滤白名单，保持文件 cu 专用现状）：
+  `[Name]` cu=沪铜 / cu_o=沪铜期权；`[Session]` cu=FN0100 / cu_o=FN0100。
+- **只部署 contracts.json**：commodities.json 为全市场 105 品种含 session 映射
+  （再生需完整 map，产品级变化极低频）——本任务不触碰，产品变更时手工再生
+  （loader 同样支持，去掉 onlyincfg 过滤跑一次即可）。
+
+### 2.3 验证门禁（fail-safe，任一不过则保留旧文件 + 告警）
+
+1. JSON 可解析（rapidjson/python json 严格解析）；
+2. 条目数 ≥ max(500, 0.8 × 旧文件条目数)——防截断/半包/查询失败空文件；
+3. cu_o 期权与 cu 期货均非空（产品级完整性）；
+4. ≥ 1 个期权到期月 expiredate > 今日（防陈旧/错源数据）；
+5. 与旧文件交集合约的 expiredate 一致率 100%（抽样全比对——同一合约到期日
+   不会变，不一致即数据源异常）。
+
+### 2.4 原子部署与回滚
+
+- 写入 `out/contracts.json.new` → 验证 → `cp contracts.json contracts.json.bak-<ts>`
+  → `mv` 原子替换（runner 仅启动时读，替换随时安全）；
+- 回滚 = 拷回最近备份（保留最近 10 份，自动清理更旧）；
+- 首次运行**人工执行 + diff 审查**（新旧月份/行权价差异清单）确认后再装 cron。
+
+### 2.5 监控
+
+- 成功：`dist/monitor/logs/wt_update_contracts.log` 追加（条目数/月份分布/耗时）；
+- 失败：MonSvr 推送（复用 watchdog 的 127.0.0.1:8080/wd/alert 通道）+ 日志；
+- **watchdog 加第 3 项检查**（channel_watchdog_option.sh）：contracts.json mtime
+  > 36h → `WD-CONTRACTS-STALE` 告警——防更新任务静默死亡（与 pipeline-dark
+  同框架，交易日才检查）。
+
+### 2.6 实施清单
+
+| # | 项 | 位置 |
+|---|---|---|
+| 1 | 构建产物部署：LoaderRunner + libCTPOptLoader.so + libWTSUtils.so | `dist/monitor/loader/` |
+| 2 | product_map.ini（cu/cu_o 白名单） | `dist/monitor/loader/` |
+| 3 | loader.yaml（SimNow 连接复用 tdtraders 凭证） | `dist/monitor/loader/` |
+| 4 | wt_update_contracts.sh（生成+验证+部署+告警） | `dist/monitor/` |
+| 5 | cron：08:25 / 20:25 周一至五 | crontab |
+| 6 | watchdog 加 CONTRACTS-STALE 检查 | channel_watchdog_option.sh |
+| 7 | 首次人工运行 + diff 审查 + 观察一个重启周期（"Auto-discovered N" 变化合理） | 手动 |
+
+### 2.7 风险与边界
+
+- **QryInstrument 耗时**：全市场查询受 CTP 流控约 1-3 分钟，cron 窗口充足；
+  脚本内设 5min 超时强杀 + 告警。
+- **SimNow 镜像**：SimNow 合约列表镜像真实交易所（生产当前即 SimNow 环境）；
+  未来切实盘 CTP 仅需换 loader.yaml 连接段。
+- **幂等**：无新挂牌时文件内容不变，验证照过、正常部署（备份轮换）。
+- **不热载**：盘中新增合约当日不可用（与交易所"次日生效"节奏一致，可接受；
+  若未来需要盘中热载，属策略层新特性另行评估）。
+- **holidays.json**：年度文件，不在本方案（交易所年末发布次年历后手工更新）。
+
+## 3. 验证计划
+
+1. 首次人工运行：生成 → 门禁全过 → diff 报告（预期：新增 2705/2706 月份与
+   新行权价、移除已到期月份）→ 人工确认部署；
+2. 20:40 重启后查启动日志 `Auto-discovered N option contracts`（N 应从 150
+   变为新清单过滤后的数量）与 `ListedStrikeFinder wired` 行（strikes 数更新）；
+3. 次日检查 watchdog 无 CONTRACTS-STALE 误报、cron 日志成功行；
+4. 连续观察 3 个交易日。
+
+---
+
+*依据：生产 config/common 实况（2026-12-05 SSH 核查）+ `src/CTPOptLoader`/
+`src/LoaderRunner` 源码 + 策略发现路径（`HftOptionStrategy.cpp:854-895`）。*
