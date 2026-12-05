@@ -100,6 +100,7 @@ bool VegaFlowSignal::init(WTSVariant* cfg) {
     m_weight = cfg->getDouble("weight");
     m_window = cfg->has("window_sec") ? cfg->getDouble("window_sec") : 120.0;
     m_kappa = cfg->has("kappa") ? cfg->getDouble("kappa") : 0.001;
+    m_perTimeNorm = cfg->has("per_time_norm") ? cfg->getBoolean("per_time_norm") : false;
     m_maxVolShift = cfg->has("max_vol_shift") ? cfg->getDouble("max_vol_shift") : 0.02;
     m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
     m_warmupSec = cfg->has("warmup_sec") ? cfg->getDouble("warmup_sec") : 300.0;
@@ -132,8 +133,11 @@ double VegaFlowSignal::getVegaAdjust(const OptionData* od, const SignalContext& 
     (void)od;
     if (!m_enabled) return 0;
     if (!alphaEmaReady(m_ema, ctx.time, m_minSamples, m_warmupSec, m_staleSec)) return 0;
-    // EMA-mean of the dimensionless flow -> vol points, hard-bounded.
-    m_lastVolShift = clampSym(m_kappa * m_ema.getMean(), m_maxVolShift);
+    // P1/§2.4: per-time norm uses the decayed-sum flow RATE (split-invariant);
+    // default uses the per-print EMA-mean (legacy calibration).
+    const double flow = m_perTimeNorm ? m_ema.getSum() * m_ema.getDecayRate()
+                                      : m_ema.getMean();
+    m_lastVolShift = clampSym(m_kappa * flow, m_maxVolShift);
     return m_lastVolShift;   // NOT divided by sqrt(maturity): maturity belongs
                              // to the target contract and is applied via its vega.
 }
@@ -146,6 +150,7 @@ bool DeltaFlowSignal::init(WTSVariant* cfg) {
     m_weight = cfg->getDouble("weight");
     m_window = cfg->has("window_sec") ? cfg->getDouble("window_sec") : 120.0;
     m_kappa = cfg->has("kappa") ? cfg->getDouble("kappa") : 0.5;
+    m_perTimeNorm = cfg->has("per_time_norm") ? cfg->getBoolean("per_time_norm") : false;
     m_maxPressureBps = cfg->has("max_pressure_bps") ? cfg->getDouble("max_pressure_bps") : 5.0;
     m_deltaRef = cfg->has("delta_ref") ? cfg->getDouble("delta_ref") : 0.5;
     m_minSamples = cfg->has("min_samples") ? cfg->getInt32("min_samples") : 20;
@@ -176,8 +181,10 @@ double DeltaFlowSignal::getDeltaAdjust(const OptionData* od, const SignalContext
     (void)od;
     if (!m_enabled) return 0;
     if (!alphaEmaReady(m_ema, ctx.time, m_minSamples, m_warmupSec, m_staleSec)) return 0;
-    // EMA-mean of the dimensionless flow -> bps of underlying pressure.
-    m_lastPressureBps = clampSym(m_kappa * m_ema.getMean(), m_maxPressureBps);
+    // P1/§2.4: per-time norm uses the decayed-sum flow RATE (split-invariant).
+    const double flow = m_perTimeNorm ? m_ema.getSum() * m_ema.getDecayRate()
+                                      : m_ema.getMean();
+    m_lastPressureBps = clampSym(m_kappa * flow, m_maxPressureBps);
     double F = ctx.frontForward;
     if (!std::isfinite(F) || F <= 0) return 0;
     return F * m_lastPressureBps * 1e-4;   // underlying ΔF in price units

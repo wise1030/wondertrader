@@ -60,6 +60,11 @@ private:
     /// raw flow is dimensionless: sign * size * (trade_vega / atm_vega_ref).
     /// kappa converts the dimensionless EMA-mean flow into vol points.
     double m_kappa = 0.001;
+    /// P1/§2.4: per-time normalisation.  false (default) = kappa * EMA-mean
+    /// (per-PRINT mean — couples to print splitting); true = kappa * decayed
+    /// sum * decay-rate (per-SECOND flow rate — split-invariant).  Enable only
+    /// after replay calibration (the kappa meaning changes).
+    bool m_perTimeNorm = false;
     /// Hard bound on the output, in vol points.  0 = no cap (not recommended).
     double m_maxVolShift = 0.02;
     int32_t m_minSamples = 20;
@@ -95,6 +100,8 @@ private:
     /// raw flow is dimensionless: sign * size * (|trade_delta| / delta_ref).
     /// kappa converts the EMA-mean flow into bps of underlying pressure.
     double m_kappa = 0.5;
+    /// P1/§2.4: per-time normalisation (see VegaFlowSignal::m_perTimeNorm).
+    bool m_perTimeNorm = false;
     /// Hard bound on the pressure, in bps of the underlying.  0 = no cap.
     double m_maxPressureBps = 5.0;
     /// Reference delta for normalisation (ATM ≈ 0.5) -> dimensionless flow.

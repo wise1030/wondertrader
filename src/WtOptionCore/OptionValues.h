@@ -63,6 +63,13 @@ public:
     /// flow alpha in the quote center (EMA decay only happens ON updates).
     double  getLastTv() const { return m_hasTv ? m_curTv : 0.0; }
 
+    /// P1/§2.4: EMA decay rate (ln2/half-life, per second).  For a Poisson
+    /// stream the decayed sum ≈ rate/α, so `getSum() * getDecayRate()` is the
+    /// per-SECOND flow rate — split-invariant (unlike getMean, which is the
+    /// per-PRINT mean and shrinks when the same flow is split into more
+    /// prints).  Flow signals use it for the optional per-time normalisation.
+    double  getDecayRate() const { return m_alpha; }
+
     void setWindow(double windowSeconds)
     {
         double hl = (windowSeconds > 0.01) ? windowSeconds : 0.01;

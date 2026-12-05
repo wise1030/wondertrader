@@ -266,6 +266,68 @@ void test_vegaflow_bounded_and_dimensionless()
 }
 
 // ---------------------------------------------------------------------------
+// P1/§2.4: per-time normalisation makes the flow output split-INVARIANT —
+// the same total flow gives the same output whether it arrives as one big
+// print or many small ones (the default per-print mean does NOT have this
+// property).  Default (off) preserves the legacy per-print-mean behaviour.
+// ---------------------------------------------------------------------------
+void test_flow_per_time_norm()
+{
+    std::cout << "=== test_flow_per_time_norm ===" << std::endl;
+    auto od = makeOption(0.5, 10.0);
+
+    // per_time_norm=true, tiny kappa to stay below the vol-shift cap.
+    // min_samples=1 so a single big print also passes the warmup gate.
+    auto mk = [](bool perTime) {
+        auto* cfg = flowParams(0.001, 1, 0.0);
+        cfg->append("max_vol_shift", 1.0);   // cap high so it does not bind
+        if (perTime) cfg->append("per_time_norm", true);
+        return cfg;
+    };
+
+    // Signal A: total flow 4 split into 4 prints of size 1 (same timestamp).
+    VegaFlowSignal sigA;
+    ASSERT_TRUE(sigA.init(mk(true)));
+    sigA.setSignalTime(100.0);
+    for (int i = 0; i < 4; i++)
+        sigA.onTradeTick("TEST.OPT", 12.0, 1.0, od.get(), SignalContext{});
+
+    // Signal B: same total flow 4 as ONE print.
+    VegaFlowSignal sigB;
+    ASSERT_TRUE(sigB.init(mk(true)));
+    sigB.setSignalTime(100.0);
+    sigB.onTradeTick("TEST.OPT", 12.0, 4.0, od.get(), SignalContext{});
+
+    SignalContext ctx;
+    ctx.time = 100.0;
+    const double a = sigA.getVegaAdjust(od.get(), ctx);
+    const double b = sigB.getVegaAdjust(od.get(), ctx);
+    ASSERT_TRUE(a > 0);
+    // per-time: split-invariant — 4x1 prints == 1x4 print (same decayed sum).
+    ASSERT_NEAR(a, b, 1e-9);
+
+    // Default (per-print mean): NOT split-invariant — mean of 4x1 is 1,
+    // mean of 1x4 is 4, so B's output is ~4x A's.
+    VegaFlowSignal sigC;
+    ASSERT_TRUE(sigC.init(mk(false)));
+    sigC.setSignalTime(100.0);
+    for (int i = 0; i < 4; i++)
+        sigC.onTradeTick("TEST.OPT", 12.0, 1.0, od.get(), SignalContext{});
+    VegaFlowSignal sigD;
+    ASSERT_TRUE(sigD.init(mk(false)));
+    sigD.setSignalTime(100.0);
+    sigD.onTradeTick("TEST.OPT", 12.0, 4.0, od.get(), SignalContext{});
+    const double c = sigC.getVegaAdjust(od.get(), ctx);
+    const double d = sigD.getVegaAdjust(od.get(), ctx);
+    ASSERT_NEAR(d, 4.0 * c, 1e-9);   // legacy mean couples to print splitting
+
+    // EMAFilter decay-rate accessor sanity: window 120s -> alpha = ln2/120.
+    EMAFilter ema;
+    ema.setWindow(120.0);
+    ASSERT_NEAR(ema.getDecayRate(), std::log(2.0) / 120.0, 1e-12);
+}
+
+// ---------------------------------------------------------------------------
 void test_deltaflow_bounded_df()
 {
     std::cout << "=== test_deltaflow_bounded_df ===" << std::endl;
@@ -542,6 +604,7 @@ int main()
     test_ema_warmup_accessors();
     test_flow_staleness_gate();
     test_vegaflow_bounded_and_dimensionless();
+    test_flow_per_time_norm();
     test_deltaflow_bounded_df();
     test_atmsig_clamp();
     test_grid_forecast_slot_expiry();

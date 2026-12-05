@@ -161,9 +161,9 @@ public:
     signalParamSchema() {
         static const std::unordered_map<std::string, std::unordered_set<std::string>> s = {
             { "VegaFlow",      { "weight","window_sec","kappa","max_vol_shift",
-                                 "min_samples","warmup_sec","stale_sec" } },
+                                 "min_samples","warmup_sec","stale_sec","per_time_norm" } },
             { "DeltaFlow",     { "weight","window_sec","kappa","max_pressure_bps",
-                                 "delta_ref","min_samples","warmup_sec","stale_sec" } },
+                                 "delta_ref","min_samples","warmup_sec","stale_sec","per_time_norm" } },
             { "AtmSig",        { "weight","max_pred_bps" } },
             { "RollEma",       { "weight","window_sec","max_underlying_move",
                                  "min_samples","warmup_sec","stale_sec" } },
