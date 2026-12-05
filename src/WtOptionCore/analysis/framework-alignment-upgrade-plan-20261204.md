@@ -590,6 +590,10 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 
 **§2.3 PnL 状态 checkpoint（afbc2849）**：PnlTracker 新增 Checkpoint{realizedPnl,position,costBasis,turnover,fillsz}+checkpointState/restoreState（position 从 checkpoint 恢复并标记 _pnlInited 防柜台快照抹掉）；PnlCheckpoint 组件（rapidjson 序列化到 generated/pnl_checkpoint_<tdate>.json）；策略周期 checkpoint（300s）+ session begin restore——解决日亏限额跨重启丢失盘前亏损（12-04 事故族）。test_pnl_checkpoint（round-trip/restore/缺文件）+ ctest 14/14 + golden 验证。后续：GARCH/alpha EMA checkpoint、PositionBook 交叉校验。
 
+**SLOW 选项 b 测量关闭（2026-12-05，不做全异步重构）**：临时插桩实测 4 日 cu 回放 SLOW 计算墙钟——p50=184μs、p90=308μs、max=1.02ms（含冷启动），15s 节奏下占空比 ~0.001%。方案针对的 20-70ms p90 尖峰来自同步拟合+Stress，二者已异步（AsyncVolFitter 生产默认 "async" 模式 `enable_fitter=false` + AsyncStress/SingleFlightTaskRunner 全接线）；剩余 SLOW 同步段（~200 期权 computeValue/distort/ourMarkets/IV/decayGreeks）实测亚毫秒。全异步化（快照进出+读写集拆解）为省 0.2ms/15s 引入定价路径重构风险——**测量否决，选项 b 关闭**；选项 a（underlying-driven 调度）保留默认关。
+
+**§2.10 落点 A·TelemetryBus 统一序号域（6edd5028）**：TelemetryBus 组件（进程级原子全局序号跨出口全序 + 每通道水位{seq,wallMs,count}）；五出口接线（UiBridge eventSeq 旁打 busSeq 下发 / AnalysisRecorder.flush / OptionValueWriter.writeValues / AttributePublisher.publish 注册水位，pushUiAlert 经 UiBridge 覆盖）；快照 perf 段 telemetry 数组 + HealthPanel 每通道新鲜度行（>120s 告警）——unknown-live 可观测（某通道 age 增长而他通道推进即定位卡住的出口）。设计约束：各通道自有间隙检测不被污染（eventSeq 语义保留）、文件通道只注册水位不改 CSV（全量重写文件行级 seq 无意义）。test_telemetry_bus（全序/水位/枚举）+ ctest 14/14 + npm run check + tsc -b + vitest 8/8 + golden 验证。
+
 **§1.5 后续·回放改单往返延迟模型（0d6d57a2，§1.5 全部关闭）**：HftMocker（期权 MM 回放路径）+MatchEngine（执行器回测路径）双路 `order_latency_ms` 门——下单盖 unix-ms 时间戳，撮合前跳过未达延迟的订单（on_order 确认仍即时）；默认 0=legacy 全既有回测零变化。验证：ctest 14/14 + golden 双配置基线一致 + 功能验证（2000ms 门使首笔成交 21:05:49→21:06:43 且成交集变化，端到端生效）。MM 回测保真度可按需开启（如 order_latency_ms=500 模拟柜台往返）。
 
 **P3·跨市场 finder 泛化（94b49312）**：ListedStrikeFinder 数据驱动行权价网格（从发现合约解析，构造即真值，免疫规则变更/新挂牌，全交易所通用）+ parseRawOptionCode（SHFE/DCE/INE/GFEX/CFFEX 4 位月，CZCE 3 位月跳过）；wireStrikeFinders 泛化——CFFEX/DCE 保留规则 finder，其余交易所按到期月构建（≥2 档才接线），SHFE cu 冷启动 refPrice 吸附确定性。测试最近档/区间/解析/退化 + ctest 14/14 + golden。
