@@ -2528,24 +2528,15 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // Records EVERY book-carrying tick seen this batch: option books
             // (for the chain) and futures books (hedge + per-expiry
             // underlyings — the engine replay needs both to rebuild forwards).
-            if (_qstreamRecorder.enabled() && _grid) {
-                for (const auto& od : _grid->getAllOptions()) {
-                    if (!od) continue;
-                    const auto& m = od->getMarket();
-                    const double iv = od->getImpliedVol();
-                    _qstreamRecorder.record(od->getCode(), m.bid, m.ask, m.last,
-                                            iv > 0 ? iv : 0.0);
-                }
-                if (_otg) {
-                    for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
-                        const auto& utd = pair.second;
-                        if (!utd) continue;
-                        const double b = utd->getBid(), a = utd->getAsk();
-                        if (b > 0 && a > 0)
-                            _qstreamRecorder.record(pair.first, b, a, utd->getMid(), 0.0);
-                    }
-                }
-                _qstreamRecorder.maybeFlush(now, _curSessionDate);
+            // P1 batch-6.5: quote stream capture (default off; own cadence).
+            // §3.1 step 5c: delegated to QuotePipelineHost.
+            {
+                wt_option::QuotePipelineHost::QstreamCtx qc;
+                qc.grid = _grid.get();
+                qc.otg = _otg.get();
+                qc.recorder = &_qstreamRecorder;
+                qc.curSessionDate = _curSessionDate;
+                wt_option::QuotePipelineHost::recordQstream(now, qc);
             }
 
             // P1 batch-6.4: resolve due scanner predictions against the ATM mid

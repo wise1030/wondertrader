@@ -19,6 +19,8 @@
 #include "OptionGrid.h"
 #include "OptionRisk.h"
 #include "OptionTradingData.h"
+#include "OptionTradingGrid.h"
+#include "UnderlyingTradingData.h"
 
 #include <memory>
 #include <vector>
@@ -103,6 +105,41 @@ public:
                 const double spot = c.grid->getUnderlyingPrice();
                 c.recorder->recordPf(pg->delta(), pg->gamma(),
                     pg->vega(), pg->theta(), pnl, spot, atmFront);
+            }
+        }
+        c.recorder->maybeFlush(now, c.curSessionDate);
+    }
+
+    // ------------------------------------------------------------------
+    // Increment 5c: quote-stream capture (option books + futures books),
+    // extracted verbatim from on_batch_complete.
+    // ------------------------------------------------------------------
+    struct QstreamCtx {
+        OptionGrid* grid = nullptr;
+        OptionTradingGrid* otg = nullptr;
+        QstreamRecorder* recorder = nullptr;
+        uint32_t curSessionDate = 0;
+    };
+
+    /// P1 batch-6.5: quote stream capture (default off; own cadence).  Records
+    /// EVERY book-carrying tick seen this batch: option books (for the chain)
+    /// and futures books (hedge + per-expiry underlyings).
+    static void recordQstream(double now, QstreamCtx& c) {
+        if (!c.recorder || !c.recorder->enabled() || !c.grid) return;
+        for (const auto& od : c.grid->getAllOptions()) {
+            if (!od) continue;
+            const auto& m = od->getMarket();
+            const double iv = od->getImpliedVol();
+            c.recorder->record(od->getCode(), m.bid, m.ask, m.last,
+                               iv > 0 ? iv : 0.0);
+        }
+        if (c.otg) {
+            for (const auto& pair : c.otg->getAllUnderlyingTradingData()) {
+                const auto& utd = pair.second;
+                if (!utd) continue;
+                const double b = utd->getBid(), a = utd->getAsk();
+                if (b > 0 && a > 0)
+                    c.recorder->record(pair.first, b, a, utd->getMid(), 0.0);
             }
         }
         c.recorder->maybeFlush(now, c.curSessionDate);
