@@ -13,6 +13,7 @@
 #include "ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
 #include "HedgeController.h"              // §3.1 step 3: delta-hedge orchestration
 #include "SignalHost.h"                   // §3.1 step 4: signal/predictor host
+#include "QuotePipelineHost.h"            // §3.1 step 5: quote-pipeline orchestration
 #include "IHftStraCtx.h"
 #include "WTSVariant.hpp"
 #include "WTSSessionInfo.hpp"

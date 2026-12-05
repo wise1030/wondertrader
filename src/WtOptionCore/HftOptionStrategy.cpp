@@ -2593,34 +2593,8 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
 
             // Check combo order timeouts and clean up completed
-            if (!_activeCombos.empty()) {
-                std::vector<wt_option::ComboOrderPtr> stillActive;
-                for (auto& combo : _activeCombos) {
-                    // Check timeout for spread combos
-                    auto spread = std::dynamic_pointer_cast<wt_option::SpreadComboOrder>(combo);
-                    if (spread && spread->isActive() && spread->checkTimeout()) {
-                        spread->cancelReason = "own timeout (leg never traded — check entrust rejects / replay random-cancel)";
-                        spread->cancelAll();
-                    }
-                    auto syn = std::dynamic_pointer_cast<wt_option::SynComboOrder>(combo);
-                    if (syn && syn->isActive() && syn->checkTimeout()) {
-                        syn->cancelReason = "own timeout";
-                        syn->cancelAll();
-                    }
-                    auto sim = std::dynamic_pointer_cast<wt_option::SimulComboOrder>(combo);
-                    if (sim && sim->isActive() && sim->checkTimeout()) {
-                        sim->cancelReason = "own timeout";
-                        sim->cancelAll();
-                    }
-                    // Keep active combos AND recently failed/timed-out combos
-                    // until every leg/top-up/unwind id reaches terminal state.
-                    bool active = (spread && (spread->isActive() || spread->hasOpenOrders()))
-                               || (syn && (syn->isActive() || syn->hasOpenOrders()))
-                               || (sim && (sim->isActive() || sim->hasOpenOrders()));
-                    if (active) stillActive.push_back(combo);
-                }
-                _activeCombos = std::move(stillActive);
-            }
+            // §3.1 step 5a: delegated to QuotePipelineHost.
+            wt_option::QuotePipelineHost::manageComboTimeouts(_activeCombos);
 
             if (_ctg) _ctg->drainPendingQuotes();
         }
