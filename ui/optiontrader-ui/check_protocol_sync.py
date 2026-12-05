@@ -23,8 +23,9 @@ TYPES = os.path.join(_ROOT, "ui/optiontrader-ui/frontend/src/types.ts")
 # 后端帧里由 middleware/策略注入而非 builder 直写的字段(白名单)
 BACKEND_INJECTED = {"snapshotAgeMs", "type"}
 # TS 里由 middleware/连接层产生(非 snapshot builder 发射)的字段:
-# snapshotAgeMs(middleware 转发时注入), status/url(conn_state 连接诊断帧)
-TS_INJECTED = {"snapshotAgeMs", "status", "url"}
+# snapshotAgeMs(middleware 转发时注入), alertWebhook(§2.10 middleware 注入),
+# status/url(conn_state 连接诊断帧)
+TS_INJECTED = {"snapshotAgeMs", "alertWebhook", "status", "url"}
 
 def backend_fields():
     txt = open(BUILDER).read()
