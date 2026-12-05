@@ -547,6 +547,16 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 | P0-6 运维守护 | ✅ watchdog+重启 cron 已装 | 服务器侧 |
 | P0-7 golden 门禁 | ✅ | c4187a3d |
 
+### 8.9 P1 推进（2026-12-05，目标驱动阶段）
+
+| 项 | 状态 | commit/证据 |
+|---|---|---|
+| UI-5 安全加固 | ✅ | c29dbbea（token 清 URL+SameSite/Secure+CORS 收紧，TestClient 6 例） |
+| UI-4 部署守护化 | ✅ | ui_middleware_guard.sh（端口判定）+cron */2；清理旧无 pidfile 进程误判 |
+| UI-2 协议 schema 守护 | ✅ | 3098bce7（check_protocol_sync.py + npm run check；抓到 reconcile/curvesReady/severity 漂移并补类型） |
+| golden 确定性根治 | ✅ | 1351567f（MarketReadiness 族排除 racy BLOCKED 转换行+重建基线，4 连跑确定性）——P0-7 遗留 flakiness |
+| §2.4 per-time 归一选项 | ✅ | e052bdaa（per_time_norm 默认关；分笔不变性测试；C7 更正：GARCH 本就 60s 采样无需共享 bar 层） |
+
 **待部署**（明天）：新 .so 含 P0-1/P0-2/P0-3/P0-4/P0-7 全部代码改动 + 已武装 caps
 config + 已分类 logcfg；部署后验证：启动日志 caps 值、om_* 分类日志文件生成、
 journal 文件生成、watchdog 无误报。
