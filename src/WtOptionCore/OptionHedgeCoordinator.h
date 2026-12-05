@@ -17,6 +17,7 @@
 #pragma once
 
 #include "DeltaHedgeExecutor.h"
+#include "IHedgeExecuteUnit.h"
 
 #include <cstdint>
 #include <functional>
@@ -53,6 +54,11 @@ public:
     void setHedgeCode(std::string code);
     void setDeltaPerLot(double v);
     const DeltaHedgeExecutor::Config& config() const { return m_cfg; }
+
+    /// §1.2: pluggable hedge-execution algorithm (default DeltaHedgeExecuteUnit).
+    /// The coordinator owns WHEN to hedge; the unit decides WHAT to fire.
+    void setExecuteUnit(HedgeExecuteUnitPtr u) { if (u) m_executeUnit = std::move(u); }
+    const IHedgeExecuteUnit* executeUnit() const { return m_executeUnit.get(); }
 
     // ---- P1 multi-leg API ----
     /// One exclusive leg per expiry; each leg hedges totalDelta(exp) with its
@@ -130,6 +136,7 @@ private:
     /// Caller (check/checkMulti) holds no lock; this takes m_mtx itself.
     void expireInflight(double nowSec);
 
+    HedgeExecuteUnitPtr m_executeUnit = std::make_shared<DeltaHedgeExecuteUnit>();
     DeltaHedgeExecutor::Config m_cfg;
     // v3 risk-tier: armed bail-out threshold + operator target (0 = legacy).
     double m_effThreshold = 0.0;

@@ -19,6 +19,7 @@ set(OPTION_CORE_SOURCES
     OptionExpiryLifecycle.cpp
     OptionCommandHandlers.cpp
     ParamRegistry.cpp
+    IHedgeExecuteUnit.cpp
 
     # Math
     OptionGreeks.cpp

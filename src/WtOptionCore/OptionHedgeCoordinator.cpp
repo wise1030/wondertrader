@@ -76,7 +76,7 @@ bool OptionHedgeCoordinator::fireLeg(int legIdx, const std::string& code,
     // armed bail-out threshold replaces the daily threshold when set.
     DeltaHedgeExecutor::Config legCfg = m_cfg;
     if (m_effThreshold > 0) legCfg.thresholdDelta = m_effThreshold;
-    HedgeDecision d = DeltaHedgeExecutor::decide(legCfg, netDelta, nowSec,
+    HedgeDecision d = m_executeUnit->decide(legCfg, netDelta, nowSec,
                                                  legIdx < 0 ? m_sharedLastFire
                                                             : m_legLastFire[legIdx]);
     if (!d.fire) return false;
@@ -193,7 +193,7 @@ bool OptionHedgeCoordinator::check(const DeltaHedgeExecutor::Config& cfg,
         if (nowSec - m_lastFire < cfg.cooldownSec * factor) return false;
     }
 
-    HedgeDecision d = DeltaHedgeExecutor::decide(eff, portfolioDelta,
+    HedgeDecision d = m_executeUnit->decide(eff, portfolioDelta,
                                                  nowSec, m_lastFire);
     if (!d.fire) return false;
 
