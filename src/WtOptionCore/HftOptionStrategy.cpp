@@ -5488,98 +5488,29 @@ bool HftOptionStrategy::resetHotParam(const std::string& key, std::string& err)
 // was set, and PARAMRESET can drop a single key from the full rewrite.
 // ============================================================================
 void HftOptionStrategy::persistHotParam(const std::string& key, double value) {
-    // P1: the registry's persist flag replaces the handwritten whitelist.
-    uint32_t exp = 0;
-    const ParamDesc* d = findParamDesc(key, exp);
-    if (!d || !d->persist) return;
-    // Replay fills _paramReg.stamps() from the file itself (preserving the original
-    // ts/by) and deliberately does NOT rewrite the disk copy here — the file
-    // converts to v2 on the next explicit SETPARAM or session normalization.
-    if (_paramReg.replaying()) return;
-    _paramReg.stamps()[key] = {value, static_cast<int64_t>(std::time(nullptr)), "ui"};
-    writeHotParams();
+    // §3.1 increment 1b: delegated to the ParamRegistry component.
+    _paramReg.persistHotParam(key, value, _curSessionDate);
 }
 
 void HftOptionStrategy::writeHotParams(bool dropKey, const std::string& dropKeyName) {
-    // Full-file rewrite from _paramReg.stamps() (adopted from disk at replay):
-    // SETPARAM is an operator action (seconds apart at most), not a hot-path
-    // event. Session normalization uses the same path so expired keys and
-    // tdate cannot diverge between the two writers.
-    const std::string path = "generated/hot_params.json";
-    if (dropKey) _paramReg.stamps().erase(dropKeyName);
-    if (_paramReg.stamps().empty()) {
-        // Keep the P1 recovery rule: a session-boundary cleanup must not
-        // create a new file, nor replace a malformed/foreign file with an
-        // empty one. Dropping the LAST key intentionally rewrites to an
-        // empty params object (explicit operator action).
-        if (!dropKey) return;
-    }
-    const std::string text = wt_option::hotparam::encodeHotParams(_curSessionDate, _paramReg.stamps());
-    std::ofstream out(path, std::ios::trunc);
-    if (out.is_open()) out << text;
+    // §3.1 increment 1b: delegated to the ParamRegistry component.
+    _paramReg.writeHotParams(_curSessionDate, dropKey, dropKeyName);
 }
 
 void HftOptionStrategy::persistHotParamsForSession() {
-    // Batch 3: session normalization — stamp carried-over values "session"
-    // so the UI can tell "still live from yesterday's tune" apart from a
-    // fresh in-day SETPARAM, then rewrite tdate + prune expired keys.
-    for (auto& [k, s] : _paramReg.stamps()) {
-        s.ts = static_cast<int64_t>(std::time(nullptr));
-        s.by = "session";
-    }
-    writeHotParams();
+    // §3.1 increment 1b: delegated to the ParamRegistry component.
+    _paramReg.persistHotParamsForSession(_curSessionDate);
 }
 
 size_t HftOptionStrategy::replayHotParams() {
-    std::ifstream in("generated/hot_params.json");
-    if (!in.is_open()) return 0;
-    std::stringstream ss; ss << in.rdbuf();
-    // Batch 3 (§E): decode via HotParamStore — v1 bare numbers and v2
-    // {"v","ts","by"} objects both feed the replay; the file's stamps are
-    // adopted into _paramReg.stamps() so provenance (ts/by) survives restarts.
-    auto f = wt_option::hotparam::decodeHotParams(ss.str());
-    if (!f.ok) return 0;
-
-    // The setHotParam hook writes the member when the shm pointer is not yet
-    // bound — replay BEFORE sync_param (:751) so the member value becomes the
-    // framework-registered default.  registerCommands runs in that window.
-    size_t applied = 0;
-    _paramReg.replaying() = true;   // P2: suppress alert toasts during replay
-    for (auto& [key, stamp] : f.params) {
-        // B2 (2026-11-25): prune expired per-expiry keys on replay so stale
-        // months (e.g. targ_delta:202612) never replay into the hot maps.
-        const auto colon = key.find(':');
-        if (colon != std::string::npos && isExpiredExpiryMonth(key.substr(colon + 1))) {
-            WTSLogger::log_by_cat("om_cmd", LL_INFO,
-                "hot-param replay: expired key dropped: {}", key);
-            continue;
-        }
-        _paramReg.stamps()[key] = stamp;   // batch 3: adopt provenance BEFORE the set
-        const double value = stamp.v;
-        uint32_t exp = 0;
-        const ParamDesc* pd = findParamDesc(key, exp);
-        if (!pd || !pd->persist) continue;
-        // B12: accept old persisted keys during the deprecation cycle, but
-        // never drop them silently. Numeric behavior is intentionally unchanged.
-        if (key == "risk_shift_distort_vega" || key == "risk_shift_max_vega")
-            WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                "hot-param replay: {} is deprecated; migrate to {}_vol",
-                key, key.c_str());
-        std::string err;
-        // _cmdHandlers exposes the same hooks the UI SETPARAM uses.
-        if (_cmdHandlers.setHotParam(key, value, err)) {
-            WTSLogger::log_by_cat("om_cmd", LL_INFO,
-                "hot-param replayed from disk: {} = {}", key, value);
-            ++applied;
-        } else {
-            // Roll the stamp back out — the value is NOT live.
-            _paramReg.stamps().erase(key);
-            WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                "hot-param replay FAILED: {} = {} ({})", key, value, err);
-        }
-    }
-    _paramReg.replaying() = false;
-    return applied;
+    // §3.1 increment 1b: delegated to the ParamRegistry component; the
+    // strategy-specific replay actions (expiry pruning, the setHotParam
+    // routing through the same hooks the UI SETPARAM uses) are injected.
+    return _paramReg.replayHotParams(
+        [this](const std::string& month) { return isExpiredExpiryMonth(month); },
+        [this](const std::string& key, double value, std::string& err) {
+            return _cmdHandlers.setHotParam(key, value, err);
+        });
 }
 
 // ============================================================================

@@ -18,6 +18,7 @@ set(OPTION_CORE_SOURCES
     OptionConfigLoader.cpp
     OptionExpiryLifecycle.cpp
     OptionCommandHandlers.cpp
+    ParamRegistry.cpp
 
     # Math
     OptionGreeks.cpp

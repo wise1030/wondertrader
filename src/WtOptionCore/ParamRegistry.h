@@ -71,6 +71,30 @@ public:
         return nullptr;
     }
 
+    // ------------------------------------------------------------------
+    // Persistence (§3.1 increment 1b) — generated/hot_params.json v2.
+    // The session date and the strategy-specific replay actions (expiry
+    // pruning, the actual setParam routing) are injected so the component
+    // stays strategy-agnostic.
+    // ------------------------------------------------------------------
+    /// Record a UI-originated value and rewrite the file (no-op during replay
+    /// or for non-persist keys).
+    void persistHotParam(const std::string& key, double value, uint32_t sessionDate);
+    /// Full-file rewrite from the stamps.  dropKey erases one key first;
+    /// a session-boundary call with empty stamps must NOT create a file
+    /// (P1 recovery rule), but dropping the LAST key rewrites to empty.
+    void writeHotParams(uint32_t sessionDate, bool dropKey = false,
+                        const std::string& dropKeyName = "");
+    /// Session normalization: stamp carried-over values "session", rewrite
+    /// tdate + prune expired keys.
+    void persistHotParamsForSession(uint32_t sessionDate);
+    /// Replay persisted values through the injected setParam (the same hooks
+    /// the UI SETPARAM uses).  isExpiredMonth prunes stale per-expiry keys.
+    /// Adopts file stamps as provenance; rolls back stamps for failed sets.
+    size_t replayHotParams(
+        const std::function<bool(const std::string&)>& isExpiredMonth,
+        const std::function<bool(const std::string&, double, std::string&)>& setParam);
+
 private:
     std::vector<ParamDesc> m_entries;
     std::map<std::string, hotparam::HotParamStamp> m_stamps;
