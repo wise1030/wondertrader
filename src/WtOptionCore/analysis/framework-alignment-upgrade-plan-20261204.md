@@ -556,6 +556,12 @@ option 侧 journal 设计时应吸收此教训：**对账输入必须是自产�
 | UI-2 协议 schema 守护 | ✅ | 3098bce7（check_protocol_sync.py + npm run check；抓到 reconcile/curvesReady/severity 漂移并补类型） |
 | golden 确定性根治 | ✅ | 1351567f（MarketReadiness 族排除 racy BLOCKED 转换行+重建基线，4 连跑确定性）——P0-7 遗留 flakiness |
 | §2.4 per-time 归一选项 | ✅ | e052bdaa（per_time_norm 默认关；分笔不变性测试；C7 更正：GARCH 本就 60s 采样无需共享 bar 层） |
+| UI-1 可见性面板(P1) | ✅ | 5a48895b（HealthPanel 加 severity/guard/reconcile 行 + ExpirySummary curves 灯 + 快照 guardNotOk/guardTotal；§7-2 PositionGuard 短禁停现可见） |
+| golden 基线拷回 | ✅ | 基线 re-baseline 写 ~/wt_src 被 rsync 还原的教训——已拷回 /mnt/d 提交（同 P0-2 教训） |
+| §2.6 过滤器热装载 | ✅ 已实现(既有) | QMODES 命令(code,mode)+setQModeOne 接线完整(OptionCommandHandlers.cpp:84)，单码紧急停报(A4 P.84000 场景)可用；任意集合逐码下发即可 |
+
+**P1 剩余（大型/需专注）**：§3.1 分解(ParamRegistry/ChannelRecovery/Hedge/SignalHost/QuotePipelineHost 五步)、SLOW/Stress 出热路径(20-70ms p90 尖峰, 需快照化后台化)、TelemetryBus+事件QoS、IRiskSource 注册链(含限位行动语义拍板——**需用户决策**)、HedgeExecuteUnit 工厂化。
+**P2/P3**：MM 保真 matcher、alpha 标定闭环+AtmSig 灰度、UI-1 alpha 面板、checkpoint、插件版本戳、分解步 4-5、UI-7、多策略、跨市场 finder、实盘对账。
 
 **待部署**（明天）：新 .so 含 P0-1/P0-2/P0-3/P0-4/P0-7 全部代码改动 + 已武装 caps
 config + 已分类 logcfg；部署后验证：启动日志 caps 值、om_* 分类日志文件生成、
