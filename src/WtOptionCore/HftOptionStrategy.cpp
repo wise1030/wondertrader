@@ -128,6 +128,21 @@ HftOptionStrategy::~HftOptionStrategy()
 // ============================================================================
 // C6: raw option-code filter (see header for the two accepted conventions)
 // ============================================================================
+namespace {
+/// Howard Hinnant's days_from_civil: serial day number for a YYYYMMDD date
+/// (proleptic Gregorian; only differences are used, so the epoch is arbitrary).
+inline int64_t daysFromCivilDate(uint32_t yyyymmdd) {
+    const int64_t y = yyyymmdd / 10000;
+    const unsigned m = (yyyymmdd / 100) % 100;
+    const unsigned d = yyyymmdd % 100;
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<int64_t>(doe);
+}
+} // namespace
+
 bool HftOptionStrategy::isRawOptionCode(const std::string& rawCode)
 {
     static const std::regex optCodeRe(
@@ -557,6 +572,41 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             // for the rest of the session. 0 = legacy (no expiry).
             _hedgeCoord.setInflightTimeout(dh->has("inflight_timeout_sec")
                 ? dh->getDouble("inflight_timeout_sec") : 15.0);
+            // §1.2 follow-up: pluggable hedge-execution algorithm selection.
+            // delta_threshold (default) | twap | min_impact | expiry_flatten.
+            if (dh->has("execute_unit")) {
+                const std::string unitType = dh->getString("execute_unit");
+                wt_option::HedgeExecuteUnitPtr unit;
+                if (unitType == "twap") {
+                    auto u = std::make_shared<wt_option::TwapHedgeExecuteUnit>();
+                    if (dh->has("twap_slice_fraction"))
+                        u->setSliceFraction(dh->getDouble("twap_slice_fraction"));
+                    unit = u;
+                } else if (unitType == "min_impact") {
+                    const double wide = dh->has("min_impact_wide_spread_bps")
+                        ? dh->getDouble("min_impact_wide_spread_bps") : 5.0;
+                    const double maxS = dh->has("min_impact_max_spread_bps")
+                        ? dh->getDouble("min_impact_max_spread_bps") : 15.0;
+                    const double factor = dh->has("min_impact_slice_factor")
+                        ? dh->getDouble("min_impact_slice_factor") : 0.5;
+                    unit = std::make_shared<wt_option::MinImpactHedgeExecuteUnit>(wide, maxS, factor);
+                } else if (unitType == "expiry_flatten") {
+                    const double window = dh->has("flatten_window_sec")
+                        ? dh->getDouble("flatten_window_sec") : 300.0;
+                    unit = std::make_shared<wt_option::ExpiryFlattenHedgeExecuteUnit>(window);
+                } else {
+                    unit = wt_option::createHedgeExecuteUnit(unitType);
+                }
+                if (unit) {
+                    _hedgeCoord.setExecuteUnit(unit);
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                        "delta_hedge execute_unit={}", unit->getName());
+                } else {
+                    WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                        "delta_hedge.execute_unit '{}' unknown — keeping default {}",
+                        unitType, _hedgeCoord.executeUnit()->getName());
+                }
+            }
             // delta_per_lot must be explicit (or derivable from the hedge contract
             // multiplier); defaulting to 1.0 would over-hedge by the multiplier.
             // Legacy migration: old configs used `minHedgeQty` with the same
@@ -730,6 +780,52 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     _hedgeCoord.setTickSizeFn([this](const std::string& code) -> double {
         auto utd = _otg ? _otg->getUnderlyingTradingData(code) : nullptr;
         return utd ? utd->getTickSize() : 0.0;
+    });
+    // §1.2 follow-up: market-state feeds for context-aware execute units
+    // (min_impact / expiry_flatten).  Spread = hedge instrument relative
+    // spread in bps (<0 unknown); expiry = seconds to the front option
+    // month's expiry on the strategy's continuous timeline (<0 unknown).
+    _hedgeCoord.setSpreadFn([this](const std::string& code) -> double {
+        auto utd = _otg ? _otg->getUnderlyingTradingData(code) : nullptr;
+        if (!utd) return -1.0;
+        const double bid = utd->getBid(), ask = utd->getAsk();
+        if (!(bid > 0 && ask > 0 && ask >= bid)) return -1.0;
+        const double mid = (bid + ask) * 0.5;
+        return mid > 0 ? (ask - bid) / mid * 1e4 : -1.0;
+    });
+    _hedgeCoord.setExpiryFn([this]() -> double {
+        if (!_grid || !_ctx || _curSessionDate == 0) return -1.0;
+        auto fed = _grid->getFrontMonthExpiryData();
+        if (!fed) return -1.0;
+        const uint32_t frontMonth = fed->getExpiry();   // YYYYMM
+        // Find the exact expiry date (YYYYMMDD) of any front-month option.
+        uint32_t expDate = 0;
+        for (const auto& od : _grid->getAllOptions()) {
+            if (!od || od->getExpiry() != frontMonth) continue;
+            std::string raw = od->getCode();
+            const auto dot = raw.find('.');
+            if (dot != std::string::npos) raw = raw.substr(dot + 1);
+            auto it = _optExpireDates.find(raw);
+            if (it != _optExpireDates.end() && it->second > 0) { expDate = it->second; break; }
+        }
+        if (expDate == 0) return -1.0;
+        const int64_t dayDiff = daysFromCivilDate(expDate) - daysFromCivilDate(_curSessionDate);
+        if (dayDiff < 0) return 0.0;   // expiry trading day already passed
+        // Seconds from now to the expiry-day 15:00 close on the continuous
+        // timeline (sec-of-day >= 20:00 is the night session belonging to the
+        // CURRENT trading date, so the close is next-calendar-day 15:00).
+        const double nowCont = _timeService.nowSeconds(_ctx);
+        double secOfDay = std::fmod(nowCont, 86400.0);
+        if (secOfDay < 0) secOfDay += 86400.0;
+        double secToClose;
+        if (secOfDay >= 20.0 * 3600.0)
+            secToClose = (86400.0 - secOfDay) + 15.0 * 3600.0;
+        else if (secOfDay >= 15.0 * 3600.0)
+            secToClose = 0.0;
+        else
+            secToClose = 15.0 * 3600.0 - secOfDay;
+        const double total = dayDiff * 86400.0 + secToClose;
+        return total > 0 ? total : 0.0;
     });
     _ctx = ctx;
     WTSLogger::log_by_cat("om_recovery", LL_INFO, "HftOptionStrategy[{}] on_init", id());

@@ -122,6 +122,106 @@ int main()
         ASSERT_TRUE(createHedgeExecuteUnit("nope") == nullptr);
     }
 
+    // §1.2 follow-up: MinImpactHedgeExecuteUnit — spread-adaptive slicing.
+    {
+        DeltaHedgeExecutor::Config cfg2;
+        cfg2.thresholdDelta = 300; cfg2.deltaPerLot = 300.0;
+        cfg2.maxOrderSize = 100; cfg2.cooldownSec = 0;
+        MinImpactHedgeExecuteUnit mi(5.0, 15.0, 0.5);
+
+        // Tight spread (2bps < wide 5): base decision unchanged (1500 delta = 5 lots).
+        HedgeContext tight; tight.hedgeSpreadBps = 2.0;
+        auto d1 = mi.decide(cfg2, 1500.0, 100.0, 0.0, &tight);
+        ASSERT_TRUE(d1.fire);
+        ASSERT_EQ(d1.qty, 5u);
+
+        // Wide spread (8bps >= 5): qty halved (5 -> 2).
+        HedgeContext wide; wide.hedgeSpreadBps = 8.0;
+        auto d2 = mi.decide(cfg2, 1500.0, 100.0, 0.0, &wide);
+        ASSERT_TRUE(d2.fire);
+        ASSERT_EQ(d2.qty, 2u);
+
+        // Extreme spread (20bps >= 15): no fire.
+        HedgeContext extreme; extreme.hedgeSpreadBps = 20.0;
+        auto d3 = mi.decide(cfg2, 1500.0, 100.0, 0.0, &extreme);
+        ASSERT_TRUE(!d3.fire);
+
+        // Unknown spread (nullptr ctx / negative): degrades to base.
+        auto d4 = mi.decide(cfg2, 1500.0, 100.0, 0.0, nullptr);
+        ASSERT_TRUE(d4.fire);
+        ASSERT_EQ(d4.qty, 5u);
+        HedgeContext unk;   // fields default -1
+        auto d5 = mi.decide(cfg2, 1500.0, 100.0, 0.0, &unk);
+        ASSERT_TRUE(d5.fire);
+        ASSERT_EQ(d5.qty, 5u);
+
+        // Factory resolution.
+        auto u = createHedgeExecuteUnit("min_impact");
+        ASSERT_TRUE(u && u->getName() == "min_impact");
+    }
+
+    // §1.2 follow-up: ExpiryFlattenHedgeExecuteUnit — in-window full excess.
+    {
+        DeltaHedgeExecutor::Config cfg3;
+        cfg3.thresholdDelta = 300; cfg3.deltaPerLot = 300.0;
+        cfg3.maxOrderSize = 100; cfg3.cooldownSec = 0;
+        ExpiryFlattenHedgeExecuteUnit ef(300.0);
+
+        // Outside the window (1h > 300s): base decision — 150 delta < 300 threshold -> no fire.
+        HedgeContext far; far.secondsToExpiry = 3600.0;
+        auto d1 = ef.decide(cfg3, 150.0, 100.0, 0.0, &far);
+        ASSERT_TRUE(!d1.fire);
+
+        // Inside the window (120s <= 300s): threshold bypassed — 150 delta = 1 lot fires.
+        HedgeContext near; near.secondsToExpiry = 120.0;
+        auto d2 = ef.decide(cfg3, 150.0, 100.0, 0.0, &near);
+        ASSERT_TRUE(d2.fire);
+        ASSERT_EQ(d2.qty, 1u);
+        ASSERT_TRUE(d2.isBuy == false);   // positive delta -> sell hedge
+
+        // In-window full excess: 1500 delta = 5 lots in one shot.
+        auto d3 = ef.decide(cfg3, 1500.0, 100.0, 0.0, &near);
+        ASSERT_TRUE(d3.fire);
+        ASSERT_EQ(d3.qty, 5u);
+
+        // In-window but flat: no fire.
+        auto d4 = ef.decide(cfg3, 0.0, 100.0, 0.0, &near);
+        ASSERT_TRUE(!d4.fire);
+
+        // Unknown expiry (nullptr): degrades to base.
+        auto d5 = ef.decide(cfg3, 150.0, 100.0, 0.0, nullptr);
+        ASSERT_TRUE(!d5.fire);
+
+        // Factory resolution.
+        auto u = createHedgeExecuteUnit("expiry_flatten");
+        ASSERT_TRUE(u && u->getName() == "expiry_flatten");
+    }
+
+    // §1.2 follow-up: coordinator populates the HedgeContext from the
+    // strategy-provided spread/expiry callbacks.
+    {
+        DeltaHedgeExecutor::Config cfg4;
+        cfg4.thresholdDelta = 300; cfg4.deltaPerLot = 300.0;
+        cfg4.maxOrderSize = 100; cfg4.cooldownSec = 0;
+        OptionHedgeCoordinator hc4;
+        int sent4 = 0;
+        hc4.configure(cfg4, 300.0, "cu2607",
+            [&](const std::string&, bool, double, uint32_t) {
+                ++sent4; return std::vector<uint32_t>{700 + sent4};
+            },
+            [](const std::string&) { return 90000.0; });
+        hc4.setExecuteUnit(std::make_shared<MinImpactHedgeExecuteUnit>(5.0, 15.0, 0.5));
+        hc4.setSpreadFn([](const std::string&) { return 20.0; });   // extreme
+        hc4.setExpiryFn([]() { return 3600.0; });
+        // Spread 20bps >= max 15 -> coordinator passes the context -> no fire.
+        ASSERT_TRUE(!hc4.check(100.0, 1500.0));
+        ASSERT_EQ(sent4, 0);
+        // Spread tightens -> fires.
+        hc4.setSpreadFn([](const std::string&) { return 2.0; });
+        ASSERT_TRUE(hc4.check(200.0, 1500.0));
+        ASSERT_EQ(sent4, 1);
+    }
+
     std::cout << "  PASS" << std::endl;
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

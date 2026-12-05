@@ -76,9 +76,11 @@ bool OptionHedgeCoordinator::fireLeg(int legIdx, const std::string& code,
     // armed bail-out threshold replaces the daily threshold when set.
     DeltaHedgeExecutor::Config legCfg = m_cfg;
     if (m_effThreshold > 0) legCfg.thresholdDelta = m_effThreshold;
+    const HedgeContext hctx = buildHedgeContext(code);
     HedgeDecision d = m_executeUnit->decide(legCfg, netDelta, nowSec,
                                                  legIdx < 0 ? m_sharedLastFire
-                                                            : m_legLastFire[legIdx]);
+                                                            : m_legLastFire[legIdx],
+                                                 &hctx);
     if (!d.fire) return false;
     // v3 risk-tier: the strategy's expDeltaFn already nets the per-expiry
     // targ_delta out of netDelta, so the leg decision is target-relative by
@@ -193,8 +195,9 @@ bool OptionHedgeCoordinator::check(const DeltaHedgeExecutor::Config& cfg,
         if (nowSec - m_lastFire < cfg.cooldownSec * factor) return false;
     }
 
+    const HedgeContext hctx = buildHedgeContext(m_code);
     HedgeDecision d = m_executeUnit->decide(eff, portfolioDelta,
-                                                 nowSec, m_lastFire);
+                                                 nowSec, m_lastFire, &hctx);
     if (!d.fire) return false;
 
     const double px = alignPx(m_code,

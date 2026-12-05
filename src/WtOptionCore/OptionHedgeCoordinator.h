@@ -58,6 +58,15 @@ public:
     /// §1.2: pluggable hedge-execution algorithm (default DeltaHedgeExecuteUnit).
     /// The coordinator owns WHEN to hedge; the unit decides WHAT to fire.
     void setExecuteUnit(HedgeExecuteUnitPtr u) { if (u) m_executeUnit = std::move(u); }
+
+    /// §1.2 follow-up: market-state feeds for context-aware units
+    /// (min_impact / expiry_flatten).  spreadFn returns the hedge
+    /// instrument's relative spread in bps (<0 = unknown); expiryFn returns
+    /// the front option month's seconds to expiry (<0 = unknown).  Both are
+    /// optional — without them the context fields stay <0 and the units
+    /// degrade to their base behaviour.
+    void setSpreadFn(std::function<double(const std::string&)> fn) { m_spreadFn = std::move(fn); }
+    void setExpiryFn(std::function<double()> fn) { m_expiryFn = std::move(fn); }
     const IHedgeExecuteUnit* executeUnit() const { return m_executeUnit.get(); }
 
     // ---- P1 multi-leg API ----
@@ -137,6 +146,16 @@ private:
     void expireInflight(double nowSec);
 
     HedgeExecuteUnitPtr m_executeUnit = std::make_shared<DeltaHedgeExecuteUnit>();
+    std::function<double(const std::string&)> m_spreadFn;   // §1.2 follow-up
+    std::function<double()> m_expiryFn;                     // §1.2 follow-up
+
+    /// Build the market-state context for context-aware execute units.
+    HedgeContext buildHedgeContext(const std::string& code) const {
+        HedgeContext hctx;
+        if (m_spreadFn) hctx.hedgeSpreadBps = m_spreadFn(code);
+        if (m_expiryFn) hctx.secondsToExpiry = m_expiryFn();
+        return hctx;
+    }
     DeltaHedgeExecutor::Config m_cfg;
     // v3 risk-tier: armed bail-out threshold + operator target (0 = legacy).
     double m_effThreshold = 0.0;
