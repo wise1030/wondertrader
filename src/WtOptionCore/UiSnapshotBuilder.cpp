@@ -424,6 +424,17 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("eventDrops"); w.Uint64(v.eventDrops);
     w.key("eventSeq"); w.Uint64(v.eventSeq);
     w.key("snapshotCoalesced"); w.Uint64(v.snapshotCoalesced);
+    // §2.10 落点 A: per-exit telemetry watermarks (five-exit liveness panel)
+    w.key("telemetry"); w.StartArray();
+    for (const auto& ch : v.telemetry) {
+        w.StartObject();
+        w.key("channel"); w.String(ch.channel.c_str());
+        w.key("seq"); w.Uint64(ch.seq);
+        w.key("count"); w.Uint64(ch.count);
+        w.key("ageMs"); w.Uint64(ch.ageMs);
+        w.EndObject();
+    }
+    w.EndArray();
     w.EndObject();
 
     w.key("expiries"); w.StartArray();
@@ -618,6 +629,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
         w.key("type"); w.String("trade");
         w.key("seq"); w.Uint64(ev.seq);
         w.key("eventSeq"); w.Uint64(ev.eventSeq);
+        w.key("busSeq"); w.Uint64(ev.busSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("id"); w.Uint(ev.id);
         w.key("code"); w.String(ev.code.c_str());
@@ -630,6 +642,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
         w.key("type"); w.String("order");
         w.key("seq"); w.Uint64(ev.seq);
         w.key("eventSeq"); w.Uint64(ev.eventSeq);
+        w.key("busSeq"); w.Uint64(ev.busSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("id"); w.Uint(ev.id);
         w.key("code"); w.String(ev.code.c_str());
@@ -644,6 +657,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
         w.key("type"); w.String("alert");
         w.key("seq"); w.Uint64(ev.seq);
         w.key("eventSeq"); w.Uint64(ev.eventSeq);
+        w.key("busSeq"); w.Uint64(ev.busSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("level"); w.Uint(ev.level);
         w.key("msg"); w.String(ev.msg.c_str());
@@ -652,6 +666,7 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
         w.key("type"); w.String("reject");
         w.key("seq"); w.Uint64(ev.seq);
         w.key("eventSeq"); w.Uint64(ev.eventSeq);
+        w.key("busSeq"); w.Uint64(ev.busSeq);
         w.key("ts"); w.Uint64(ev.tsWallMs);
         w.key("id"); w.Uint(ev.id);
         w.key("ok"); w.Bool(false);

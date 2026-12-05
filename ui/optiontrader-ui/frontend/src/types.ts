@@ -171,6 +171,15 @@ export interface PerfView {
   eventDrops: number;
   eventSeq?: number;   // §2.10 latest monotonic event sequence (watermark)
   snapshotCoalesced: number;
+  // §2.10 落点 A: per-exit telemetry watermarks (five-exit liveness panel)
+  telemetry?: TelemetryChannel[];
+}
+
+export interface TelemetryChannel {
+  channel: string;
+  seq: number;
+  count: number;
+  ageMs: number;
 }
 
 export interface OrderView {

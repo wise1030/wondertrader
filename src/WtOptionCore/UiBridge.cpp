@@ -3,6 +3,7 @@
  * \brief UiBridge implementation (see header for the threading contract).
  */
 #include "UiBridge.h"
+#include "TelemetryBus.h"
 
 #include "UiSnapshotBuilder.h"
 #include "WTSLogger.h"
@@ -407,6 +408,8 @@ void UiBridge::pushEvent(UiEventFrame ev)
     // watermark (the batch-count seq is shared by all events of a batch and
     // cannot reveal a drop).
     ev.eventSeq = _eventSeqCounter.fetch_add(1, std::memory_order_relaxed) + 1;
+    // §2.10 落点 A: stamp the global TelemetryBus seq (cross-exit total order).
+    ev.busSeq = TelemetryBus::next("uibridge");
     std::lock_guard<std::mutex> lk(_evtMtx);
     if (_events.size() >= EVENT_CAP)
     {

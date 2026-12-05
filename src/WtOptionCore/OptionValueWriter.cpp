@@ -77,6 +77,7 @@ int32_t OptionValueWriter::writeValues(OptionGrid* grid, double now)
     m_queueCv.notify_one();
     m_lastWriteTime = now;
     ++m_writeCount;
+    TelemetryBus::next("option_value_writer");   // §2.10 落点 A watermark
     return count;
 }
 

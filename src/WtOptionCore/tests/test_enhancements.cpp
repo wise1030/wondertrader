@@ -46,6 +46,7 @@
 #include "../PredictionEvaluator.h"
 #include "../MmMetrics.h"
 #include "../ListedStrikeFinder.h"
+#include "../TelemetryBus.h"
 #include "../CffexIOStrikeFinder.h"
 #include "../DceMOStrikeFinder.h"
 #include "../HftOptionStrategy.h"
@@ -1680,6 +1681,46 @@ void test_prediction_evaluator() {
     now += 6.0;
     ev.onRealized(100.5);                 // predicted up but went down
     ASSERT_EQ(ev.resolvedCount(), (uint32_t)2);
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// §2.10 落点 A: TelemetryBus — unified sequence domain + per-exit watermarks
+// ============================================================================
+void test_telemetry_bus() {
+    std::cout << "=== test_telemetry_bus ===" << std::endl;
+    using wt_option::TelemetryBus;
+
+    // Monotonic global sequence across channels (total order).
+    const uint64_t s0 = TelemetryBus::current();
+    const uint64_t a1 = TelemetryBus::next("test_chan_a");
+    const uint64_t b1 = TelemetryBus::next("test_chan_b");
+    const uint64_t a2 = TelemetryBus::next("test_chan_a");
+    ASSERT_TRUE(a1 > s0);
+    ASSERT_TRUE(b1 == a1 + 1);   // cross-channel total order
+    ASSERT_TRUE(a2 == b1 + 1);
+
+    // Per-channel watermarks: last seq + count.
+    auto wa = TelemetryBus::watermark("test_chan_a");
+    ASSERT_EQ(wa.seq, a2);
+    ASSERT_EQ(wa.count, (uint64_t)2);
+    auto wb = TelemetryBus::watermark("test_chan_b");
+    ASSERT_EQ(wb.seq, b1);
+    ASSERT_EQ(wb.count, (uint64_t)1);
+    ASSERT_TRUE(wa.wallMs > 0);
+
+    // Unknown channel -> zero watermark.
+    auto wz = TelemetryBus::watermark("test_chan_never");
+    ASSERT_EQ(wz.seq, (uint64_t)0);
+    ASSERT_EQ(wz.count, (uint64_t)0);
+
+    // watermarks() lists both channels.
+    bool foundA = false, foundB = false;
+    for (const auto& [ch, w] : TelemetryBus::watermarks()) {
+        if (ch == "test_chan_a") { foundA = true; ASSERT_EQ(w.seq, a2); }
+        if (ch == "test_chan_b") { foundB = true; ASSERT_EQ(w.seq, b1); }
+    }
+    ASSERT_TRUE(foundA && foundB);
     std::cout << "  PASS" << std::endl;
 }
 
@@ -4125,6 +4166,7 @@ int main() {
     test_dir_pred_calibration();
     test_mm_metrics();
     test_listed_strike_finder();
+    test_telemetry_bus();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

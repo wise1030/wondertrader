@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include "TelemetryBus.h"
 #include <thread>
 #include <vector>
 

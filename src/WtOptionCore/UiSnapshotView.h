@@ -237,6 +237,13 @@ struct UiSnapshotView
     // by side; positive = favorable).  The alpha-calibration report reads these.
     uint32_t mmFillCount = 0;
     double mmMarkout5sBps = 0, mmMarkout30sBps = 0, mmFillQualityBps = 0;
+    // §2.10 落点 A: per-exit telemetry watermarks (channel, last busSeq,
+    // total count, age of last emission) — the five-exit liveness panel.
+    struct TelemetryChannel {
+        std::string channel;
+        uint64_t seq = 0, count = 0, ageMs = 0;
+    };
+    std::vector<TelemetryChannel> telemetry;
 
     // Health
     double batchP50 = 0, batchP95 = 0, batchP99 = 0;   // microseconds
@@ -287,6 +294,10 @@ struct UiEventFrame
     // UiBridge at push) — a gap in eventSeq tells the consumer events were
     // dropped (FIFO overflow), which the batch-count seq cannot show.
     uint64_t eventSeq = 0;
+    // §2.10 落点 A: global TelemetryBus sequence (total order across ALL
+    // telemetry exits) — correlation watermark, NOT for per-channel gap
+    // detection (that stays on eventSeq).
+    uint64_t busSeq = 0;
     uint64_t tsWallMs = 0;
 
     // order/trade/reject payload

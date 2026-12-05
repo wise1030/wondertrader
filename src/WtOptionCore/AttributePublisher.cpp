@@ -1,4 +1,5 @@
 #include "AttributePublisher.h"
+#include "TelemetryBus.h"
 #include "OptionData.h"
 #include "OptionTradingData.h"
 #include "UnderlyingTradingData.h"
@@ -59,6 +60,7 @@ bool AttributePublisher::publish(double now)
 
     m_lastPublishTime = now;
     m_dirty = false;
+    TelemetryBus::next("attribute_publisher");   // §2.10 落点 A watermark
 
     // B17: Count active instruments and sides
     m_activeOptions = 0;

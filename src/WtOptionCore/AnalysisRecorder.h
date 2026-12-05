@@ -27,6 +27,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include "TelemetryBus.h"
 #include <fstream>
 #include <map>
 #include <string>
@@ -197,7 +198,10 @@ inline size_t AnalysisRecorder::flush(double nowSec, uint32_t tdate) {
         m_pfDirty = false;
     }
 
-    if (rows > 0) { m_lastFlush = nowSec; m_tdate = tdate; }
+    if (rows > 0) {
+        m_lastFlush = nowSec; m_tdate = tdate;
+        TelemetryBus::next("analysis_recorder");   // §2.10 落点 A watermark
+    }
     return rows;
 }
 

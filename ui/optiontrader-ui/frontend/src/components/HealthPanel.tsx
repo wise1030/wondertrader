@@ -46,6 +46,13 @@ export const HealthPanel: React.FC = () => {
                 <Item k="alert webhook fails" v={fmt(snapshot?.alertWebhook?.failures)} warn={!!snapshot && (snapshot.alertWebhook?.failures ?? 0) > 0} />
                 {/* §2.10: event-domain gap detection (dropped bridge events) */}
                 <Item k="event gaps (dropped)" v={fmt(eventGapCount)} warn={eventGapCount > 0} />
+                {/* §2.10 落点 A: five-exit telemetry watermarks — a channel whose
+                    age keeps growing while others advance is the stuck one. */}
+                {(perf?.telemetry ?? []).map((ch) => (
+                    <Item key={ch.channel} k={`telemetry ${ch.channel}`}
+                          v={`#${ch.seq} · ${(ch.ageMs / 1000).toFixed(0)}s ago`}
+                          warn={ch.ageMs > 120000} />
+                ))}
             </div>
         </div>
     );

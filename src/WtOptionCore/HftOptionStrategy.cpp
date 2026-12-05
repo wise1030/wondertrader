@@ -61,6 +61,7 @@
 #include "PredictionEvaluator.h"
 #include "ConfigValidator.h"
 #include "UiSnapshotBuilder.h"
+#include "TelemetryBus.h"
 
 #include <algorithm>
 #include <cctype>
@@ -6128,6 +6129,18 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.eventDrops = _uiBridge ? _uiBridge->eventDrops() : 0;
     v.snapshotCoalesced = _uiBridge ? _uiBridge->snapshotCoalesced() : 0;
     v.eventSeq = _uiBridge ? _uiBridge->eventSeq() : 0;
+    // §2.10 落点 A: five-exit telemetry watermarks (bus seq + emission age)
+    {
+        const uint64_t nowMs = wt_option::TelemetryBus::wallMs();
+        for (const auto& [ch, w] : wt_option::TelemetryBus::watermarks()) {
+            wt_option::UiSnapshotView::TelemetryChannel tc;
+            tc.channel = ch;
+            tc.seq = w.seq;
+            tc.count = w.count;
+            tc.ageMs = nowMs > w.wallMs ? nowMs - w.wallMs : 0;
+            v.telemetry.push_back(std::move(tc));
+        }
+    }
 
     // Expiries (peek-only risk reads: never lazy-create expiry aggregates)
     if (_grid && _pricer) {
