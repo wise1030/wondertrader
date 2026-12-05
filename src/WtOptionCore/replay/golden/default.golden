@@ -43,11 +43,8 @@ HftOptionStrategy[opt_mm_cu] session_end: 20260602 total_ticks=804998
 HftOptionStrategy[opt_mm_cu] session_end: 20260603 total_ticks=1563198
 HftOptionStrategy[opt_mm_cu] session_end: 20260604 total_ticks=2409219
 HftOptionStrategy[opt_mm_cu] session_end: 20260605 total_ticks=3184988
-MarketReadiness: expiry N BLOCKED — session open — awaiting first fit (no theo-based quoting/scanning while blocked)
 MarketReadiness: 1 expiries blocked at session open (awaiting first vol fit)
-MarketReadiness: expiry N BLOCKED — session open — awaiting first fit (no theo-based quoting/scanning while blocked)
 MarketReadiness: 1 expiries blocked at session open (awaiting first vol fit)
-MarketReadiness: expiry N BLOCKED — session open — awaiting first fit (no theo-based quoting/scanning while blocked)
 MarketReadiness: 1 expiries blocked at session open (awaiting first vol fit)
 AEP session 20260602: dropsDelta=0 mdOverflowDepth=N traderQueueDepth=N
 AEP session 20260603: dropsDelta=0 mdOverflowDepth=N traderQueueDepth=N
