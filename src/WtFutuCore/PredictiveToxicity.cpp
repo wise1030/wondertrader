@@ -57,13 +57,25 @@ void PredictiveToxicity::onTrade(double price, double qty, bool isBuy, uint64_t 
 
     // Check if bucket is full
     if (_current_bucket.total_volume >= _bucket_size) {
+        // 12-06 U3-5: 经典 VPIN 桶余量结转 —— 原实现关桶后整体重置
+        // (_current_bucket = VolumeBucket()), 溢单超出桶量的部分被丢弃,
+        // 与上方注释"余量保留带入下桶"直接矛盾: 桶边界漂移、大单聚集信号弱化。
+        // 现按经典口径把溢单在桶边界拆分: 闭桶恰好 bucket_size, 余量按买卖
+        // 方向比例结转到新桶。
+        double excess = _current_bucket.total_volume - _bucket_size;
+        double buy_ratio = (_current_bucket.total_volume > 0)
+                               ? (_current_bucket.buy_volume / _current_bucket.total_volume)
+                               : 0.0;
+        double carry_buy = excess * buy_ratio;
+        double carry_sell = excess - carry_buy;
+        double closed_buy = _current_bucket.buy_volume - carry_buy;
+        double closed_sell = _current_bucket.sell_volume - carry_sell;
+
         // V8-T3: 桶内 imbalance 按实际桶量归一到 [0,1] (经典 VPIN 口径)。
         // 原实现 push |buy-sell| 原始量、分母用 bucket_size -- 单边流时
         // imbalance 可超桶量 (如 1200/1000), VPIN 无界 (>1.0) 且系统性高估。
-        // 关桶后余量保留在 _current_bucket (已天然带入下桶, 不丢弃)。
-        double imbalance = std::abs(_current_bucket.buy_volume - _current_bucket.sell_volume);
-        double normalized_imbalance =
-            (_current_bucket.total_volume > 0) ? imbalance / _current_bucket.total_volume : 0.0;
+        double imbalance = std::abs(closed_buy - closed_sell);
+        double normalized_imbalance = (imbalance > 0) ? (imbalance / _bucket_size) : 0.0;
         _order_imbalances.push_back(normalized_imbalance);
 
         // Maintain fixed window
@@ -81,14 +93,24 @@ void PredictiveToxicity::onTrade(double price, double qty, bool isBuy, uint64_t 
             _vpin = sum_imbalance / _order_imbalances.size();
         }
 
-        // Save and reset bucket
-        _buckets.push_back(_current_bucket);
+        // Save closed bucket (恰好 bucket_size 口径) and reset with carry-over
+        VolumeBucket closed;
+        closed.buy_volume = closed_buy;
+        closed.sell_volume = closed_sell;
+        closed.total_volume = _bucket_size;
+        closed.start_time = _current_bucket.start_time;
+        closed.end_time = timestamp;
+        _buckets.push_back(closed);
         if (_buckets.size() > _cfg.vpin_window) {
             _buckets.pop_front();
         }
 
         _current_bucket = VolumeBucket();
         _current_bucket.start_time = timestamp;
+        _current_bucket.end_time = timestamp;
+        _current_bucket.buy_volume = carry_buy;
+        _current_bucket.sell_volume = carry_sell;
+        _current_bucket.total_volume = excess;
 
         _cache_dirty = true;
     }
@@ -131,13 +153,13 @@ void PredictiveToxicity::onTickVolume(const char* stdCode, const wtp::WTSTickDat
         } else {
             onTrade(price, qty / 2.0, true, timestamp);
             onTrade(price, qty / 2.0, false, timestamp);
-            _last_ticks[stdCode] = {tick->bidprice(0), tick->askprice(0), tick->totalvolume()};
+            _last_ticks[stdCode] = {tick->bidprice(0), tick->askprice(0)}; // 12-06 U5-A2: total_volume 死字段已删
             return;
         }
     }
 
     onTrade(price, qty, isBuy, timestamp);
-    _last_ticks[stdCode] = {tick->bidprice(0), tick->askprice(0), tick->totalvolume()};
+    _last_ticks[stdCode] = {tick->bidprice(0), tick->askprice(0)}; // 12-06 U5-A2: total_volume 死字段已删
 }
 
 //------------------------------------------------------------------------------

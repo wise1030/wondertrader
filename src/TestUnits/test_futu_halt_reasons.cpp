@@ -214,3 +214,35 @@ TEST(FutuHaltReasons, TradingStateMirrorsDirectionBlocks)
 	ts.reset();
 	EXPECT_EQ(ts.haltReasons().raw(), 0ull);
 }
+
+// 12-06 U2-1 回归: exitToQuoting 必须镜像位图 —— 原实现置 qphase=NORMAL 但不调
+// mirrorQPhase, 夜盘 closeout 恢复 (StrategyCoordinator.cpp:627) 后 HR_QPHASE_*
+// 残留置位: halt_shadow 影子计数永久不匹配、statusLine 误报、UNION/BITS 门禁误停报。
+TEST(FutuHaltReasons, ExitToQuotingMirrorsQPhase)
+{
+	TradingState ts;
+
+	// 场景 1: 夜盘 closeout 前 qphase=TOXICITY → exitToQuoting 后位图必须清零
+	ts.setQuotingPhase(QuotingPhase::TOXICITY);
+	ASSERT_TRUE(ts.haltReasons().has(HR_QPHASE_TOXICITY));
+	ts.exitToQuoting();
+	EXPECT_EQ(ts.qphase.load(), QuotingPhase::NORMAL);
+	EXPECT_EQ(ts.phase.load(), MmPhase::QUOTING);
+	EXPECT_FALSE(ts.haltReasons().has(HR_QPHASE_TOXICITY))
+		<< "exitToQuoting 漏镜像: HR_QPHASE_TOXICITY 残留 (12-06 修复前形态)";
+	EXPECT_EQ(ts.haltReasons().raw(), 0ull);
+
+	// 场景 2: RISK_HALTED → exitToQuoting (session reset 路径) 同样清零
+	ts.setQuotingPhase(QuotingPhase::RISK_HALTED);
+	ASSERT_TRUE(ts.haltReasons().has(HR_QPHASE_RISK));
+	ts.exitToQuoting();
+	EXPECT_EQ(ts.qphase.load(), QuotingPhase::NORMAL);
+	EXPECT_EQ(ts.haltReasons().raw(), 0ull)
+		<< "exitToQuoting 漏镜像: HR_QPHASE_RISK 残留";
+
+	// 场景 3: ERROR 态同理
+	ts.setQuotingPhase(QuotingPhase::ERROR);
+	ASSERT_TRUE(ts.haltReasons().has(HR_QPHASE_ERROR));
+	ts.exitToQuoting();
+	EXPECT_EQ(ts.haltReasons().raw(), 0ull);
+}

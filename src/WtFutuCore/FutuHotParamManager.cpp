@@ -245,13 +245,15 @@ int32_t FutuHotParamManager::syncFromFile(const char* filepath)
             continue;
         // 值比对: 无变化不写不计数 (mtime 秒粒度导致的重复 sync / 同秒二次修改
         // 天然去重, watcher 每轮全量 parse+diff 也因此零写入)
-        if (*ptr != kv.second)
+        // 12-06 U3.4: 8B 原子读写 (tick 线程 hotValRaw 并发读, plain double UB 消除)
+        const double cur = hotparam_load(ptr);
+        if (cur != kv.second)
         {
             WTSLogger::info("FutuHotParamManager: hot param '{}' {} -> {}",
                             _hot_params[kv.first].name,
-                            *ptr,
+                            cur,
                             kv.second);
-            *ptr = kv.second;
+            hotparam_store(ptr, kv.second);
             updated++;
         }
     }

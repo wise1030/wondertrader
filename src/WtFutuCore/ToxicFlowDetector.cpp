@@ -69,6 +69,7 @@ void ToxicFlowDetector::setSelfTradeCalibrator(SelfTradeCalibrator* calibrator)
 
 void ToxicFlowDetector::reset()
 {
+    RecursiveSpinGuard _g(_lock); // 12-06 U2-2
     _cache_dirty = true;
     _cached_metrics = ToxicityMetrics();
 
@@ -88,6 +89,7 @@ void ToxicFlowDetector::updateMarketAlpha(const AlphaResult& alpha, const TradeI
 
 void ToxicFlowDetector::onSelfTradeCalibration(const CalibrationResult& calibration)
 {
+    RecursiveSpinGuard _g(_lock); // 12-06 U2-2: TdSpi 写侧收编 (先门面锁, 锁序门面→realized)
     _realized.onCalibration(calibration);
     _cache_dirty = true;
 }
@@ -117,6 +119,7 @@ void ToxicFlowDetector::onTickVolume(const char* stdCode, const wtp::WTSTickData
 
 void ToxicFlowDetector::updateCache() const
 {
+    RecursiveSpinGuard _g(_lock); // 12-06 U2-2: MdSpi 读侧收编 (锁序门面→realized)
     if (!_cache_dirty)
         return;
 

@@ -144,7 +144,10 @@ std::unique_ptr<PerformanceAnalyzer> FutuComponentFactory::createPerformanceAnal
 {
     auto analyzer = std::make_unique<PerformanceAnalyzer>();
 
+    // 12-06 U5-B3: 接线 config (原忽略 config 参数全默认, 与头文件契约相悖 ——
+    // strong_alpha_threshold 锁死 0.3 不可配, "改 yaml 就行"是错觉)
     AnalyzerConfig cfg;
+    cfg.strong_alpha_threshold = config.analyzer_strong_alpha_threshold;
 
     analyzer->setConfig(cfg);
     return analyzer;
@@ -185,8 +188,11 @@ FutuComponentFactory::createAsyncArbitrageExecutor(const CoordinatorConfig& conf
 {
     auto executor = std::make_unique<AsyncArbitrageExecutor>();
 
+    // 12-06 U5-B3: enabled 接线 config.use_spread_arbitrage (原硬编码 true 忽略
+    // config —— 构成 coordinator.yaml 模块开关体系之外的第三处开关源;
+    // 运行期 enabled 仍由风控路径 (HALT/恢复/section-break) 动态切换)
     AsyncArbConfig arb_cfg;
-    arb_cfg.enabled = true;
+    arb_cfg.enabled = config.use_spread_arbitrage;
 
     executor->setConfig(arb_cfg);
     return executor;

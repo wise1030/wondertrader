@@ -175,10 +175,12 @@ struct CloseoutSubInfo
     uint64_t retry_interval_ms; ///< Interval between retries in ms (default 5000)
     bool is_night_closeout;     ///< was this triggered by night session closeout?
     bool night_closeout_done;   ///< night closeout already executed this session
+    bool max_retry_reported;    ///< 12-06 U2-3: 重试耗尽已一次性升级 (FAILED_FINAL 语义闩锁)
 
     CloseoutSubInfo()
         : state(CloseoutSub::IDLE), trigger_time(0), flatten_start(0), complete_time(0), fail_time(0), retry_count(0),
-          max_retries(3), retry_interval_ms(5000), is_night_closeout(false), night_closeout_done(false)
+          max_retries(3), retry_interval_ms(5000), is_night_closeout(false), night_closeout_done(false),
+          max_retry_reported(false)
     {}
 
     inline bool canTransitionTo(CloseoutSub next) const

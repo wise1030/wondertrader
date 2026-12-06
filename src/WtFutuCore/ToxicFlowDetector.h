@@ -23,6 +23,7 @@
 #include "MarketDataContext.h"
 #include "PredictiveToxicity.h"
 #include "RealizedToxicity.h"
+#include "SpinLockGuard.h" // 12-06 U2-2: 门面跨线程收编
 
 namespace futu
 {
@@ -187,6 +188,12 @@ public:
 private:
     ToxicityParams _params;
     SelfTradeCalibrator* _calibrator = nullptr;
+
+    // 12-06 U2-2: 门面跨线程收编 —— onSelfTradeCalibration (TdSpi) 写
+    // _cache_dirty/_cached_metrics 与 analyze/updateCache (MdSpi) 读写并发,
+    // 原为裸 bool + 非原子 struct (UB)。锁序: 本锁 → RealizedToxicity::_lock
+    // (onSelfTradeCalibration 与 updateCache 均先取本锁再触 realized), 单向无环。
+    mutable RecursiveSpinLock _lock;
 
     // Sub-components
     PredictiveToxicity _predictive;

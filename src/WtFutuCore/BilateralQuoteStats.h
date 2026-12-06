@@ -164,6 +164,12 @@ public:
         _total_bilateral_units = 0;
         // F-core D1(2026-09-16): 段内覆盖率基线随会话清零 (cov 口径 = 段内增量/段内已过秒)
         _section_bil_baseline = 0;
+        // 12-06 U3-4: 段起点/上次更新一并复位 —— 原遗漏 (seedFrom 重启续算路径
+        // 本就有这两行, 常规日切路径漏): 昨日末 _section_start_units 可达 ~50000,
+        // 今日首 tick now_units 很小 → formatLiveString 的 el 条件全天为假 →
+        // 每日第一节 live 行 el/cov 恒 0 直至首次 flushSection, 义务考核覆盖率失真
+        _section_start_units = INVALID_UNITS;
+        _last_update_units = INVALID_UNITS;
         _is_bilateral = false;
         _bilateral_switch_count = 0;
         _total_spread_ticks = 0;

@@ -6,6 +6,7 @@
  */
 #include "RiskCoordinator.h"
 #include "StrategyCoordinator.h"   // CoordinatorConfig / FutuRiskMonitor / RiskLiquidator (transitive)
+#include "RiskResumeHelper.h"      // 12-06 U3.3: 恢复动作公共核
 #include "FutuPortfolio.h"          // ContractState / getAllContractsSnapshot
 #include "OrderRouter.h"
 #include "QuotePolicyChain.h"        // _quote_chain->riskWiden
@@ -245,7 +246,7 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             violations, category, _deps.portfolio ? _deps.portfolio->hasStaleCostBasis() : false);
 
         switch (action) {
-        case RiskAction::HALT_TRADING:
+        case RiskAction::HALT_TRADING: {
             // 使用TradingState方法
             if (_deps.trading_state) {
                 _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
@@ -255,8 +256,16 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             // P0-2: halt 后动作补全 — 撤所有做市单
             if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
             // 撤所有非做市活跃单
+            // 12-06 U3.2: closeout 活跃期保留其平仓在途单 —— "任一时刻有且只有
+            // 一个平仓执行者": closeout 是唯一执行者, halt 不撤其单 (executor 门
+            // 同步删除 IRREVERSIBLE 中止分支); forceFlatAll 维持让位 (防跨源双卖)。
+            // 原 T2 的"HALT 撤 CLOSEOUT 单 → inflight=0 → 重发风暴"互斥链就此消除。
+            bool closeout_active = false;
+            if (_deps.risk_monitor)
+                closeout_active = _deps.risk_monitor->isCloseoutFlattening() || _deps.risk_monitor->isCloseoutTriggered();
             if (_deps.order_router) {
-                _deps.order_router->cancelAllBySource(ctx, Source::CLOSEOUT);
+                if (!closeout_active)
+                    _deps.order_router->cancelAllBySource(ctx, Source::CLOSEOUT);
                 _deps.order_router->cancelAllBySource(ctx, Source::HEDGING);
                 _deps.order_router->cancelAllBySource(ctx, Source::ARBITRAGE);
                 // V8-R6/P2-3: 在途 taker 减仓单一并清扫 (HALT 后残留的对手价 FAK 单)
@@ -284,6 +293,7 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
                 WTSLogger::error("StrategyCoordinator[{}]: Arbitrage executor disabled due to HALT_TRADING", tc.code);
             }
             break;
+        } // case HALT_TRADING (12-06 U3.2: 花括号作用域 — closeout_active 声明)
 
         case RiskAction::PAUSE_QUOTING:
             // v7.3: 不可达死分支已删除 — determineActionWithCategory 不再返回 PAUSE_QUOTING
@@ -367,28 +377,16 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             bool hard_violation = _deps.risk_monitor->isTradingHalted() || _deps.risk_monitor->isQuotingPaused();
             bool delta_cleared = !_deps.risk_monitor->checkDeltaRate();
             if (delta_cleared && (!hard_violation || _deps.risk_monitor->canRecover(_deps.portfolio))) {
-                // P1-1: resumeFromRisk() unconditionally sets qphase=NORMAL
-                // (replaces old 3-call recovery that cleared individual bool flags)
-                _deps.trading_state->resumeFromRisk();
-                _deps.trading_state->unblockLong();
-                _deps.trading_state->unblockShort();
-
-                // P-11 fix: 同步RiskMonitor的atomic状态，保持单一source of truth
-                _deps.risk_monitor->resumeQuoting();
-                _deps.risk_monitor->unblockLong();
-                _deps.risk_monitor->unblockShort();
-
-                // R2: 重置软风控倍数 (WIDEN_SPREAD 分级设置的, 恢复时归 1.0)
-                _deps.quote_chain->riskWiden().reset();
-
-                if (_deps.arb_executor) {
-                    AsyncArbConfig arbCfg = _deps.arb_executor->getConfig();
-                    arbCfg.enabled.store(true);
-                    _deps.arb_executor->setConfig(arbCfg);
-                }
-                WTSLogger::info("StrategyCoordinator[{}]: Risk normalized, resuming operations{}",
-                                tc.code,
-                                hard_violation ? "" : " (delta-rate halt recovery)");
+                // 12-06 U3.3: 恢复动作公共核 (三调用点收敛, 消除 RM 四件套/riskWiden/
+                // arb 复活的手工对齐漂移; 守卫保留原位) — 本路径比旧实现多同步
+                // RM.resumeTrading (幂等, checkAndRecover 已清 halt 时为 no-op)
+                RiskResume::apply(*_deps.trading_state,
+                                  *_deps.risk_monitor,
+                                  _deps.quote_chain->riskWiden(),
+                                  _deps.arb_executor,
+                                  "tick");
+                if (!hard_violation)
+                    WTSLogger::info("StrategyCoordinator[{}]: (delta-rate halt recovery)", tc.code);
             }
         }
     }
@@ -434,8 +432,11 @@ void RiskCoordinator::_monitorHardGatesWhileHalted(wtp::IUftStraCtx* ctx, const 
     _deps.risk_monitor->haltTrading(RiskCategory::IRREVERSIBLE, _deps.portfolio->getTotalPnL());
     if (_deps.cancel_all_quotes)
         _deps.cancel_all_quotes(ctx);
+    // 12-06 U3.2: 同正常 HALT 路径 —— closeout 活跃期保留其平仓在途单 (单一执行者裁定)
+    bool closeout_active = _deps.risk_monitor->isCloseoutFlattening() || _deps.risk_monitor->isCloseoutTriggered();
     if (_deps.order_router) {
-        _deps.order_router->cancelAllBySource(ctx, Source::CLOSEOUT);
+        if (!closeout_active)
+            _deps.order_router->cancelAllBySource(ctx, Source::CLOSEOUT);
         _deps.order_router->cancelAllBySource(ctx, Source::HEDGING);
         _deps.order_router->cancelAllBySource(ctx, Source::ARBITRAGE);
         _deps.order_router->cancelAllBySource(ctx, Source::RISK_REDUCE);

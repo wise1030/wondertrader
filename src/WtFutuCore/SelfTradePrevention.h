@@ -94,29 +94,21 @@ public:
     // Order Tracking (delegated to UnifiedOrderTracker)
     //==========================================================================
 
-    /// Track a new market making order
-    void
-    trackMMOrder(const std::string& code, uint32_t order_id, double price, double qty, bool is_buy, uint64_t timestamp);
+    // 12-06 U5-A1: 删除 7 个零调用转发方法 (trackMMOrder/updateOrderQty/
+    // checkArbitrageOrder/checkOrder/getBestMMBuy/getBestMMSell/hasMMOrders) ——
+    // 全部为 UnifiedOrderTracker 同名方法的转发壳, 生产路径直接调 tracker
+    // (FutuQuoter.cpp:285 等; STP 判定链 = OrderRouter→tracker::checkSelfTrade,
+    // 配置键 modules.selfTradePrevention.enabled 亦由 assembler 直驱 tracker 侧),
+    // 属功能重复的遗留 facade。保留: untrackOrder/clear/getMMBuyOrders/getMMSellOrders
+    // (FutuRuntimeOps/ArbExecutionBridge 在用)。
 
     /// Untrack an order (filled or canceled)
     void untrackOrder(uint32_t order_id);
 
-    /// Update order quantity
-    void updateOrderQty(uint32_t order_id, double new_qty);
-
     /// Clear all tracked orders
+    /// 注: 有意 no-op —— tracker 由策略共享且其状态为事件驱动权威
+    /// (session 边界可能有在途单, 清空反而丢账); 保留接口仅为调用点兼容。
     void clear();
-
-    //==========================================================================
-    // Self-Trade Detection
-    //==========================================================================
-
-    /// Check if an arbitrage order would cause self-trade
-    SelfTradeCheckResult checkArbitrageOrder(const ArbitrageOrderRequest& request) const;
-
-    /// Check for a specific contract
-    SelfTradeCheckResult
-    checkOrder(const std::string& code, bool is_buy, double price, bool is_market_order = false) const;
 
     //==========================================================================
     // Query
@@ -127,15 +119,6 @@ public:
 
     /// Get all active MM sell orders for a contract
     std::vector<ActiveOrder> getMMSellOrders(const std::string& code) const;
-
-    /// Get best MM buy price for a contract
-    double getBestMMBuy(const std::string& code) const;
-
-    /// Get best MM sell price for a contract
-    double getBestMMSell(const std::string& code) const;
-
-    /// Check if contract has active MM orders
-    bool hasMMOrders(const std::string& code) const;
 
     //==========================================================================
     // Statistics

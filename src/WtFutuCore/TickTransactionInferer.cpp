@@ -383,6 +383,14 @@ void TickTransactionInferer::updateAccumulation(const InferredTransaction& trans
     record.confidence = trans.confidence;
     record.is_large = trans.volume >= _config.large_trade_threshold;
     record.timestamp = trans.timestamp;
+    // 12-06 U3-5: 容量满覆盖前对称扣减 —— RingBuffer 满时 push 静默覆盖最旧记录,
+    // 原实现绕过 pruneHistory 的扣减路径: 突发行情 (窗口内 >256 条高置信推断) 时
+    // 被覆盖记录的 buy/sell/large/total 量永不扣除 → imbalance/large_trade_ratio
+    // 单调漂移并喂给 trade 毒性通道 (V8-R3 只修了时间路径, 漏了容量路径)。
+    if (_inference_history.full()) {
+        deductRecord(_inference_history.front());
+        _inference_history.pop();
+    }
     _inference_history.push(record);
 
     // Update accumulated stats
@@ -405,6 +413,22 @@ void TickTransactionInferer::updateAccumulation(const InferredTransaction& trans
 // History Pruning
 //------------------------------------------------------------------------------
 
+// 12-06 U3-5: 对称扣减辅助 —— pruneHistory (时间路径) 与 updateAccumulation
+// (容量满覆盖路径) 共用, 保证两条移除路径的累计量扣减口径完全一致。
+void TickTransactionInferer::deductRecord(const InferenceRecord& rec)
+{
+    double weighted = std::abs(rec.signed_volume);
+    if (rec.signed_volume > 0) {
+        _accumulated.buy_volume -= weighted;
+    } else {
+        _accumulated.sell_volume -= weighted;
+    }
+    if (rec.is_large) {
+        _large_volume -= rec.volume;
+    }
+    _total_volume -= rec.volume;
+}
+
 void TickTransactionInferer::pruneHistory(uint64_t current_time)
 {
     uint64_t window_start = current_time - _config.imbalance_window_ms;
@@ -417,18 +441,7 @@ void TickTransactionInferer::pruneHistory(uint64_t current_time)
             // V8-R3: buy/sell 桶按 confidence 加权口径对称扣除 (与 add 一致);
             // _large/_total 桶按原始量扣除 -- 原 prune 对 total/large 扣
             // volume×confidence 而 add 加全量, 残留 (1-confidence)×volume 单调膨胀
-            double weighted = std::abs(oldest.signed_volume);
-            if (oldest.signed_volume > 0) {
-                _accumulated.buy_volume -= weighted;
-            } else {
-                _accumulated.sell_volume -= weighted;
-            }
-
-            if (oldest.is_large) {
-                _large_volume -= oldest.volume;
-            }
-            _total_volume -= oldest.volume;
-
+            deductRecord(oldest);
             _inference_history.pop();
         } else {
             break;

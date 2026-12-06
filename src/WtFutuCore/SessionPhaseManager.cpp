@@ -81,8 +81,15 @@ int SessionPhaseManager::sectionIndex(const std::string& code, uint32_t hhmmss) 
         uint32_t e_hhmm = sections[i].second_raw;
         uint32_t s_sec = (s_hhmm / 100) * 3600 + (s_hhmm % 100) * 60;
         uint32_t e_sec = (e_hhmm / 100) * 3600 + (e_hhmm % 100) * 60;
-        if (cur_sec >= s_sec && cur_sec <= e_sec)
+        // 12-06 U3-4: 跨午夜节 (如 21:00→02:30) 回绕 —— 原实现午夜后
+        // (cur_sec < s_sec) 恒 -1, 统计沉默 watchdog 的"同节断档 vs 跨节跳段"
+        // 判定在夜盘后半夜完全失效; 与 inNightCloseoutWindow 的 +1440 锚定同语义
+        if (e_sec < s_sec) {
+            if (cur_sec >= s_sec || cur_sec <= e_sec)
+                return static_cast<int>(i);
+        } else if (cur_sec >= s_sec && cur_sec <= e_sec) {
             return static_cast<int>(i);
+        }
     }
     return -1;
 }

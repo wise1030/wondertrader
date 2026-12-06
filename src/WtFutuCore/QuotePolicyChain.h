@@ -242,6 +242,11 @@ public:
         if (_touch_active.erase(ctx.code) > 0)
             WTSLogger::info("[LIMIT-TOUCH] {} last={} off limit, resume quoting", ctx.code, ctx.last_price);
 
+        // 12-06 U2-5: mid<=0 (空盘口/脏 tick) 守卫 —— 原实现 dist_lower=(0-lower)/tick
+        // 为负恒 <=0.5, 误判 L3 锁板 → 双边暂停 + error 级刷屏
+        if (!(ctx.mid > 0))
+            return;
+
         double dist_upper = (ctx.upper_limit - ctx.mid) / ctx.tick_size;
         double dist_lower = (ctx.mid - ctx.lower_limit) / ctx.tick_size;
 
@@ -260,26 +265,41 @@ public:
         }
 
         // L2: 距涨停 <= 10 ticks → block 买单(避免吃到涨停)
+        // 12-06 U2-5: 边沿节流 (原每 tick 重复 warn, 贴板期可持续数分钟) ——
+        // 对齐同文件 L0 _touch_active 模式: 进入报一次, 退出报一次
         if (dist_upper <= 10.0) {
             st.allow_bid = false;
-            WTSLogger::warn("[LIMIT] {} near UPPER ({} ticks), block bid", ctx.code, (int)dist_upper);
+            if (_l2_bid_active.insert(ctx.code).second)
+                WTSLogger::warn("[LIMIT] {} near UPPER ({} ticks), block bid", ctx.code, (int)dist_upper);
+        } else if (_l2_bid_active.erase(ctx.code) > 0) {
+            WTSLogger::info("[LIMIT] {} off UPPER proximity, resume bid", ctx.code);
         }
         // L2: 距跌停 <= 10 ticks → block 卖单
         if (dist_lower <= 10.0) {
             st.allow_ask = false;
-            WTSLogger::warn("[LIMIT] {} near LOWER ({} ticks), block ask", ctx.code, (int)dist_lower);
+            if (_l2_ask_active.insert(ctx.code).second)
+                WTSLogger::warn("[LIMIT] {} near LOWER ({} ticks), block ask", ctx.code, (int)dist_lower);
+        } else if (_l2_ask_active.erase(ctx.code) > 0) {
+            WTSLogger::info("[LIMIT] {} off LOWER proximity, resume ask", ctx.code);
         }
 
         // L3: 锁板 → 双边暂停
         if (dist_upper <= 0.5 || dist_lower <= 0.5) {
             st.allow_bid = false;
             st.allow_ask = false;
-            WTSLogger::error("[LIMIT] {} LOCKED at limit, PAUSE all quotes", ctx.code);
+            if (_l3_active.insert(ctx.code).second)
+                WTSLogger::error("[LIMIT] {} LOCKED at limit, PAUSE all quotes", ctx.code);
+        } else if (_l3_active.erase(ctx.code) > 0) {
+            WTSLogger::info("[LIMIT] {} off LOCKED state, resume quoting", ctx.code);
         }
     }
 
 private:
     std::unordered_set<std::string> _touch_active; ///< L0 触板状态 (日志跳变节流)
+    // 12-06 U2-5: L2/L3 边沿节流状态 (进入/退出各报一次, 贴板期不再每 tick 刷屏)
+    std::unordered_set<std::string> _l2_bid_active;
+    std::unordered_set<std::string> _l2_ask_active;
+    std::unordered_set<std::string> _l3_active;
 };
 
 //==============================================================================
@@ -319,6 +339,10 @@ public:
     void apply(const QuotePolicyContext& ctx, QuoteState& st) override
     {
         if (!ctx.calibrator)
+            return;
+        // 12-06 U3-6: tick_size 守卫 —— 六策略中唯一不守卫的除法
+        // (floor/ceil(retreat_price / tick_size) × tick_size), tick_size=0 → inf/NaN 报价
+        if (!(ctx.tick_size > 0))
             return;
 
         FillRetreat retreat = ctx.calibrator->getFillRetreat(ctx.code, ctx.timestamp);

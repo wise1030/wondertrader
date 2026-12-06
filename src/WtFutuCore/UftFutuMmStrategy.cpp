@@ -122,6 +122,7 @@ void registerConfigAuditWhitelist(futu::ConfigAudit& audit)
 #include <cstdlib>
 #include <algorithm>
 #include <chrono>
+#include <limits>
 
 //==========================================================================
 // 回调串行化大锁 (无条件)。历史: V8-R4/P0-3 删 FUTU_CALLBACK_LOCK=0 细粒度
@@ -643,7 +644,7 @@ void UftFutuMmStrategy::handleMarketDataUpdate(const char* stdCode, WTSTickData*
         }
     }
 
-    if (_correlation_manager) {
+    if (_correlation_manager && (!_coordinator || _coordinator->backlogLevel() < 1)) {
         _correlation_manager->onTick(tick);
 
         if (_portfolio) {
@@ -657,6 +658,7 @@ void UftFutuMmStrategy::handleMarketDataUpdate(const char* stdCode, WTSTickData*
             }
         }
     }
+    // 12-06 U3.5: 积压降级 L1 跳过相关性/对冲平滑更新 (非必要 stage)
 }
 
 void UftFutuMmStrategy::handleLeadLagPush(const char* stdCode, WTSTickData* tick, double mid)
@@ -771,8 +773,10 @@ void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickDa
         return;
     }
 
-    // P0: tick 入口 rdtsc (perf monitor 启用时 ~6ns, 禁用时一次分支)
-    _tsc_tick0 = _performance_monitor ? TscClock::now() : 0;
+    // P0: tick 入口 rdtsc (perf monitor 启用且 TSC 可信时 ~6ns, 否则一次原子读)
+    // 12-06 U2-7: 非 invariant TSC 环境 (云 VM) 停用 TSC 埋点 —— 直方图不可靠,
+    // 采集照跑只会产出误导性数据 (TscClock::calibrate 启动期已告警)
+    _tsc_tick0 = (_performance_monitor && TscClock::calibrated()) ? TscClock::now() : 0;
 
     // 1. 报价暂停恢复 (ERROR → NORMAL with exponential backoff)
     handleQuotingAutoResume();
@@ -793,6 +797,27 @@ void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickDa
             _async_arb->setReplayNowUs(_exchange_time_ms * 1000ULL); // V8-R4/A5
     }
     uint64_t now_ms = _exchange_time_ms;
+
+    // 12-06 U3.5: 积压检测 —— offset = 墙钟−replay 的最小滤波 (replay 伪纪元与
+    // 墙钟纪元差一个巨大常数, min 滤波消去常数得纯积压; 积压只增不减故 min 即
+    // 无积压基准)。level≥1 跳过非必要 stage (报价/硬风控/closeout 永不降级)。
+    {
+        int64_t wall_ms = static_cast<int64_t>(TimeUtils::getLocalTimeNow());
+        int64_t offset = wall_ms - static_cast<int64_t>(_exchange_time_ms.load(std::memory_order_relaxed));
+        if (offset < _backlog_offset_min_ms)
+            _backlog_offset_min_ms = offset;
+        uint64_t backlog = static_cast<uint64_t>(std::max<int64_t>(0, offset - _backlog_offset_min_ms));
+        if (_coordinator) {
+            int prev_level = _coordinator->backlogLevel();
+            int level = _coordinator->setBacklog(backlog);
+            if (level != prev_level)
+                WTSLogger::warn("UftFutuMmStrategy[{}] backlog degradation level {} -> {} (backlog={}ms)",
+                                id(),
+                                prev_level,
+                                level,
+                                backlog);
+        }
+    }
     if (_risk_monitor)
         _risk_monitor->setCurrentTime(now_ms);
 
@@ -808,7 +833,8 @@ void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickDa
 
     // 3.5 PerformanceAnalyzer tick 更新 (真实 adverse selection 追踪)
     // V8-R3: 与 recordTrade 同基准 replay _exchange_time_ms (旧 actiontime 双域混用)
-    if (_perf_analyzer && mid > 0)
+    // 12-06 U3.5: 积压降级 L2 跳过 (非必要 stage, 容忍间隙)
+    if (_perf_analyzer && mid > 0 && (!_coordinator || _coordinator->backlogLevel() < 2))
         _perf_analyzer->onTickUpdate(stdCode, mid, _exchange_time_ms);
 
     // 4. LeadLag 跨合约推送
@@ -866,18 +892,6 @@ void UftFutuMmStrategy::on_transaction(IUftStraCtx* ctx, const char* stdCode, WT
     // V8-R6/P2-4: 删除死代码 —— last_mid/isBuy 此前计算后零消费(方向分类由
     // MarketDataContext::onTransaction 内部独立完成), 且 last_mid==0 时默认
     // isBuy=true 的系统性偏差曾污染下游口径的隐患随删除一并消除。
-
-    // 更新 SpreadOptimizer 的成交数据 (P0-2.1: Legacy onFill removed)
-    if (_config.modules.use_spread_optimizer) {
-        // NO-OP: Fill stats should ideally be aggregated in SignalContext
-    }
-
-    if (_correlation_manager) {
-        _correlation_manager->onTick(stdCode, price, timestamp);
-    }
-
-    // 移除不安全的直连调用：_spread_arb_manager->onTick(stdCode, price, 1.0, timestamp);
-    // 因为套利主计算已由 _async_arb 在子线程专门负责，主线程的 on_transaction 强行调用会导致致命的 Map 并发读写冲突 (Core Dump)
 
     // 更新 MarketDataContext (不可或缺核心组件)
     auto md_it = _market_data.find(stdCode);

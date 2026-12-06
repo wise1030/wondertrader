@@ -81,6 +81,18 @@ struct ContractState
     double day_open_unrealized = 0.0;       ///< 当日首次引擎浮盈锚点
     bool day_unrealized_anchor_valid = false;
 
+    // 12-06 U3.1: 昨收盘价基准恒等式法 (用户裁定口径)
+    //   day_pnl = (position×last_price − pos_bod×preclose)×multiplier + day_cashflow
+    //   pos_bod: 交易日始持仓快照 (resetDailyPnl 时取样); day_cashflow: 今日
+    //   买卖现金流累计 (onTradeFill, 已含乘数); preclose: 昨收盘价 (当日首个
+    //   有效 tick 缓存, 全交易日不变 → 重启后首 tick 恢复, 无持久化锚)。
+    //   anchor 不可得 (preclose/last_price 缺失) 时退化为镜像口径 (unrealized+realized)。
+    double preclose = 0.0;                 ///< 昨收盘价 (当日首有效 tick 缓存)
+    double pos_bod = 0.0;                   ///< 交易日始持仓 (BOD 快照)
+    double day_cashflow = 0.0;              ///< 今日买卖现金流 (Σ卖−Σ买, ×multiplier)
+    bool close_basis_anchor_valid = false; ///< preclose>0 且 pos_bod 已快照
+    bool close_basis_missing_warned = false; ///< 昨收缺失退化告警 (每日每合约一次)
+
     // Market data (last_price 已前置, perf#11)
     double bid1; ///< Best bid
     double ask1; ///< Best ask
@@ -243,6 +255,9 @@ public:
     /// 新交易日重置所有合约的日内 PnL (realized/unrealized/daily)。
     /// 持仓与均价保留(隔夜持仓的浮盈从当日开盘价重新累计由 markToMarket 负责)。
     void resetDailyPnl();
+
+    /// 12-06 U3.1: 昨收盘价播种 (tick 首价缓存/测试/外部源共用; 幂等, 仅未缓存时写)
+    void seedDayAnchor(const std::string& code, double preclose);
 
     //==========================================================================
     // Position Updates

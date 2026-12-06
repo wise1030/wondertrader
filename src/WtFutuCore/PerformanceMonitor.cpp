@@ -20,6 +20,7 @@ void PerformanceMonitor::recordTickToQuote(uint64_t latencyNs)
         return;
 
     _tick_to_quote_history.push(latencyNs);
+    _online[0].add(latencyNs); // 12-06 U3.7-L2: P² 在线分位
     // F-core P2(2026-09-17): 同步写告警窗口环 (结窗清空; 容量与累计环同, 只需 push)
     if (_win_tick_to_quote.full())
         _win_tick_to_quote.pop();
@@ -28,9 +29,18 @@ void PerformanceMonitor::recordTickToQuote(uint64_t latencyNs)
 
     // H5: 改用 yaml 配置的 _latency_threshold_ns (此前硬编码 100000, yaml 调整无效)
     if (latencyNs > _latency_threshold_ns) {
-        WTSLogger::warn("[PERF] High tick-to-quote latency: {} us (threshold={} us)",
-                        latencyNs / 1000.0,
-                        _latency_threshold_ns / 1000.0);
+        // 12-06 U2-4: 逐样本告警限频 —— 原每超阈 tick 一条 warn (11-17 实测
+        // 3752 行/日, 夜盘每分钟 90~117 条), 且 fmt+IO 在 _cb_mtx 内执行形成
+        // "慢→告警→更慢"正反馈。复用 _alert_throttle_ms 窗口; 窗口统计由
+        // evaluateAndResetWindow/checkThresholds 的 p99 通道承担。
+        uint64_t now_ms = TimeUtils::getLocalTimeNow();
+        if (now_ms - _last_sample_warn_ms >= _alert_throttle_ms) {
+            _last_sample_warn_ms = now_ms;
+            WTSLogger::warn("[PERF] High tick-to-quote latency: {} us (threshold={} us, throttled {}ms)",
+                            latencyNs / 1000.0,
+                            _latency_threshold_ns / 1000.0,
+                            _alert_throttle_ms);
+        }
     }
 }
 
@@ -40,6 +50,7 @@ void PerformanceMonitor::recordOrderToAck(uint64_t latencyNs)
         return;
 
     _order_to_ack_history.push(latencyNs);
+    _online[1].add(latencyNs); // 12-06 U3.7-L2: P² 在线分位
     _current_latency_ns[static_cast<int>(LatencyType::ORDER_TO_ACK)].store(latencyNs, std::memory_order_relaxed);
 }
 
@@ -49,6 +60,7 @@ void PerformanceMonitor::recordQuoteToFill(uint64_t latencyNs)
         return;
 
     _quote_to_fill_history.push(latencyNs);
+    _online[2].add(latencyNs); // 12-06 U3.7-L2: P² 在线分位
     _current_latency_ns[static_cast<int>(LatencyType::QUOTE_TO_FILL)].store(latencyNs, std::memory_order_relaxed);
 }
 
@@ -58,6 +70,7 @@ void PerformanceMonitor::recordCancelToAck(uint64_t latencyNs)
         return;
 
     _cancel_to_ack_history.push(latencyNs);
+    _online[3].add(latencyNs); // 12-06 U3.7-L2: P² 在线分位
     _current_latency_ns[static_cast<int>(LatencyType::CANCEL_TO_ACK)].store(latencyNs, std::memory_order_relaxed);
 }
 
@@ -67,6 +80,7 @@ void PerformanceMonitor::recordSignalToOrder(uint64_t latencyNs)
         return;
 
     _signal_to_order_history.push(latencyNs);
+    _online[4].add(latencyNs); // 12-06 U3.7-L2: P² 在线分位
     // F-core P2(2026-09-17): 告警窗口同步
     if (_win_signal_to_order.full())
         _win_signal_to_order.pop();
@@ -81,6 +95,7 @@ void PerformanceMonitor::recordQuoteLockHold(uint64_t latencyNs)
     if (_quote_lock_hold_history.full())
         _quote_lock_hold_history.pop();
     _quote_lock_hold_history.push(latencyNs);
+    _online[5].add(latencyNs); // 12-06 U3.7-L2: P² 在线分位
 }
 
 void PerformanceMonitor::recordOrderCbWait(uint64_t latencyNs)
@@ -90,6 +105,7 @@ void PerformanceMonitor::recordOrderCbWait(uint64_t latencyNs)
     if (_order_cb_wait_history.full())
         _order_cb_wait_history.pop();
     _order_cb_wait_history.push(latencyNs);
+    _online[6].add(latencyNs); // 12-06 U3.7-L2: P² 在线分位
 }
 
 void PerformanceMonitor::recordTickProcessed()
@@ -234,72 +250,27 @@ std::string PerformanceMonitor::getSummary() const
 
     oss << "=== Performance Summary ===\n";
 
-    // Tick-to-Quote latency
-    auto t2q = getLatencyStats(LatencyType::TICK_TO_QUOTE);
-    if (t2q.count > 0) {
-        oss << "Tick-to-Quote: ";
-        oss << "mean=" << t2q.mean_ns / 1000.0 << "us, ";
-        oss << "p99=" << t2q.p99_ns / 1000.0 << "us, ";
-        oss << "max=" << t2q.max_ns / 1000.0 << "us ";
-        oss << "(n=" << t2q.count << ")\n";
-    }
+    // 12-06 U3.7-L2: 数据源改 P² 在线分位数 (O(1) 读取) —— 原为 7 通道 ×
+    // 16K 环拷贝+排序 (≈1MB 分配 + 7 次 O(n log n), 在 _cb_mtx 内毫秒级尖峰,
+    // 且尖峰污染自测 p99)。口径: 自 reset() 起累计 (原最近 16K 样本滑窗)。
+    auto printCh = [&oss](const char* label, const OnlineQuantiles& q, double div, const char* unit) {
+        if (q.count() > 0) {
+            oss << label;
+            oss << "mean=" << q.mean() / div << unit << ", ";
+            oss << "p99=" << q.p99() / div << unit << ", ";
+            oss << "max=" << q.max() / div << unit << " ";
+            oss << "(n=" << q.count() << ")\n";
+        }
+    };
 
-    // Order-to-Ack latency
-    auto o2a = getLatencyStats(LatencyType::ORDER_TO_ACK);
-    if (o2a.count > 0) {
-        oss << "Order-to-Ack:  ";
-        oss << "mean=" << o2a.mean_ns / 1000.0 << "us, ";
-        oss << "p99=" << o2a.p99_ns / 1000.0 << "us, ";
-        oss << "max=" << o2a.max_ns / 1000.0 << "us ";
-        oss << "(n=" << o2a.count << ")\n";
-    }
-
-    // Cancel-to-Ack latency
-    auto c2a = getLatencyStats(LatencyType::CANCEL_TO_ACK);
-    if (c2a.count > 0) {
-        oss << "Cancel-to-Ack: ";
-        oss << "mean=" << c2a.mean_ns / 1000.0 << "us, ";
-        oss << "p99=" << c2a.p99_ns / 1000.0 << "us, ";
-        oss << "max=" << c2a.max_ns / 1000.0 << "us ";
-        oss << "(n=" << c2a.count << ")\n";
-    }
-
-    // P0: on_tick 入口 → 主流水线结束 全链路延迟 (rdtsc, SIGNAL_TO_ORDER 通道)
+    printCh("Tick-to-Quote: ", _online[static_cast<int>(LatencyType::TICK_TO_QUOTE)], 1000.0, "us");
+    printCh("Order-to-Ack:  ", _online[static_cast<int>(LatencyType::ORDER_TO_ACK)], 1000.0, "us");
+    printCh("Cancel-to-Ack: ", _online[static_cast<int>(LatencyType::CANCEL_TO_ACK)], 1000.0, "us");
     // V10-R7e/WS-F: 去大锁验收指标进摘要 (灰度观察直接读取)
-    auto qlh = getLatencyStats(LatencyType::QUOTE_LOCK_HOLD);
-    if (qlh.count > 0) {
-        oss << "QuoteLockHold: ";
-        oss << "mean=" << qlh.mean_ns / 1000.0 << "us, ";
-        oss << "p99=" << qlh.p99_ns / 1000.0 << "us, ";
-        oss << "max=" << qlh.max_ns / 1000.0 << "us ";
-        oss << "(n=" << qlh.count << ")\n";
-    }
-    auto ocw = getLatencyStats(LatencyType::ORDER_CB_WAIT);
-    if (ocw.count > 0) {
-        oss << "OrderCbWait:   ";
-        oss << "mean=" << ocw.mean_ns / 1000.0 << "us, ";
-        oss << "p99=" << ocw.p99_ns / 1000.0 << "us, ";
-        oss << "max=" << ocw.max_ns / 1000.0 << "us ";
-        oss << "(n=" << ocw.count << ")\n";
-    }
-    auto s2o = getLatencyStats(LatencyType::SIGNAL_TO_ORDER);
-    if (s2o.count > 0) {
-        oss << "Tick-FullChain: ";
-        oss << "mean=" << s2o.mean_ns / 1000.0 << "us, ";
-        oss << "p99=" << s2o.p99_ns / 1000.0 << "us, ";
-        oss << "max=" << s2o.max_ns / 1000.0 << "us ";
-        oss << "(n=" << s2o.count << ")\n";
-    }
-
-    // P0: 报价挂单 → 成交 延迟 (replay 时钟)
-    auto q2f = getLatencyStats(LatencyType::QUOTE_TO_FILL);
-    if (q2f.count > 0) {
-        oss << "Quote-to-Fill: ";
-        oss << "mean=" << q2f.mean_ns / 1000000.0 << "ms, ";
-        oss << "p99=" << q2f.p99_ns / 1000000.0 << "ms, ";
-        oss << "max=" << q2f.max_ns / 1000000.0 << "ms ";
-        oss << "(n=" << q2f.count << ")\n";
-    }
+    printCh("QuoteLockHold: ", _online[static_cast<int>(LatencyType::QUOTE_LOCK_HOLD)], 1000.0, "us");
+    printCh("OrderCbWait:   ", _online[static_cast<int>(LatencyType::ORDER_CB_WAIT)], 1000.0, "us");
+    printCh("Tick-FullChain: ", _online[static_cast<int>(LatencyType::SIGNAL_TO_ORDER)], 1000.0, "us");
+    printCh("Quote-to-Fill: ", _online[static_cast<int>(LatencyType::QUOTE_TO_FILL)], 1000000.0, "ms");
 
     // Throughput
     auto tp = getThroughputStats();
@@ -325,6 +296,17 @@ void PerformanceMonitor::reset()
     _quote_to_fill_history.clear();
     _cancel_to_ack_history.clear();
     _signal_to_order_history.clear();
+    // 12-06 U2-4: 复位补全 —— 原漏清两个去大锁埋点环与 KPI 留存值,
+    // 日切后首个摘要混入昨日样本、formatKpi 报昨窗读数
+    _quote_lock_hold_history.clear();
+    _order_cb_wait_history.clear();
+    _last_win_p99_ns[0] = _last_win_p99_ns[1] = 0.0;
+    _last_win_count[0] = _last_win_count[1] = 0;
+    _last_threshold_log_ms = 0;
+    _last_sample_warn_ms = 0;
+    // 12-06 U3.7-L2: 在线分位数随日切清零 (摘要口径 = 当日累计)
+    for (auto& q : _online)
+        q.reset();
     // F-core P2(2026-09-17): 窗口环与 EPISODE 计数一并复位
     _win_tick_to_quote.clear();
     _win_signal_to_order.clear();

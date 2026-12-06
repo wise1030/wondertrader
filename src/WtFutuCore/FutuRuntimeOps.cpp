@@ -27,6 +27,7 @@
 #include "OrderApiGuard.h" // B+ 修复(P1-2): 通道恢复 zombie 清扫的引擎侧全撤
 #include "AsyncArbitrageExecutor.h"
 #include "RiskLiquidator.h"
+#include "RiskResumeHelper.h" // 12-06 U3.3: 恢复公共核
 #include "MonitorBridge.h"
 #include "TradingState.h"
 
@@ -326,12 +327,13 @@ void FutuRuntimeOps::processTradeFill(UftFutuMmStrategy& s,
             vol, price, _portfolio->getTotalDelta(), FixedString24(effectStr), 0
         }))
         s._tdspi_logs_dropped.fetch_add(1, std::memory_order_relaxed);  // C11: queue full
-    static uint64_t trade_log_cnt = 0;
     constexpr uint64_t TRADE_SAMPLE_INTERVAL = 50; // info 级成交采样间隔
-    if ((++trade_log_cnt % TRADE_SAMPLE_INTERVAL) == 1) {
+    // 12-06 U2-6: static → 策略成员 (原函数级 static 被 ao/ec 双实例共享,
+    // "每 50 笔采样"实为两策略合计口径, 单策略可观测性减半)
+    if ((++s._trade_log_count % TRADE_SAMPLE_INTERVAL) == 1) {
         WTSLogger::info("UftFutuMmStrategy[{}] TRADE[sample #{}]: {} {} {}@{} | Delta: {}",
                         s.id(),
-                        trade_log_cnt,
+                        s._trade_log_count,
                         stdCode,
                         actionStr,
                         vol,
@@ -373,23 +375,11 @@ void FutuRuntimeOps::processTradeFill(UftFutuMmStrategy& s,
                 // 且不复活 arb -> PAUSE 后 arb 静默停摆至 session 末。
                 bool recovered = _risk_monitor->checkAndRecover(_portfolio.get());
                 if (recovered && !_risk_monitor->isTradingHalted()) {
-                    // Use resumeFromRisk() instead of direct assignments
-                    _trading_state.resumeFromRisk();
-                    _trading_state.unblockLong();
-                    _trading_state.unblockShort();
-                    // A1: 同步重置协调器软风控倍数 — 本路径绕过 coordinator 的 checkRisk 自动恢复,
-                    // 否则 _risk_spread_mult 残留, 恢复后报价宽度被永久放大.
-                    if (_coordinator)
-                        _coordinator->onExternalResumeFromRisk();
-                    // 对称复活 arb executor (HALT/PAUSE/BLOCK 路径均 disable 过,
-                    // coordinator 恢复路径 :810-814 同款)
-                    if (_async_arb) {
-                        AsyncArbConfig arbCfg = _async_arb->getConfig();
-                        arbCfg.enabled.store(true);
-                        _async_arb->setConfig(arbCfg);
-                    }
-                    WTSLogger::info("UftFutuMmStrategy[{}] Trading resumed after trade (unified recovery gates passed)",
-                                    s.id());
+                    // 12-06 U3.3: 恢复动作公共核 (守卫保留: checkAndRecover 四道闸)
+                    // — 旧实现 RM 块标志靠下一 tick 的 checkRisk 路径补同步 (滞后窗口),
+                    // 现收敛为同步完成 (resumeTrading/resumeQuoting/unblock 幂等)
+                    RiskResume::apply(_trading_state, *_risk_monitor, _coordinator->riskWiden(),
+                                      _async_arb.get(), "trade");
                 } else if (recovered) {
                     // 部分恢复(仅 unblock/resumeQuoting), 仍 halted — 等下一笔成交/下个 tick 再试
                     WTSLogger::debug("UftFutuMmStrategy[{}] Partial recovery after trade, still halted", s.id());
@@ -536,18 +526,10 @@ void FutuRuntimeOps::onChannelReady(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
             // 共享 _violations_buf 即竞态。
             std::vector<RiskViolation> violations;
             _risk_monitor->checkRiskLimits(_portfolio.get(), violations);
+            // 12-06 U3.3: 恢复动作公共核 (守卫保留: 同步后 violations.empty)
             if (violations.empty()) {
-                // Use resumeFromRisk() instead of direct assignments
-                _trading_state.resumeFromRisk();
-                _trading_state.unblockLong();
-                _trading_state.unblockShort();
-                _risk_monitor->resumeTrading();
-                _risk_monitor->resumeQuoting();
-                _risk_monitor->unblockLong();
-                _risk_monitor->unblockShort();
-                // A1: 同步重置协调器软风控倍数 (同 on_trade 恢复路径).
-                if (_coordinator)
-                    _coordinator->onExternalResumeFromRisk();
+                RiskResume::apply(_trading_state, *_risk_monitor, _coordinator->riskWiden(), _async_arb.get(),
+                                  "channel-ready");
                 WTSLogger::info("UftFutuMmStrategy[{}] Trading resumed after channel ready (risk normalized)", s.id());
             } else {
                 // ============================================================
@@ -641,6 +623,11 @@ void FutuRuntimeOps::onSessionBegin(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx,
     // 重置组合日内 PnL — 旧代码 realized_pnl 跨日累计, 导致"日亏损"风控
     // 用昨日亏损误判今日 IRREVERSIBLE halt.
     _portfolio->resetDailyPnl();
+    // 12-06 U5-B2: 接线 PerformanceAnalyzer::resetDaily —— 原全仓零调用者,
+    // _trading_days 恒 0 → Sharpe 年化因子按全历史成交数放大 (多日运行系统性
+    // 高估 √天数 倍); 每 session 递增交易日计数并复位日内回撤锚
+    if (s._perf_analyzer)
+        s._perf_analyzer->resetDaily();
     // force=true —— 新交易日强制清 closeout state,
     // 否则上一日卡 FLATTENING 时 resetCloseout 会被状态机拒绝,导致 state 永久死锁
     _risk_monitor->resetCloseout(true); // 重置收盘前平仓状态(强制)
@@ -651,6 +638,10 @@ void FutuRuntimeOps::onSessionBegin(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx,
     // 跨日重置下单错误状态机, 避免昨日累计错误带到今日.
     _order_error_count = 0;
     _quoting_paused_since = 0;
+
+    // 12-06 U3.5: 积压检测基准随会话重置 (min 滤波基准跨日残留会把
+    // 隔夜时钟漂移误判为积压)
+    s._backlog_offset_min_ms = std::numeric_limits<int64_t>::max();
 
     // reset closeout hedge guard so new day can fire hedge if needed
     // (closeout 守卫/执行器复位已收编到 CloseoutOrchestrator, 架构重构 C3)
@@ -813,6 +804,7 @@ void FutuRuntimeOps::onEntrust(
     auto& _violations_buf = s._violations_buf;
     auto& _liquidator = s._liquidator;
     auto& _contract_infos = s._contract_infos;
+    auto& _performance_monitor = s._performance_monitor; // 12-06 U5-B1: ORDER_TO_ACK 埋点
 
     //============================================================
     // 策略层不做柜台特定错误分类
@@ -829,6 +821,18 @@ void FutuRuntimeOps::onEntrust(
 
     if (bSuccess) {
         _order_error_count = 0;
+        // 12-06 U5-B1: ORDER_TO_ACK 延迟埋点 —— 报单发送(tracker place_time) →
+        // 引擎确认(RtEntrust)。原通道零喂入 (ScopedTimer/PERF_TIMER 全仓无使用),
+        // 下单回报延迟是做市最关键的监控维度之一。MM 单经 tracker 覆盖;
+        // router 单 (arb/hedge/closeout) 不在 MM tracker, 暂不覆盖。
+        // place_time 与 _exchange_time_ms 同为 replay ms 域。
+        if (_performance_monitor && _order_tracker) {
+            UnifiedOrderInfo oi;
+            uint64_t now_ms = _exchange_time_ms > 0 ? _exchange_time_ms.load(std::memory_order_acquire)
+                                                    : TimeUtils::getLocalTimeNow();
+            if (_order_tracker->getOrderInfoCopy(localid, oi) && oi.place_time > 0 && now_ms >= oi.place_time)
+                _performance_monitor->recordOrderToAck((now_ms - oi.place_time) * 1000000ULL);
+        }
         // v7.1: 报单引擎确认 → 双边统计挂单确认入口
         // (在场时间从引擎确认时刻起算, 不含发出→确认的网络延迟;
         //  回测 mocker postTask 异步触发, 回调时 quoter 已注册 ID)
@@ -967,6 +971,16 @@ void FutuRuntimeOps::onOrderEvent(UftFutuMmStrategy& strat,
     uint64_t now_ms =
         _exchange_time_ms > 0 ? _exchange_time_ms.load(std::memory_order_acquire) : TimeUtils::getLocalTimeNow();
 
+    // 12-06 U5-B1: CANCEL_TO_ACK 延迟埋点 —— 撤单发送(tracker cancel_time, B+ 起
+    // setPendingCancel 写入) → 撤单终态回报。原通道零喂入。必须在下方 quoter
+    // 路由前读取 (其内部会从 tracker 移除订单)。cancel_time=0 (未知/懒赋值) 跳过;
+    // 与 now_ms 同为 replay ms 域。router 单不在 MM tracker, 暂不覆盖。
+    if (isCanceled && _performance_monitor && _order_tracker) {
+        UnifiedOrderInfo oi;
+        if (_order_tracker->getOrderInfoCopy(localid, oi) && oi.cancel_time > 0 && now_ms >= oi.cancel_time)
+            _performance_monitor->recordCancelToAck((now_ms - oi.cancel_time) * 1000000ULL);
+    }
+
     // 更新 Quoter 订单状态(内部会从 UnifiedOrderTracker 移除)
     // 同时触发双边报价统计更新
     // R3 v2: 改用 (uTime_HHMM, sec_in_min) 签名
@@ -981,9 +995,10 @@ void FutuRuntimeOps::onOrderEvent(UftFutuMmStrategy& strat,
         if (_order_tracker->getOrderInfoCopy(localid, oi)) {
             auto qit = _quoters.find(oi.code);
             if (qit != _quoters.end() && qit->second && qit->second->isMyOrder(localid)) {
-                uint64_t _ow_t0 = futu::TscClock::now();
+                // 12-06 U2-7: 非 invariant TSC 环境停用 rdtsc 埋点 (直方图不可靠)
+                uint64_t _ow_t0 = futu::TscClock::calibrated() ? futu::TscClock::now() : 0;
                 qit->second->onOrder(localid, isCanceled, leftQty, uTime_HHMM, sec_in_min);
-                if (_performance_monitor)
+                if (_performance_monitor && _ow_t0 > 0)
                     _performance_monitor->recordOrderCbWait(futu::TscClock::toNs(futu::TscClock::now() - _ow_t0));
                 routed = true;
             }
@@ -994,9 +1009,10 @@ void FutuRuntimeOps::onOrderEvent(UftFutuMmStrategy& strat,
             if (quoter->isMyOrder(localid)) {
                 // V10-R7e/WS-F: TdSpi 取 quoter 锁阻塞时长埋点 (Td 单写) ——
                 // §20.7 起转作 _cb_mtx 临界区健康指标
-                uint64_t _ow_t0 = futu::TscClock::now();
+                // 12-06 U2-7: 非 invariant TSC 环境停用 rdtsc 埋点
+                uint64_t _ow_t0 = futu::TscClock::calibrated() ? futu::TscClock::now() : 0;
                 quoter->onOrder(localid, isCanceled, leftQty, uTime_HHMM, sec_in_min);
-                if (_performance_monitor)
+                if (_performance_monitor && _ow_t0 > 0)
                     _performance_monitor->recordOrderCbWait(futu::TscClock::toNs(futu::TscClock::now() - _ow_t0));
                 break;
             }

@@ -173,11 +173,22 @@ void SelfTradeCalibrator::analyzeFills(const std::string& code) const
 
     // Iterate through RingBuffer using range-based for loop
     for (const auto& fill : state.fill_history) {
+        // 12-06 U3-5: 无符号下溢守卫 —— Td(recordFill) 与 Md(onTick→analyzeFills)
+        // 时钟同源 replay 但事件到达次序不保证: fill_time 可能新于 current_time,
+        // 原裸减法下溢 → elapsed≈1.8e19 → 未成熟 fill 立即入分析 (样本污染/窗口错位)
+        if (fill.fill_time > current_time)
+            continue;
         // Check if enough time has passed for analysis
         uint64_t elapsed = current_time - fill.fill_time;
         if (elapsed < _config.toxicity_window_ms / 2) {
             continue; // Not enough time for meaningful analysis
         }
+        // 12-06 U3.6: 评估上限 —— 出窗 fill 不再参与。原实现只设成熟下界
+        // (win/2) 无上限, 保留期 10× 窗 → 一笔 5 分钟前的成交其 was_adverse 随
+        // 行情回摆来回翻转, toxicity_level 实际测"自成交后累计漂移"而非
+        // "窗口内逆向选择"。评估窗收敛为 [win/2, win]。
+        if (elapsed > _config.toxicity_window_ms)
+            continue;
 
         total_count++;
 
@@ -278,9 +289,11 @@ void SelfTradeCalibrator::pruneHistory(const std::string& code, uint64_t current
     if (_config.toxicity_window_ms <= 0)
         return;
 
-    // Calculate cutoff time: keep fills within 10x the toxicity window
+    // Calculate cutoff time: keep fills within 2x the toxicity window
+    // 12-06 U3.6: 保留期 10× → 2× —— 评估窗收敛为 [win/2, win] 后, 超窗 fill
+    // 不再参与统计, 保留 10× 纯属遍历浪费 (且是 was_adverse 翻转漂移的载体)
     uint64_t cutoff = 0;
-    uint64_t window = static_cast<uint64_t>(_config.toxicity_window_ms) * 10;
+    uint64_t window = static_cast<uint64_t>(_config.toxicity_window_ms) * 2;
     if (current_time > window) {
         cutoff = current_time - window;
     }

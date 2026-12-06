@@ -206,6 +206,9 @@ struct CoordinatorConfig
     double taker_reduce_target_util = 0.8;     ///< 减仓目标: 平到 target × maxPos
     uint32_t taker_reduce_cooldown_ms = 30000; ///< 每合约 taker 减仓限频
 
+    // 12-06 U5-B3: PerformanceAnalyzer 强信号阈值 (原工厂硬编码 0.3 忽略 config)
+    double analyzer_strong_alpha_threshold = 0.3;
+
     // v7.1 成交后立即重挂 (做市义务: 单边成交侵蚀深度 → 撤剩余单重新挂单)
     uint32_t requote_after_fill_min_interval_ms = 200; ///< 每合约成交重挂最小间隔(ms, 0=禁用)
 
@@ -308,6 +311,35 @@ public:
         _resume_order_error_count = order_error_count;
     }
 
+    //==========================================================================
+    // 12-06 U3.5: 积压降级梯子 (审计 §7.2-L3, 设计稿 U3.5)
+    //   墙钟−replay 时差 (min 滤波基准) 超阈 → 跳过非必要 stage;
+    //   报价/硬风控/closeout/auto-cancel 永不降级; 滞回恢复防抖动。
+    //   update 仅由 on_tick (MdSpi, _cb_mtx 内) 调用; 迁移日志在调用点。
+    //==========================================================================
+    struct BacklogLadder
+    {
+        int level = 0; ///< 0=正常 1=跳校准/相关性/统计行 2=再跳绩效追踪
+        int update(uint64_t backlog_ms)
+        {
+            int next = level;
+            if (level == 0 && backlog_ms > 500)
+                next = 1;
+            else if (level == 1)
+                next = (backlog_ms > 2000) ? 2 : (backlog_ms < 250 ? 0 : 1);
+            else if (level == 2 && backlog_ms < 1000)
+                next = 1;
+            level = next;
+            return level;
+        }
+    };
+    int setBacklog(uint64_t backlog_ms) { return _backlog_ladder.update(backlog_ms); }
+    int backlogLevel() const { return _backlog_ladder.level; }
+
+private:
+    BacklogLadder _backlog_ladder;
+
+public:
     void setSessionInfo(const std::string& code, wtp::WTSSessionInfo* sessInfo)
     {
         _phase_mgr.setSessionInfo(code, sessInfo);
@@ -378,6 +410,9 @@ public:
     /// coordinator 的 checkRisk 自动恢复, 需调用本方法同步重置协调器本地风控状态,
     /// 否则风险加宽倍数残留 → 恢复后报价宽度被永久放大 ×1.5/×2.0.
     void onExternalResumeFromRisk() { _quote_chain.riskWiden().reset(); }
+
+    /// 12-06 U3.3: 恢复公共核访问 riskWiden (与 onExternalResumeFromRisk 同源)
+    RiskWidenPolicy& riskWiden() { return _quote_chain.riskWiden(); }
 
 private:
     CoordinatorConfig _cfg;

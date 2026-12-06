@@ -186,24 +186,13 @@ void CloseoutOrchestrator::onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick,
 
     // Run CloseoutExecutor every tick if active
     if (_deps.executor && _deps.executor->isActive()) {
-        // T2: HALT 期间 executor 不得继续发单 — 原逻辑只看在途计数,
-        //   HALT 撤销 CLOSEOUT 在途单后 inflight=0 -> 下一轮继续发。
-        //   转 FAILED 终态, 由风控恢复/retry 机制接管 (有界 max_retries)。
-        //   注意: closeout 流程自身只 pauseQuoting 不 haltTrading, 此门不误伤。
-        // v7.9: 仅 IRREVERSIBLE halt 阻断。REVERSIBLE halt (报单错误等)
-        //   不应拦截减仓 — closeout 是风险收敛, 与 halt 目的不悖;
-        //   且 REVERSIBLE halt 只撤 MM quoter 单, 不动 OrderRouter 的
-        //   closeout 在途单, T2 重发循环问题在此类 halt 下不存在。
-        //   (2026-08-17 ao 实盘: 报单错误 halt 锁死收盘减仓, 裸仓过夜)
-        if (_deps.risk_monitor->isTradingHalted() &&
-            _deps.risk_monitor->getHaltCategory() == RiskCategory::IRREVERSIBLE) {
-            if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::FAILED) {
-                WTSLogger::error("[CLOSEOUT] Trading halted (IRREVERSIBLE) during flattening, abort executor -> FAILED");
-                _deps.risk_monitor->markCloseoutFailed(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
-            }
-            return;
-        }
-
+        // 12-06 U3.2: 删除 IRREVERSIBLE halt 中止分支 —— "任一时刻有且只有一个
+        // 平仓执行者": closeout 活跃期 closeout 是唯一执行者, halt 不阻断风险收敛
+        // 动作 (RiskCoordinator HALT 路径同步保留 closeout 在途单 + forceFlat 让位,
+        // 原 T2 "HALT 撤单 → inflight=0 → 重发" 互斥链与 defer×阻断死锁一并消除;
+        // 周五夜 00:58 实证: 持仓未平挂死至重启)。executor 发单仍逐单过 preCheck
+        // (价格/时段/频控); 完成失败仍走 FAILED→FAILED_FINAL(U2-3)/retry 链。
+        // REVERSIBLE halt 豁免语义 (v7.9) 不变。
         ContractState anchor_buf;
         const ContractState* anchorState =
             _deps.portfolio->getContractSnapshot(*_deps.anchor_code, anchor_buf) ? &anchor_buf : nullptr;

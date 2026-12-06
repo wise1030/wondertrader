@@ -33,10 +33,10 @@ struct CorrelationStats
     double spread_std;
     double zscore;
     uint64_t sample_count;
-    uint64_t last_update;
+    // 12-06 U5-A2: last_update 死字段已删 (从未被真实填充恒 0, 全仓零读者)
 
     CorrelationStats()
-        : correlation(0), beta(1), alpha(0), spread_mean(0), spread_std(0), zscore(0), sample_count(0), last_update(0)
+        : correlation(0), beta(1), alpha(0), spread_mean(0), spread_std(0), zscore(0), sample_count(0)
     {}
 };
 

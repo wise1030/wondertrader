@@ -111,6 +111,21 @@ struct GLFTParams
         p.skew_cross_max_ticks = FutuConfig::readDouble(v, "skewCrossMaxTicks", 3.0);
         p.portfolio_skew_weight = FutuConfig::readDouble(v, "portfolioSkewWeight", 0.5);
         p.contract_skew_weight = FutuConfig::readDouble(v, "contractSkewWeight", 1.0);
+        // 12-06 U3-5: 边界校验 (原零校验, 对比 ToxicityParams::fromVariant 有完整边界) ——
+        // base_spread=0 → spread_mult 除零 NaN → runaway 熔断静默旁路;
+        // depth_normalization/vol_percentile_scale=0 → inf 进入 clamp; tick_size=0 → 量化除零
+        if (!(p.base_spread > 0))
+            p.base_spread = 1.0;
+        if (!(p.tick_size > 0))
+            p.tick_size = 1.0;
+        if (!(p.depth_normalization > 0))
+            p.depth_normalization = 100.0;
+        if (!(p.vol_percentile_scale > 0))
+            p.vol_percentile_scale = 50.0;
+        if (!(p.min_spread_mult > 0))
+            p.min_spread_mult = 1.0;
+        if (!(p.max_spread_mult >= p.min_spread_mult))
+            p.max_spread_mult = p.min_spread_mult * 3.0;
         return p;
     }
 };

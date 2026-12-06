@@ -18,6 +18,7 @@ RealizedToxicity::RealizedToxicity() : _has_calibration_data(false), _cache_dirt
 
 void RealizedToxicity::onCalibration(const CalibrationResult& calibration)
 {
+    RecursiveSpinGuard _g(_lock); // 12-06 U2-2: TdSpi 写侧收编
     _latest_calibration = calibration;
     _has_calibration_data = true;
     _cache_dirty = true;
@@ -29,6 +30,7 @@ void RealizedToxicity::onCalibration(const CalibrationResult& calibration)
 
 void RealizedToxicity::updateCache() const
 {
+    RecursiveSpinGuard _g(_lock); // 12-06 U2-2: MdSpi 读侧收编 (与 onCalibration 同一把锁)
     if (!_cache_dirty)
         return;
 
@@ -81,6 +83,7 @@ double RealizedToxicity::getToxicityScore() const
 
 void RealizedToxicity::reset()
 {
+    RecursiveSpinGuard _g(_lock); // 12-06 U2-2
     _has_calibration_data = false;
     _cache_dirty = true;
     _cached_result = RealizedToxicityResult();

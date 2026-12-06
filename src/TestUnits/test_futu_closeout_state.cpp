@@ -176,3 +176,49 @@ TEST(FutuCloseoutState, CompletedAllowsResetToIdle)
 
 	hr.clearAll();
 }
+
+// 12-06 U2-3 回归: 重试耗尽 → FAILED_FINAL 一次性升级闩锁 ——
+// 原实现 checkCloseoutRetry 在耗尽态每 tick 打一条 ERROR (11-17 实测 85s×157 行)
+// 且无外送告警; 现首次耗尽置闩锁 + broadcastAlert(CLOSEOUT_FAILED_FINAL) 一次,
+// 之后静默; 闩锁仅由 resetCloseout 复位, 复位后新失败周期可重新走重试链。
+TEST(FutuCloseoutState, MaxRetryExhaustionLatchesFailedFinalOnce)
+{
+	FutuRiskMonitor rm;
+	HaltReasons hr;
+	rm.setHaltReasons(&hr);
+
+	// 耗尽重试预算 (默认 max_retries=3): 驱动 4 个 FAILED 周期
+	for (uint32_t i = 0; i < 4; ++i)
+	{
+		rm.transitionCloseoutSub(CloseoutSub::TRIGGERED, 1 + i * 100000);
+		rm.transitionCloseoutSub(CloseoutSub::DRAINING, 2 + i * 100000);
+		rm.transitionCloseoutSub(CloseoutSub::FAILED, 3 + i * 100000);
+		if (i + 1 < 4)
+			rm.transitionCloseoutSub(CloseoutSub::RETRYING, 4 + i * 100000);
+	}
+	ASSERT_EQ(rm.getCloseoutSub(), CloseoutSub::FAILED);
+	ASSERT_GE(rm.getCloseoutSubInfo().retry_count, rm.getCloseoutSubInfo().max_retries);
+
+	// 耗尽态: 反复调用均拒绝 (首次置闩锁+告警, 后续静默 —— 日志/告警不可断言,
+	// 行为不变式: 永不进入 RETRYING, 状态保持 FAILED)
+	for (int i = 0; i < 5; ++i)
+	{
+		EXPECT_FALSE(rm.checkCloseoutRetry(1'000'000'000ull + i * 10000));
+		EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::FAILED)
+			<< "FAILED_FINAL 闩锁后不得再进入 RETRYING (第 " << i << " 次调用)";
+	}
+
+	// session 复位 (force) → 闩锁清除, 新失败周期恢复有界重试能力
+	rm.resetCloseout(true);
+	ASSERT_EQ(rm.getCloseoutSub(), CloseoutSub::IDLE);
+	ASSERT_EQ(rm.getCloseoutSubInfo().retry_count, 0u);
+
+	driveTo(rm, CloseoutSub::FAILED, 2'000'000'000ull);
+	ASSERT_EQ(rm.getCloseoutSub(), CloseoutSub::FAILED);
+	const auto info = rm.getCloseoutSubInfo();
+	EXPECT_TRUE(rm.checkCloseoutRetry(info.fail_time + info.retry_interval_ms))
+		<< "resetCloseout 后闩锁必须清除, 新周期首个重试应放行";
+	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::RETRYING);
+
+	hr.clearAll();
+}

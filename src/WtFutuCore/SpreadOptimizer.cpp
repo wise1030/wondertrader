@@ -218,7 +218,10 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
     //==========================================================================
     // 9. Multipliers & Flags
     //==========================================================================
-    result.spread_mult = result.base_spread / params.base_spread;
+    // 12-06 U3-5: 除零守卫 —— params.base_spread<=0 时 spread_mult=NaN/inf,
+    // 下方 runaway 熔断比较 (>= max*ratio) 恒 false 静默旁路; fromVariant 已加
+    // 边界校验, 此处为纵深防御 (配置绕过校验路径时兜底)
+    result.spread_mult = (params.base_spread > 0) ? (result.base_spread / params.base_spread) : 1.0;
     result.pause_quoting = result.pause_quoting || ctx.shouldPause() ||
                            (result.spread_mult >= params.max_spread_mult * params.pause_spread_mult_ratio);
 
@@ -245,17 +248,6 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
                      r_p_signed,
                      contract_util_signed);
     }
-
-    // if (ctx.alpha.valid || ctx.book_imbalance.valid) {
-    //     WTSLogger::debug("[SIGNAL] {} alpha={:.4f}(conf={:.2f}) | "
-    //                      "book_imb={:.2f} | vol_tier={} | widen={}",
-    //                      _code,
-    //                      ctx.alpha.valid ? ctx.alpha.alpha : 0.0,
-    //                      ctx.alpha.valid ? ctx.alpha.confidence : 0.0,
-    //                      ctx.book_imbalance.valid ? ctx.book_imbalance.simple_imbalance : 0.0,
-    //                      static_cast<int>(ctx.volatility.vol_tier),
-    //                      result.widen_spread ? "Y" : "N");
-    // }
 
     return result;
 }

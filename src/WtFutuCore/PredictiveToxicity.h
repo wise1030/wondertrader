@@ -137,7 +137,7 @@ private:
     {
         double bid_px{0};
         double ask_px{0};
-        double total_volume{0};
+        // 12-06 U5-A2: total_volume 死字段已删 (braced-init 写入后全仓零读者)
     };
 
     double _bucket_size{0};

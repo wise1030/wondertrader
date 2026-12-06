@@ -18,6 +18,7 @@
 #include "../Includes/WTSMarcos.h"
 #include "SelfTradeCalibrator.h"
 #include "MarketDataContext.h"
+#include "SpinLockGuard.h" // 12-06 U2-2: 跨线程收编
 
 namespace futu
 {
@@ -97,6 +98,14 @@ public:
 private:
     RealizedToxicityConfig _cfg;
     SelfTradeCalibrator* _calibrator = nullptr;
+
+    // 12-06 U2-2: 跨线程收编 —— onCalibration (TdSpi: FutuRuntimeOps::processTradeFill
+    // 成交回调) 与 analyze/updateCache (MdSpi: StrategyCoordinator 毒性分析) 双线程
+    // 触碰 _latest_calibration (7-double struct, 可撕裂) / _has_calibration_data /
+    // _cache_dirty / _cached_result, 原为裸读写 (C++ UB, 撕裂结果直接驱动 TOXICITY
+    // 相位误翻转)。按 SelfTradeCalibrator V8-R6 模板全方法收编; 叶子锁, 临界区内
+    // 不调用外部模块 (与门面 ToxicFlowDetector 的锁序: 门面 → 本锁, 单向无环)。
+    mutable RecursiveSpinLock _lock;
 
     // Calibration data
     CalibrationResult _latest_calibration;

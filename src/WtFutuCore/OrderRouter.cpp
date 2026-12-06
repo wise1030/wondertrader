@@ -187,13 +187,19 @@ void OrderRouter::cancelOrder(wtp::IUftStraCtx* ctx, uint32_t localid)
     RecursiveSpinGuard _g(_lock);
     // 标记 pending_cancel (与 cancelAllBySource/cancelByPair 一致),
     // 使 getActiveOrders/totalActiveOrders 在 cancel-ack 窗口内不再视其为活跃.
+    // 12-06 U5-A4: 用 _order_source_map 定位来源桶 (原实现全 source×全订单 O(N)
+    // 线性扫描; map 未命中 = 单已终态/非本 router 单, 无需标记, 撤单照发幂等)
     uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
-    for (auto& kv : _active_orders) {
-        for (auto& info : kv.second) {
-            if (info.localid == localid && !info.pending_cancel) {
-                info.pending_cancel = true;
-                info.pending_cancel_ts = now_ms; // V10-P1-2b: 宽限期计数基准
-                break;
+    auto src_it = _order_source_map.find(localid);
+    if (src_it != _order_source_map.end()) {
+        auto orders_it = _active_orders.find(static_cast<int>(src_it->second));
+        if (orders_it != _active_orders.end()) {
+            for (auto& info : orders_it->second) {
+                if (info.localid == localid && !info.pending_cancel) {
+                    info.pending_cancel = true;
+                    info.pending_cancel_ts = now_ms; // V10-P1-2b: 宽限期计数基准
+                    break;
+                }
             }
         }
     }

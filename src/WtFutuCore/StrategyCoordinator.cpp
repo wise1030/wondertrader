@@ -408,6 +408,10 @@ void StrategyCoordinator::loadConfigFromVariant(wtp::WTSVariant* cfg)
     _cfg.taker_reduce_target_util = readDouble(cfg, "takerReduceTargetUtil", _cfg.taker_reduce_target_util);
     _cfg.taker_reduce_cooldown_ms = readUInt32(cfg, "takerReduceCooldownMs", _cfg.taker_reduce_cooldown_ms);
 
+    // 12-06 U5-B3: PerformanceAnalyzer 强信号阈值 (工厂经 CoordinatorConfig 消费)
+    _cfg.analyzer_strong_alpha_threshold =
+        readDouble(cfg, "analyzerStrongAlphaThreshold", _cfg.analyzer_strong_alpha_threshold);
+
     // v7.1 成交后立即重挂参数
     _cfg.requote_after_fill_min_interval_ms =
         readUInt32(cfg, "requoteAfterFillMinIntervalMs", _cfg.requote_after_fill_min_interval_ms);
@@ -578,7 +582,8 @@ ProcessingResult StrategyCoordinator::processTick(
         return result;
     }
 
-    if (_cfg.use_market_making && _cfg.bilateral_stats_log_interval_sec > 0)
+    // 双边统计输出链路
+    if (_cfg.use_market_making && _cfg.bilateral_stats_log_interval_sec > 0 && _backlog_ladder.level == 0)
         logBilateralStatsPeriodic(ctx, tc);
 
     // Stage 0.5: v7.1 session 休息段 (每节收盘前 N 分钟暂停; 最后一节归 closeout)
@@ -1143,13 +1148,9 @@ void StrategyCoordinator::updateSignals(wtp::IUftStraCtx* ctx, const TickContext
         _toxicity->updateMarketAlpha(alpha_res, trade_res);
     }
 
-    // 5. 更新 spread optimizer (用于交易统计，报价计算已纯函数化)
-    if (_cfg.use_spread_optimizer && _spread_opts) {
-        // NO-OP: onTick removed, SpreadOptimizer is now a functional engine
-    }
-
     // 6. 更新 self trade calibrator
-    if (_self_trade_calibrator) {
+    // 12-06 U3.5: 积压降级 L1 跳过 (非必要 stage; 报价/风控链不受影响)
+    if (_self_trade_calibrator && _backlog_ladder.level < 1) {
         _self_trade_calibrator->onTick(tc.code, tc.mid, tc.timestamp);
     }
 
@@ -1164,7 +1165,8 @@ void StrategyCoordinator::updateSignals(wtp::IUftStraCtx* ctx, const TickContext
 
         // 每tick输出毒性分数（debug级别）— 降采样: 每 50 tick 一次,
         // 热路径上避免每 tick fmt 格式化开销
-        if ((_tick_count % 50) == 0) {
+        // 12-06 U3.5: 积压降级 L1 跳过 debug 采样 (非必要)
+        if ((_tick_count % 50) == 0 && _backlog_ladder.level == 0) {
             // F-core P0-B(2026-09-18): 热日志闸门 (与既有 1/50 降采样叠加)
             if (futu::HotLogGate::hit()) {
                 WTSLogger::debug("[TOXIC] {} score={:.4f} vpin={:.4f} is_toxic={}",
@@ -1438,7 +1440,8 @@ bool StrategyCoordinator::processQuoting(wtp::IUftStraCtx* ctx, TickContext& tc,
     {
         // V10-R7e/WS-F: refreshQuotes 持锁时长埋点 (Md 单写; 去大锁验收判据,
         // 含锁内穿越 stra_* 发单的全程 —— 拆锁后此锁变为真实竞争点)
-        uint64_t _ql_t0 = futu::TscClock::now();
+        // 12-06 U2-7: 非 invariant TSC 环境停用 rdtsc 埋点
+        uint64_t _ql_t0 = futu::TscClock::calibrated() ? futu::TscClock::now() : 0;
         // R15-b: 传 uTime/sec 供 quoter tick 驱动双边统计
         uint32_t orders_placed = tc.quoter->refreshQuotes(ctx, FutuQuoter::QuoteRequest{
             tc.mid, l0_bid, l0_ask, spread_mult, allow_bid, allow_ask,
@@ -1447,7 +1450,7 @@ bool StrategyCoordinator::processQuoting(wtp::IUftStraCtx* ctx, TickContext& tc,
             tc.time_hms, tc.secs_in_min % 60,
             decision.risk, decision.strategy
         });
-        if (_perf_monitor)
+        if (_perf_monitor && _ql_t0 > 0)
             _perf_monitor->recordQuoteLockHold(futu::TscClock::toNs(futu::TscClock::now() - _ql_t0));
         if (orders_placed > 0 && _risk_monitor)
             _risk_monitor->recordOrders(orders_placed);
@@ -1808,7 +1811,8 @@ bool StrategyCoordinator::requoteAfterFill(wtp::IUftStraCtx* ctx, const std::str
     // 批量接口内部自旋锁保证多线程计数安全)
     {
         // V10-R7e/WS-F: 持锁时长埋点 (TdSpi 事件驱动补挂路径)
-        uint64_t _ql_t0 = futu::TscClock::now();
+        // 12-06 U2-7: 非 invariant TSC 环境停用 rdtsc 埋点
+        uint64_t _ql_t0 = futu::TscClock::calibrated() ? futu::TscClock::now() : 0;
         uint32_t orders_placed = quoter->refreshQuotes(ctx, FutuQuoter::QuoteRequest{
             latest_mid, new_l0_bid, new_l0_ask, q.spread_mult, allow_bid, allow_ask,
             // V10-P2-1: 用新鲜 replay 时钟 now_ms 作新单 place_time 基准 —— 原传
@@ -1819,7 +1823,7 @@ bool StrategyCoordinator::requoteAfterFill(wtp::IUftStraCtx* ctx, const std::str
             ctx->stra_get_time(), ctx->stra_get_secs() / 1000 % 60,
             decision.risk, decision.strategy
         });
-        if (_perf_monitor)
+        if (_perf_monitor && _ql_t0 > 0)
             _perf_monitor->recordQuoteLockHold(futu::TscClock::toNs(futu::TscClock::now() - _ql_t0));
         if (orders_placed > 0 && _risk_monitor)
             _risk_monitor->recordOrders(orders_placed);

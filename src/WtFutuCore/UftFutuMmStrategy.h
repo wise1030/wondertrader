@@ -32,6 +32,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <limits>
 #include <unordered_set>
 #include <unordered_map>
 
@@ -553,9 +554,14 @@ private:
 
     // 参数调优计数器
     uint32_t _tick_count; // Tick计数器
+    uint64_t _trade_log_count = 0; // 12-06 U2-6: 成交采样计数 (原 FutuRuntimeOps 函数级
+                                   // static, ao/ec 双实例共享导致采样口径失真, 收编为成员)
     std::atomic<uint64_t> _exchange_time_ms{
         0}; // v7.1: 最近 tick 的 replay 时间 (actiondate/actiontime 推出, 跨日单调; 节流统一时间基准)
             // v7.6 原子: MdSpi 每 tick 写, TdSpi 读 (quote→fill 延迟/recordFill/untrack)
+    // 12-06 U3.5: 积压检测 offset 最小滤波基准 (墙钟−replay; min=无积压基准,
+    // session begin 重置; 仅 on_tick/_cb_mtx 内读写)
+    int64_t _backlog_offset_min_ms = std::numeric_limits<int64_t>::max();
     uint64_t _tsc_tick0 = 0;         // P0: on_tick 入口 rdtsc (perf monitor 启用时), tick-to-quote 全链路测量
     bool _is_backtest = false;       // 回测标志: on_trade 中只撤不挂(避免 _orders 迭代器失效)
     uint32_t _param_update_interval; // 参数更新间隔(ticks)

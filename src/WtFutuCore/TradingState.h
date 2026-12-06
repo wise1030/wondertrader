@@ -141,6 +141,11 @@ struct TradingState
         _check_writer_thread();
         phase.store(MmPhase::QUOTING, std::memory_order_release);
         qphase.store(QuotingPhase::NORMAL, std::memory_order_release);
+        // 12-06 U2-1: 补镜像 —— 其余全部 qphase 写路径 (setQuotingPhase/tryResumeFrom/
+        // resumeFromRisk/reset) 均调 mirrorQPhase, 独漏本函数; 夜盘 closeout 恢复后
+        // HR_QPHASE_* 残留置位, halt_shadow 影子计数永久不匹配、statusLine 误报,
+        // UNION/BITS 门禁阶段将误停报。
+        mirrorQPhase(QuotingPhase::NORMAL);
     }
 
     //==========================================================================

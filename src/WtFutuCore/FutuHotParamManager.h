@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <utility>
 #include <vector>
@@ -167,7 +168,37 @@ public:
     /// 原始取值 (不做覆盖记账)。applyAll 内部用同名局部 lambda 包装以做"注册即应用"自检。
     double hotValRaw(HotParamIndex idx) const
     {
-        return _hot_params[idx].ptr ? *_hot_params[idx].ptr : _hot_params[idx].default_val;
+        if (!_hot_params[idx].ptr)
+            return _hot_params[idx].default_val;
+        // 12-06 U3.4: 8B 原子读 (watcher 线程 syncFromFile 写 vs tick 线程读,
+        // plain double 并发为 C++ UB; __atomic_load_n 在 x86-64 为普通 mov +
+        // 编译器屏障, 零指令开销)。与写侧 hotparam_store 配对。
+        return hotparam_load(_hot_params[idx].ptr);
+    }
+
+    // 12-06 U3.4: 热参共享内存 8B 原子交换协议 (C++17; 参数组一致性取舍:
+    // 单键不撕裂, 24 键批次撕裂窗口由 crossCheck 防病态组合 + 下帧 drain 自愈)
+    static double hotparam_load(const double* p)
+    {
+#if defined(__GNUC__) || defined(__clang__)
+        uint64_t bits = __atomic_load_n(reinterpret_cast<const uint64_t*>(p), __ATOMIC_ACQUIRE);
+        double v;
+        std::memcpy(&v, &bits, sizeof(v));
+        return v;
+#else
+        return *static_cast<const volatile double*>(p); // 非 GCC 兜底 (8B 对齐硬件原子)
+#endif
+    }
+
+    static void hotparam_store(double* p, double v)
+    {
+#if defined(__GNUC__) || defined(__clang__)
+        uint64_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        __atomic_store_n(reinterpret_cast<uint64_t*>(p), bits, __ATOMIC_RELEASE);
+#else
+        *static_cast<volatile double*>(p) = v;
+#endif
     }
 
     /// 获取已注册热参数名列表 (供 FutuHotParamWatcher 同步文件用)

@@ -1054,8 +1054,22 @@ bool FutuRiskMonitor::checkCloseoutRetry(uint64_t current_time_ms)
         return false;
 
     if (_closeout_state.retry_count >= _closeout_state.max_retries) {
-        WTSLogger::error("[CLOSEOUT] Max retries ({}) exhausted, manual intervention required",
-                         _closeout_state.max_retries);
+        // 12-06 U2-3: 一次性升级 (FAILED_FINAL 语义) —— 原实现每次调用打一条 ERROR,
+        // 本函数在 FAILED 态每 tick 被 processTriggerImpl 调用, 11-17 实测 85 秒
+        // 157 行刷屏且无任何外送告警。现首次耗尽打 ERROR + broadcastAlert 外送,
+        // 之后静默返回; 闩锁仅由 resetCloseout (session begin / 人工) 复位。
+        if (!_closeout_state.max_retry_reported) {
+            _closeout_state.max_retry_reported = true;
+            WTSLogger::error("[CLOSEOUT] Max retries ({}) exhausted, entering FAILED_FINAL — manual intervention required",
+                             _closeout_state.max_retries);
+            broadcastAlert("CLOSEOUT_FAILED_FINAL",
+                           fmt::format("Closeout retries exhausted ({}/{}) since fail_time={}, "
+                                       "manual intervention required (state latched FAILED_FINAL, "
+                                       "no further auto-retry until session reset)",
+                                       _closeout_state.retry_count,
+                                       _closeout_state.max_retries,
+                                       _closeout_state.fail_time));
+        }
         return false;
     }
 
@@ -1182,6 +1196,7 @@ void FutuRiskMonitor::resetCloseout(bool force)
         _closeout_state.fail_time = 0;
         _closeout_state.retry_count = 0;
         _closeout_state.is_night_closeout = false; // reset night flag
+        _closeout_state.max_retry_reported = false; // 12-06 U2-3: FAILED_FINAL 闩锁随 session 复位
         // NOTE: night_closeout_done 不在此重置，只在新白盘 closeout 触发时重置
         // 这样 reset 后夜盘时段不会重触发夜盘 closeout
     } else {

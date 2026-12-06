@@ -39,9 +39,11 @@ public:
     static bool calibrate()
     {
         if (!detectInvariantTsc()) {
-            WTSLogger::error("[TscClock] non-invariant TSC detected, tick-to-trade latency histogram UNRELIABLE "
-                             "(ns/tick 保持兜底 {:.3f})",
-                             _ns_per_tick.load(std::memory_order_relaxed));
+            // 12-06 U2-7: 非 invariant TSC (云 VM 变频/核迁移) —— TSC 埋点整体停用
+            // (recordSignalToOrder/QuoteLockHold/OrderCbWait 调用点已按 calibrated()
+            // 门控), 不再产出不可靠直方图; 降为 warn (每次启动一次, 非故障)
+            WTSLogger::warn("[TscClock] non-invariant TSC detected — TSC latency instrumentation DISABLED "
+                            "(tick-to-quote 主通道仍用 chrono, 不受影响)");
             _calibrated.store(false, std::memory_order_release);
             return false;
         }

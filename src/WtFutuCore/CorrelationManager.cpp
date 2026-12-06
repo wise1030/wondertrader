@@ -121,7 +121,6 @@ CorrelationStats CorrelationManager::getCorrelation(const std::string& code1, co
         stats.spread_std = calc->getStdDev();
         stats.zscore = calc->getZScore();
         stats.sample_count = calc->getSampleCount();
-        stats.last_update = 0;
     }
     return stats;
 }

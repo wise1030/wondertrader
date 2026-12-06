@@ -208,6 +208,9 @@ private:
     };
     RingBuffer<InferenceRecord, 256> _inference_history;
 
+    // 12-06 U3-5: 对称扣减辅助 (pruneHistory 时间路径 + updateAccumulation 容量路径共用)
+    void deductRecord(const InferenceRecord& rec);
+
     // Accumulated statistics
     AccumulatedFlowStats _accumulated;
     double _large_volume;

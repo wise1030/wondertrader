@@ -39,6 +39,149 @@ enum class LatencyType : uint8_t
     ORDER_CB_WAIT    ///< Td: onOrderEvent 中 quoter->onOrder 获取该锁的阻塞时长
 };
 
+/// 通道数 (LatencyType 枚举值个数)
+constexpr int LATENCY_CHANNEL_COUNT = 7;
+
+//==========================================================================
+// 12-06 U3.7-L2: P² 在线分位数 (Jain & Chlamtac 1985) —— O(1)/样本,
+// 替代 getSummary 的 16K 环拷贝+排序 (7 通道 × 每 60s, _cb_mtx 内毫秒级
+// 尖峰 + 测量者效应污染自测 p99)。语义: 自 reset() 起累计 (原环为最近
+// 16K 样本滑窗; 60s 摘要行改"当日累计"口径更稳定, reset() 日切清零)。
+//==========================================================================
+class P2Quantile
+{
+public:
+    void init(double p)
+    {
+        _dn[0] = 0.0;
+        _dn[1] = p / 2.0;
+        _dn[2] = p;
+        _dn[3] = (1.0 + p) / 2.0;
+        _dn[4] = 1.0;
+        _count = 0;
+    }
+
+    void add(double x)
+    {
+        if (_count < 5) {
+            int i = _count;
+            while (i > 0 && _q[i - 1] > x) {
+                _q[i] = _q[i - 1];
+                --i;
+            }
+            _q[i] = x;
+            ++_count;
+            for (int j = 0; j < _count; ++j) {
+                _n[j] = j + 1;
+                _nd[j] = j + 1;
+            }
+            return;
+        }
+        // 定位单元格 k: q[k] <= x < q[k+1] (越界钳到端点标记)
+        int k;
+        if (x < _q[0]) {
+            _q[0] = x;
+            k = 0;
+        } else if (x >= _q[4]) {
+            _q[4] = x;
+            k = 3;
+        } else {
+            k = 0;
+            while (k < 3 && x >= _q[k + 1])
+                ++k;
+        }
+        for (int i = k + 1; i < 5; ++i)
+            _n[i] += 1;
+        for (int i = 0; i < 5; ++i)
+            _nd[i] += _dn[i];
+        // 中间三标记抛物线/线性调整
+        for (int i = 1; i <= 3; ++i) {
+            double d = _nd[i] - _n[i];
+            if ((d >= 1.0 && _n[i + 1] - _n[i] > 1) || (d <= -1.0 && _n[i - 1] - _n[i] < -1)) {
+                int ds = (d >= 0) ? 1 : -1;
+                double qp = _q[i] + ds / double(_n[i + 1] - _n[i - 1]) *
+                                        ((_n[i] - _n[i - 1] + ds) * (_q[i + 1] - _q[i]) / double(_n[i + 1] - _n[i]) +
+                                         (_n[i + 1] - _n[i] - ds) * (_q[i] - _q[i - 1]) / double(_n[i] - _n[i - 1]));
+                if (_q[i - 1] < qp && qp < _q[i + 1])
+                    _q[i] = qp;
+                else
+                    _q[i] = _q[i] + ds * (_q[i + ds] - _q[i]) / double(_n[i + ds] - _n[i]);
+                _n[i] += ds;
+            }
+        }
+    }
+
+    double value() const
+    {
+        if (_count >= 5)
+            return _q[2];
+        return _count > 0 ? _q[_count / 2] : 0.0;
+    }
+
+private:
+    double _q[5] = {0, 0, 0, 0, 0};  ///< 标记高度
+    double _n[5] = {0, 0, 0, 0, 0};  ///< 标记实际位置 (1-based 语义)
+    double _nd[5] = {0, 0, 0, 0, 0}; ///< 标记期望位置
+    double _dn[5] = {0, 0, 0, 0, 0}; ///< 期望位置增量
+    int _count = 0;
+};
+
+/// 单通道在线统计: 4 分位 (p50/p90/p95/p99) + count/mean/min/max, 全 O(1)/样本
+class OnlineQuantiles
+{
+public:
+    OnlineQuantiles()
+    {
+        _est[0].init(0.50);
+        _est[1].init(0.90);
+        _est[2].init(0.95);
+        _est[3].init(0.99);
+    }
+
+    void add(uint64_t v)
+    {
+        double x = static_cast<double>(v);
+        for (auto& e : _est)
+            e.add(x);
+        _sum += x;
+        if (_count == 0 || x < _min)
+            _min = x;
+        if (x > _max)
+            _max = x;
+        ++_count;
+    }
+
+    void reset()
+    {
+        for (auto& e : _est)
+            e = P2Quantile();
+        _est[0].init(0.50);
+        _est[1].init(0.90);
+        _est[2].init(0.95);
+        _est[3].init(0.99);
+        _sum = 0.0;
+        _min = 0.0;
+        _max = 0.0;
+        _count = 0;
+    }
+
+    uint64_t count() const { return _count; }
+    double mean() const { return _count > 0 ? _sum / _count : 0.0; }
+    double min() const { return _count > 0 ? _min : 0.0; }
+    double max() const { return _max; }
+    double p50() const { return _est[0].value(); }
+    double p90() const { return _est[1].value(); }
+    double p95() const { return _est[2].value(); }
+    double p99() const { return _est[3].value(); }
+
+private:
+    P2Quantile _est[4];
+    double _sum = 0.0;
+    double _min = 0.0;
+    double _max = 0.0;
+    uint64_t _count = 0;
+};
+
 /// Percentile type for latency statistics
 enum class Percentile : uint8_t
 {
@@ -269,6 +412,7 @@ private:
     uint64_t _critical_threshold_ns = 50000;
     uint32_t _log_interval_ms = 1000;
     mutable uint64_t _last_threshold_log_ms = 0; ///< V8-R3: 阈值告警限频
+    uint64_t _last_sample_warn_ms = 0;           ///< 12-06 U2-4: 逐样本告警限频 (recordTickToQuote)
 
     // F-core P2(2026-09-17): 告警窗口 (仅保留最近一个汇总周期的样本; 结窗清空)
     RingBuffer<uint64_t, LATENCY_HISTORY_SIZE> _win_tick_to_quote;
@@ -292,6 +436,11 @@ private:
     // V10-R7e/WS-F: 去大锁验收埋点 (按类型单写者纪律: QUOTE_LOCK_HOLD=Md, ORDER_CB_WAIT=Td)
     RingBuffer<uint64_t, LATENCY_HISTORY_SIZE> _quote_lock_hold_history;
     RingBuffer<uint64_t, LATENCY_HISTORY_SIZE> _order_cb_wait_history;
+
+    // 12-06 U3.7-L2: 在线分位数 (P²) —— getSummary 数据源, O(1)/样本,
+    // 消除 60s 摘要的 7×16K 环拷贝+排序 (_cb_mtx 内毫秒尖峰+测量者效应)。
+    // 环保留供调试/getLatencyStats; 摘要口径 = 自 reset() 起累计。
+    OnlineQuantiles _online[LATENCY_CHANNEL_COUNT];
 
     // Current latency (for quick checks)
     std::atomic<uint64_t> _current_latency_ns[5] = {};

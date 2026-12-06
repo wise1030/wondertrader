@@ -84,6 +84,11 @@ void FutuPortfolio::onTick(const char* stdCode, wtp::WTSTickData* tick)
     cs->bid1 = tick->bidprice(0);
     cs->ask1 = tick->askprice(0);
     cs->last_update = TimeUtils::getLocalTimeNow();
+
+    // 12-06 U3.1: 昨收盘价缓存 (当日首有效 tick; PreClosePrice 全交易日不变,
+    // 重启后首 tick 即恢复 → 无持久化锚; data 链: ParserCTP.cpp:335 → preclose())
+    if (cs->preclose <= 0 && tick->preclose() > 0)
+        cs->preclose = tick->preclose();
 }
 
 void FutuPortfolio::markToMarket(const std::string& code, double lastPrice)
@@ -107,7 +112,27 @@ void FutuPortfolio::updateDailyPnL(const std::string& code)
     if (!cs)
         return;
 
-    // daily_pnl = unrealized_pnl + realized_pnl
+    // 12-06 U3.1: 昨收基准恒等式法 (用户裁定口径) ——
+    //   day_pnl = (position×last_price − pos_bod×preclose)×multiplier + day_cashflow
+    //   隔夜跳空归入新一日 (无日界漏损)、日内重启清零消除; unrealized/realized
+    //   字段保持引擎镜像语义 (漂移检测用), 仅 daily_pnl 切换权威来源。
+    //   anchor 不可得 → 退化镜像口径 (unrealized+realized, 现行为) + 一次性 warn。
+    if (cs->close_basis_anchor_valid && cs->preclose > 0 && cs->last_price > 0)
+    {
+        cs->daily_pnl = (cs->position * cs->last_price - cs->pos_bod * cs->preclose) * cs->multiplier + cs->day_cashflow;
+        return;
+    }
+    if (cs->last_price > 0 && !cs->close_basis_anchor_valid && !cs->close_basis_missing_warned)
+    {
+        cs->close_basis_missing_warned = true;
+        WTSLogger::warn("Portfolio[{}] close-basis day anchor unavailable (preclose={} pos_bod_valid={}), "
+                        "daily_pnl falls back to engine-mirror basis",
+                        code,
+                        cs->preclose,
+                        cs->close_basis_anchor_valid);
+    }
+
+    // daily_pnl = unrealized_pnl + realized_pnl (镜像退化口径)
     cs->daily_pnl = cs->unrealized_pnl + cs->realized_pnl;
 }
 
@@ -116,12 +141,32 @@ void FutuPortfolio::resetDailyPnl()
     RecursiveSpinGuard _g(_lock);
     markAggregatesDirty(); // F4
     for (auto& cs : _contracts) {
+        // 12-06 U3.1: 昨收基准 — BOD 快照先取样 (此时 position 即交易日始持仓,
+        // closeout 已于前日收市前完成), 现金流清零, preclose 等当日首有效 tick 缓存
+        cs.pos_bod = cs.position;
+        cs.day_cashflow = 0.0;
+        cs.preclose = 0.0;
+        cs.close_basis_anchor_valid = true; // pos_bod 已快照; preclose 到位后即生效
+        cs.close_basis_missing_warned = false;
         cs.realized_pnl = 0;
         cs.unrealized_pnl = 0;
         cs.daily_pnl = 0;
         cs.day_open_unrealized = 0;
         cs.day_unrealized_anchor_valid = false;
     }
+}
+
+// 12-06 U3.1: 昨收盘价缓存入口 —— tick 驱动 (onTick 首有效 tick) 与测试/外部
+//   播种共用; 全交易日不变, 幂等 (仅未缓存时写入)。
+void FutuPortfolio::seedDayAnchor(const std::string& code, double preclose)
+{
+    RecursiveSpinGuard _g(_lock);
+    markAggregatesDirty(); // F4
+    ContractState* cs = getContract(code);
+    if (!cs || !(preclose > 0))
+        return;
+    if (cs->preclose <= 0)
+        cs->preclose = preclose;
 }
 
 void FutuPortfolio::onPositionUpdate(const char* stdCode, double newPos)
@@ -163,6 +208,15 @@ void FutuPortfolio::onTradeFill(const std::string& code, bool is_long_side, int 
         return;
 
     cs->prev_position = cs->position;
+
+    // 12-06 U3.1: 今日买卖现金流累计 (恒等式法分量, 已含乘数)
+    //   方向归一化与 FutuRuntimeOps::processTradeFill 同口径:
+    //   is_buy = (is_long_side == isOpen): OPEN_LONG/CLOSE_SHORT=买, CLOSE_LONG/OPEN_SHORT=卖
+    //   (position 随后由 setShadowFromEngine 镜像并触发 updateDailyPnL 收敛)
+    const bool isOpen = (offset == 0);
+    const bool is_buy = (is_long_side == isOpen);
+    cs->day_cashflow += (is_buy ? -1.0 : 1.0) * vol * price * cs->multiplier;
+
     // UnifiedNetBook：成交后的净仓与 PnL 由 processTradeFill 从引擎 profit 镜像，
     // 本函数只保留 prev_position 供成交效果日志使用。
     (void)is_long_side;

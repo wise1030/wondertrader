@@ -44,6 +44,9 @@ coordinator:
   takerReduceTargetUtil: 0.8       # 减仓目标利用率
   takerReduceCooldownMs: 30000     # 每合约限频(ms)
 
+  # --- 12-06 U5-B3: PerformanceAnalyzer 强信号阈值 (原工厂硬编码 0.3 忽略 config) ---
+  analyzerStrongAlphaThreshold: 0.3  # alpha_accuracy/alpha_pnl_per_trade 指标的强信号判定阈值
+
   # --- v7.1 成交后立即重挂 (做市义务: 单边成交侵蚀深度->撤剩余单重新挂单) ---
   requoteAfterFillMinIntervalMs: 500   # 每合约成交重挂最小间隔(ms, 0=禁用)
                                        #   2026-08-25 应急: 200->500 降报单量 (membin 容量崩溃缓解,
