@@ -6973,6 +6973,126 @@ WtUftCore/WtUftRunner 成对部署（ABI 铁律）。
   盲区实锤（settlement-stuck 豁免窗覆盖该段），20:40 cron 重启解围；当日 halt_shadow
   分歧 #4（13:35 ao halt 镜像单 tick 采样偏移嫌疑，与 ao2612 闩锁无 lift 异常同时刻）。
   处置入 §20.9 批 5（watchdog 全天候判定+有限自愈）。
+- **11-16 合约换月 ao2611→ao2701 / ec2611→ec2701 + 退出当日运行（用户指令）**：
+  ① 远程 config.yaml 双策略 anchor+code+alias 切换（保留 2612 腿）；
+  spread_arbitrage(_ec).yaml pair id 改 ao2701_2612/ec2701_2612 + leg1 切换；
+  common/contracts.json **新增 INE.ec2701 条目**（ec2611 模板，开盘 20260130/
+  到期 20270115——数据商缺此合约，已补）；actpolicy silver 组 filters 为
+  品种级（SHFE.ao/INE.ec）2701 自动继承零改动。全部 .bak_20261116_roll2701 备份。
+  ② 14:05 SIGTERM 干净退出（PID 3437206）；crontab 注释 20:40 值守行（
+  /tmp/cron.bak.20261116 备份），08:40 保留——新配置随明早 cron 自动生效。
+  ③ 遗留：ao2611 到期空头由 SimNow 柜台结算处理（策略侧已无触达路径，
+  本地簿记转休眠）；SimNow 是否已挂 ec2701 行情 = 明早验证点（无则该腿
+  NO PRICE 空转，无害但需知会）。
+- **11-16 15:18 重启运行（用户指令"重新尝试运行策略"）**：crontab 恢复（20:40 值守
+  回归）；新配置首次加载——四合约 MD 订阅全成（ao2701/ao2612/ec2701/ec2612），
+  settlement-confirm 仅 4s，双策略 validation 过（ec 2 警告=既有 maxDelta>maxPosition），
+  持仓同步 ao delta=-2 / ec +6（2611 旧簿记 -24/-8 转休眠，无触达路径）。
+  待验：今晚 21:00 ao 夜盘 ao2701 首 tick 报价；**ec2701 行情可用性须待明早 09:00**
+  （ec 无夜盘）；coordinator_ec.yaml 审计 read=0/unknown=18 = 19.36 既有
+  时序问题（非本次引入）。
+- **11-18 ~ 12-05 生产停摆（ErrorID=75 持续 17 个交易日，非本侧操作发现项）**：
+  SimNow 封禁未解——cta_turtle 同账户互踢持续，每日 08:40/20:40 cron
+  值守盲目重启刷失败计数；watchdog MD-DOWN 每 2min 正确告警但无外送
+  通道且去重失效（详见 12-05 审阅报告 §1）。
+- **12-05 全量代码+日志审阅（用户指令，只读）**：
+  `docs/review/WT_FUTUCORE_CODE_LOG_AUDIT_2026-12-05.md` 成文——
+  依据源码 25.7k 行精读 + 11-16→12-04 生产日志，不引用既有文档结论。
+  P0=生产停摆 17 日（SimNow 封禁链）；P1=closeout Max retries 刷屏
+  （FutuRiskMonitor.cpp:1056 无终态）、PERF 告警无节流（3752 行/日）、
+  日亏锚定跨日携带（FutuPortfolio.cpp:206 锚为进程生命周期语义）、
+  halt×closeout defer 死锁、**TradingState::exitToQuoting 漏
+  mirrorQPhase（:139-144，halt_shadow 达标威胁，一行修复）**、
+  **ToxicFlowDetector/RealizedToxicity 跨线程裸读写 UB（:89-93 +
+  RealizedToxicity.cpp:19-60，V8-R6 收编漏网，TOXICITY 相位误翻风险）**；
+  另获信号/监控/配置链 30+ 项行级实证（pause_quoting 死信号/
+  GLFT 参数零校验除零/VPIN 桶余量丢弃/BilateralQuoteStats 日切失真/
+  SessionPhaseManager sectionIndex 午夜失效/Sharpe 年化失真等）与
+  六个零测试模块缺口。**12-05 复核（用户指令）**：死代码清理按
+  "配置门控/未启用功能/功能重复"三问重分类——MarketMakingEnhancer
+  纠正为**保留**（SpreadArbitrageManager.cpp:360 内部调用链活跃 +
+  B6 观测开关默认关，属功能未启用，曾误判）；SelfTradePrevention
+  7 个转发方法确证功能重复可清理；ORDER_TO_ACK 等零喂入项改为
+  接线而非删除；U5 批次已重写为 A 清理/B 接线/C 保留三类。
+  **低延迟专项（同日补充，报告 §七）**：大锁经 OCW p99=18.5µs
+  实证非延迟瓶颈——确定空间为 ①打断"慢→日志→更慢"正反馈环
+  （PERF/LIMIT 每 tick 告警在锁内 fmt）②getSummary 7×16K 排序
+  移出锁+P² 在线分位数 ③积压降级梯子（洪峰期跳非必要 stage）
+  ④零代码环境项（CTP flow→tmpfs/taskset 绑核顺带修复 TSC 尺子/
+  jemalloc）；量级跃迁在部署层（SimNow ms 级 RTT 主导），拆锁
+  路线勿重开。延迟项已挂入 U1-6/U3-7。
+  方案分批 U1-U5 落于报告 §六，**全部待用户裁决，未动任何代码**。
+- **12-06 方案执行（用户指令"执行该方案的修复和优化"）**：
+  **U2 七项全落地**（exitToQuoting 补镜像/ToxicFlowDetector+RealizedToxicity
+  双层 RecursiveSpinLock 收编/closeout FAILED_FINAL 一次性闩锁+外送告警/
+  PERF 逐样本告警限频+reset 补全/LimitPrice mid>0 守卫+L2/L3 边沿节流/
+  trade_log_cnt 成员化/非 invariant TSC 停用 rdtsc 埋点 6 处门控）；
+  **U5** A 类清理全做（STP 7 转发方法/2 死字段/NO-OP 块/cancelOrder 索引化）
+  + resetDaily 接线；**U3 小型项**（BilateralQuoteStats 日切复位/
+  sectionIndex 跨午夜回绕）。验证：原生 FS 全新构建 TestUnits 243 测
+  239 过（4 失败=既有环境/数据项已逐项排除），新增 6 测试全过；
+  Release .so md5 75911e89 双端校验+备份 .bak_20261206_u2+原子替换+
+  重启验证全绿。**远程运维**：wt_restart.sh 登录检测+连续 3 窗失败
+  自动停值守（备份 .bak_20261206，首版 grep 双零 bug 已修复）；
+  channel_watchdog.sh 去重根因修复（`[` 捕获进时间戳致 date -d 失败）
+  +TD-DEAD 探针+重复间隔 1800s；ec maxDelta 热参+config 双侧 30→24
+  （validation 警告 2→0 实证）。**报告 §1.2 修正**：watchdog 有 MonSvr
+  面板推送桥，缺的是主动通知通道。**待用户**：SimNow 账户分用（周一
+  20:40 若仍封禁 cron 将自动停值守，解封后人工恢复）、每日推送通道
+  选型、U3 设计评审项、U5-B 余项、解封后回测/夜盘对照。
+  执行全录见报告 §八。
+- **12-06 第二轮执行（U3.5 保护失效四修复 + U5-B 两接线 + U3 设计稿）**：
+  SpreadOptimizer 除零守卫+fromVariant 边界校验 / VPIN 桶余量经典结转
+  （溢单边界拆分，闭桶恰好 bucket_size）/ TickTransactionInferer 容量
+  覆盖对称扣减（deductRecord 双路径共用）/ SelfTradeCalibrator 下溢守卫；
+  ORDER_TO_ACK/CANCEL_TO_ACK 经 tracker place_time/cancel_time 喂入
+  （原零喂入通道）；ComponentFactory 两 create 接线（新键
+  analyzerStrongAlphaThreshold 入 coordinator.yaml 仓库+远程，
+  审计 114/86 平衡；arb executor enabled←use_spread_arbitrage）。
+  TestUnits 247 测 243 过（+4 新测试全过）；.so md5 cc479b43 部署
+  （备份 .bak_20261206_u3）重启全绿。**U3.1-3.3 设计稿成文**
+  `docs/design/U3_DESIGN_2026-12-06.md`（日亏锚持久化/单一平仓执行者
+  裁定/恢复统一入口+矩阵测试先行），待用户确认后按 U3.2→3.1→3.3 实施。
+- **12-06 第三轮执行（U3.6 补测 + U3.7-L2 + U1-6 + 热参原子性方案）**：
+  零测试模块补测 6 用例（SessionPhaseManager 跨午夜/BilateralQuoteStats
+  日切锚/QuotePolicyChain 三策略表驱动/P² 精度）——**FillRetreat
+  tick_size=0 用例当场捕获审计 9.6 真实 bug 并已修**；P² 在线分位数
+  替代 getSummary 锁内 7×16K 排序（7 通道 O(1)/样本，口径=当日累计，
+  §7.5 延迟预算表基线建立）；U1-6：CTP flow→/dev/shm/ctp_flow 落地
+  （备份+wt_restart mkdir+重启实证 flows 目录创建），taskset（2 vCPU
+  无价值）与 jemalloc（未安装）有据跳过；热参原子性最小方案
+  （__atomic 8B 交换协议）入设计稿 U3.4。TestUnits 253 测 249 过
+  （+6 全过）；.so md5 ce31dada 部署（备份 .bak_20261206_u4）重启全绿。
+  新测试文件需重新 cmake configure 收编 GLOB（教训记录）。
+- **12-06 执行复核 + U3.1 设计修订（用户指令）**：
+  对照矩阵全过（框架文件零越界、部署纪律 4 次合规）；三个执行缺口
+  处置——U3.7-L3 降级梯子补录设计稿 U3.5、adverse 评估窗口补录
+  U3.6、VPIN 结转数值变更明示（解封后毒性读数与历史不可直接对比）。
+   **U3.1 按用户裁定两次修订**：初稿"进程首次镜像锚"存在日界漏损
+   （隔夜跳空不进任何一天的日亏预算）——改为主方案**昨收盘价基准恒等式
+   法**（day_pnl = pos_now×mark + Σ今日卖−Σ今日买 − pos_bod×昨收，
+   三场景验算精确；昨收=PreClosePrice，tick 自带 WTSDataDef.hpp:923/
+   ParserCTP.cpp:335 实证，重启安全无需持久化锚；用户裁定昨收盘价而非
+   昨结算价——收盘价=昨日实际可离场位、与策略盯市链同质，取舍记录在案），
+   初稿降级为 preclose 缺失退化路径。
+   设计稿 U3.1 已全文修订。
+- **12-06 U3 设计实施批（用户确认"按照建议实施"）**：
+  按 U3.2→U3.1→U3.3→U3.4→U3.5→U3.6 全部落地——
+  U3.2 单一平仓执行者裁定（HALT 两处保留 closeout 在途单 +
+  executor IRREVERSIBLE 中止分支删除，defer×阻断死锁消除）；
+  U3.1 昨收基准恒等式法（preclose 首 tick 缓存/pos_bod BOD 快照/
+  day_cashflow 现金流累计，updateDailyPnL 切恒等式+退化镜像，
+  三场景+退化测试锁定）；U3.3 RiskResumeHelper 恢复公共核
+  （三调用点收敛，守卫原位，全幂等）；U3.4 热参 __atomic 8B
+  协议（hotValRaw/syncFromFile 全切换）；U3.5 BacklogLadder
+  滞回梯子（offset min 滤波测量，L1/L2 跳非必要 stage，报价/
+  风控/closeout 永不降级）；U3.6 adverse 评估窗 [win/2,win]+
+  保留期 10×→2×。TestUnits 257 测 253 过（+4 全过）；
+  .so md5 ba3e3467 部署（备份 .bak_20261206_u3impl）重启全绿。
+  **解封后首日观察清单**：日亏口径切换（昨收基准）/VPIN 读数
+  变化/closeout 在 IRREVERSIBLE halt 期继续执行/[RISK-RESUME]
+  统一恢复日志/[BACKLOG] 迁移日志。设计稿状态改"已确认并实施"。
+
 
 **文档边界整理（2026-11-02，用户指令）**
 - WtFutuCore 专属文档全部归入 `src/WtFutuCore/docs/`：迁入历史文档 19 份
