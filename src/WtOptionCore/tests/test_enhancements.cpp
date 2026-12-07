@@ -4276,6 +4276,49 @@ void test_session_begin_hook_order() {
 // phantom loss).  Guard on = mark skipped (last sane kept); guard off =
 // legacy pass-through.
 // ============================================================================
+void test_unconfigured_expiry_derivation() {
+    std::cout << "=== test_unconfigured_expiry_derivation ===" << std::endl;
+    using namespace wt_option;
+    // 12-07 production audit: option months missing from expiries[] fell back
+    // to the GLOBAL underlying (cu2612) as underlying+hedge in OptionGrid's
+    // lazy-create path — every far month (202705-202710) anchored its forward
+    // to the front future and showed the front-month short as its hedge
+    // (undDelta=-95 each).  deriveUnconfiguredExpiryConfigs seeds disabled
+    // own-month futures configs so the standard wiring applies.
+    std::map<uint32_t, HftOptionStrategy::ExpiryConfig> configs;
+    // explicit entries always win
+    HftOptionStrategy::ExpiryConfig cfg2701;
+    cfg2701.enable = true;
+    cfg2701.hedgeCode = "SHFE.cu.2701";
+    cfg2701.underlyingCode = "SHFE.cu.2701";
+    configs[202701] = cfg2701;
+
+    const std::vector<std::string> codes = {
+        "SHFE.cu2701.C.86000", "SHFE.cu2701.P.96000",
+        "SHFE.cu2705.C.78000", "SHFE.cu2705.P.78000",
+        "SHFE.cu2710.P.98000",
+        "SHFE.cu2612.C.90000",
+    };
+    HftOptionStrategy::deriveUnconfiguredExpiryConfigs(configs, codes, "SHFE", "cu");
+
+    // far months seeded with their OWN futures
+    ASSERT_TRUE(configs.count(202705) == 1);
+    ASSERT_TRUE(configs[202705].underlyingCode == "SHFE.cu.2705");
+    ASSERT_TRUE(configs[202705].hedgeCode == "SHFE.cu.2705");
+    ASSERT_TRUE(configs.count(202710) == 1);
+    ASSERT_TRUE(configs[202710].hedgeCode == "SHFE.cu.2710");
+    ASSERT_TRUE(configs.count(202612) == 1);
+    ASSERT_TRUE(configs[202612].hedgeCode == "SHFE.cu.2612");
+    // discovery defaults NEVER enable quoting
+    ASSERT_TRUE(configs[202705].enable == false);
+    ASSERT_TRUE(configs[202612].enable == false);
+    // explicit config untouched
+    ASSERT_TRUE(configs[202701].enable == true);
+    ASSERT_TRUE(configs[202701].hedgeCode == "SHFE.cu.2701");
+
+    std::cout << "  own-month derivation + explicit-entry precedence OK" << std::endl;
+}
+
 void test_pnl_limit_latch_clear() {
     std::cout << "=== test_pnl_limit_latch_clear ===" << std::endl;
     using namespace wt_option;
@@ -4402,6 +4445,7 @@ int main() {
     test_session_begin_hook_order();
     test_pnl_mark_guard();
     test_pnl_limit_latch_clear();
+    test_unconfigured_expiry_derivation();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

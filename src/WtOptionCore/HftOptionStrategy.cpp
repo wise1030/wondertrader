@@ -780,6 +780,58 @@ bool HftOptionStrategy::isExpiredExpiryMonth(const std::string& ym) const
 }
 
 // ============================================================================
+// deriveUnconfiguredExpiryConfigs (2026-12-07): seed disabled expiry configs
+// for discovered option months absent from expiries[]
+//
+// Pure function (testable): scans option std-codes for contract months,
+// derives the month's own futures contract, and seeds a DEFAULT DISABLED
+// ExpiryConfig so the standard per-expiry wiring (own-underlying
+// registration, hedge override, hedge subscription, OptionRisk registration)
+// applies instead of the OptionGrid lazy-create fallback (global underlying
+// as underlying+hedge).  Explicit config entries always win.  enable=false:
+// discovery defaults must never turn quoting on — hot-enable (EXPIRYENABLE)
+// and explicit config remain the only paths to quoting.
+// ============================================================================
+void HftOptionStrategy::deriveUnconfiguredExpiryConfigs(
+    std::map<uint32_t, ExpiryConfig>& configs,
+    const std::vector<std::string>& optionCodes,
+    const std::string& exchange, const std::string& futuresProduct)
+{
+    if (exchange.empty() || futuresProduct.empty()) return;
+    std::map<uint32_t, std::string> months;   // expiry → YYMM tag e.g. "2705"
+    for (const auto& code : optionCodes) {
+        // SHFE.cu2705.C.78000 → middle token "cu2705" → digits "2705"
+        const auto pos1 = code.find('.');
+        if (pos1 == std::string::npos) continue;
+        const auto pos2 = code.find('.', pos1 + 1);
+        if (pos2 == std::string::npos) continue;
+        const auto pos3 = code.find('.', pos2 + 1);
+        if (pos3 == std::string::npos) continue;
+        const std::string mid = code.substr(pos1 + 1, pos2 - pos1 - 1);
+        size_t d = 0;
+        while (d < mid.size() && !std::isdigit(static_cast<unsigned char>(mid[d]))) ++d;
+        if (d >= mid.size() || mid.size() - d != 4) continue;
+        const std::string mm = mid.substr(d);
+        // Option-code month tag is YYMM ("2705" = 2027-05); expiry config
+        // keys are YYYYMM (202705) — match the expiries[] keying.
+        const uint32_t exp = 200000u + static_cast<uint32_t>(std::stoul(mm));
+        if (configs.count(exp) == 0)
+            months[exp] = mm;
+    }
+    for (const auto& [exp, mm] : months) {
+        const std::string ownFut = fmt::format("{}.{}.{}", exchange, futuresProduct, mm);
+        ExpiryConfig ec;                       // defaults
+        ec.enable = false;                     // never auto-enable quoting
+        ec.underlyingCode = ownFut;
+        ec.hedgeCode = ownFut;
+        configs[exp] = ec;
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "Unconfigured option month {} — derived own futures hedge/underlying {} (enable=false)",
+            exp, ownFut);
+    }
+}
+
+// ============================================================================
 // on_init — create grid, pricer, CTG, wire async callbacks
 // ============================================================================
 void HftOptionStrategy::on_init(IHftStraCtx* ctx)
@@ -948,6 +1000,21 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     _dirPredEvaluator.setGetTimeFn([this]() { return _ctx ? _timeService.nowSeconds(_ctx) : 0.0; });
     _signalHost.setPredictionEvaluator(&_dirPredEvaluator);
     registerCommands();
+
+    // 12-07 (202705-underlying-audit): option months missing from expiries[]
+    // used to lazily fall back to the GLOBAL underlying (cu2612) as
+    // underlying+hedge (OptionGrid lazy-create fallback) — every far month's
+    // synthetic forward anchored to the front future (whose tick is
+    // month-mismatched and never routed there since P0-②, so the forward
+    // sat stale), and the front-month short was registered as the hedge
+    // position of each far expiry (undDelta=-95 shown for 202705-202710).
+    // SHFE is one-futures-one-expiry: derive each discovered month's own
+    // futures contract and seed a default DISABLED expiry config so the
+    // standard wiring paths (own-underlying registration, hedge override,
+    // hedge subscription, OptionRisk registration) apply uniformly.
+    // Explicit expiries[] entries always win.
+    deriveUnconfiguredExpiryConfigs(_expiryConfigs, _optionCodes,
+                                    _exchange, _futuresProduct);
 
     setupGrid();
     setupPricer();

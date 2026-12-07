@@ -135,6 +135,45 @@ public:
         const std::vector<std::pair<uint32_t, uint32_t>>& secSecs,
         int32_t stopLeadSec, int32_t resumeLagSec);
 
+    // Expiry configs (public: unit-tested derive helper + per-expiry UI reads)
+    struct ExpiryConfig {
+        bool enable = true;
+        // P1 batch-5.2: per-expiry greek targets for the risk-shift
+        // normalization + UI current-vs-target display (0 = no target).
+        double targ_delta = 0;
+        double targ_vega = 0;
+        // P1 follow-up: per-expiry GVV blend (<0 = fall back to the global
+        // pricer.blackCalc.volCurve.volcurve_weight).
+        double volcurve_weight = -1.0;
+        std::string underlyingCode;  // per-expiry pricing underlying (empty=use global)
+        std::string hedgeCode;       // tradeable hedge (empty=same as underlyingCode)
+        std::vector<std::string> secondaryHedgeCodes;
+        double delta_min = 0.05, delta_max = 0.95;
+        double sprd_fwd = 0.01, sprd_atmvol = 0.1, sprd_corr = 0.0;
+        int32_t max_pos_fut = 1, max_pos_stk = 50, max_pos_opt = 50, max_qsize = 1;
+        bool enable_auto_close = false;
+        double close_pos_thresh = 0;
+        bool include_future = true;          // include future mid in synthetic forward (quantbox design)
+        int min_strikes_for_synthetic = 1;  // min valid contributors for forward (1=any single source)
+        /// 2026-11-27: market-making obligation floor — per-side minimum
+        /// quote size (expiries[].min_quote_qty; default 1).  LAST member:
+        /// the aggregate initializer in HftOptionStrategy.cpp follows the
+        /// declaration order.
+        int32_t min_quote_qty = 1;
+        /// 2026-11-29 batch 2 (hot-params-alignment-plan §B2): futures-leg
+        /// bid/ask spread in yuan feeding core_spread's delta term + the
+        /// future-markup quote.  Replaces the enableExpiry/lazy-init 100.0
+        /// hardcode; quantbox per-expiry sprd_fut parity.  LAST member.
+        double sprd_fut = 100.0;
+    };
+    // 12-07: seed default (disabled) expiry configs for auto-discovered
+    // option months missing from expiries[] — own-month futures instead of
+    // the global-underlying fallback (see on_init call site).
+    static void deriveUnconfiguredExpiryConfigs(
+        std::map<uint32_t, ExpiryConfig>& configs,
+        const std::vector<std::string>& optionCodes,
+        const std::string& exchange, const std::string& futuresProduct);
+
 private:
     // Async event processor
     wt_option::OptionAsyncEventProcessorPtr _async;
@@ -271,36 +310,6 @@ private:
     std::map<uint32_t, int64_t> _dailyOpenByExp;
 
     // Expiry configs
-    struct ExpiryConfig {
-        bool enable = true;
-        // P1 batch-5.2: per-expiry greek targets for the risk-shift
-        // normalization + UI current-vs-target display (0 = no target).
-        double targ_delta = 0;
-        double targ_vega = 0;
-        // P1 follow-up: per-expiry GVV blend (<0 = fall back to the global
-        // pricer.blackCalc.volCurve.volcurve_weight).
-        double volcurve_weight = -1.0;
-        std::string underlyingCode;  // per-expiry pricing underlying (empty=use global)
-        std::string hedgeCode;       // tradeable hedge (empty=same as underlyingCode)
-        std::vector<std::string> secondaryHedgeCodes;
-        double delta_min = 0.05, delta_max = 0.95;
-        double sprd_fwd = 0.01, sprd_atmvol = 0.1, sprd_corr = 0.0;
-        int32_t max_pos_fut = 1, max_pos_stk = 50, max_pos_opt = 50, max_qsize = 1;
-        bool enable_auto_close = false;
-        double close_pos_thresh = 0;
-        bool include_future = true;          // include future mid in synthetic forward (quantbox design)
-        int min_strikes_for_synthetic = 1;  // min valid contributors for forward (1=any single source)
-        /// 2026-11-27: market-making obligation floor — per-side minimum
-        /// quote size (expiries[].min_quote_qty; default 1).  LAST member:
-        /// the aggregate initializer in HftOptionStrategy.cpp follows the
-        /// declaration order.
-        int32_t min_quote_qty = 1;
-        /// 2026-11-29 batch 2 (hot-params-alignment-plan §B2): futures-leg
-        /// bid/ask spread in yuan feeding core_spread's delta term + the
-        /// future-markup quote.  Replaces the enableExpiry/lazy-init 100.0
-        /// hardcode; quantbox per-expiry sprd_fut parity.  LAST member.
-        double sprd_fut = 100.0;
-    };
     std::map<uint32_t, ExpiryConfig> _expiryConfigs;
     std::set<std::string> _hedgeCodes;  // distinct hedge codes (excluding underlying)
     std::set<std::string> _pnlPendingInit;  // codes awaiting PnL init (position known, waiting for preClose)
