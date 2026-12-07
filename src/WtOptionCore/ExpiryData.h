@@ -220,6 +220,9 @@ private:
     int32_t m_numOptions = 0;
     int32_t m_daysToExpiration = 0;    // calendar days
     int32_t m_bdaysToExpiration = 0;   // business (trading) days
+    // 2026-12-07 calendar-unification visibility (bdays vs calendar log)
+    int32_t m_lastLoggedCal = -1;
+    int32_t m_lastLoggedBdays = -1;
     uint32_t m_expirationDate = 0;     // YYYYMMDD
     uint32_t m_currentDate = 0;
 

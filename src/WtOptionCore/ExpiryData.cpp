@@ -105,6 +105,20 @@ void ExpiryData::updateDaysToExpiration(uint32_t currentDate, uint32_t expiratio
         m_bdaysToExpiration = 1;
     // Recalculate discount factor
     m_discountFactor = exp(m_riskFreeRate * m_daysToExpiration / -365.0);
+    // 2026-12-07 (calendar-unification): one line of visibility for the two
+    // maturity inputs — bdays (vol T, /252) vs calendar days (discount, /365).
+    // A stale holidays table shows up as bdays ≈ calendar days (ratio → 1)
+    // around holiday weeks; normal weeks sit at 0.6-0.75.
+    if (m_daysToExpiration != m_lastLoggedCal || m_bdaysToExpiration != m_lastLoggedBdays) {
+        m_lastLoggedCal = m_daysToExpiration;
+        m_lastLoggedBdays = m_bdaysToExpiration;
+        if (m_daysToExpiration > 0 && m_bdMgr) {
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
+                "Expiry {} dte: calendar={} bdays={} (ratio={:.2f})",
+                m_expirationDate, m_daysToExpiration, m_bdaysToExpiration,
+                static_cast<double>(m_bdaysToExpiration) / m_daysToExpiration);
+        }
+    }
 }
 
 double ExpiryData::getIntradayFraction() const {

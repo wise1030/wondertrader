@@ -1363,6 +1363,24 @@ void HftOptionStrategy::setupGrid()
             }
         }
     }
+    // A6 (2026-12-07): a missing/stale holidays table silently skews EVERY
+    // expiry's trading-day maturity (vol T) — the 2026-12-07 audit found the
+    // production table stale at 2022-10.  Make both failure modes visible.
+    {
+        const uint32_t curDate = TimeUtils::getCurDate();
+        if (holidays.empty()) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "Holiday table EMPTY (missing/corrupt common/holidays.json) — trading-day maturity counts weekends-only");
+        } else if (*holidays.rbegin() < (curDate / 10000) * 10000 + 101) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "Holiday table STALE: latest entry {} is before the current year — bdays/maturity across upcoming holidays will be miscounted",
+                *holidays.rbegin());
+        } else {
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "Holiday table loaded: {} entries, latest {}",
+                holidays.size(), *holidays.rbegin());
+        }
+    }
     _grid->setHolidays(std::move(holidays));
 
     // B2: Set risk-free rate / curve on grid
