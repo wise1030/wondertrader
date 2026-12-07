@@ -39,6 +39,12 @@ public:
         std::function<size_t()> resetPositionGuards;      // guard->reset() loop, returns count
         std::function<void()> clearForbiddenBackoff;      // _forbiddenBackoff.clear()
         std::function<void()> restoreOqmCounters;         // restoreCountersFrom block (own logging)
+        // 2026-12-07 (session-stop display fix): true when the session
+        // scheduler owns the stopped state (current wall-clock outside the
+        // quotable zone, or an earlier reconcile already reconciled) —
+        // channel_ready must land SessionStopped instead of Recovering so a
+        // closed-session reconnect does not display "Recovering" for hours.
+        std::function<bool()> sessionStopOwns;
         // channel_lost branch
         std::function<void()> otgDisableAll;              // _otg->disableAll()
         std::function<void()> ctgRefreshDrain;            // _ctg->refresh() + drainPendingQuotes()
@@ -59,7 +65,14 @@ public:
         // BEFORE the trading channel finishes logging in. channel_ready must
         // NOT downgrade that back to Recovering — session scheduling owns the
         // state while stopped; session_resume hands it to Recovering.
-        if (H.currentState() != TradingStateType::SessionStopped)
+        // 2026-12-07 (session-stop display fix): the same ownership applies
+        // when a channel_lost Disabled precedes the stop — consult the
+        // strategy's quotable-zone clock so a closed-session reconnect lands
+        // SessionStopped (previously it parked in Recovering for the whole
+        // break: 15:01-21:00 on 2026-12-07).
+        if (H.sessionStopOwns && H.sessionStopOwns())
+            H.setState(TradingStateType::SessionStopped, "channel_ready");
+        else if (H.currentState() != TradingStateType::SessionStopped)
             H.setState(TradingStateType::Recovering, "channel_ready");
         H.sweepExchangeOrders();
         // D: recovery sweep issued — lift the fail-safe fence so quoting may

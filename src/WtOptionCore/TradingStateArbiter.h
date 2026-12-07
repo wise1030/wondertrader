@@ -48,6 +48,14 @@ inline bool shouldAllowTransition(TradingStateType prev, TradingStateType next,
     switch (prev) {
     case TradingStateType::Disabled:
         if (reason == "channel_ready") return true;
+        // 2026-12-07 (session-stop display fix): a channel_lost Disabled can
+        // precede the session stop (SimNow channel died 14:55, stop fired
+        // 14:59:30 on 2026-12-07) — the session scheduler must still own the
+        // stopped state, otherwise the reconnect lands in Recovering and the
+        // whole closed interval displays "Recovering" instead of
+        // SessionStopped.  Restricted to channel_lost-origin Disabled: an
+        // operator STOP (hotcmd_stop) keeps persisting.
+        if (reason == "session_stop" && prevReason == "channel_lost") return true;
         // P0-1d (framework-alignment-upgrade-plan-20261204): EOD auto-disable
         // recovers at the NEXT session begin — session_end sets Disabled
         // (:3445) and without this the arbiter rejected the session_begin

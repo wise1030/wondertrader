@@ -3716,6 +3716,33 @@ wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecov
     H.clearPositionBook = [this]() { _positionBook.clearAll(); };
     H.currentState = [this]() { return _tstate.type; };
     H.setState = [this](wt::TradingStateType t, const std::string& r) { setState(t, r); };
+    // 2026-12-07 (session-stop display fix): channel_ready lands
+    // SessionStopped (not Recovering) when the wall-clock is outside the
+    // quotable zone — a reconnect during a closed session/break must display
+    // the session-owned stopped state, not a fake recovery.  Operator STOP
+    // (hotcmd_stop) and EOD-disable (session_end) persist unchanged.
+    H.sessionStopOwns = [this]() {
+        if (_sessionStopped) return true;
+        if (_tstate.reason == "hotcmd_stop" || _tstate.reason == "session_end")
+            return false;
+        if (!_sessionInfo) return false;
+        double curSec = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+        if (_secSecs.empty()) {
+            for (const auto& sec : _sessionInfo->getTradingSections()) {
+                uint32_t s = (sec.first_raw / 100) * 3600 + (sec.first_raw % 100) * 60;
+                uint32_t e = (sec.second_raw / 100) * 3600 + (sec.second_raw % 100) * 60;
+                if (e <= s) e += 86400;      // cross-midnight (2100-0100)
+                _secSecs.emplace_back(s, e);
+            }
+        }
+        const bool quotable = isInQuotableZone(curSec, _secSecs,
+                                                _stopLeadSeconds, _resumeLagSeconds);
+        if (!quotable) {
+            _sessionStopped = true;   // B4 timer must not re-fire the stop
+            return true;
+        }
+        return false;
+    };
     H.sweepExchangeOrders = [this]() {
         if (_ctx) {
             _ctx->stra_cancel_all("");  // exchange-side recovery sweep

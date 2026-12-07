@@ -3546,6 +3546,12 @@ void test_trading_state_arbiter() {
     ASSERT_TRUE(shouldAllowTransition(T::GetFlat, T::Normal, "close_flatten_disarmed"));
     ASSERT_TRUE(!shouldAllowTransition(T::GetFlat, T::Normal, "session_resume"));
     ASSERT_TRUE(shouldAllowTransition(T::Disabled, T::Recovering, "channel_ready"));
+    // 2026-12-07 (session-stop display fix): channel_lost-origin Disabled
+    // must yield to the session scheduler at the stop; operator STOP and
+    // EOD-disable origins persist.
+    ASSERT_TRUE(shouldAllowTransition(T::Disabled, T::SessionStopped, "session_stop", "channel_lost"));
+    ASSERT_TRUE(!shouldAllowTransition(T::Disabled, T::SessionStopped, "session_stop", "hotcmd_stop"));
+    ASSERT_TRUE(!shouldAllowTransition(T::Disabled, T::SessionStopped, "session_stop", "session_end"));
     // P0-1d: EOD auto-disable (session_end) recovers at the next session
     // begin; an operator STOP (hotcmd_stop) or channel_lost must NOT.
     ASSERT_TRUE(shouldAllowTransition(T::Disabled, T::Recovering, "session_begin", "session_end"));
