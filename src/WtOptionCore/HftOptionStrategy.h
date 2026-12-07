@@ -679,8 +679,10 @@ private:
     double _pnlMarkGuardMaxDev = 0.02;
     uint32_t _pnlMarkGuardSkips = 0;
     double _pnlMarkGuardWarnSec = -1e9;
-    // A2 (2026-12-07 fallback audit): rate-limit for the seed-deferred WARN
-    double _seedDeferWarnSec = -1e9;
+    // A2 user rule (2026-12-07): codes whose ticks carry no preClose have no
+    // working PnlTracker — disabled once, on the first such tick; they keep
+    // contributing 0 to the portfolio PnL across reconnect session-begins.
+    std::unordered_set<std::string> _pnlDisabledCodes;
     // A3 (2026-12-07 fallback audit): set on the FIRST broker position
     // snapshot — pnlSeedWindowOpen treats pre-first-snapshot pending codes
     // as "unknown" (window open) instead of "flat".

@@ -2384,18 +2384,17 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 }
             }
         }
-        // First tick with preClose/preSettle -> initialize PnlTracker for
-        // overnight positions.
-        // 12-07 fallback audit (A2): the old hard gate on tick.preClose > 0
-        // left contracts whose ticks never carry preClose permanently
-        // un-seeded — AND blocked the checkpoint-stash consumption below
-        // (D1 layer-2 dead for those codes) AND held pnlSeedWindowOpen()
-        // open forever with the risk gates silently disabled.  Accept
-        // preSettle as the basis source (the exchange marks against it
-        // anyway); defer only when BOTH are absent, with a rate-limited
-        // WARN instead of silence.
-        if (tick.preClose > 0 || tick.preSettle > 0) {
-            _preCloseCache[code] = tick.preClose > 0 ? tick.preClose : tick.preSettle;   // P1-5: seed for next session begin
+        // First tick with preClose -> initialize PnlTracker for overnight
+        // positions.
+        // User rule (2026-12-07, supersedes both the P1 preSettle preference
+        // and the interim preSettle fallback): the PnL basis is preClose,
+        // period.  A contract whose tick carries NO preClose has NO working
+        // PnlTracker at all — no seed, no checkpoint restore, no marks; its
+        // position contributes 0 to the portfolio PnL.  The code leaves
+        // _pnlPendingInit so pnlSeedWindowOpen() closes and the risk gates
+        // are not held hostage by a basis-less contract.
+        if (tick.preClose > 0) {
+            _preCloseCache[code] = tick.preClose;   // P1-5: seed for next session begin
             if (_pnlPendingInit.count(code)) {
                 _pnlPendingInit.erase(code);
                 _pnlInited.insert(code);
@@ -2428,36 +2427,36 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     : _positionBook.net(code);
                 if (_otg) {
                     auto utd = _otg->getUnderlyingTradingData(code);
-                    // P1 fix (pnl basis): the exchange marks carried
-                    // positions against the PREV SETTLE, not prev close —
-                    // preClose/preSettle diverge daily on cu, and the gap
-                    // scaled by position x multiplier showed up as a
-                    // permanent offset between UI pnl and the CTP window.
-                    const double basis = tick.preSettle > 0 ? tick.preSettle
-                                                            : tick.preClose;
+                    // User rule (2026-12-07): the PnL basis is preClose — the
+                    // interim preSettle preference (P1 pnl-basis fix) is
+                    // superseded by operator decision.
+                    const double basis = tick.preClose;
                     if (utd) utd->getPnlTracker()->initPosition(pos, basis);
                     auto otd = _otg->getTradingData(code);
                     if (otd) otd->getPnlTracker()->initPosition(pos, basis);
                 }
                 if (pos != 0) {
                     WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "PnlTracker init {} pos={} basis(preSettle)={}",
-                        code, pos, tick.preSettle);
+                        "PnlTracker init {} pos={} basis(preClose)={}",
+                        code, pos, tick.preClose);
                 }
                 }
             }
-        } else if (!_pnlPendingInit.empty()) {
-            // A2: neither preClose nor preSettle on this tick — seed DEFERRED
-            // (a basis of 0 would make unrealized = full mid x pos x mult).
-            // Rate-limited WARN so the deferral is observable (the D1 family:
-            // silent no-ops incubate for months).
-            const double nowS = _timeService.nowSeconds(_ctx);
-            if (nowS - _seedDeferWarnSec >= 60.0) {
-                _seedDeferWarnSec = nowS;
-                WTSLogger::log_by_cat("om_recovery", LL_WARN,
-                    "PnlTracker seed deferred: {} pending code(s) and tick carries neither preClose nor preSettle (basis would be 0) — {}",
-                    _pnlPendingInit.size(), code);
-            }
+        } else if (_pnlPendingInit.count(code)) {
+            // User rule (2026-12-07): no preClose on the tick → PnlTracker
+            // does NOT work for this code.  Remove it from pending so
+            // pnlSeedWindowOpen() closes (the risk gates must not be held
+            // hostage by a basis-less contract), block re-arming via
+            // _pnlInited, drop any stashed checkpoint, and WARN.  The
+            // un-seeded tracker holds pos=0 → contributes 0 to the
+            // portfolio PnL and is never marked (mark gates on pos != 0).
+            _pnlPendingInit.erase(code);
+            _pnlInited.insert(code);
+            _pendingCheckpointStates.erase(code);
+            _pnlDisabledCodes.insert(code);
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "PnlTracker DISABLED for {}: tick carries no preClose — position contributes 0 to portfolio PnL (no preClose, no tracker)",
+                code);
         }
     };
 
@@ -3948,9 +3947,13 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
     H.resetPnlTrackers = [this]() {
         // B20b: reset per-instrument PnL ledgers at the session boundary.
         // P1-5: seed the carried position + last known preClose.
+        // User rule (2026-12-07): codes whose ticks carry no preClose have
+        // NO working PnlTracker — skip reset/arm entirely so they neither
+        // hold the seed window open nor get a basis-less mark.
         if (_otg) {
             for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
                 if (pair.second) {
+                    if (_pnlDisabledCodes.count(pair.first)) continue;
                     const int32_t carried = static_cast<int32_t>(_positionBook.net(pair.first));
                     _pnlPendingInit.insert(pair.first);
                     double basis = 0.0;
@@ -3963,6 +3966,7 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         if (_grid) {
             for (const auto& od : _grid->getAllOptions()) {
                 if (od && od->getTradingData()) {
+                    if (_pnlDisabledCodes.count(od->getCode())) continue;
                     const int32_t carried = static_cast<int32_t>(_positionBook.net(od->getCode()));
                     _pnlPendingInit.insert(od->getCode());
                     double basis = 0.0;
@@ -3974,6 +3978,7 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         }
         for (const auto& [posCode, instrumentPos] : _positionBook.view()) {
             (void)instrumentPos;
+            if (_pnlDisabledCodes.count(posCode)) continue;
             _pnlPendingInit.insert(posCode);
         }
         // §2.3: restore the PnL checkpoint AFTER the resetSession loops — the
@@ -4871,7 +4876,7 @@ void HftOptionStrategy::markCarriedPositions()
             // this ungated pre-mark feeds checkRiskLimitsEx and would poison
             // the daily-loss check even with the fused-pass guard in place.
             // Reference: option-implied fwd; on warm-up (fwd=0) fall back to
-            // the seeded basis (preSettle/checkpoint); no reference at all →
+            // the seeded basis (preClose/checkpoint); no reference at all →
             // fail closed (14:00 restart marked cu2612 at the stray price in
             // the fwd=0 window — unguarded mark produced a -356K reading).
             if (_pnlMarkGuardEnable) {
