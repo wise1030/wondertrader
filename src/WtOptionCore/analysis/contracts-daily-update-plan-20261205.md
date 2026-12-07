@@ -163,3 +163,24 @@ cron 08:40 / 20:40 (既有)
 
 *依据：生产 config/common 实况（2026-12-05 SSH 核查）+ `src/CTPOptLoader`/
 `src/LoaderRunner` 源码 + 策略发现路径（`HftOptionStrategy.cpp:854-895`）。*
+
+
+## 附:2026-12-07 全市场文件引发的生产事故(已处置)
+
+**链因**:onlyincfg 配置段错误([ctp]→应[config])导致 08:25 首跑部署 17,542 条全市场
+contracts.json → 盘中重启时 parser 订阅 6654 合约(原 838) → 09:21 盘中重启后快照洪峰+
+实时流压垮 md 接收路径(09:25:48 起进程停止读 socket:内核 bytes_received +110KB/15s 而
+rchar 平、Recv-Q 0;崩溃栈显示 md 线程逐 tick 走 getContract 回调链) → 策略卡 Recovering
+45 分钟(underlyingReady=false,不报价不对冲,pfDelta -35 裸露)。
+
+**处置**(10:11-10:30):两次重启 + 从 17,542 文件python过滤重建 cu 专用 492 条
+(480 期权与策略 Auto-discovered 精确互验,expiredate 与旧文件零冲突)原子部署;
+订阅回落 492;10:30:35 开盘 tick 完成 Recovery。loader 会话中全市场查询 >13/s 限速
+实测需 ~40min,cron timeout 已 300→1800s;门禁下限 500→450 适配 cu 专用尺寸。
+
+**遗留**:① md 停滞代码级根因待查(getContract 回调链阻塞点);② watchdog 盲区:
+Recovering 卡死无告警(日志有心跳 PIPELINE-DARK 不触发)——待加"会话中 Recovering
+>10min"检查;③ 旧进程关停时 md 线程 getContract 段错误(关停竞态,仅日志噪声)。
+
+**后续**:恢复后 pricer 日亏恐慌门在 -353K(3.5×限值)触发 Panic 停摆(设计行为),
+日亏读数含重启后重标成分,真实亏损构成待用户复盘。
