@@ -48,6 +48,8 @@
 #include "../ListedStrikeFinder.h"
 #include "../TelemetryBus.h"
 #include "../RiskSourceRegistry.h"
+#include "../ChannelRecoveryController.h"
+#include "../QuotePipelineHost.h"
 #include "../TradingState.h"
 #include "../CffexIOStrikeFinder.h"
 #include "../DceMOStrikeFinder.h"
@@ -4222,6 +4224,112 @@ void test_oqm_counter_restore() {
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// D1 regression (2026-12-07): session-begin hook order — archive sees the OLD
+// date, but setSessionDate must precede resetPnlTrackers so that
+// restorePnlCheckpoint/restoreGarchCheckpoint (which read
+// generated/*_checkpoint_<tdate>.json via _curSessionDate) actually fire on a
+// cold start instead of silently returning on _curSessionDate==0.
+// ============================================================================
+void test_session_begin_hook_order() {
+    std::cout << "=== test_session_begin_hook_order ===" << std::endl;
+    using namespace wt_option;
+    ChannelRecoveryController crc;
+    std::vector<std::string> order;
+    ChannelRecoveryController::SessionHooks H;
+    auto rec = [&order](const char* n) { return [&order, n]() { order.push_back(n); }; };
+    H.resetClock = rec("resetClock");
+    H.openOrderJournal = [&order](uint32_t) { order.push_back("openOrderJournal"); };
+    H.enterSessionState = rec("enterSessionState");
+    H.gridSessionBegin = [&order](uint32_t) { order.push_back("gridSessionBegin"); };
+    H.otgSessionBegin = rec("otgSessionBegin");
+    H.analysisLoadDay = [&order](uint32_t) { order.push_back("analysisLoadDay"); };
+    H.restoreOqmCounters = rec("restoreOqmCounters");
+    H.resetPnlTrackers = rec("resetPnlTrackers");
+    H.archiveOrderAnomalies = rec("archiveOrderAnomalies");
+    H.setSessionDate = [&order](uint32_t d) {
+        order.push_back(std::string("setSessionDate:") + std::to_string(d));
+    };
+    H.persistHotParamsForSession = rec("persistHotParamsForSession");
+    H.resetDutyWindow = rec("resetDutyWindow");
+    H.resetMarketReadiness = rec("resetMarketReadiness");
+    H.resetRiskSignals = rec("resetRiskSignals");
+    H.scannersStart = rec("scannersStart");
+    H.sessionBeginMisc = [&order](uint32_t) { order.push_back("sessionBeginMisc"); };
+    crc.onSessionBegin(20261207, H);
+    auto idx = [&order](const std::string& n) -> size_t {
+        auto it = std::find(order.begin(), order.end(), n);
+        ASSERT_TRUE(it != order.end());
+        return static_cast<size_t>(std::distance(order.begin(), it));
+    };
+    ASSERT_TRUE(idx("archiveOrderAnomalies") < idx("setSessionDate:20261207"));
+    ASSERT_TRUE(idx("setSessionDate:20261207") < idx("resetPnlTrackers"));
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// D2 regression (2026-12-07): futures-leg stray-quote mark guard.  A carried
+// short on an illiquid contract quoted ~10% away from its own option-implied
+// forward must NOT move the portfolio PnL that feeds the PnlLimit panic gate
+// (production: cu2612 -19 marked at 100,075 vs fwd ~91k booked a -264k
+// phantom loss).  Guard on = mark skipped (last sane kept); guard off =
+// legacy pass-through.
+// ============================================================================
+void test_pnl_mark_guard() {
+    std::cout << "=== test_pnl_mark_guard ===" << std::endl;
+    using namespace wt_option;
+    auto grid = std::make_shared<OptionGrid>("TEST", "TEST.UNDER", nullptr, nullptr);
+    auto otg = std::make_shared<OptionTradingGrid>(grid);
+    auto ed = std::make_shared<ExpiryData>(202612, "TEST");
+    ed->setHedgeCode("TEST.HEDGE");
+    otg->onAddExpiry(ed);
+    auto utd = otg->getUnderlyingTradingData("TEST.HEDGE");
+    ASSERT_TRUE(utd != nullptr);
+    auto pt = utd->getPnlTracker();
+    ASSERT_TRUE(pt != nullptr);
+    pt->setMultiplier(5.0);
+    pt->initPosition(-19, 97310.0);
+    utd->setFwd(91000.0);
+    utd->setMarket(100070.0, 100080.0);   // stray quote ~10% above fwd
+
+    PositionBook book;
+    book.addFill("TEST.HEDGE", false, 19);   // short 19
+    std::unordered_set<std::string> dirty;
+    uint32_t skips = 0;
+    double warnSec = -1e9;
+
+    {   // guard ON: mark skipped, pnl untouched, skip counted
+        QuotePipelineHost::PnlMarkCtx pc;
+        pc.grid = grid.get(); pc.otg = otg.get();
+        pc.positionBook = &book; pc.dirtyOptions = &dirty;
+        pc.markGuardEnable = true; pc.markGuardMaxDev = 0.02;
+        pc.markGuardSkips = &skips; pc.markGuardWarnSec = &warnSec;
+        pc.nowSec = 100.0;
+        const double pnl = QuotePipelineHost::markAndComputePnl(pc);
+        ASSERT_TRUE(std::fabs(pnl) < 1e-9);
+        ASSERT_EQ(skips, 1u);
+    }
+    {   // guard OFF: legacy behavior — the same mark flows through
+        QuotePipelineHost::PnlMarkCtx pc;
+        pc.grid = grid.get(); pc.otg = otg.get();
+        pc.positionBook = &book; pc.dirtyOptions = &dirty;
+        pc.markGuardEnable = false;
+        const double pnl = QuotePipelineHost::markAndComputePnl(pc);
+        // -19 x (100075 - 97310) x 5 = -262,675
+        ASSERT_TRUE(std::fabs(pnl - (-262675.0)) < 1.0);
+    }
+    {   // guard ON but no fwd reference: fail-open (mark flows)
+        utd->setFwd(0.0);
+        QuotePipelineHost::PnlMarkCtx pc;
+        pc.grid = grid.get(); pc.otg = otg.get();
+        pc.positionBook = &book; pc.dirtyOptions = &dirty;
+        pc.markGuardEnable = true; pc.markGuardMaxDev = 0.02;
+        const double pnl = QuotePipelineHost::markAndComputePnl(pc);
+        ASSERT_TRUE(std::fabs(pnl - (-262675.0)) < 1.0);
+    }
+    std::cout << "  PASS" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "WtOptionCore Enhancement Module Tests" << std::endl;
@@ -4252,6 +4360,8 @@ int main() {
     test_listed_strike_finder();
     test_telemetry_bus();
     test_risk_source_registry();
+    test_session_begin_hook_order();
+    test_pnl_mark_guard();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

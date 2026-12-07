@@ -522,6 +522,15 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         _riskLimitsEx.maxGamma = riskCfg->has("maxGamma") ? riskCfg->getDouble("maxGamma") : 100;
         _riskLimitsEx.maxVega = riskCfg->has("maxVega") ? riskCfg->getDouble("maxVega") : 10000;
         _riskLimitsEx.maxLossPerDay = riskCfg->has("maxLossPerDay") ? riskCfg->getDouble("maxLossPerDay") : 100000;
+        // D2 (2026-12-07): futures-leg PnL mark sanity guard — skip marks
+        // whose mid deviates from the contract's option-implied forward by
+        // more than maxDev (stray illiquid quotes must not reach the
+        // PnlLimit panic gate).  Default off; production enables it.
+        _pnlMarkGuardEnable = riskCfg->has("pnlMarkGuardEnable") ? riskCfg->getBoolean("pnlMarkGuardEnable") : false;
+        _pnlMarkGuardMaxDev = riskCfg->has("pnlMarkGuardMaxDev") ? riskCfg->getDouble("pnlMarkGuardMaxDev") : 0.02;
+        if (_pnlMarkGuardEnable)
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "PnL mark guard enabled: maxDev={:.1f}%", _pnlMarkGuardMaxDev * 100.0);
         // B3: short option limits (0 = disabled)
         _riskLimitsEx.maxShortCallPerSymbol = riskCfg->has("maxShortCallPerSymbol") ? riskCfg->getInt32("maxShortCallPerSymbol") : 0;
         _riskLimitsEx.maxShortPutPerSymbol = riskCfg->has("maxShortPutPerSymbol") ? riskCfg->getInt32("maxShortPutPerSymbol") : 0;
@@ -2485,6 +2494,11 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 pc.scanCoord = &_scanCoord;
                 pc.attrPub = _attrPub.get();
                 pc.collectAttrs = collectAttrs;
+                pc.markGuardEnable = _pnlMarkGuardEnable;
+                pc.markGuardMaxDev = _pnlMarkGuardMaxDev;
+                pc.markGuardSkips = &_pnlMarkGuardSkips;
+                pc.markGuardWarnSec = &_pnlMarkGuardWarnSec;
+                pc.nowSec = now;
                 portfolioPnl = wt_option::QuotePipelineHost::markAndComputePnl(pc);
             }
 
@@ -2513,7 +2527,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // Feed PnlLimitSignal with portfolio PnL. L3 (live-pressure-test
             // -review 12-01): evaluated every gated batch (idempotent Panic
             // latch). §3.1 step 5e: delegated to QuotePipelineHost.
-            wt_option::QuotePipelineHost::feedPnlLimitSignal(_compositePricer.get(), portfolioPnl);
+            // D3 (2026-12-07): suppress the feed while position seeds are
+            // still landing after a (re)start — partial-seed readings swing
+            // wildly (observed +39.9k → -353k within 3s at the 10:30 reopen)
+            // and the idempotent Panic latch would lock on a transient.
+            // _pnlPendingInit drains within seconds of the first ticks.
+            if (_pnlPendingInit.empty())
+                wt_option::QuotePipelineHost::feedPnlLimitSignal(_compositePricer.get(), portfolioPnl);
 
             // Stress results are published only after the generic panic
             // propagation/recovery block above. Publishing beside async volfit
@@ -4609,8 +4629,29 @@ void HftOptionStrategy::markCarriedPositions()
         auto utd = kv.second;
         if (!utd) continue;
         auto pt = utd->getPnlTracker();
-        if (pt->getPosition() != 0 && utd->getBid() > 0 && utd->getAsk() > 0)
+        if (pt->getPosition() != 0 && utd->getBid() > 0 && utd->getAsk() > 0) {
+            // D2 (2026-12-07): same stray-quote guard as the fused PnL pass —
+            // this ungated pre-mark feeds checkRiskLimitsEx and would poison
+            // the daily-loss check even with the fused-pass guard in place.
+            if (_pnlMarkGuardEnable) {
+                const double fwd = utd->getFwd();
+                const double mid = (utd->getBid() + utd->getAsk()) * 0.5;
+                if (fwd > 0 && mid > 0 &&
+                    std::fabs(mid - fwd) / fwd > _pnlMarkGuardMaxDev) {
+                    ++_pnlMarkGuardSkips;
+                    const double nowG = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+                    if (nowG - _pnlMarkGuardWarnSec >= 60.0) {
+                        _pnlMarkGuardWarnSec = nowG;
+                        WTSLogger::log_by_cat("om_risk", LL_WARN,
+                            "PnL mark guard: {} mid {:.1f} deviates {:.1f}% from fwd {:.1f} — mark frozen (last sane kept, {} skips)",
+                            kv.first, mid, std::fabs(mid - fwd) / fwd * 100.0,
+                            fwd, _pnlMarkGuardSkips);
+                    }
+                    continue;
+                }
+            }
             pt->onPriceUpdate(utd->getBid(), utd->getAsk());
+        }
     }
     for (const auto& od : _grid->getAllOptions()) {
         if (!od) continue;
@@ -4625,6 +4666,13 @@ void HftOptionStrategy::markCarriedPositions()
 void HftOptionStrategy::checkRiskLimitsEx()
 {
     if (!_risk) { _limitsBreached = false; return; }
+
+    // D3 (2026-12-07): skip the daily-loss/greeks evaluation while position
+    // seeds are still landing after a (re)start — partial-seed readings are
+    // transient garbage (observed +39.9k → -353k within 3s) and would latch
+    // spurious breach/severity state.  The window is seconds; the PnlLimit
+    // feed carries the same guard at its call site.
+    if (!_pnlPendingInit.empty()) return;
 
     auto pg = _risk->getPositionGreeks();
     if (!pg) { _limitsBreached = false; return; }

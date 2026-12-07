@@ -136,9 +136,16 @@ public:
         H.otgSessionBegin();
         H.analysisLoadDay(tdate);
         H.restoreOqmCounters();
-        H.resetPnlTrackers();
+        // D1 fix (2026-12-07): archiveOrderAnomalies reports the PREVIOUS
+        // session's counters, so it must run before the date flips; but
+        // resetPnlTrackers → restorePnlCheckpoint/restoreGarchCheckpoint
+        // read generated/*_checkpoint_<tdate>.json via _curSessionDate and
+        // silently no-op'd on every cold start while the date was still 0
+        // (restore never fired in production).  Order: archive(old date) →
+        // setSessionDate(new) → resetPnlTrackers(restore sees new date).
         H.archiveOrderAnomalies();
         H.setSessionDate(tdate);
+        H.resetPnlTrackers();
         H.persistHotParamsForSession();
         H.resetDutyWindow();
         H.resetMarketReadiness();

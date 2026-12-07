@@ -647,6 +647,13 @@ private:
     uint32_t _redRejectsSinceFill = 0;   // rejected subset of the above
     double _redFailAlertLastSec = -1e9;  // last operator alert for the failed channel
     double _pnlDiagLastSec = -1e9;       // ⑤: last PnL-chain reconciliation diag (60s rate limit)
+    // D2 (2026-12-07): futures-leg stray-quote mark guard (config-gated,
+    // default off — enabled in production config).  See QuotePipelineHost
+    // PnlMarkCtx for the mechanism.
+    bool _pnlMarkGuardEnable = false;
+    double _pnlMarkGuardMaxDev = 0.02;
+    uint32_t _pnlMarkGuardSkips = 0;
+    double _pnlMarkGuardWarnSec = -1e9;
     bool _oqmCountersRestored = false;   // L2b: same-day counter restore runs once, on first channel_ready
     double _pnlSplitLastSec = -1e9;      // L3: last book-vs-full PnL split log (60s rate limit)
     bool _panicCheckerEnable = true;     // v4.1 P2: fill-price checker panic switch
