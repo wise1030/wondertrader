@@ -1161,7 +1161,10 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     // Subscribe to per-expiry underlying contracts (multi-series scenario)
     std::set<std::string> perExpiryUnderlyingCodes;
     for (const auto& [exp, ec] : _expiryConfigs) {
-        std::string ulCode = ec.underlyingCode.empty() ? _underlyingCode : ec.underlyingCode;
+        std::string ulCode = !ec.underlyingCode.empty() ? ec.underlyingCode
+            : (!ec.hedgeCode.empty() ? ec.hedgeCode : _underlyingCode);
+        // 12-07: hedgeCode (the month's own future) preferred over the global
+        // underlying as pricing anchor — same audit as the wiring block below.
         if (ulCode.empty()) {
             WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                 "Expiry {} has NO pricing underlying (neither expiries[].underlyingCode "
@@ -1842,9 +1845,17 @@ void HftOptionStrategy::setupPricer()
         // Per-expiry underlying code registration.
         // P2/G3: an EXPLICIT expiries[].underlyingCode is exclusive — the
         // global underlying tick no longer overwrites this expiry's price.
-        // An empty per-expiry code falls back to the global underlying.
+        // 12-07 (202702-fwd-audit): a configured hedgeCode IS the month's own
+        // future (SHFE one-futures-one-expiry) — use it as the pricing
+        // underlying before falling back to the GLOBAL one.  Months with
+        // hedgeCode but empty underlyingCode (202702/03/04) previously fed
+        // the global cu2612 (SimNow stray ~100k) into their forward pool as
+        // the futures-leg contributor: 2702 fwd 95.3k vs market-parity
+        // ~91.7k — theos shifted +3.5k across ALL strikes (C over, P under).
         if (!ec.underlyingCode.empty()) {
             _grid->setExpiryOwnUnderlying(exp, ec.underlyingCode);
+        } else if (!ec.hedgeCode.empty()) {
+            _grid->setExpiryOwnUnderlying(exp, ec.hedgeCode);
         } else if (!_underlyingCode.empty()) {
             _grid->setExpiryUnderlying(exp, _underlyingCode);
         }
