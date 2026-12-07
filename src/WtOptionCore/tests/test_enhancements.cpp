@@ -4298,6 +4298,8 @@ void test_unconfigured_expiry_derivation() {
         "SHFE.cu2705.C.78000", "SHFE.cu2705.P.78000",
         "SHFE.cu2710.P.98000",
         "SHFE.cu2612.C.90000",
+        "SHFE.cu27X5.C.78000",   // non-digit month → unparseable, no expiry
+        "SHFE.cu270.C.78000",    // 3-digit month → unparseable, no expiry
     };
     HftOptionStrategy::deriveUnconfiguredExpiryConfigs(configs, codes, "SHFE", "cu");
 
@@ -4309,6 +4311,8 @@ void test_unconfigured_expiry_derivation() {
     ASSERT_TRUE(configs[202710].hedgeCode == "SHFE.cu.2710");
     ASSERT_TRUE(configs.count(202612) == 1);
     ASSERT_TRUE(configs[202612].hedgeCode == "SHFE.cu.2612");
+    // unparseable months must NOT create expiries (no global fallback)
+    ASSERT_TRUE(configs.count(202715) == 0);
     // discovery defaults NEVER enable quoting
     ASSERT_TRUE(configs[202705].enable == false);
     ASSERT_TRUE(configs[202612].enable == false);
@@ -4316,7 +4320,45 @@ void test_unconfigured_expiry_derivation() {
     ASSERT_TRUE(configs[202701].enable == true);
     ASSERT_TRUE(configs[202701].hedgeCode == "SHFE.cu.2701");
 
+    // normalizeExpiryConfigs (2026-12-07 design rule): hedgeCode defaults to
+    // underlyingCode; missing underlyingCode = config error (returned).
+    std::map<uint32_t, HftOptionStrategy::ExpiryConfig> norm;
+    HftOptionStrategy::ExpiryConfig ok;
+    ok.underlyingCode = "SHFE.cu.2701";       // hedgeCode left empty on purpose
+    norm[202701] = ok;
+    HftOptionStrategy::ExpiryConfig bad;
+    bad.hedgeCode = "SHFE.cu.2702";           // underlying missing → error
+    norm[202702] = bad;
+    const auto miss = HftOptionStrategy::normalizeExpiryConfigs(norm);
+    ASSERT_TRUE(miss.size() == 1 && miss[0] == 202702);
+    ASSERT_TRUE(norm[202701].hedgeCode == "SHFE.cu.2701");   // defaulted
+    ASSERT_TRUE(norm[202702].hedgeCode == "SHFE.cu.2702");   // untouched
+
     std::cout << "  own-month derivation + explicit-entry precedence OK" << std::endl;
+}
+
+void test_grid_reject_unregistered_expiry() {
+    std::cout << "=== test_grid_reject_unregistered_expiry ===" << std::endl;
+    using namespace wt_option;
+    // 2026-12-07 design rule (per-user): one-futures-one-expiry products must
+    // NOT lazily create expiries on the global-underlying fallback — options
+    // of unregistered months are rejected entirely (no expiry, no OTD, no
+    // marks).  Index-type products keep the fallback (flag stays false).
+    auto grid = std::make_shared<OptionGrid>("cu", "SHFE.cu.2612", nullptr, nullptr);
+    grid->setRejectUnregisteredExpiries(true);
+
+    // unregistered month → nullptr, NO expiry created
+    auto od1 = grid->createOption("SHFE.cu2711.C.90000");
+    ASSERT_TRUE(od1 == nullptr);
+    ASSERT_TRUE(grid->getExpiryData(202711) == nullptr);
+
+    // registered own-month underlying → option created normally
+    grid->setExpiryOwnUnderlying(202711, "SHFE.cu.2711");
+    auto od2 = grid->createOption("SHFE.cu2711.C.90000");
+    ASSERT_TRUE(od2 != nullptr);
+    ASSERT_TRUE(grid->getExpiryData(202711) != nullptr);
+
+    std::cout << "  reject/allow lazy expiry creation OK" << std::endl;
 }
 
 void test_pnl_limit_latch_clear() {
@@ -4470,6 +4512,7 @@ int main() {
     test_pnl_mark_guard();
     test_pnl_limit_latch_clear();
     test_unconfigured_expiry_derivation();
+    test_grid_reject_unregistered_expiry();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

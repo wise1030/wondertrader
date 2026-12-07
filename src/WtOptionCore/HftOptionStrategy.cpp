@@ -799,6 +799,7 @@ void HftOptionStrategy::deriveUnconfiguredExpiryConfigs(
 {
     if (exchange.empty() || futuresProduct.empty()) return;
     std::map<uint32_t, std::string> months;   // expiry → YYMM tag e.g. "2705"
+    std::vector<std::string> unparseable;
     for (const auto& code : optionCodes) {
         // SHFE.cu2705.C.78000 → middle token "cu2705" → digits "2705"
         const auto pos1 = code.find('.');
@@ -810,7 +811,14 @@ void HftOptionStrategy::deriveUnconfiguredExpiryConfigs(
         const std::string mid = code.substr(pos1 + 1, pos2 - pos1 - 1);
         size_t d = 0;
         while (d < mid.size() && !std::isdigit(static_cast<unsigned char>(mid[d]))) ++d;
-        if (d >= mid.size() || mid.size() - d != 4) continue;
+        bool allDigits = d < mid.size();
+        for (size_t i = d; i < mid.size(); ++i) {
+            if (!std::isdigit(static_cast<unsigned char>(mid[i]))) { allDigits = false; break; }
+        }
+        if (!allDigits || mid.size() - d != 4) {
+            unparseable.push_back(code);   // design rule: no expiry for it
+            continue;
+        }
         const std::string mm = mid.substr(d);
         // Option-code month tag is YYMM ("2705" = 2027-05); expiry config
         // keys are YYYYMM (202705) — match the expiries[] keying.
@@ -829,6 +837,37 @@ void HftOptionStrategy::deriveUnconfiguredExpiryConfigs(
             "Unconfigured option month {} — derived own futures hedge/underlying {} (enable=false)",
             exp, ownFut);
     }
+    if (!unparseable.empty()) {
+        std::string lst;
+        for (const auto& c : unparseable) { lst += " "; lst += c; }
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "{} option codes with unparseable contract month — NO expiry created for them (per design: no global-underlying fallback):{}",
+            unparseable.size(), lst);
+    }
+}
+
+// ============================================================================
+// normalizeExpiryConfigs (2026-12-07 design rule, per-user):
+//   1. hedgeCode empty → default to underlyingCode (the month's own future).
+//   2. underlyingCode empty → CONFIG ERROR: returned to the caller, which
+//      aborts startup (fail-fast).  The old silent fallback to the global
+//      underlying fed the front future's stray price into far-month forward
+//      pools (2702/03/04: fwd +3.5k vs market parity, theo shifted on every
+//      strike).  Pure — unit tested.
+// ============================================================================
+std::vector<uint32_t> HftOptionStrategy::normalizeExpiryConfigs(
+    std::map<uint32_t, ExpiryConfig>& configs)
+{
+    std::vector<uint32_t> missing;
+    for (auto& [exp, ec] : configs) {
+        if (ec.underlyingCode.empty()) {
+            missing.push_back(exp);
+            continue;
+        }
+        if (ec.hedgeCode.empty())
+            ec.hedgeCode = ec.underlyingCode;
+    }
+    return missing;
 }
 
 // ============================================================================
@@ -1015,6 +1054,25 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
     // Explicit expiries[] entries always win.
     deriveUnconfiguredExpiryConfigs(_expiryConfigs, _optionCodes,
                                     _exchange, _futuresProduct);
+
+    // 12-07 design rule (per-user): every expiry must carry an explicit
+    // pricing underlying — a missing one is a config error and aborts
+    // startup (fail-fast).  hedgeCode defaults to underlyingCode here.
+    {
+        const auto missing = normalizeExpiryConfigs(_expiryConfigs);
+        if (!missing.empty()) {
+            std::string lst;
+            for (auto exp : missing) lst += fmt::format(" {}", exp);
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                "CONFIG ERROR: expiry/expiries missing underlyingCode:{} —"
+                " explicit per-expiry pricing underlying required; refusing to"
+                " start (the silent global-underlying fallback fed the front"
+                " future's stray price into far-month forwards, 2026-12-07)",
+                lst);
+            throw std::runtime_error(fmt::format(
+                "HftOptionStrategy: expiries missing underlyingCode:{}", lst));
+        }
+    }
 
     setupGrid();
     setupPricer();
@@ -1234,6 +1292,12 @@ void HftOptionStrategy::setupGrid()
     _grid = std::make_shared<wt_option::OptionGrid>(
         _optionProduct, _underlyingCode, bdMgr, sessInfo);
     _grid->setMarketStaleTimeoutMs(_marketStaleTimeoutMs);
+    // 12-07 design rule (per-user): future-type products must never lazily
+    // create an expiry without a registered own-month underlying — the
+    // global-underlying fallback is reserved for index-type products (one
+    // underlying feeds all months).  An unregistered month's options are
+    // rejected: no expiry, no OTD, no marks.
+    _grid->setRejectUnregisteredExpiries(_underlyingType != "index");
 
     // Load holidays from holidays.json (same as longbeach ExchangeCalendar)
     // This is used by ExpiryData::countTradingDays when m_bdMgr is null.

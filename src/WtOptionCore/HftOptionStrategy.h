@@ -174,6 +174,13 @@ public:
         const std::vector<std::string>& optionCodes,
         const std::string& exchange, const std::string& futuresProduct);
 
+    // 12-07 design rule (per-user): every expiry MUST have an explicit
+    // pricing underlying; hedgeCode defaults to underlyingCode.  Returns the
+    // expiries missing underlyingCode (caller: fail-fast init abort).  Pure —
+    // unit tested.
+    static std::vector<uint32_t> normalizeExpiryConfigs(
+        std::map<uint32_t, ExpiryConfig>& configs);
+
 private:
     // Async event processor
     wt_option::OptionAsyncEventProcessorPtr _async;

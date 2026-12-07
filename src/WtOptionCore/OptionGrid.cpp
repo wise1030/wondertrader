@@ -426,6 +426,14 @@ OptionDataPtr OptionGrid::__createOption(const std::string& stdCode) {
     od->setInternalId(static_cast<uint32_t>(m_allOptions.size()));
 
     ExpiryDataPtr ed = __getOrCreateExpiryData(expiry);
+    if (!ed) {
+        // Reject-unregistered (2026-12-07): no expiry for this month — the
+        // option cannot be wired to pricing/marks, skip it entirely.
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
+            "OptionGrid: option {} rejected — its expiry {} has no registered underlying",
+            stdCode, expiry);
+        return nullptr;
+    }
     // 用 bdMgr 查精确到期日, 覆盖近似值
     if (m_bdMgr) {
         std::string rawCode = product + monthStr;
@@ -472,6 +480,19 @@ ExpiryDataPtr OptionGrid::__getOrCreateExpiryData(uint32_t expiry) {
     auto it = m_expiries.find(expiry);
     if (it != m_expiries.end())
         return it->second;
+
+    // 2026-12-07 design rule: no own-month underlying registered → no expiry.
+    // The global-underlying fallback below is reserved for index-type
+    // products (one underlying feeds all months); a one-futures-one-expiry
+    // product must never silently anchor an unknown month to the front
+    // future (that is the 2026-12-07 2702/03/04 forward-poisoning path).
+    if (m_rejectUnregisteredExpiries &&
+        m_expiryOwnUnderlying.find(expiry) == m_expiryOwnUnderlying.end()) {
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
+            "OptionGrid: expiry {} has no registered own-month underlying — expiry NOT created (reject-unregistered)",
+            expiry);
+        return nullptr;
+    }
 
     auto ed = std::make_shared<ExpiryData>(expiry, m_optionProduct);
     ed->setBaseDataMgr(m_bdMgr);
@@ -575,6 +596,7 @@ StrikeDataPtr OptionGrid::__findOrCreateStrike(uint32_t expiry, strike_t strike)
     }
 
     ExpiryDataPtr ed = __getOrCreateExpiryData(expiry);
+    if (!ed) return nullptr;   // reject-unregistered: propagate (2026-12-07)
     auto sd = StrikeData::createWT(ed, strike);
     vec.push_back(sd);
     m_allStrikes.push_back(sd);

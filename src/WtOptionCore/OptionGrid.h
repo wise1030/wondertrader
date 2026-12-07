@@ -247,6 +247,16 @@ public:
     }
     uint64_t getForwardStaleTimeoutUs() const { return m_forwardStaleTimeoutUs; }
 
+    /// 2026-12-07 design rule (per-user): for one-futures-one-expiry products
+    /// (underlyingType=future) an expiry with NO registered own-month
+    /// underlying must not be lazily created on the global-underlying
+    /// fallback — that fallback is exactly what fed the front future's stray
+    /// price into far-month forwards (2026-12-07 2702/03/04 audit).  When
+    /// set, __getOrCreateExpiryData returns nullptr for unregistered expiries
+    /// and options of such months are rejected (no expiry, no OTD).
+    void setRejectUnregisteredExpiries(bool b) { m_rejectUnregisteredExpiries = b; }
+    bool rejectsUnregisteredExpiries() const { return m_rejectUnregisteredExpiries; }
+
 private:
     OptionDataPtr __createOption(const std::string& stdCode);
     StrikeDataPtr __findOrCreateStrike(uint32_t expiry, strike_t strike);
@@ -295,6 +305,9 @@ private:
     std::map<uint32_t, FwdCfg> m_expiryFwdCfg;
     // P2/G3: expiries with an exclusive per-expiry pricing underlying
     std::map<uint32_t, std::string> m_expiryOwnUnderlying;
+    // 2026-12-07: reject lazy creation of unregistered expiries (future-type
+    // products) — see setRejectUnregisteredExpiries.
+    bool m_rejectUnregisteredExpiries = false;
 
     // Compute time for EMA updates
     double m_computeTime = 0;
