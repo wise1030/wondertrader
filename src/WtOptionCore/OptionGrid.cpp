@@ -740,8 +740,22 @@ StrikeDataPtr OptionGrid::getAtmStrike(uint32_t expiry) {
     ExpiryDataPtr ed = getExpiryData(expiry);
     if (ed && ed->isUnderlyingPriceValid())
         refPrice = ed->getUnderlyingPrice();
-    if (refPrice <= 0)
+    if (refPrice <= 0) {
+        // 12-07 fallback audit (A1): a REGISTERED own-month underlying with
+        // no valid price must not snap ATM off the front/global price (same
+        // poisoning mechanism as the forwardSpread fallback) — fail closed:
+        // no ATM strike → fitter/vega normalization skip this month.
+        if (m_expiryOwnUnderlying.count(expiry)) {
+            if (m_computeTime - m_ownUndInvalidWarnSec >= 60.0) {
+                m_ownUndInvalidWarnSec = m_computeTime;
+                WTSLogger::log_by_cat("om_fit", LL_WARN,
+                    "OptionGrid: expiry {} own underlying has NO valid price — ATM strike not selected (fail-closed)",
+                    expiry);
+            }
+            return nullptr;
+        }
         refPrice = getUnderlyingPrice();
+    }
     {
         std::shared_lock<std::shared_mutex> lock(m_gridMutex);
         auto fit = m_strikeFinders.find(expiry);
@@ -786,11 +800,31 @@ double OptionGrid::__getBestSyntheticPrice(const ExpiryDataPtr& ed) {
     if (!ed) return NAN;
 
     // Get underlying price (per-expiry or global)
+    // 12-07 fallback audit (A1): for one-futures-one-expiry grids, an expiry
+    // with a REGISTERED own-month underlying but no valid price must NOT
+    // silently anchor its forwardSpread on the front/global price — that is
+    // the exact mechanism that let the front future's stray price poison
+    // far-month forwards (2026-12-07 2702/03/04: fwd +3.5k vs parity).  The
+    // parity FORWARD is still computed (option mids are independent); only
+    // the spread update is skipped (setSyntheticForward keeps the last sane
+    // spread when underlyingPrice<=0) and a rate-limited WARN marks the
+    // month.  Index-type grids (no own underlyings registered) keep the
+    // global fallback — one underlying feeds all months there by design.
     double underlyingPrice = 0;
     if (ed->isUnderlyingPriceValid())
         underlyingPrice = ed->getUnderlyingPrice();
-    if (underlyingPrice <= 0)
-        underlyingPrice = getUnderlyingPrice();
+    if (underlyingPrice <= 0) {
+        if (m_expiryOwnUnderlying.count(ed->getExpiry())) {
+            if (m_computeTime - m_ownUndInvalidWarnSec >= 60.0) {
+                m_ownUndInvalidWarnSec = m_computeTime;
+                WTSLogger::log_by_cat("om_fit", LL_WARN,
+                    "OptionGrid: expiry {} own underlying has NO valid price — forwardSpread update skipped (fail-closed; parity forward still computed from option mids)",
+                    ed->getExpiry());
+            }
+        } else {
+            underlyingPrice = getUnderlyingPrice();
+        }
+    }
 
     // Put-call parity synthetic forward + optional future mid (quantbox design)
     // Both option-implied forwards and future mid participate in the same

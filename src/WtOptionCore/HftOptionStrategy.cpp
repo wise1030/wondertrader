@@ -534,6 +534,17 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         // B3: short option limits (0 = disabled)
         _riskLimitsEx.maxShortCallPerSymbol = riskCfg->has("maxShortCallPerSymbol") ? riskCfg->getInt32("maxShortCallPerSymbol") : 0;
         _riskLimitsEx.maxShortPutPerSymbol = riskCfg->has("maxShortPutPerSymbol") ? riskCfg->getInt32("maxShortPutPerSymbol") : 0;
+        // B5/B6 (2026-12-07 fallback audit): the limits above silently default
+        // when riskLimits is missing — state the EFFECTIVE values once at
+        // startup so a default-running deployment is visible in the log.
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "Risk limits effective: maxDelta={} maxGamma={} maxVega={} maxLossPerDay={} | markGuard={} (maxDev={:.1f}%) | preTradeFilters={} marginCheck={} fillPriceChecker={}",
+            _riskLimitsEx.maxDelta, _riskLimitsEx.maxGamma, _riskLimitsEx.maxVega,
+            _riskLimitsEx.maxLossPerDay,
+            _pnlMarkGuardEnable ? "on" : "OFF", _pnlMarkGuardMaxDev * 100.0,
+            _optionFilterCfg.enabled ? "on" : "off",
+            _marginCfg.enabled ? "on" : "off",
+            _panicCheckerEnable ? "on" : "off");
     }
 
     // §1.3/§2.5: unified risk-source registry (限位行动语义 = 告警-only,
@@ -731,10 +742,22 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
 void HftOptionStrategy::loadOptionExpireDates()
 {
     std::ifstream in("./common/contracts.json");
-    if (!in.is_open()) return;
+    // A6 (2026-12-07 fallback audit): a missing/corrupt contracts.json used
+    // to silently disable expired-option filtering, isExpiredExpiryMonth and
+    // hot-param pruning — the D1 family (silent no-ops incubate).  Make the
+    // degradation observable.
+    if (!in.is_open()) {
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "common/contracts.json NOT FOUND — expired-option filtering, expiry table & hot-param pruning DISABLED (silent no-op eliminated)");
+        return;
+    }
     std::stringstream ss; ss << in.rdbuf();
     rapidjson::Document d;
-    if (d.Parse(ss.str().c_str()).HasParseError()) return;
+    if (d.Parse(ss.str().c_str()).HasParseError()) {
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "common/contracts.json exists but failed to parse — expired-option filtering, expiry table & hot-param pruning DISABLED");
+        return;
+    }
 
     // The file is {"SHFE": {"cu2612C100000": {...}, ...}} (exchange → map of
     // code → contract), though a flat array of contracts is also accepted.
@@ -2361,9 +2384,18 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 }
             }
         }
-        // First tick with preClose -> initialize PnlTracker for overnight positions
-        if (tick.preClose > 0) {
-            _preCloseCache[code] = tick.preClose;   // P1-5: seed for next session begin
+        // First tick with preClose/preSettle -> initialize PnlTracker for
+        // overnight positions.
+        // 12-07 fallback audit (A2): the old hard gate on tick.preClose > 0
+        // left contracts whose ticks never carry preClose permanently
+        // un-seeded — AND blocked the checkpoint-stash consumption below
+        // (D1 layer-2 dead for those codes) AND held pnlSeedWindowOpen()
+        // open forever with the risk gates silently disabled.  Accept
+        // preSettle as the basis source (the exchange marks against it
+        // anyway); defer only when BOTH are absent, with a rate-limited
+        // WARN instead of silence.
+        if (tick.preClose > 0 || tick.preSettle > 0) {
+            _preCloseCache[code] = tick.preClose > 0 ? tick.preClose : tick.preSettle;   // P1-5: seed for next session begin
             if (_pnlPendingInit.count(code)) {
                 _pnlPendingInit.erase(code);
                 _pnlInited.insert(code);
@@ -2413,6 +2445,18 @@ void HftOptionStrategy::setupAsyncCallbacks()
                         code, pos, tick.preSettle);
                 }
                 }
+            }
+        } else if (!_pnlPendingInit.empty()) {
+            // A2: neither preClose nor preSettle on this tick — seed DEFERRED
+            // (a basis of 0 would make unrealized = full mid x pos x mult).
+            // Rate-limited WARN so the deferral is observable (the D1 family:
+            // silent no-ops incubate for months).
+            const double nowS = _timeService.nowSeconds(_ctx);
+            if (nowS - _seedDeferWarnSec >= 60.0) {
+                _seedDeferWarnSec = nowS;
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                    "PnlTracker seed deferred: {} pending code(s) and tick carries neither preClose nor preSettle (basis would be 0) — {}",
+                    _pnlPendingInit.size(), code);
             }
         }
     };
@@ -3527,6 +3571,10 @@ void HftOptionStrategy::setupAsyncCallbacks()
     cbs.on_position = [this](const std::string& code, bool isLong,
                              double prevol, double preavail,
                              double newvol, double newavail) {
+        // A3 (2026-12-07): first broker snapshot proves the snapshot channel
+        // is alive — pnlSeedWindowOpen stops treating never-reported pending
+        // codes as "unknown" from here on.
+        _brokerSnapshotSeen = true;
         // PositionBook is the sole authoritative store for long/short plus
         // prev/new availability; all net consumers read this same update.
         _positionBook.onBrokerPosition(code, isLong, prevol, preavail, newvol, newavail);
@@ -3762,8 +3810,14 @@ void HftOptionStrategy::restorePnlCheckpoint()
 // D3 (2026-12-07): the seed window that matters for the PnL-fed risk gates
 // is position codes awaiting their seed — flat codes contribute 0 whether
 // seeded or not, and illiquid flat options may not tick for minutes.
+// 12-07 fallback audit (A3): before the FIRST broker snapshot lands, the
+// per-code checks below would classify every pending code as flat
+// (book cleared by channel_ready, _snapshotPos empty) and the gates
+// would consume partial-seed readings — the exact incident-(b) window.
+// Keep the gates blind until the snapshot channel is proven alive.
 bool HftOptionStrategy::pnlSeedWindowOpen() const
 {
+    if (!_brokerSnapshotSeen && !_pnlPendingInit.empty()) return true;
     for (const auto& code : _pnlPendingInit) {
         auto it = _snapshotPos.find(code);
         if (it != _snapshotPos.end() && it->second != 0) return true;

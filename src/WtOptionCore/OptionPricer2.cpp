@@ -1005,6 +1005,15 @@ void OptionPricer2::__computeValue(OptionData* otm, OptionData* itm)
     double theoVol = (gvv_weight <= 1e-12) ? vol2
                    : (gvv_weight >= 1.0 - 1e-12) ? vol
                    : gvv_weight * vol + (1.0 - gvv_weight) * vol2;
+    if (!std::isfinite(theoVol)) {
+        // A4 (2026-12-07 fallback audit): mirror the serial-path guard —
+        // std::max(0.01, NaN) returns 0.01 (NaN compares false) and would
+        // silently price every option of the pair off a fake 1% vol.
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
+            "OptionPricer2: non-finite theoVol for {} (parallel path, gvv_weight={}) — skip pricing",
+            otm->getCode(), gvv_weight);
+        return;   // both values already marked priced=false above
+    }
     otmvals.m_theoVol = std::max(0.01, theoVol);
     itmvals.m_theoVol = std::max(0.01, theoVol);
 

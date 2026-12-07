@@ -15,6 +15,7 @@
 #pragma once
 
 #include "PnlTracker.h"
+#include "WTSLogger.h"
 
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
@@ -61,12 +62,22 @@ public:
     static StateMap read(const std::string& path) {
         StateMap states;
         std::ifstream in(path);
+        // A5 (2026-12-07 fallback audit): a MISSING file is normal (first run
+        // / cleaned generated/) and stays silent; a file that EXISTS but
+        // cannot be parsed means the checkpoint data is there and lost —
+        // that distinction MUST be observable (the D1 family: silent no-ops
+        // incubate for months).
         if (!in.is_open()) return states;
         std::string text((std::istreambuf_iterator<char>(in)),
                          std::istreambuf_iterator<char>());
         rapidjson::Document doc;
         doc.Parse(text.c_str());
-        if (doc.HasParseError() || !doc.IsObject()) return states;
+        if (doc.HasParseError() || !doc.IsObject()) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "PnlCheckpoint: {} exists but failed to parse — checkpoint state LOST (preSettle seeds will zero the day's realized PnL)",
+                path);
+            return states;
+        }
         for (auto it = doc.MemberBegin(); it != doc.MemberEnd(); ++it) {
             if (!it->value.IsObject()) continue;
             PnlTracker::Checkpoint cp;

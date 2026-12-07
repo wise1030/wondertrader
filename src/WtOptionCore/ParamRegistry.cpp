@@ -204,8 +204,15 @@ size_t ParamRegistry::replayHotParams(
     // Batch 3 (§E): decode via HotParamStore — v1 bare numbers and v2
     // {"v","ts","by"} objects both feed the replay; the file's stamps are
     // adopted into stamps so provenance (ts/by) survives restarts.
+    // A5 (2026-12-07 fallback audit): a missing file is normal on first run
+    // (silent); a file that exists but cannot be DECODED means operator-tuned
+    // values are being lost — that must be observable, not silent.
     auto f = hotparam::decodeHotParams(ss.str());
-    if (!f.ok) return 0;
+    if (!f.ok) {
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "hot_params.json exists but failed to decode — hot params NOT restored (operator-tuned values lost this restart)");
+        return 0;
+    }
 
     size_t applied = 0;
     m_replaying = true;   // P2: suppress alert toasts during replay

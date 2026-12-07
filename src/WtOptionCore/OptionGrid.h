@@ -308,6 +308,9 @@ private:
     // 2026-12-07: reject lazy creation of unregistered expiries (future-type
     // products) — see setRejectUnregisteredExpiries.
     bool m_rejectUnregisteredExpiries = false;
+    // 12-07 fallback audit (A1): rate-limit for the own-underlying-invalid
+    // WARNs (shared clock: m_computeTime seconds).
+    double m_ownUndInvalidWarnSec = -1e9;
 
     // Compute time for EMA updates
     double m_computeTime = 0;
