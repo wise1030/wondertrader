@@ -602,6 +602,15 @@ private:
     // §2.3 follow-up: positions restored from the PnL checkpoint, awaiting
     // cross-check against the first broker snapshot (one-shot per contract).
     std::unordered_map<std::string, int32_t> _pnlRestoredPos;
+    // D1 layer-2 (2026-12-07): checkpoint states stashed at session begin.
+    // OTDs are created lazily on first ticks, so most trackers do not exist
+    // when restorePnlCheckpoint runs — the first-tick init path applies the
+    // stashed state per code instead of the preSettle seed.
+    std::map<std::string, wt_option::PnlTracker::Checkpoint> _pendingCheckpointStates;
+    /// D3 (2026-12-07): true while any position-carrying code is still
+    /// waiting for its first-tick seed — risk gates fed by portfolio PnL
+    /// must not evaluate the transient partial-seed reading.
+    bool pnlSeedWindowOpen() const;
 
     // Phase 2: scenario stress (delta-gamma-vega-theta) on the portfolio book
     wt_option::StressAnalyzer _stress;       // immutable scenario source after init

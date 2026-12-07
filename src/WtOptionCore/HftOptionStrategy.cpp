@@ -2225,6 +2225,24 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (_pnlPendingInit.count(code)) {
                 _pnlPendingInit.erase(code);
                 _pnlInited.insert(code);
+                auto cpIt = _pendingCheckpointStates.find(code);
+                if (cpIt != _pendingCheckpointStates.end()) {
+                    // D1 layer-2 (2026-12-07): late-created tracker — apply
+                    // the stashed checkpoint (realized + true cost basis)
+                    // instead of the preSettle seed.
+                    const auto& cp = cpIt->second;
+                    if (_otg) {
+                        auto utd = _otg->getUnderlyingTradingData(code);
+                        if (utd) utd->getPnlTracker()->restoreState(cp);
+                        auto otd = _otg->getTradingData(code);
+                        if (otd) otd->getPnlTracker()->restoreState(cp);
+                    }
+                    _pnlRestoredPos[code] = cp.position;
+                    if (cp.position != 0 || cp.realizedPnl != 0)
+                        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                            "PnlTracker restore {} pos={} basis(checkpoint)={} realized={}",
+                            code, cp.position, cp.costBasis, cp.realizedPnl);
+                } else {
                 // 12-02 UI audit: seed from the broker-SNAPSHOT position, not
                 // the live book — a reconnect session-begin re-arms this init
                 // while channel_ready's clearAll has emptied the book but the
@@ -2251,6 +2269,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "PnlTracker init {} pos={} basis(preSettle)={}",
                         code, pos, tick.preSettle);
+                }
                 }
             }
         }
@@ -2531,8 +2550,10 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // still landing after a (re)start — partial-seed readings swing
             // wildly (observed +39.9k → -353k within 3s at the 10:30 reopen)
             // and the idempotent Panic latch would lock on a transient.
-            // _pnlPendingInit drains within seconds of the first ticks.
-            if (_pnlPendingInit.empty())
+            // pnlSeedWindowOpen() only counts position-carrying codes:
+            // illiquid FLAT options may not tick for minutes and must not
+            // hold the gate blind.
+            if (!pnlSeedWindowOpen())
                 wt_option::QuotePipelineHost::feedPnlLimitSignal(_compositePricer.get(), portfolioPnl);
 
             // Stress results are published only after the generic panic
@@ -3565,14 +3586,22 @@ void HftOptionStrategy::restorePnlCheckpoint()
     auto states = wt_option::PnlCheckpoint::read(
         fmt::format("generated/pnl_checkpoint_{}.json", _curSessionDate));
     if (states.empty()) return;
-    size_t restored = 0;
+    // D1 layer-2 (2026-12-07): OTDs are created lazily on the first ticks,
+    // so at session begin nearly all trackers do not exist yet (production:
+    // restored==0 on every restart even after the hook-order fix).  Stash
+    // the states — the first-tick init path applies them per code in place
+    // of the preSettle seed.  Trackers that DO exist are restored now and
+    // removed from _pnlPendingInit so the first-tick seed cannot wipe them.
+    _pendingCheckpointStates = states;
+    size_t applied = 0;
     auto restoreOne = [&](const std::string& code, wt_option::PnlTrackerPtr pt) {
         auto it = states.find(code);
         if (it == states.end() || !pt) return;
         pt->restoreState(it->second);
         _pnlInited.insert(code);   // broker snapshot must not re-init and wipe it
+        _pnlPendingInit.erase(code);
         _pnlRestoredPos[code] = it->second.position;   // §2.3 follow-up: cross-check
-        ++restored;
+        ++applied;
     };
     if (_otg) {
         for (const auto& pair : _otg->getAllUnderlyingTradingData())
@@ -3583,10 +3612,22 @@ void HftOptionStrategy::restorePnlCheckpoint()
             if (od && od->getTradingData())
                 restoreOne(od->getCode(), od->getTradingData()->getPnlTracker());
     }
-    if (restored > 0)
-        WTSLogger::log_by_cat("om_recovery", LL_INFO,
-            "PnL checkpoint restored: {} contracts (same-day restart, realized PnL preserved)",
-            restored);
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+        "PnL checkpoint loaded: {} states ({} applied at session begin, rest on first tick)",
+        states.size(), applied);
+}
+
+// D3 (2026-12-07): the seed window that matters for the PnL-fed risk gates
+// is position codes awaiting their seed — flat codes contribute 0 whether
+// seeded or not, and illiquid flat options may not tick for minutes.
+bool HftOptionStrategy::pnlSeedWindowOpen() const
+{
+    for (const auto& code : _pnlPendingInit) {
+        auto it = _snapshotPos.find(code);
+        if (it != _snapshotPos.end() && it->second != 0) return true;
+        if (_positionBook.net(code) != 0) return true;
+    }
+    return false;
 }
 
 // ============================================================================
@@ -4670,9 +4711,9 @@ void HftOptionStrategy::checkRiskLimitsEx()
     // D3 (2026-12-07): skip the daily-loss/greeks evaluation while position
     // seeds are still landing after a (re)start — partial-seed readings are
     // transient garbage (observed +39.9k → -353k within 3s) and would latch
-    // spurious breach/severity state.  The window is seconds; the PnlLimit
+    // spurious breach/severity state.  Position codes only; the PnlLimit
     // feed carries the same guard at its call site.
-    if (!_pnlPendingInit.empty()) return;
+    if (pnlSeedWindowOpen()) return;
 
     auto pg = _risk->getPositionGreeks();
     if (!pg) { _limitsBreached = false; return; }
