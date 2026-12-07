@@ -5979,13 +5979,39 @@ void HftOptionStrategy::registerCommands()
             return 0;
         }
         uint32_t n = 0;
+        // 2026-12-08 (operator cancel-all covers futures): B12 keeps futures
+        // live in AUTOMATIC cancel-only passes (they are the hedge leg), but
+        // an explicit operator cancel-all must pull the futures quotes too —
+        // force-cancel every futures OQM by direct staging.
+        if (_otg) {
+            for (const auto& kv : _otg->getAllUnderlyingTradingData()) {
+                auto utd = kv.second;
+                if (utd) n += static_cast<uint32_t>(std::max(0, utd->updateOrders(true)));
+            }
+        }
+        // Belt-and-braces: per-localid cancels for anything with an issued
+        // id the OQM staging did not own (e.g. DeltaHedger orders, sweep
+        // survivors).  A FAILED per-id cancel (returns false — order not
+        // known to the trader layer, e.g. a CTP-rejected insert) counts as 0
+        // but leaves the sweep below as the catch-all.
         for (const auto& kv : _orderRegistry.orders()) {
             const auto& rec = kv.second;
             if (rec.done || rec.rejected) continue;
             if (executeCancel(kv.first)) ++n;
         }
+        // Last-resort exchange-wide sweep when per-id cancels all failed
+        // (e.g. registry records whose inserts were rejected field-level and
+        // never terminalised — observed 2026-12-07 23:24 SHFE.cu.2702).
+        if (n == 0 && _ctx) {
+            const OrderIDs swept = _ctx->stra_cancel_all("");
+            n += static_cast<uint32_t>(swept.size());
+            if (!swept.empty())
+                WTSLogger::log_by_cat("om_cmd", LL_INFO,
+                    "UI CANCELALL: per-id cancels failed — exchange-wide sweep issued {}",
+                    swept.size());
+        }
         WTSLogger::log_by_cat("om_cmd", LL_INFO,
-            "UI CANCELALL: {} cancels issued", n);
+            "UI CANCELALL: {} cancels issued (incl. futures legs)", n);
         return n;
     };
     _cmdHandlers.registerAll(_cmdBus, std::move(hooks));
