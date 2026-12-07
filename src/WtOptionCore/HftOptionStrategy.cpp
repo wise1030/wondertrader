@@ -4741,19 +4741,35 @@ void HftOptionStrategy::markCarriedPositions()
             // D2 (2026-12-07): same stray-quote guard as the fused PnL pass —
             // this ungated pre-mark feeds checkRiskLimitsEx and would poison
             // the daily-loss check even with the fused-pass guard in place.
+            // Reference: option-implied fwd; on warm-up (fwd=0) fall back to
+            // the seeded basis (preSettle/checkpoint); no reference at all →
+            // fail closed (14:00 restart marked cu2612 at the stray price in
+            // the fwd=0 window — unguarded mark produced a -356K reading).
             if (_pnlMarkGuardEnable) {
-                const double fwd = utd->getFwd();
                 const double mid = (utd->getBid() + utd->getAsk()) * 0.5;
-                if (fwd > 0 && mid > 0 &&
-                    std::fabs(mid - fwd) / fwd > _pnlMarkGuardMaxDev) {
+                double ref = utd->getFwd();
+                const char* refSrc = "fwd";
+                if (ref <= 0) {
+                    ref = pt->getLastFillPrice();
+                    refSrc = "basis";
+                }
+                const bool noRef = ref <= 0;
+                const double dev = (noRef || mid <= 0)
+                    ? 0.0 : std::fabs(mid - ref) / ref;
+                if (mid > 0 && (noRef || dev > _pnlMarkGuardMaxDev)) {
                     ++_pnlMarkGuardSkips;
                     const double nowG = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
                     if (nowG - _pnlMarkGuardWarnSec >= 60.0) {
                         _pnlMarkGuardWarnSec = nowG;
-                        WTSLogger::log_by_cat("om_risk", LL_WARN,
-                            "PnL mark guard: {} mid {:.1f} deviates {:.1f}% from fwd {:.1f} — mark frozen (last sane kept, {} skips)",
-                            kv.first, mid, std::fabs(mid - fwd) / fwd * 100.0,
-                            fwd, _pnlMarkGuardSkips);
+                        if (noRef)
+                            WTSLogger::log_by_cat("om_risk", LL_WARN,
+                                "PnL mark guard: {} mid {:.1f} has NO reference (fwd=0, basis=0) — mark frozen fail-closed",
+                                kv.first, mid);
+                        else
+                            WTSLogger::log_by_cat("om_risk", LL_WARN,
+                                "PnL mark guard: {} mid {:.1f} deviates {:.1f}% from {} {:.1f} — mark frozen (last sane kept, {} skips)",
+                                kv.first, mid, dev * 100.0, refSrc,
+                                ref, _pnlMarkGuardSkips);
                     }
                     continue;
                 }

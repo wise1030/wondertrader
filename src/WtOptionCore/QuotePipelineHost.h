@@ -175,7 +175,9 @@ public:
         // straight into the PnlLimit panic gate.  When the futures mid
         // deviates from the contract's own (option-implied) forward by more
         // than maxDev the update is SKIPPED (last sane mark kept) and a
-        // rate-limited WARN is emitted.  fwd<=0 (no reference) = no guard.
+        // rate-limited WARN is emitted.  fwd<=0 falls back to the tracker's
+        // seeded basis (preSettle/checkpoint); with NO reference at all the
+        // mark is fail-closed (skipped) — unmarkable beats unguarded.
         bool markGuardEnable = false;
         double markGuardMaxDev = 0.02;
         uint32_t* markGuardSkips = nullptr;      // cumulative skip counter
@@ -203,19 +205,38 @@ public:
                     utd->getBid() > 0 && utd->getAsk() > 0) {
                     bool skipMark = false;
                     if (c.markGuardEnable) {
-                        const double fwd = utd->getFwd();
                         const double mid = (utd->getBid() + utd->getAsk()) * 0.5;
-                        if (fwd > 0 && mid > 0 &&
-                            std::fabs(mid - fwd) / fwd > c.markGuardMaxDev) {
+                        // Reference: option-implied fwd; when fwd is not yet
+                        // computed (restart warm-up) fall back to the tracker's
+                        // seeded basis (preSettle/checkpoint) so the guard is
+                        // never blind — a fwd=0 window used to mark cu2612 at
+                        // the stray SimNow price unguarded (-356K reading at
+                        // the 14:00 restart).  No reference at all → fail
+                        // closed (skip): unmarkable is safer than unguarded.
+                        double ref = utd->getFwd();
+                        const char* refSrc = "fwd";
+                        if (ref <= 0) {
+                            ref = utd->getPnlTracker()->getLastFillPrice();
+                            refSrc = "basis";
+                        }
+                        const bool noRef = ref <= 0;
+                        const double dev = (noRef || mid <= 0)
+                            ? 0.0 : std::fabs(mid - ref) / ref;
+                        if (mid > 0 && (noRef || dev > c.markGuardMaxDev)) {
                             skipMark = true;
                             if (c.markGuardSkips) ++(*c.markGuardSkips);
                             if (c.markGuardWarnSec &&
                                 c.nowSec - *c.markGuardWarnSec >= 60.0) {
                                 *c.markGuardWarnSec = c.nowSec;
-                                WTSLogger::log_by_cat("om_risk", LL_WARN,
-                                    "PnL mark guard: {} mid {:.1f} deviates {:.1f}% from fwd {:.1f} — mark frozen (last sane kept, {} skips)",
-                                    pair.first, mid, std::fabs(mid - fwd) / fwd * 100.0,
-                                    fwd, c.markGuardSkips ? *c.markGuardSkips : 0);
+                                if (noRef)
+                                    WTSLogger::log_by_cat("om_risk", LL_WARN,
+                                        "PnL mark guard: {} mid {:.1f} has NO reference (fwd=0, basis=0) — mark frozen fail-closed",
+                                        pair.first, mid);
+                                else
+                                    WTSLogger::log_by_cat("om_risk", LL_WARN,
+                                        "PnL mark guard: {} mid {:.1f} deviates {:.1f}% from {} {:.1f} — mark frozen (last sane kept, {} skips)",
+                                        pair.first, mid, dev * 100.0, refSrc,
+                                        ref, c.markGuardSkips ? *c.markGuardSkips : 0);
                             }
                         }
                     }

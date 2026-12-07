@@ -4400,14 +4400,38 @@ void test_pnl_mark_guard() {
         // -19 x (100075 - 97310) x 5 = -262,675
         ASSERT_TRUE(std::fabs(pnl - (-262675.0)) < 1.0);
     }
-    {   // guard ON but no fwd reference: fail-open (mark flows)
+    {   // guard ON, fwd=0 warm-up window: basis fallback (preSettle seed
+        // 97310) still catches the stray — |100075-97310|/97310 = 2.8% > 2%
+        // (2026-12-07 14:00 restart: fwd=0 window marked cu2612 unguarded).
         utd->setFwd(0.0);
         QuotePipelineHost::PnlMarkCtx pc;
         pc.grid = grid.get(); pc.otg = otg.get();
         pc.positionBook = &book; pc.dirtyOptions = &dirty;
         pc.markGuardEnable = true; pc.markGuardMaxDev = 0.02;
         const double pnl = QuotePipelineHost::markAndComputePnl(pc);
+        // mark frozen: tracker keeps the LAST mark (branch 2's stray value)
         ASSERT_TRUE(std::fabs(pnl - (-262675.0)) < 1.0);
+    }
+    {   // guard ON, no reference at all (fwd=0, basis=0): FAIL CLOSED
+        pt->initPosition(-19, 0.0);   // also resets curpnl to 0 by design
+        QuotePipelineHost::PnlMarkCtx pc;
+        pc.grid = grid.get(); pc.otg = otg.get();
+        pc.positionBook = &book; pc.dirtyOptions = &dirty;
+        pc.markGuardEnable = true; pc.markGuardMaxDev = 0.02;
+        const double pnl = QuotePipelineHost::markAndComputePnl(pc);
+        // skip = no NEW mark enters: pnl stays at the initPosition reset (0),
+        // NOT the stray-marked value a guardless pass would produce
+        ASSERT_TRUE(std::fabs(pnl) < 1e-9);
+    }
+    {   // basis fallback tolerates legitimate marks: mid within 2% of basis
+        pt->initPosition(-19, 99200.0);   // stray is 0.9% from this basis
+        QuotePipelineHost::PnlMarkCtx pc;
+        pc.grid = grid.get(); pc.otg = otg.get();
+        pc.positionBook = &book; pc.dirtyOptions = &dirty;
+        pc.markGuardEnable = true; pc.markGuardMaxDev = 0.02;
+        const double pnl = QuotePipelineHost::markAndComputePnl(pc);
+        // -19 x (100075 - 99200) x 5 = -83,125 (fresh mark replaces frozen)
+        ASSERT_TRUE(std::fabs(pnl - (-83125.0)) < 1.0);
     }
     std::cout << "  PASS" << std::endl;
 }
