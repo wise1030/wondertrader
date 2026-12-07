@@ -184,3 +184,34 @@ Recovering 卡死无告警(日志有心跳 PIPELINE-DARK 不触发)——待加"
 
 **后续**:恢复后 pricer 日亏恐慌门在 -353K(3.5×限值)触发 Panic 停摆(设计行为),
 日亏读数含重启后重标成分,真实亏损构成待用户复盘。
+
+
+## 附2:Panic 评估三缺陷修复记录(2026-12-07 上午,commits d2efaf87+ef871618)
+
+评估结论(用户要求仅评估后转修复):PnlLimit panic 触发机制按规格动作,但输入被
+D1+D2 污染——剔除 cu2612 幻影后真实亏损 ≈-89K 在 -100K 限内,不应触发。
+
+- **D1(checkpoint 恢复从未生效)两层根因**:①onSessionBegin 钩序
+  resetPnlTrackers(内含 restore)排在 setSessionDate 前,restore 首行
+  _curSessionDate==0 静默返回;②修复①后生产验证发现仍 restored=0——
+  Auto-discovered 只填订阅列表,OTD 随首 tick 懒创建,session begin 时
+  getAllOptions() 为空。最终方案:钩序调整 + restore 改 stash 模式
+  (_pendingCheckpointStates),首 tick 初始化命中 stash 走 restoreState
+  (真实 costBasis+realized)替代 preSettle 种子;已存在 tracker 立即恢复
+  并移出 _pnlPendingInit 防种子回盖。回归测试 test_session_begin_hook_order。
+- **D2(stray 报价污染恐慌门)**:期货腿 PnlTracker 标记前加 fwd 偏离守卫
+  (>pnlMarkGuardMaxDev 跳过,保持最后 sane 标记+60s 限速 WARN),覆盖
+  fused pass 与 markCarriedPositions 两条标记路径;config-gated
+  (riskLimits.pnlMarkGuardEnable 默认关,生产已开 maxDev=2%)。
+  回归测试 test_pnl_mark_guard(开/关/无 fwd 参考三分支)。
+- **D3(落种窗口瞬态锁闩)**:重启后部分落种读数剧烈摆动(+39.9K→-353K/3s),
+  PnlLimit 幂等闩锁会锁在瞬态——pnlSeedWindowOpen()(只统计带持仓 pending 码,
+  无持仓冷码不阻塞)期间跳过 feedPnlLimitSignal 与 checkRiskLimitsEx。
+- **部署**:11:45 新 .so(md5 76eeab02)上线,启动即现
+  "PnL checkpoint loaded: 485 states (0 applied at session begin...)"
+  ——layer-2 诊断获生产实证(0 applied=session begin 时无 tracker)。
+  13:30 午后开盘首 tick 完成最终验证(自动化已挂 13:35)。
+- **遗留**:期权腿标记守卫(theo 距离带)未做——远月深档期权 mid 对 theo 常态
+  大偏离,%带会误伤,需绝对 tick/vega 加权设计,另行评估;md 停滞代码级根因
+  (getContract 回调链)仍未查;Panic 下 DeltaHedger 新单被抑制(pfDelta 超阈
+  不对冲)是否符合预期语义待用户确认。
