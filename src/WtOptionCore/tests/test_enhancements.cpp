@@ -43,6 +43,7 @@
 #include "../SingleFlightTaskRunner.h"
 #include "../AsyncVolFitter.h"
 #include "../CompositeOptionPricer.h"   // P0-① min_strikes_for_synthetic default
+#include "../Signals/RiskSignals.h"     // 12-07 PnlLimit latch clear test
 #include "../PredictionEvaluator.h"
 #include "../MmMetrics.h"
 #include "../ListedStrikeFinder.h"
@@ -4275,6 +4276,44 @@ void test_session_begin_hook_order() {
 // phantom loss).  Guard on = mark skipped (last sane kept); guard off =
 // legacy pass-through.
 // ============================================================================
+void test_pnl_limit_latch_clear() {
+    std::cout << "=== test_pnl_limit_latch_clear ===" << std::endl;
+    using namespace wt_option;
+    // 12-07 production incident: PnlLimitSignal::m_action latches the whole
+    // session (reset only at session begin) and checkRiskSignals re-stamps
+    // the pricer blackout timer every batch — so a hotcmd resume was
+    // re-forced to Panic within 1s (twice: 13:33:42, 13:48:29).  Manual
+    // resume now clears the latch (clearPanicLatch); the next batch must
+    // re-evaluate from live pnl: stay Normal within the limit, re-panic on
+    // a genuine breach.
+    PnlLimitSignal sig;
+    ASSERT_TRUE(sig.init(nullptr));
+    sig.setEnabled(true);
+
+    // 1. breach latches Panic
+    sig.setPortfolioPnl(-108410.0);
+    sig.onBatchEnd();
+    ASSERT_TRUE(sig.getAction() == RiskAction::Panic);
+
+    // 2. within-limit reading does NOT self-release (session latch semantics)
+    sig.setPortfolioPnl(-77900.0);
+    sig.onBatchEnd();
+    ASSERT_TRUE(sig.getAction() == RiskAction::Panic);
+
+    // 3. manual resume clears the latch → next batch re-evaluates clean
+    sig.reset();
+    sig.setPortfolioPnl(-77900.0);
+    sig.onBatchEnd();
+    ASSERT_TRUE(sig.getAction() == RiskAction::None);
+
+    // 4. genuine re-breach after resume re-panics immediately
+    sig.setPortfolioPnl(-108410.0);
+    sig.onBatchEnd();
+    ASSERT_TRUE(sig.getAction() == RiskAction::Panic);
+
+    std::cout << "  latch/re-evaluate/re-panic semantics OK" << std::endl;
+}
+
 void test_pnl_mark_guard() {
     std::cout << "=== test_pnl_mark_guard ===" << std::endl;
     using namespace wt_option;
@@ -4362,6 +4401,7 @@ int main() {
     test_risk_source_registry();
     test_session_begin_hook_order();
     test_pnl_mark_guard();
+    test_pnl_limit_latch_clear();
     test_command_bus();
     test_trading_state_flags();
     test_delta_hedge_decide();

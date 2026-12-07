@@ -6091,6 +6091,11 @@ void HftOptionStrategy::applyHotParams()
                          "hotcmd_resume");
                 // B13: manual resume also clears the latched fill-price panic
                 if (_fillPriceChecker) _fillPriceChecker->clearPanic();
+                // 12-07: and the session-long PnlLimit latch + pricer blackout
+                // timer — without it the latched signal re-forced Panic the
+                // same second (observed twice: resume → Panic within 1s).
+                // Genuine re-breach re-panics on the next batch.
+                if (_compositePricer) _compositePricer->clearPanicLatch();
                 break;
         }
         if (_hot.command) *_hot.command = 0;

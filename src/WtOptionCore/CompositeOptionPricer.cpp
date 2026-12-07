@@ -31,6 +31,7 @@
 #include "UnderlyingTradingData.h"
 #include "ExpiryTradingData.h"
 #include "PeriodicCurveFitter.h"
+#include "Signals/RiskSignals.h"
 
 #include <cmath>
 #include <algorithm>
@@ -2012,6 +2013,37 @@ bool CompositeOptionPricer::isPanicked() const {
         return false;
     }
     return true;
+}
+
+// ============================================================================
+// clearPanicLatch — manual-resume latch clear (2026-12-07)
+//
+// PnlLimitSignal::m_action latches for the whole session (reset only at
+// session begin, RiskSignals.cpp), and while latched checkRiskSignals
+// re-stamps the blackout timer every batch (setPanic escalating re-arm) —
+// so a hotcmd resume flipped Normal and was re-forced to Panic the same
+// second (observed twice in production: resume@13:33:42 → Panic@13:33:42,
+// resume@13:48:29 → Panic@13:48:29).
+//
+// Operator resume acknowledges the breach: clear the session-long PnL latch
+// and the blackout timer; the next batch re-evaluates from live pnl and
+// re-panics immediately if genuinely beyond the limit.  Toxicity is
+// intentionally NOT reset — its action derives from recent adverse fills
+// (evidence), not a latch.
+// ============================================================================
+void CompositeOptionPricer::clearPanicLatch() {
+    for (auto& sig : m_riskSignals) {
+        if (!sig) continue;
+        auto pnlSig = std::dynamic_pointer_cast<PnlLimitSignal>(sig);
+        if (pnlSig && pnlSig->isEnabled())
+            pnlSig->reset();
+    }
+    if (m_tvPanicSignalTriggerTime) {
+        m_tvPanicSignalTriggerTime.reset();
+        m_panicBlackoutSec = 0;
+        WTSLogger::log_by_cat("om_fit", LL_INFO,
+            "CompositeOptionPricer: panic latch cleared by manual resume — next batch re-evaluates");
+    }
 }
 
 // ============================================================================

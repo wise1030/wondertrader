@@ -318,6 +318,10 @@ public:
     virtual void finalizeCompute(OptionGrid* grid) override;
 
     virtual bool isPanicked() const override;
+    /// 12-07 manual resume (hotcmd 3): clear the session-long PnlLimit latch
+    /// and the panic blackout timer so the operator resume sticks.  See
+    /// CompositeOptionPricer.cpp for the observed failure loop.
+    void clearPanicLatch();
     virtual void setTraceLevel(int32_t i) override { m_traceLevel = i; }
     virtual int32_t getTraceLevel() const override { return m_traceLevel; }
 
