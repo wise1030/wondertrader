@@ -260,7 +260,17 @@ void ControllableTradingGrid::refresh() {
         if (otd) {
             MultiMarket& our_mkt = otd->multiMarket();
             our_mkt.clear();
-            if (!panicClear && otd->isActive() && od->values(0).isPriced()) {
+            // 2026-12-08 (options-session-stop cancel fix): the enabled gate
+            // is REQUIRED here — without it the disabled-state pass REFILLS
+            // the desired market from the stale ourMarket (the OTD stays
+            // active and isPriced through SessionStopped, and the compute
+            // gate leaves the last quote in place), check_markets then sees
+            // no change and NO cancel is staged for the resting orders —
+            // they stayed live on the exchange through the whole break
+            // (observed 2026-12-08 10:14:31).  Mirror of the futures-leg
+            // P0-1 fix at :356.
+            if (!panicClear && m_ctx->enabled && otd->isActive()
+                && od->values(0).isPriced()) {
                 our_mkt = od->values(0).ourMarket();
                 // B13: Multi-source market merge - if a secondary source
                 // (values slot 2) is also priced, merge its ourMarket by

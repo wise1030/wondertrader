@@ -74,7 +74,13 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     }
 
     // Enhancement: PositionGuard - check before trading
-    if (m_positionGuard && !m_positionGuard->isOK()) {
+    // 2026-12-08: cancel_only passes MUST proceed — cancelling is
+    // risk-reducing and is exempt from the guard freeze.  The unconditional
+    // return dropped the session-stop cancels for a guard-disabled contract,
+    // leaving its orders live on the exchange through the whole break
+    // (observed 2026-12-08 10:14:31: SHFE.cu2701.C.94000 diff=+6 → orders
+    // 540/545 uncalled).
+    if (m_positionGuard && !m_positionGuard->isOK() && !cancel_only) {
         WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM: {} PositionGuard DISABLED, skipping updateOrders", m_code);
         return 0;
