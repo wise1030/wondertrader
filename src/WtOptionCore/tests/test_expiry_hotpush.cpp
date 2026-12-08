@@ -39,7 +39,7 @@ int main()
     //    does right after enableExpiry) lands config values
     pricer.setExpirySpread(202701, 10.0, 0.15, 0.0);
     pricer.setSprdFut(202701, 20.0);
-    pricer.setMaxPosQty(202701, 2, 10, 10);
+    pricer.setMaxPosQty(202701, 2, 10, 10, 2);   // 2026-12-08: maxPosFut wired to the erc
     pricer.setMinQuoteQty(202701, 1);
 
     // 3) P0-1 core: re-enable (EXPIRYENABLE off→on shape) must NOT clobber
@@ -76,7 +76,7 @@ int main()
     pricer.setDeltaBand(202712, 0.2, 0.8);
     pricer.setExpirySpread(202712, 1.0, 1.0, 0.0);
     pricer.setSprdFut(202712, 5.0);
-    pricer.setMaxPosQty(202712, 1, 1, 1);
+    pricer.setMaxPosQty(202712, 1, 1, 1, 1);
     pricer.setMinQuoteQty(202712, 1);
     pricer.setExpiryCloseParams(202712, true, 5);
     ASSERT_TRUE(pricer.findExpiryRiskConfig(202712) == nullptr);

@@ -4591,6 +4591,13 @@ void HftOptionStrategy::registerIssuedOrderIds(const std::string& code,
     const bool splitUnknown = ids.size() > 1;
     for (uint32_t id : ids) {
         if (id == 0) continue;
+        // 2026-12-08 (empty-slot guard): a single-side quote returns the same
+        // id in BOTH slots of the pair — registering the EMPTY slot (qty=0,
+        // px=0) first corrupted the record irrecoverably (ensureIssued never
+        // overwrites issuePx; journal showed a phantom qty=0 "order" for
+        // SHFE.cu.2702 on 2026-12-07 23:23).  No order was placed for a
+        // zero-qty/zero-px side — skip it.
+        if (qty == 0 || price <= 0) continue;
         const bool isNew = (_orderRegistry.get(id) == nullptr);   // P0-3: journal once
         auto& rec = _orderRegistry.ensureIssued(id, code, qty, _curSessionDate, tag);
         rec.isBuy = isBuy;
@@ -5793,7 +5800,10 @@ void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
         _compositePricer->setDeltaBand(exp, dMin, dMax);   // find-only, no materialize
     _compositePricer->setExpirySpread(exp, sprdFwd, sprdAtm, sprdCorr);
     _compositePricer->setSprdFut(exp, sprdFut);
-    _compositePricer->setMaxPosQty(exp, qsize, posStk, posOpt);
+    // max_pos_fut: config-only (no hot param) — wired to the erc here; the
+    // PROBE-FUTQUOTE finding showed it had never reached the pricer (struct
+    // default 0), which zeroed every futures-leg quote size.
+    _compositePricer->setMaxPosQty(exp, qsize, posStk, posOpt, ec.max_pos_fut);
     _compositePricer->setMinQuoteQty(exp, ec.min_quote_qty);   // obligation floor: config-only
     _compositePricer->setExpiryCloseParams(exp, autoClose,
         static_cast<int32_t>(ec.close_pos_thresh));

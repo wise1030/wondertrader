@@ -290,7 +290,8 @@ public:
 
     // Set expiry risk config (called by strategy to enable quoting)
     void enableExpiry(uint32_t exp, double deltaMin = 0.0, double deltaMax = 1.0);
-    void setMaxPosQty(uint32_t exp, int32_t maxQsize, int32_t maxPosStk, int32_t maxPosOpt);
+    void setMaxPosQty(uint32_t exp, int32_t maxQsize, int32_t maxPosStk, int32_t maxPosOpt,
+                      int32_t maxPosFut);
     /// 2026-11-27: per-expiry minimum quote size (market-making obligation floor).
     void setMinQuoteQty(uint32_t exp, int32_t qty);
     void setExpiryCloseParams(uint32_t exp, bool autoClose, int32_t closeThresh);
