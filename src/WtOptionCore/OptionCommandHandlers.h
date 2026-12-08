@@ -48,6 +48,12 @@ public:
         ResetHotParamFn resetHotParam;   // batch 3 (§D-3): PARAMRESET
         SetQModeOneFn setQModeOne;
         CancelAllLiveFn cancelAllLive;
+        /// 2026-12-08 (RESUME latch-clear fix): the UI RESUME verb must clear
+        /// the PnlLimit/pricer panic latches exactly like the hot-param
+        /// command==3 path — otherwise the operator RESUME is re-forced to
+        /// Panic on the next batch (observed 09:06:58 on 2026-12-08, and
+        /// 13:33/13:48 on 2026-12-07).
+        std::function<void()> clearPanicLatch;
     };
 
     void registerAll(CommandBus& bus, Hooks hooks);

@@ -5966,6 +5966,12 @@ void HftOptionStrategy::registerCommands()
         _ctg->onSetQMode(code, mode);
         return true;
     };
+    // 2026-12-08 (RESUME latch-clear fix): the UI RESUME verb shares the
+    // latch-clearing semantics of the hot-param command==3 path.
+    hooks.clearPanicLatch = [this]() {
+        if (_compositePricer) _compositePricer->clearPanicLatch();
+        if (_fillPriceChecker) _fillPriceChecker->clearPanic();
+    };
     // P3: cancel every live order. Channel check mirrors executeCancel; each
     // cancel goes through the same stra_cancel path as a single cancel.
     hooks.cancelAllLive = [this]() -> uint32_t {

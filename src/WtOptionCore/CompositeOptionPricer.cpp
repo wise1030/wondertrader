@@ -1425,10 +1425,11 @@ void CompositeOptionPricer::computeOurMarketsFuture(ExpiryData* ed) {
 
     // Write directly to UTD's ourMarket
     MultiMarket& mkt = utd->ourMarket();
+    int32_t bid_size = 0, ask_size = 0;   // PROBE 2026-12-08: hoisted to fn scope for the probe log
     if (erc.enable && bid > 0 && ask > 0) {
         int32_t fut_pos = utd->getPosition();
-        int32_t bid_size = std::min(erc.max_pos_fut, std::max(0, erc.max_pos_fut - fut_pos));
-        int32_t ask_size = std::min(erc.max_pos_fut, std::max(0, erc.max_pos_fut + fut_pos));
+        bid_size = std::min(erc.max_pos_fut, std::max(0, erc.max_pos_fut - fut_pos));
+        ask_size = std::min(erc.max_pos_fut, std::max(0, erc.max_pos_fut + fut_pos));
         // v3 soft-limit size shrink (delta dimension only — futures delta
         // sign is +1 per lot, vega n/a): the worsening side shrinks to zero
         // at |pgn_d| = 1.0, keeping the reducing side full.
@@ -1454,6 +1455,22 @@ void CompositeOptionPricer::computeOurMarketsFuture(ExpiryData* ed) {
             mkt.eraseAsks();
     } else {
         mkt.clear();
+    }
+
+    // PROBE 2026-12-08 (cu2701 ask-missing diagnosis — REMOVE after
+    // confirmation): one line per expiry per 60s with every input of the
+    // futures-quote decision, to locate which gate empties the ask side.
+    {
+        static std::map<uint32_t, double> s_probeLast;
+        auto pit = s_probeLast.find(ed->getExpiry());
+        if (pit == s_probeLast.end() || getTime() - pit->second >= 60.0) {
+            s_probeLast[ed->getExpiry()] = getTime();
+            WTSLogger::log_by_cat("om_quote", LL_INFO,
+                "[PROBE-FUTQUOTE] exp={} active={} erc_enable={} fwd={:.1f} fwdReady={} fut_pos={} max_pos_fut={} bid_size={} ask_size={} pgnFut={:.3f} shrinkStart={:.2f}",
+                ed->getExpiry(), utd->isActive(), erc.enable, mid, ed->isForwardReady(),
+                utd->getPosition(), erc.max_pos_fut, bid_size, ask_size,
+                ed->getNormRiskDelta(), config().risk_shrink_start);
+        }
     }
 }
 

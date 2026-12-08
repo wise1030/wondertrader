@@ -14,6 +14,12 @@ void OptionCommandHandlers::registerAll(CommandBus& bus, Hooks hooks)
     });
     bus.registerCommand("RESUME", [this](auto&, std::string&) {
         if (!m_hooks.setState) return false;
+        // 2026-12-08 (RESUME latch-clear fix): clear the session latches on
+        // EVERY operator resume — the hot-param command==3 path does this via
+        // applyHotParams; this UI verb path did not, so the latched
+        // PnlLimitSignal re-forced Panic on the batch right after the resume
+        // (2026-12-08 09:06:58, and 13:33/13:48 on 2026-12-07).
+        if (m_hooks.clearPanicLatch) m_hooks.clearPanicLatch();
         const bool ready = m_hooks.channelReady && m_hooks.channelReady();
         m_hooks.setState(ready ? TradingStateType::Normal : TradingStateType::Disabled,
                          "hotcmd_resume");

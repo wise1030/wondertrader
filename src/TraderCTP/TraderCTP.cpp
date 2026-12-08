@@ -20,6 +20,7 @@
 #include "../Share/decimal.h"
 #include "../Share/ModuleHelper.hpp"
 #include "../Share/CodeHelper.hpp"
+#include "../WTSTools/WTSLogger.h"
 
 #include <boost/filesystem.hpp>
 
@@ -857,6 +858,20 @@ void TraderCTP::OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField 
 
 void TraderCTP::OnRspOrderInsert(CThostFtdcInputOrderField *pInputOrder, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
 {
+	// PROBE 2026-12-08 (报单字段有误 field dump — REMOVE after diagnosis):
+	// the makeEntrust-null branch discards the InputOrderField entirely, so
+	// the invalid field of a rejected insert was never observable. Dump the
+	// core fields on the error response before raising.
+	if (pInputOrder && IsErrorRspInfo(pRspInfo))
+	{
+		WTSLogger::log_by_cat("om_quote", LL_ERROR,
+			"[PROBE-CTP-INSERT-ERR] inst={} dir={} offset={} price={:.1f} vol={} tc={} vc={} hf={} orderref={}",
+			pInputOrder->InstrumentID, pInputOrder->Direction,
+			pInputOrder->CombOffsetFlag[0], pInputOrder->LimitPrice,
+			pInputOrder->VolumeTotalOriginal, pInputOrder->TimeCondition,
+			pInputOrder->VolumeCondition, pInputOrder->CombHedgeFlag[0],
+			pInputOrder->OrderRef);
+	}
 	WTSEntrust* entrust = makeEntrust(pInputOrder);
 	if (entrust)
 	{
