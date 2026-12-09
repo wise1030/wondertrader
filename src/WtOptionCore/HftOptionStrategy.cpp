@@ -6059,8 +6059,12 @@ void HftOptionStrategy::registerCommands()
     hooks.channelReady = [this]() { return _tstate.channelReady; };
     hooks.setQModeAll = [this](const std::string& mode, std::string& err) -> bool {
         if (!_otg || !_ctg || !_grid) { err = "not initialized"; return false; }
-        if (mode != "on" && mode != "off" && mode != "close") {
-            err = "QMODE needs <on|off|close>";
+        // 2026-12-10: auto re-enabled — QM_AUTO is the pricer state machine's
+        // rest state ("follow the machine"); after a manual close/off the
+        // operator must be able to hand the contract back.  str2qmode
+        // supports it; flat stays excluded (no pricer FLAT branch in this port).
+        if (mode != "on" && mode != "off" && mode != "close" && mode != "auto") {
+            err = "QMODE needs <on|off|close|auto>";
             return false;
         }
         for (const auto& od : _grid->getAllOptions()) {
@@ -6209,8 +6213,11 @@ void HftOptionStrategy::registerCommands()
             const uint32_t exp = static_cast<uint32_t>(std::strtoul(args[1].c_str(), nullptr, 10));
             if (exp == 0) { err = "bad expiry"; return false; }
             const std::string& mode = args[2];
-            if (mode != "on" && mode != "off" && mode != "close") {
-                err = "mode needs on|off|close"; return false;
+            // 2026-12-10: auto re-enabled (see setQModeAll note — rest state
+            // hand-back after manual close/off).  flat excluded (no pricer
+            // FLAT branch).
+            if (mode != "on" && mode != "off" && mode != "close" && mode != "auto") {
+                err = "mode needs on|off|close|auto"; return false;
             }
             if (!_ctg || !_grid) { err = "not initialized"; return false; }
             int n = 0;

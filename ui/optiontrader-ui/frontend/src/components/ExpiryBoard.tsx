@@ -149,6 +149,7 @@ export const ExpiryBoard: React.FC<{
                     else if (m === -1) { cls = 'bg-red-500 text-white'; lab = 'off'; }
                     else if (m === 2) { cls = 'bg-amber-500 text-white'; lab = 'close'; }
                     else if (m === 3) { cls = 'bg-yellow-400 text-gray-900'; lab = 'flat'; }
+                    else if (m === 0) { cls = 'bg-blue-600 text-white'; lab = 'auto'; }
                   } else { cls = 'bg-yellow-400 text-gray-900'; lab = 'mix'; }
                   return (
                     <td className="border border-gray-200 px-1 text-center">
@@ -304,6 +305,20 @@ const ControlStrip: React.FC<{
             title={`qmode close (hot) — reduce-only for this month${qActive(2) ? ' — ACTIVE' : ''}`}
             className={`${btnBase} ${disabled ? 'opacity-40 cursor-not-allowed' : qActive(2) ? 'bg-amber-500 text-white border-amber-500' : 'bg-white text-gray-700 border-gray-300 hover:bg-amber-50'}`}
             onConfirm={() => send(JSON.stringify({ cmd: 'qmode_expiry', expiry: selected, mode: 'close', cmdSeq: Date.now() % 100000 }), 'qmode close')} />
+          {/* 2026-12-10: auto restored — QM_AUTO is the pricer state machine's
+              rest state ("follow the machine": auto-close re-enters
+              QM_CLOSE from AUTO whenever position warrants, and falls back
+              to AUTO when it doesn't).  Without it a manual close/off left
+              the month stranded (close never auto-recovers; off only
+              recoverable via global enableAll).  flat deliberately absent —
+              no pricer FLAT branch in this port. */}
+          <ConfirmButton key={`auto:${selected}:${qActive(0)}`} label="auto"
+            confirmLabel="confirm auto (resume machine)?"
+            window={5000}
+            disabled={disabled}
+            title={`qmode auto (hot) — hand back to the pricer state machine (auto-close re-arms from here)${qActive(0) ? ' — ACTIVE for this month' : ''}`}
+            className={`${btnBase} ${disabled ? 'opacity-40 cursor-not-allowed' : qActive(0) ? 'bg-blue-600 text-white border-blue-600' : 'bg-white text-gray-700 border-gray-300 hover:bg-blue-50'}`}
+            onConfirm={() => send(JSON.stringify({ cmd: 'qmode_expiry', expiry: selected, mode: 'auto', cmdSeq: Date.now() % 100000 }), 'qmode auto')} />
           {readonly && <span className="text-gray-400">(readonly)</span>}
           {!readonly && !connected && <span className="text-red-500">(disconnected)</span>}
           {flash && <span className="text-green-700 font-bold">✓ {flash.msg}</span>}

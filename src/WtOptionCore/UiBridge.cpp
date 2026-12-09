@@ -104,9 +104,9 @@ bool translateCommand(const std::string& line, const std::string& verb,
     {
         std::string mode;
         if (!strField("mode", mode) ||
-            (mode != "on" && mode != "off" && mode != "close"))
+            (mode != "on" && mode != "off" && mode != "close" && mode != "auto"))
         {
-            err = "qmode needs mode=on|off|close";
+            err = "qmode needs mode=on|off|close|auto";
             return false;
         }
         wire = "QMODE," + mode;
@@ -117,9 +117,9 @@ bool translateCommand(const std::string& line, const std::string& verb,
         std::string code, mode;
         if (!strField("code", code)) { err = "qmode_code needs code"; return false; }
         if (!strField("mode", mode) ||
-            (mode != "on" && mode != "off" && mode != "close"))
+            (mode != "on" && mode != "off" && mode != "close" && mode != "auto"))
         {
-            err = "qmode_code needs mode=on|off|close";
+            err = "qmode_code needs mode=on|off|close|auto";
             return false;
         }
         wire = "QMODES," + code + "," + mode;
@@ -159,13 +159,13 @@ bool translateCommand(const std::string& line, const std::string& verb,
         auto md = doc.FindMember("mode");
         if (md == doc.MemberEnd() || !md->value.IsString())
         {
-            err = "qmode_expiry needs mode=on|off|close";
+            err = "qmode_expiry needs mode=on|off|close|auto";
             return false;
         }
         std::string mode = md->value.GetString();
-        if (mode != "on" && mode != "off" && mode != "close")
+        if (mode != "on" && mode != "off" && mode != "close" && mode != "auto")
         {
-            err = "qmode_expiry mode needs on|off|close";
+            err = "qmode_expiry mode needs on|off|close|auto";
             return false;
         }
         wire = fmt::format("QMODEE,{:.0f},{}", it->value.GetDouble(), mode);
