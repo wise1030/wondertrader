@@ -61,6 +61,8 @@ export const TradesTab: React.FC<{
               <span className={`px-0.5 border rounded text-[9px] ${tagClass(f.tag)}`}>{tagLabel(f.tag)}</span>
               <span className={f.buy ? 'text-green-700 font-bold' : 'text-red-700 font-bold'}>{f.buy ? 'B' : 'S'}</span>
               <span>{f.qty}@{f.px}</span>
+              {/* fill time (FillView.t = unix seconds from the bridge trade event) */}
+              <span className="text-gray-400 font-mono">{new Date(f.t * 1000).toTimeString().slice(0, 8)}</span>
             </div>
           ))}
           {recent.length === 0 && <div className="text-gray-400 text-[11px]">{tagFilter >= 0 ? 'no fills for this source' : 'no fills yet'}</div>}
