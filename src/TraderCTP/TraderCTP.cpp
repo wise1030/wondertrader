@@ -858,20 +858,11 @@ void TraderCTP::OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField 
 
 void TraderCTP::OnRspOrderInsert(CThostFtdcInputOrderField *pInputOrder, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
 {
-	// PROBE 2026-12-08 (报单字段有误 field dump — REMOVE after diagnosis):
-	// the makeEntrust-null branch discards the InputOrderField entirely, so
-	// the invalid field of a rejected insert was never observable. Dump the
-	// core fields on the error response before raising.
-	if (pInputOrder && IsErrorRspInfo(pRspInfo))
-	{
-		WTSLogger::log_by_cat("om_quote", LL_ERROR,
-			"[PROBE-CTP-INSERT-ERR] inst={} dir={} offset={} price={:.1f} vol={} tc={} vc={} hf={} orderref={}",
-			pInputOrder->InstrumentID, pInputOrder->Direction,
-			pInputOrder->CombOffsetFlag[0], pInputOrder->LimitPrice,
-			pInputOrder->VolumeTotalOriginal, pInputOrder->TimeCondition,
-			pInputOrder->VolumeCondition, pInputOrder->CombHedgeFlag[0],
-			pInputOrder->OrderRef);
-	}
+	// PROBE 2026-12-08 REMOVED (2026-12-09): the field-15 root cause was
+	// diagnosed and fixed — futures markup quotes were misrouted into the
+	// CTP combined-quote API (ReqQuoteInsert) by the futures OQM's paired
+	// default; fixed via orderManager.future config + gateway send-time
+	// routing + OQM rewire (commits d4559894/d612c4ce/e732f67d).
 	WTSEntrust* entrust = makeEntrust(pInputOrder);
 	if (entrust)
 	{
@@ -895,16 +886,9 @@ void TraderCTP::OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrderAct
 {
 	if (IsErrorRspInfo(pRspInfo))
 	{
-		// PROBE 2026-12-09: cancel-action rejects — the field-15 errors on
-		// 12-09 reached onTraderError without either insert probe firing;
-		// dump the action echo to identify what was actually rejected.
-		// REMOVE after diagnosis.
-		if (pInputOrderAction)
-			WTSLogger::log_by_cat("om_quote", LL_ERROR,
-				"[PROBE-CTP-ACTION-ERR] path=OnRspOrderAction inst={} exch={} fwd={} orderref={} actionflag={}",
-				pInputOrderAction->InstrumentID, pInputOrderAction->ExchangeID,
-				pInputOrderAction->FrontID, pInputOrderAction->OrderRef,
-				pInputOrderAction->ActionFlag);
+		// PROBE 2026-12-09 REMOVED (diagnosis complete): the field-15 rejects
+		// were futures inserts misrouted into the quote API (see the
+		// OnRspOrderInsert removal note).
 		WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
 		WTSEntrustAction* action = makeAction(pInputOrderAction);
 		if (m_sink)
@@ -1648,20 +1632,11 @@ bool TraderCTP::IsErrorRspInfo(CThostFtdcRspInfoField *pRspInfo)
 
 void TraderCTP::OnErrRtnOrderInsert(CThostFtdcInputOrderField *pInputOrder, CThostFtdcRspInfoField *pRspInfo)
 {
-	// PROBE 2026-12-09 (extension): the async reject path — dump the input
-	// fields so the field-15 (报单字段有误) root cause is observable.  The
-	// synchronous OnRspOrderInsert probe never fired for these rejects.
-	// REMOVE after diagnosis.
-	if (pInputOrder && IsErrorRspInfo(pRspInfo))
-	{
-		WTSLogger::log_by_cat("om_quote", LL_ERROR,
-			"[PROBE-CTP-INSERT-ERR] path=OnErrRtnOrderInsert inst={} exch={} dir={} offset={} price={:.1f} vol={} tc={} vc={} hf={} orderref={}",
-			pInputOrder->InstrumentID, pInputOrder->ExchangeID, pInputOrder->Direction,
-			pInputOrder->CombOffsetFlag[0], pInputOrder->LimitPrice,
-			pInputOrder->VolumeTotalOriginal, pInputOrder->TimeCondition,
-			pInputOrder->VolumeCondition, pInputOrder->CombHedgeFlag[0],
-			pInputOrder->OrderRef);
-	}
+	// PROBE 2026-12-09 REMOVED (diagnosis complete): the async-reject probe
+	// never fired — the field-15 rejects reached onTraderError via the quote
+	// API callbacks (OnRspQuoteInsert/OnErrRtnQuoteInsert/OnRtnQuote), which
+	// was itself the diagnosis: futures inserts misrouted into the quote API
+	// (fixed via orderManager.future config + gateway routing + OQM rewire).
 	WTSEntrust* entrust = makeEntrust(pInputOrder);
 	if (entrust)
 	{

@@ -299,24 +299,45 @@ void OptionTradingGrid::computeValues(IOptionPricer* pricer)
 void OptionTradingGrid::enableAll()
 {
     for (const auto& od : m_spGrid->getAllOptions()) {
-        if (od && od->getTradingData())
-            od->getTradingData()->setActive(true);
+        if (od && od->getTradingData()) {
+            auto otd = od->getTradingData();
+            otd->setActive(true);
+            // 2026-12-09 (batch-3): explicit QuoteMode maintenance — quantbox
+            // UTD::QuoteMode alignment.  The OTD mode is pricer-owned
+            // (QM_AUTO <-> QM_CLOSE machine); a global re-enable returns a
+            // QM_OFF contract to the machine's rest state QM_AUTO — the
+            // auto-close transition re-enters QM_CLOSE from QM_AUTO whenever
+            // the position warrants (CompositeOptionPricer).
+            if (otd->getQuoteMode() == QuoteMode::QM_OFF)
+                otd->setQuoteMode(QuoteMode::QM_AUTO);
+        }
     }
     for (auto& pair : m_tblUnderlyingTradingData) {
-        if (pair.second)
+        if (pair.second) {
             pair.second->setActive(true);
+            // Futures quoting is an explicit opt-in state (source:
+            // "do not auto enable underlier" + setQuoteMode(ON) on enable).
+            pair.second->setQuoteMode(QuoteMode::QM_ON);
+        }
     }
 }
 
 void OptionTradingGrid::disableAll()
 {
     for (const auto& od : m_spGrid->getAllOptions()) {
-        if (od && od->getTradingData())
-            od->getTradingData()->setActive(false);
+        if (od && od->getTradingData()) {
+            auto otd = od->getTradingData();
+            otd->setActive(false);
+            // QM_OFF is a first-class pricer state (ourMarket cleared,
+            // setActive(false) re-asserted by the pricer's QM_OFF branch).
+            otd->setQuoteMode(QuoteMode::QM_OFF);
+        }
     }
     for (auto& pair : m_tblUnderlyingTradingData) {
-        if (pair.second)
+        if (pair.second) {
             pair.second->setActive(false);
+            pair.second->setQuoteMode(QuoteMode::QM_OFF);
+        }
     }
 }
 
@@ -341,6 +362,11 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
         utd = existing->second;
     } else {
         utd = std::make_shared<UnderlyingTradingData>(hedgeCode, ed, shared_from_this());
+        // 2026-12-09 (batch-3): futures quoting is an explicit opt-in state —
+        // source design: "do not auto enable underlier" + setQuoteMode(ON)
+        // only on enable.  A fresh UTD starts non-quoting (QM_OFF); the
+        // global enable path flips it to QM_ON.
+        utd->setQuoteMode(QuoteMode::QM_OFF);
         m_tblUnderlyingTradingData[hedgeCode] = utd;
         freshUtd = true;
     }
@@ -476,6 +502,12 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
 // ============================================================================
 void OptionTradingGrid::rewireOqmSenders()
 {
+    // 2026-12-09 (batch-3, style-authority note): the OQM's creation-time
+    // config copy (m_cfg.quote_style → intent form) and the strategy's live
+    // members (→ this gateway's style resolver) are TWO REFERENCES TO THE
+    // SAME IMMUTABLE DATA — _optionOqmCfg/_futureOqmCfg are written once at
+    // init and never mutated at runtime, so both views always agree.  Do NOT
+    // add a runtime writer to either without unifying the authority first.
     if (!m_orderGateway) return;
 
     // Futures UTD OQMs — keyed/labelled by their hedge code.
