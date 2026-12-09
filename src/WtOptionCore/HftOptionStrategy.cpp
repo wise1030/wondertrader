@@ -2395,6 +2395,30 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 // fresh underlying tick arrives.  Only then may quoting start.
                 if (_tstate.channelReady && _tstate.type == wt_option::TradingStateType::Recovering) {
                     if (_otg) _otg->enableAll();
+                    // FIX (2026-12-09): sweep restored codes the broker never
+                    // reported during the snapshot burst — their trackers
+                    // still hold the restored position with no broker-side
+                    // confirmation (a code flat at the broker may never be
+                    // re-reported mid-session).  Broker truth: not in the
+                    // query = flat → zero the tracker so no phantom mark
+                    // survives into the session.  A late snapshot would
+                    // re-run the short-edge cross-check and re-correct.
+                    for (const auto& [rcCode, rpos] : _pnlRestoredPos) {
+                        WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                            "PnL checkpoint cross-check SWEEP: {} restored={} never confirmed by broker snapshot — tracker zeroed",
+                            rcCode, rpos);
+                        if (_otg) {
+                            auto utd = _otg->getUnderlyingTradingData(rcCode);
+                            if (utd && utd->getPnlTracker())
+                                utd->getPnlTracker()->initPosition(
+                                    0, utd->getPnlTracker()->getLastFillPrice());
+                            auto otd = _otg->getTradingData(rcCode);
+                            if (otd && otd->getPnlTracker())
+                                otd->getPnlTracker()->initPosition(
+                                    0, otd->getPnlTracker()->getLastFillPrice());
+                        }
+                    }
+                    _pnlRestoredPos.clear();
                     setState(wt_option::TradingStateType::Normal,
                              "recovery_first_underlying_tick");
                     WTSLogger::log_by_cat("om_recovery", LL_INFO,
@@ -2433,6 +2457,14 @@ void HftOptionStrategy::setupAsyncCallbacks()
                         WTSLogger::log_by_cat("om_recovery", LL_INFO,
                             "PnlTracker restore {} pos={} basis(checkpoint)={} realized={}",
                             code, cp.position, cp.costBasis, cp.realizedPnl);
+                    // FIX (2026-12-09): one-shot — erase after applying.  The
+                    // stash previously lived forever, so any later re-arm of
+                    // _pnlPendingInit (e.g. the P1 reconnect guard) found it
+                    // again and restoreState()ed the stale session-begin
+                    // checkpoint back over LIVE tracker state, wiping booked
+                    // fills/realized (00:59 close-flatten incident: -37,100
+                    // booked loss erased, tracker reverted to pos=14).
+                    _pendingCheckpointStates.erase(cpIt);
                 } else {
                 // 12-02 UI audit: seed from the broker-SNAPSHOT position, not
                 // the live book — a reconnect session-begin re-arms this init
@@ -3602,25 +3634,15 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // wipe carried positions to 0.
         _snapshotPos[code] = static_cast<int32_t>(pos);
 
-        // §2.3 follow-up: cross-check the checkpoint-restored position against
-        // the first broker snapshot after a same-day restart.  A mismatch means
-        // fills happened while we were down (or the checkpoint is stale) —
-        // alert loudly; the PositionBook (broker truth) already holds the
-        // authoritative value, this only makes the divergence visible.
-        {
-            auto rcIt = _pnlRestoredPos.find(code);
-            if (rcIt != _pnlRestoredPos.end()) {
-                const int32_t restoredPos = rcIt->second;
-                _pnlRestoredPos.erase(rcIt);
-                if (restoredPos != static_cast<int32_t>(pos))
-                    WTSLogger::log_by_cat("om_recovery", LL_ERROR,
-                        "PnL checkpoint cross-check MISMATCH: {} restored={} broker={} — book (broker truth) wins",
-                        code, restoredPos, static_cast<int32_t>(pos));
-                else
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "PnL checkpoint cross-check OK: {} pos={}", code, restoredPos);
-            }
-        }
+        // §2.3 follow-up: cross-check MOVED (2026-12-09) into the !isLong
+        // block below.  Two fixes there: (a) run on the SHORT edge only —
+        // the adapter emits the long edge first and the book is half-updated
+        // there (cu2612 at 09:00: long-edge net=+82 vs true -19 — comparing
+        // on the long edge produced false MISMATCH alarms); (b) actually
+        // CORRECT the trackers to broker truth — the old branch only logged
+        // ("book wins") while the tracker kept the restored phantom position
+        // and kept marking it (futTrackerPos=14 vs futBookNet=0 → -51,100
+        // phantom futures mark → 3 false PANICs across 12-08/12-09).
 
         if (_risk) {
             // Initialize option RiskData from the broker snapshot as well as
@@ -3644,18 +3666,32 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // guard above then locked it there for the rest of the session
             // (25/26 position legs showed pnl 0.00). Re-arm when the tracker
             // provably lost the carried position: it holds 0 while the broker
-            // reports non-zero. getPosition()==0 keeps the re-seed safe — any
-            // fill would have moved it off 0, and initPosition preserves the
-            // realized aggregates (PnlTracker.cpp:114).
+            // reports non-zero.
+            //
+            // FIX (2026-12-09, close-flatten incident): "holds 0" alone is NOT
+            // proof of loss.  The 00:59:01 close-flatten fills booked the
+            // futures loss (tracker pos 14→0, realized -37,100) and a LAGGING
+            // broker snapshot still showed 14 — the re-arm fired, and the
+            // pending-init handler then found the never-erased session-begin
+            // checkpoint stash and restoreState()ed the pre-close state back
+            // (pos=14, realized=0), erasing the booked loss.  With the broker
+            // settled at 0 the pos!=0 gate blocked any further re-arm, so the
+            // tracker stayed at 14 forever:  phantom futures mark (-51,100 at
+            // 10:40) → false BREACH → 3 PANICs (21:28 12-08, 09:04/09:16
+            // 12-09).  A genuinely reset tracker (reconnect/session-begin)
+            // has fillsz==0 && realized==0 (resetSession zeroes both); a
+            // traded-to-flat tracker cannot — require both.
+            auto trackerLost = [](const wt_option::PnlTrackerPtr& pt) {
+                return pt && pt->getPosition() == 0 &&
+                       pt->getFillSize() == 0 && pt->getRealizedPnl() == 0.0;
+            };
             bool lost = false;
             if (_otg) {
                 auto utd = _otg->getUnderlyingTradingData(code);
-                if (utd && utd->getPnlTracker() &&
-                    utd->getPnlTracker()->getPosition() == 0)
+                if (utd && trackerLost(utd->getPnlTracker()))
                     lost = true;
                 auto otd = _otg->getTradingData(code);
-                if (otd && otd->getPnlTracker() &&
-                    otd->getPnlTracker()->getPosition() == 0)
+                if (otd && trackerLost(otd->getPnlTracker()))
                     lost = true;
             }
             if (lost)
@@ -3676,6 +3712,35 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // init-on-second-edge, which is still consistent, never one-sided.
         if (!isLong)
         {
+            // §2.3 follow-up: cross-check the checkpoint-restored position
+            // against the first broker snapshot after a same-day restart (see
+            // the MOVED note above for why this lives on the short edge).
+            auto rcIt = _pnlRestoredPos.find(code);
+            if (rcIt != _pnlRestoredPos.end()) {
+                const int32_t restoredPos = rcIt->second;
+                _pnlRestoredPos.erase(rcIt);
+                if (restoredPos != static_cast<int32_t>(pos)) {
+                    WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                        "PnL checkpoint cross-check MISMATCH: {} restored={} broker={} — trackers corrected to broker truth",
+                        code, restoredPos, static_cast<int32_t>(pos));
+                    if (_otg) {
+                        auto utd = _otg->getUnderlyingTradingData(code);
+                        if (utd && utd->getPnlTracker())
+                            utd->getPnlTracker()->initPosition(
+                                static_cast<int32_t>(pos),
+                                utd->getPnlTracker()->getLastFillPrice());
+                        auto otd = _otg->getTradingData(code);
+                        if (otd && otd->getPnlTracker())
+                            otd->getPnlTracker()->initPosition(
+                                static_cast<int32_t>(pos),
+                                otd->getPnlTracker()->getLastFillPrice());
+                    }
+                } else {
+                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                        "PnL checkpoint cross-check OK: {} pos={}", code, restoredPos);
+                }
+            }
+
             auto git = _positionGuards.find(code);
             if (git != _positionGuards.end())
                 git->second->onBrokerPosition(fullPos);
