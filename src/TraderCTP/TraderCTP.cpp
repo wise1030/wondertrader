@@ -895,6 +895,16 @@ void TraderCTP::OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrderAct
 {
 	if (IsErrorRspInfo(pRspInfo))
 	{
+		// PROBE 2026-12-09: cancel-action rejects — the field-15 errors on
+		// 12-09 reached onTraderError without either insert probe firing;
+		// dump the action echo to identify what was actually rejected.
+		// REMOVE after diagnosis.
+		if (pInputOrderAction)
+			WTSLogger::log_by_cat("om_quote", LL_ERROR,
+				"[PROBE-CTP-ACTION-ERR] path=OnRspOrderAction inst={} exch={} fwd={} orderref={} actionflag={}",
+				pInputOrderAction->InstrumentID, pInputOrderAction->ExchangeID,
+				pInputOrderAction->FrontID, pInputOrderAction->OrderRef,
+				pInputOrderAction->ActionFlag);
 		WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
 		WTSEntrustAction* action = makeAction(pInputOrderAction);
 		if (m_sink)
