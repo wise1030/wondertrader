@@ -182,6 +182,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     _maxTPS = cv.maxTPS;
     _minComputeInterval = cv.minComputeInterval;
     _marketStaleTimeoutMs = cv.marketFreshTimeoutMs;
+    _recoveryQuietSec = cv.recoveryQuietSec;
     _positionGuardCfg = cv.positionGuard;
 
     // Derive option product IDs from exchange + futures product
@@ -2394,6 +2395,21 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 // Recovering until broker snapshots have been processed and a
                 // fresh underlying tick arrives.  Only then may quoting start.
                 if (_tstate.channelReady && _tstate.type == wt_option::TradingStateType::Recovering) {
+                    // FIX (2026-12-09): activation quiet gate — the recovery
+                    // sweep (a write request) was issued at channel_ready; hold
+                    // activation until recoveryQuietSec has elapsed so the
+                    // first quote inserts never race the sweep in the same
+                    // exchange flow-control window (SimNow silently discards
+                    // over-limit writes with NO callback — 11:26:27 incident).
+                    // Pre-open starts are unaffected (no tick → this block
+                    // waits for the open anyway); only mid-session restarts
+                    // ever hit the race.
+                    const double nowAct = _timeService.nowSeconds(_ctx);
+                    const bool quietElapsed = (_recoverySweepTime == 0.0) ||
+                        (nowAct - _recoverySweepTime >= _recoveryQuietSec);
+                    if (!quietElapsed) {
+                        // stay in Recovering; retry on the next tick
+                    } else {
                     if (_otg) _otg->enableAll();
                     // FIX (2026-12-09): sweep restored codes the broker never
                     // reported during the snapshot burst — their trackers
@@ -2423,6 +2439,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                              "recovery_first_underlying_tick");
                     WTSLogger::log_by_cat("om_recovery", LL_INFO,
                         "Recovery complete: trading activated on first underlying tick");
+                    }   // quietElapsed
                 }
             }
         }
@@ -3811,6 +3828,13 @@ wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecov
     H.sweepExchangeOrders = [this]() {
         if (_ctx) {
             _ctx->stra_cancel_all("");  // exchange-side recovery sweep
+            // FIX (2026-12-09): stamp the sweep instant — the recovery-complete
+            // gate below requires recoveryQuietSec to elapse before trading
+            // activates, so the first quote inserts cannot share the exchange
+            // write flow-control window with the sweep (the 11:26:27 SimNow
+            // black hole: sweep + 2 inserts same-second, inserts silently
+            // discarded, no callback ever).
+            _recoverySweepTime = _timeService.nowSeconds(_ctx);
             WTSLogger::log_by_cat("om_recovery", LL_WARN,
                 "Recovery: exchange order sweep issued; waiting for broker snapshots and first underlying tick");
         }
@@ -4145,6 +4169,18 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         if (_valWriter) _valWriter->init(tdate);
         _quoteStats.onSessionBegin(tdate);
         _dailyOpenByExp.clear();
+        // FIX (2026-12-09): explicit hedge-module session-begin (Phase II of
+        // the session-entry pipeline).  These were previously implicit — the
+        // disarm hid inside resetMarketReadiness, section ends computed lazily
+        // on the first timer event, and the reject-backoff streak carried over
+        // from the previous session.
+        disarmCloseFlatten();
+        _closeSectionEndsComputed = false;   // new session → new sections
+        computeCloseSectionEnds();
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "HedgeSessionBegin: enable={} thresholdDelta={} deltaPerLot={} flattenLead={}s closeFlattenActive={}",
+            _deltaHedgeEnable, _hedgeCfg.thresholdDelta, _hedgeCfg.deltaPerLot,
+            _closeFlattenLead, _closeFlattenActive);
     };
 
     // ---- session end ----
@@ -4226,6 +4262,34 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
             WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "OQM counters dumped to {}", path);
         }
+    };
+    // FIX (2026-12-09): explicit hedge-module closeout (Phase V) — mirrors
+    // HedgeSessionBegin.  At an overnight boundary the close-flatten should
+    // have hedged delta to 0; a still-armed controller at session end means
+    // the flatten did not complete (orders unfilled / channel issues).
+    H.hedgeSessionEnd = [this]() {
+        const double netDelta = _risk ? _risk->getPortfolioDelta() : 0.0;
+        size_t hedgeLive = 0;
+        for (const auto& kv : _orderRegistry.orders()) {
+            const auto& rec = kv.second;
+            if (!rec.done && !rec.rejected && rec.tag == wt_option::OrderTag::Hedge)
+                ++hedgeLive;
+        }
+        WTSLogger::log_by_cat("om_recovery", _closeFlattenActive ? LL_WARN : LL_INFO,
+            "HedgeSessionEnd: netDelta={:.2f} hedgeOrdersLive={} closeFlattenStillArmed={}",
+            netDelta, hedgeLive, _closeFlattenActive);
+        if (_closeFlattenActive)
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "HedgeSessionEnd: close-flatten STILL ARMED at session end — flatten incomplete, verify overnight delta exposure");
+    };
+    // FIX (2026-12-09): force a PnL checkpoint at session end.  The periodic
+    // write is 300s tick-driven; fills in the tail window before the close
+    // (00:59 close-flatten, 12-08) landed after the last write and were lost
+    // from the restore source.
+    H.forceCheckpoint = [this]() {
+        checkpointPnlState();
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "Session end: PnL checkpoint forced");
     };
     return H;
 }

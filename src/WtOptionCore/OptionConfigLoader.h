@@ -27,6 +27,7 @@ public:
         int32_t maxTPS = 50;
         double minComputeInterval = 0.02;
         uint64_t marketFreshTimeoutMs = 3000;
+        double recoveryQuietSec = 2.0;   // post-sweep quiet window before trading activation
         double slowComputeInterval = 15.0;
         bool slowComputeUnderlyingDriven = false;
         double slowComputeMoveThreshold = 0.0;

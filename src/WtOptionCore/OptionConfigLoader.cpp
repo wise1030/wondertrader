@@ -77,6 +77,15 @@ OptionConfigLoader::Result OptionConfigLoader::load(wtp::WTSVariant* cfg) {
     }
     setEff(r, "marketFreshTimeoutMs", std::to_string(r.values.marketFreshTimeoutMs));
 
+    if (cfg->has("recoveryQuietSec")) {
+        const double v = cfg->getDouble("recoveryQuietSec");
+        if (!std::isfinite(v) || v < 0)
+            r.errors.push_back("recoveryQuietSec must be >= 0");
+        else
+            r.values.recoveryQuietSec = v;
+    }
+    setEff(r, "recoveryQuietSec", std::to_string(r.values.recoveryQuietSec));
+
     wtp::WTSVariant* pricer = cfg->get("pricer");
     if (pricer && pricer->has("slow_compute_interval")) {
         r.values.slowComputeInterval = pricer->getDouble("slow_compute_interval");

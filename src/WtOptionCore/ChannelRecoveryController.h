@@ -132,6 +132,8 @@ public:
         std::function<void(uint32_t)> logQuoteDuty;       // QuoteDuty log + duty resets
         std::function<void(uint32_t)> dumpAepMetrics;     // AEP metrics log + CSV sidecar
         std::function<void(uint32_t)> dumpOqmCounters;    // otg->dumpCountersCsv
+        std::function<void()> hedgeSessionEnd;            // 2026-12-09: netDelta/hedge-live closeout audit
+        std::function<void()> forceCheckpoint;            // 2026-12-09: session-end PnL checkpoint (300s blind spot)
     };
 
     /// session_begin orchestration (verbatim order from the pre-extraction
@@ -148,16 +150,13 @@ public:
         H.gridSessionBegin(tdate);
         H.otgSessionBegin();
         H.analysisLoadDay(tdate);
-        H.restoreOqmCounters();
-        // D1 fix (2026-12-07): archiveOrderAnomalies reports the PREVIOUS
-        // session's counters, so it must run before the date flips; but
-        // resetPnlTrackers → restorePnlCheckpoint/restoreGarchCheckpoint
-        // read generated/*_checkpoint_<tdate>.json via _curSessionDate and
-        // silently no-op'd on every cold start while the date was still 0
-        // (restore never fired in production).  Order: archive(old date) →
-        // setSessionDate(new) → resetPnlTrackers(restore sees new date).
+        // FIX (2026-12-09): restoreOqmCounters reads the CSV for the CURRENT
+        // session date — before setSessionDate the date is still 0 on a cold
+        // start, so this silently no-op'd (D1-class bug); move it below.
+        // The channel_ready path keeps its own reset→restore pair.
         H.archiveOrderAnomalies();
         H.setSessionDate(tdate);
+        H.restoreOqmCounters();
         H.resetPnlTrackers();
         H.persistHotParamsForSession();
         H.resetDutyWindow();
@@ -186,6 +185,8 @@ public:
         H.logQuoteDuty(tdate);
         H.dumpAepMetrics(tdate);
         H.dumpOqmCounters(tdate);
+        H.hedgeSessionEnd();
+        H.forceCheckpoint();
     }
 };
 

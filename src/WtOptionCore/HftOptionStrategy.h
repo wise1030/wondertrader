@@ -522,6 +522,8 @@ private:
 
     // Market freshness gate.  0 disables the check.
     uint64_t _marketStaleTimeoutMs = 3000;
+    double _recoveryQuietSec = 2.0;    // 2026-12-09: post-sweep quiet window (flow-control isolation)
+    double _recoverySweepTime = 0.0;   // sim-seconds when the recovery sweep was issued (0 = none)
     bool _marketStaleActive = false;
     bool isMarketFresh(uint64_t nowMs) const;
 
