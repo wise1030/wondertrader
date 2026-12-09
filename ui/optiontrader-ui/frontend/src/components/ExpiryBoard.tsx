@@ -1,6 +1,13 @@
 import React, { useMemo, useState } from 'react';
 import { useData } from '../context/DataContext';
 import { ConfirmButton } from './ConfirmButton';
+import { TargetCell } from './ExpirySummary';
+
+// 2026-12-09: readiness chip (former summary strip) — same look as
+// ExpirySummaryView's Chip so the BOARD rows and the old strip agree.
+const Chip: React.FC<{ label: string; on: boolean }> = ({ label, on }) => (
+  <span className={`px-0.5 rounded text-[8px] font-bold ${on ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-700'}`}>{label}</span>
+);
 
 // ---------------------------------------------------------------------------
 // P1 UI redesign: EXPIRY BOARD — the single surface for per-expiry viewing
@@ -51,7 +58,12 @@ export const ExpiryBoard: React.FC<{
   const thr = snapshot?.hedgeDeltaThreshold ?? 0;
 
   return (
+    // 2026-12-09: fixed visible height (~5 rows) with vertical scroll — the
+    // summary-strip fields (sprd / Δtarg / νtarg / books) are now COLUMNS on
+    // each expiry row, so the strip is gone and the freed space goes to the
+    // Grid / Trades below.
     <div className="bg-white border border-gray-200 rounded overflow-x-auto">
+      <div className="max-h-[128px] overflow-y-auto">
       <table className="border-collapse text-[11px] w-full">
         <thead>
           <tr className="bg-gray-50 text-gray-500">
@@ -60,6 +72,9 @@ export const ExpiryBoard: React.FC<{
             <th className="border border-gray-200 px-1 text-right">DTE</th>
             <th className="border border-gray-200 px-1 text-right">fwd</th>
             <th className="border border-gray-200 px-1 text-right">atmVol</th>
+            <th className="border border-gray-200 px-1 text-right" title="atmVol spread (summary-strip field, now a column)">sprd</th>
+            <th className="border border-gray-200 px-1 text-right" title="current delta vs per-expiry greek target — green within tolerance, red beyond">Δtarg</th>
+            <th className="border border-gray-200 px-1 text-right" title="current vega vs per-expiry greek target">νtarg</th>
             <th className="border border-gray-200 px-1 text-right" title="Δ × forward = CNY notional (delta itself is in underlying units)">$Δ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted gamma (raw, not dollar gamma)">Γ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted theta (CNY/day)">Θ</th>
@@ -67,6 +82,7 @@ export const ExpiryBoard: React.FC<{
             <th className="border border-gray-200 px-1 text-right" title="hedge futures position (lots)">futPos</th>
             <th className="border border-gray-200 px-1 text-center">Q</th>
             <th className="border border-gray-200 px-1 text-center">qmode</th>
+            <th className="border border-gray-200 px-1 text-center" title="readiness chips (fwd / fit / curves / und) — former summary strip">ready</th>
             <th className="border border-gray-200 px-1 text-center">books</th>
           </tr>
         </thead>
@@ -100,6 +116,16 @@ export const ExpiryBoard: React.FC<{
                 <td className={`border border-gray-200 px-1 text-right ${nearExp ? 'text-red-600' : ''}`}>{e.daysToExpiry}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(e.fwd)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(e.atmVol, 4)}</td>
+                {/* 2026-12-09: former summary-strip fields promoted to columns */}
+                <td className="border border-gray-200 px-1 text-right">{fmt(e.atmVolSprd, 4)}</td>
+                <td className="border border-gray-200 px-1 text-right">
+                  <TargetCell cur={e.greeks.delta} targ={e.targDelta} />
+                  {e.targDelta != null && <span className="text-gray-400">→{fmt(e.targDelta, 0)}</span>}
+                </td>
+                <td className="border border-gray-200 px-1 text-right">
+                  <TargetCell cur={e.greeks.vega} targ={e.targVega} />
+                  {e.targVega != null && <span className="text-gray-400">→{fmt(e.targVega, 0)}</span>}
+                </td>
                 <td className="border border-gray-200 px-1 text-right"
                     title={`Δ ${fmt(d, 2)} underlying units × fwd ${fmt(e.fwd)} = ${fmt(dMoney)} CNY`}>
                   {fmt(dMoney)}
@@ -140,6 +166,15 @@ export const ExpiryBoard: React.FC<{
                     </td>
                   );
                 })()}
+                <td className="border border-gray-200 px-1 text-center">
+                  {/* readiness chips (former summary strip): fwd / fit / curves / und */}
+                  <span className="flex gap-0.5 justify-center">
+                    <Chip label="fwd" on={e.fwdReady} />
+                    <Chip label="fit" on={e.fitReady} />
+                    <Chip label="curves" on={e.curvesReady !== false} />
+                    <Chip label="und" on={e.underlyingValid} />
+                  </span>
+                </td>
                 <td className={`border border-gray-200 px-1 text-center ${booksBad ? 'text-red-600 font-bold' : ''}`}
                     title={booksBad ? 'quoting is ON but no strike has a bid — feed/grid problem' : 'strikes with a market bid / total'}>
                   {e.booksWithBid}/{e.booksTotal}
@@ -149,7 +184,7 @@ export const ExpiryBoard: React.FC<{
           })}
           {rows.length === 0 && (
             <tr>
-              <td colSpan={13} className="border border-gray-200 px-2 py-3 text-center text-gray-400">
+              <td colSpan={17} className="border border-gray-200 px-2 py-3 text-center text-gray-400">
                 no expiry data — market closed / session not started (or the feed has not produced a grid yet)
               </td>
             </tr>
@@ -170,17 +205,18 @@ export const ExpiryBoard: React.FC<{
             return (
               <tr className={`font-bold ${totalOver ? 'bg-red-100' : 'bg-gray-100'}`}
                   title={`portfolio Δ ${fmt(pfD, 2)} (option ${fmt(sDelta, 2)} + hedge) vs threshold ${fmt(thr, 1)}`}>
-                <td className="border border-gray-200 px-1" colSpan={5}>TOTAL</td>
+                <td className="border border-gray-200 px-1" colSpan={8}>TOTAL</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sD)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sG, 3)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sT)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sV)}</td>
-                <td className="border border-gray-200 px-1" colSpan={4} />
+                <td className="border border-gray-200 px-1" colSpan={5} />
               </tr>
             );
           })()}
         </tbody>
       </table>
+      </div>
       <ControlStrip selected={selected} expiries={rows.map(r => r.e)} readonly={readonly}
         sendCommand={sendCommand} thr={thr} onNotify={onNotify} />
     </div>

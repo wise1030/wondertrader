@@ -5,7 +5,6 @@ import { GreeksPnlBar } from './components/GreeksPnlBar';
 import { StatusFooter } from './components/StatusFooter';
 import { ExpiryBoard } from './components/ExpiryBoard';
 import { UnderlierCard } from './components/UnderlierCard';
-import { ExpirySummary } from './components/ExpirySummary';
 import { OptionGridView } from './components/OptionGridView';
 import { TradesTab } from './components/TradesTab';
 import { AnalysisTab } from './components/AnalysisTab';
@@ -70,10 +69,10 @@ const Shell: React.FC = () => {
           <div className="flex-1"><GreeksPnlBar /></div>
         </div>
         <ExpiryBoard selected={selectedExpiry} onSelect={setSelectedExpiry} onNotify={notify} />
-        <div className="flex gap-1 items-center flex-wrap">
-          <ExpirySummary selected={selectedExpiry} />
-          <UnderlierCard selected={selectedExpiry} />
-        </div>
+        {/* 2026-12-09: ExpirySummary strip removed — sprd / Δtarg / νtarg /
+            books / readiness chips are now COLUMNS on each BOARD row, so the
+            strip was redundant vertical space.  UnderlierCard keeps the row. */}
+        <UnderlierCard selected={selectedExpiry} />
       </div>
 
       <div className="flex items-center gap-1 px-2 text-[11px] bg-white border-b border-gray-300">

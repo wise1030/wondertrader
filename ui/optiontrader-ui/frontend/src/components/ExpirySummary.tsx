@@ -6,7 +6,7 @@ const fmt = (v: number | null | undefined, d = 2) => (v == null ? '-' : v.toFixe
 
 // batch-5.2: current-vs-target cell — green when within tolerance of the
 // target, red when beyond 2x tolerance (or wrong sign for delta).
-const TargetCell: React.FC<{ cur: number | null; targ: number | null | undefined; tol?: number }> =
+export const TargetCell: React.FC<{ cur: number | null; targ: number | null | undefined; tol?: number }> =
 ({ cur, targ, tol = 0.15 }) => {
     if (cur == null) return <b>-</b>;
     if (targ == null) return <b>{fmt(cur)}</b>;

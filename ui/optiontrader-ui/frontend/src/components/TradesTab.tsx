@@ -47,29 +47,31 @@ export const TradesTab: React.FC<{
 
   return (
     // 2026-12-09: left-right layout — live orders LEFT, recent fills RIGHT.
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-2 p-2 overflow-auto items-start">
-      <div className="bg-white border border-gray-200 rounded p-2">
+    // Both cards fill the tab body and scroll internally.
+    <div className="h-full grid grid-cols-1 lg:grid-cols-2 gap-2 p-2 overflow-hidden">
+      <div className="bg-white border border-gray-200 rounded p-2 flex flex-col overflow-hidden min-h-0">
         <OrdersTable onNotify={onNotify} />
       </div>
-      <div className="bg-white border border-gray-200 rounded p-2">
-        <div className="flex items-center gap-1 mb-1 flex-wrap">
+      <div className="bg-white border border-gray-200 rounded p-2 flex flex-col overflow-hidden min-h-0">
+        <div className="flex items-center gap-1 mb-1 flex-wrap shrink-0">
           <span className="text-xs font-bold text-gray-600 mr-1">Recent fills (oldest first, max 500)</span>
           {chip(1, 'MM')}{chip(2, 'Hedge')}{chip(3, 'Scanner')}{chip(0, 'Unknown')}
           {tagFilter >= 0 && <button onClick={() => setTagFilter(-1)}
             className="px-1.5 py-0.5 border rounded text-[10px] text-gray-500 border-gray-300">clear</button>}
         </div>
-        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-1">
+        {/* 2026-12-09: one fill PER ROW (row list, scrollable down) — the
+            chip grid wasted vertical space and truncated at one line. */}
+        <div className="flex-1 min-h-0 overflow-y-auto">
           {recent.map((f, i) => (
-            <div key={i} className={`border rounded px-1.5 py-0.5 text-[10px] flex justify-between gap-2 ${f.buy ? 'border-green-200 bg-green-50' : 'border-red-200 bg-red-50'}`}>
-              {/* fill time first (FillView.t = unix seconds from the bridge trade event) */}
+            <div key={i} className={`flex items-center gap-2 px-1.5 py-0.5 text-[10px] border-b border-gray-100 ${f.buy ? 'bg-green-50' : 'bg-red-50'}`}>
               <span className="text-gray-400 font-mono shrink-0">{new Date(f.t * 1000).toTimeString().slice(0, 8)}</span>
               <span className="font-mono truncate">{f.code}</span>
-              <span className={`px-0.5 border rounded text-[9px] ${tagClass(f.tag)}`}>{tagLabel(f.tag)}</span>
-              <span className={f.buy ? 'text-green-700 font-bold' : 'text-red-700 font-bold'}>{f.buy ? 'B' : 'S'}</span>
-              <span>{f.qty}@{f.px}</span>
+              <span className={`px-0.5 border rounded text-[9px] shrink-0 ${tagClass(f.tag)}`}>{tagLabel(f.tag)}</span>
+              <span className={`font-bold shrink-0 ${f.buy ? 'text-green-700' : 'text-red-700'}`}>{f.buy ? 'B' : 'S'}</span>
+              <span className="ml-auto font-mono">{f.qty}@{f.px}</span>
             </div>
           ))}
-          {recent.length === 0 && <div className="text-gray-400 text-[11px]">{tagFilter >= 0 ? 'no fills for this source' : 'no fills yet'}</div>}
+          {recent.length === 0 && <div className="text-gray-400 text-[11px] py-2">{tagFilter >= 0 ? 'no fills for this source' : 'no fills yet'}</div>}
         </div>
       </div>
     </div>
