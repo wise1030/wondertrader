@@ -562,6 +562,13 @@ void CompositeOptionPricer::computeValues_SLOW(OptionGrid* grid) {
     }
 
     finalizeCompute(grid);
+    // 2026-12-09: live ATM vol spread — HERE, not in OptionPricer2::computeValues:
+    // the live path runs THIS pricer's FAST/SLOW scheduling and never calls
+    // OptionPricer2::computeValues, so the first wiring (011170d8) never
+    // executed (BOARD showed the 0.2 creation default).  At this point every
+    // strike's greeks were freshly repriced by computeValue() above.
+    if (m_spOptionPricer2)
+        m_spOptionPricer2->updateAtmVolSprd(grid);
     m_bShouldComputeRiskShiftsVega = true;
 }
 

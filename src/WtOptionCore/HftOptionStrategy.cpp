@@ -6911,7 +6911,13 @@ void HftOptionStrategy::collectUiFills(std::vector<wt_option::UiFillView>& out)
             fv.buy = rec.isBuy;
             fv.px = f.px;
             fv.qty = f.qty;
-            fv.t = f.timeSim;   // strategy clock — consistent under replay
+            fv.t = f.timeWallSec;   // 2026-12-09: WALL epoch seconds — was
+                                    // timeSim (seconds-of-day), which the UI
+                                    // rendered as 1970-epoch times and whose
+                                    // dedup key mismatched the live trade
+                                    // event's wall time.  Replay-safety is
+                                    // ceded deliberately: the operator wants
+                                    // the real fill moment.
             fv.tag = static_cast<uint8_t>(rec.tag);   // P1 batch-4.3
             if (rec.ctx.valid) {                       // P1 batch-6.3
                 fv.hasCtx = true;

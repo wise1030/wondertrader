@@ -31,6 +31,7 @@
 #include <vector>
 #include <functional>
 #include <algorithm>
+#include <chrono>
 #include <utility>
 #include <limits>
 #include <cmath>
@@ -84,6 +85,12 @@ public:
         uint64_t timeUs = 0;
         double spot = std::numeric_limits<double>::quiet_NaN();  // per-expiry underlying at fill
         double timeSim = 0;     // fill time, strategy (simulated) clock seconds
+        double timeWallSec = 0; // 2026-12-09: WALL epoch seconds at fill — the
+                                // UI fills-history frame previously sent
+                                // timeSim (seconds-of-day), which the browser
+                                // rendered as 1970-epoch times and whose
+                                // dedup key mismatched the live trade event's
+                                // wall time (same fill shown twice).
         bool   late = false;    // arrived after a done/cancel report
     };
 
@@ -121,6 +128,11 @@ public:
 
     void setGetTimeFn(std::function<double()> fn) { m_getTime = std::move(fn); }
     void setGetTimeUsFn(std::function<uint64_t()> fn) { m_getTimeUs = std::move(fn); }
+    // 2026-12-09: wall-clock capture for Fill::timeWallSec (UI fills history)
+    static double wallSecNow() {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()) / 1000.0;
+    }
     void setAlertCallback(AlertFn cb) { m_alert = std::move(cb); }
     /// Current microsecond clock (attribution snapshot timestamps).
     uint64_t nowUs() const { return m_getTimeUs ? m_getTimeUs() : 0; }
@@ -217,7 +229,7 @@ public:
         }
         Rec& rec = it->second;
         const bool late = rec.done && !rec.rejected;
-        rec.fills.push_back({px, vol, nowUs(), spot, nowSec(), late});
+        rec.fills.push_back({px, vol, nowUs(), spot, nowSec(), wallSecNow(), late});
         rec.fillQty += vol;
         if (late) {
             // Late fill after a cancel/done report.  Rejected orders never

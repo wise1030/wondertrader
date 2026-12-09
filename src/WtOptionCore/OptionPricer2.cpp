@@ -572,9 +572,10 @@ bool OptionPricer2::computeValues(OptionGrid* grid)
             }
         }
         // 2026-12-09: live ATM vol spread (port of quantbox
-        // OptionPricer.cc's per-expiry m_atmvolsprd computation) — placed in
-        // the SLOW branch only: it reads fresh repriced greeks (vega), and a
-        // slow-compute-cadence refresh is the source's implicit cadence too.
+        // OptionPricer.cc's per-expiry m_atmvolsprd computation) — NOTE: the
+        // LIVE path is CompositeOptionPricer::computeValues_SLOW (which calls
+        // this method directly); this call site only covers a hypothetical
+        // direct user of OptionPricer2::computeValues.
         updateAtmVolSprd(grid);
         finalizeCompute(grid);
     }
