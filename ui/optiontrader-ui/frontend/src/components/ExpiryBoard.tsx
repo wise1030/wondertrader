@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import { useData } from '../context/DataContext';
 import { ConfirmButton } from './ConfirmButton';
-import { TargetCell } from './ExpirySummary';
 
 // 2026-12-09: readiness chip (former summary strip) — same look as
 // ExpirySummaryView's Chip so the BOARD rows and the old strip agree.
@@ -72,9 +71,7 @@ export const ExpiryBoard: React.FC<{
             <th className="border border-gray-200 px-1 text-right">DTE</th>
             <th className="border border-gray-200 px-1 text-right">fwd</th>
             <th className="border border-gray-200 px-1 text-right">atmVol</th>
-            <th className="border border-gray-200 px-1 text-right" title="atmVol spread (summary-strip field, now a column)">sprd</th>
-            <th className="border border-gray-200 px-1 text-right" title="current delta vs per-expiry greek target — green within tolerance, red beyond">Δtarg</th>
-            <th className="border border-gray-200 px-1 text-right" title="current vega vs per-expiry greek target">νtarg</th>
+            <th className="border border-gray-200 px-1 text-right" title="ATM market bid-ask spread in vol units — mean of (ask-bid)/vega over delta 0.15-0.5 options (source OptionPricer). Liquidity / market-making edge gauge. NOTE: port currently defaults 0.2 until the live-spread path is wired">sprd</th>
             <th className="border border-gray-200 px-1 text-right" title="Δ × forward = CNY notional (delta itself is in underlying units)">$Δ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted gamma (raw, not dollar gamma)">Γ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted theta (CNY/day)">Θ</th>
@@ -116,16 +113,10 @@ export const ExpiryBoard: React.FC<{
                 <td className={`border border-gray-200 px-1 text-right ${nearExp ? 'text-red-600' : ''}`}>{e.daysToExpiry}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(e.fwd)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(e.atmVol, 4)}</td>
-                {/* 2026-12-09: former summary-strip fields promoted to columns */}
+                {/* 2026-12-09: former summary-strip field promoted to a column.
+                    Δtarg/νtarg removed per operator request (the Greek targets
+                    live in SetParamPanel hot-param management). */}
                 <td className="border border-gray-200 px-1 text-right">{fmt(e.atmVolSprd, 4)}</td>
-                <td className="border border-gray-200 px-1 text-right">
-                  <TargetCell cur={e.greeks.delta} targ={e.targDelta} />
-                  {e.targDelta != null && <span className="text-gray-400">→{fmt(e.targDelta, 0)}</span>}
-                </td>
-                <td className="border border-gray-200 px-1 text-right">
-                  <TargetCell cur={e.greeks.vega} targ={e.targVega} />
-                  {e.targVega != null && <span className="text-gray-400">→{fmt(e.targVega, 0)}</span>}
-                </td>
                 <td className="border border-gray-200 px-1 text-right"
                     title={`Δ ${fmt(d, 2)} underlying units × fwd ${fmt(e.fwd)} = ${fmt(dMoney)} CNY`}>
                   {fmt(dMoney)}
@@ -184,7 +175,7 @@ export const ExpiryBoard: React.FC<{
           })}
           {rows.length === 0 && (
             <tr>
-              <td colSpan={17} className="border border-gray-200 px-2 py-3 text-center text-gray-400">
+              <td colSpan={15} className="border border-gray-200 px-2 py-3 text-center text-gray-400">
                 no expiry data — market closed / session not started (or the feed has not produced a grid yet)
               </td>
             </tr>
@@ -205,12 +196,12 @@ export const ExpiryBoard: React.FC<{
             return (
               <tr className={`font-bold ${totalOver ? 'bg-red-100' : 'bg-gray-100'}`}
                   title={`portfolio Δ ${fmt(pfD, 2)} (option ${fmt(sDelta, 2)} + hedge) vs threshold ${fmt(thr, 1)}`}>
-                <td className="border border-gray-200 px-1" colSpan={8}>TOTAL</td>
+                <td className="border border-gray-200 px-1" colSpan={6}>TOTAL</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sD)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sG, 3)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sT)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sV)}</td>
-                <td className="border border-gray-200 px-1" colSpan={5} />
+                <td className="border border-gray-200 px-1" colSpan={4} />
               </tr>
             );
           })()}
