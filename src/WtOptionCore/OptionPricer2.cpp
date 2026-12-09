@@ -20,6 +20,8 @@
  *    -> inline local helpers
  */
 #include "OptionPricer2.h"
+#include <numeric>
+#include <unordered_map>
 #include "BlackCalc.h"
 #include "BlackImpliedCalculator.h"
 #include "PowerVolCurve.h"
@@ -569,6 +571,11 @@ bool OptionPricer2::computeValues(OptionGrid* grid)
                 decayGreeks(itm.get());
             }
         }
+        // 2026-12-09: live ATM vol spread (port of quantbox
+        // OptionPricer.cc's per-expiry m_atmvolsprd computation) — placed in
+        // the SLOW branch only: it reads fresh repriced greeks (vega), and a
+        // slow-compute-cadence refresh is the source's implicit cadence too.
+        updateAtmVolSprd(grid);
         finalizeCompute(grid);
     }
 
@@ -1158,6 +1165,57 @@ void OptionPricer2::finalizeCompute(OptionGrid* grid)
     if (!grid) return;
     // Per-option IOptionDataListener notification removed (dead facility) —
     // see CompositeOptionPricer::finalizeCompute for the rationale.
+}
+
+// ============================================================================
+// updateAtmVolSprd — 2026-12-09, verbatim port of quantbox
+// OptionPricer.cc:95-110 (the live m_atmvolsprd path):
+//   for options near ATM (|delta| in 0.15..0.5, the liquid band):
+//       volsprds.push_back((ask - bid) / vega / 100);
+//   m_atmvolsprd = mean(volsprds);   // 1.0 = "big number" when no samples
+// i.e. the market bid-ask spread of near-the-money options expressed in vol
+// points — the liquidity / market-making edge gauge shown as "sprd" on the
+// BOARD.  Previously the port hardcoded 0.2 at ExpiryInfo creation and never
+// updated it (the computation path was not wired), so the BOARD column showed
+// a constant placeholder.
+// Guards added over the source (which trusted its grid state): bid>0,
+// ask>bid, vega>0 — SimNow books regularly carry 0/0.0000 one-sided quotes.
+// Expiries with no valid samples get the source's big-number marker (1.0).
+// ============================================================================
+void OptionPricer2::updateAtmVolSprd(OptionGrid* grid)
+{
+    if (!grid) return;
+
+    // gather samples per expiry
+    std::unordered_map<uint32_t, std::vector<double>> byExp;
+    for (const auto& od : grid->getAllOptions()) {
+        if (!od) continue;
+        const double bid = od->getBid();
+        const double ask = od->getAsk();
+        if (!(bid > 0 && ask > bid)) continue;
+        const double vega = od->greeks().vega();
+        if (!(vega > 1e-12)) continue;
+        const double d = od->greeks().delta();
+        if (od->getRight() == OR_Call) {
+            if (d <= 0.15 || d >= 0.5) continue;
+        } else {
+            const double ad = std::fabs(d);
+            if (ad <= 0.15 || ad >= 0.5) continue;
+        }
+        byExp[od->getExpiry()].push_back((ask - bid) / vega / 100.0);
+    }
+
+    // per-expiry mean; expiries with no valid samples -> big-number marker
+    for (const auto& kv : grid->expiries()) {
+        auto it = byExp.find(kv.first);
+        if (it == byExp.end() || it->second.empty()) {
+            getExpiryInfo(kv.first)->m_atmvolsprd = 1.0;   // source: "a big default number"
+            continue;
+        }
+        const std::vector<double>& v = it->second;
+        const double sum = std::accumulate(v.begin(), v.end(), 0.0);
+        getExpiryInfo(kv.first)->m_atmvolsprd = sum / static_cast<double>(v.size());
+    }
 }
 
 } // namespace wt_option

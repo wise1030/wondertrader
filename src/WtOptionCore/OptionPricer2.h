@@ -279,6 +279,12 @@ public:
     virtual void computeValue(OptionData* option) override;
     virtual void finalizeCompute(OptionGrid* grid) override;
 
+    /// 2026-12-09: live ATM vol spread (ported from quantbox
+    /// OptionPricer.cc:95-110) — per-expiry mean of (ask-bid)/vega/100 over
+    /// near-ATM options; called from the SLOW compute branch where greeks
+    /// are freshly repriced.  Replaces the hardcoded 0.2 placeholder.
+    void updateAtmVolSprd(OptionGrid* grid);
+
     // IOptionPricer leftovers
     virtual bool isPanicked() const override { return false; }
     virtual void setTraceLevel(int32_t i) override { m_traceLevel = i; }

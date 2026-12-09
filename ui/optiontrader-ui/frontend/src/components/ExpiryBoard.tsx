@@ -71,7 +71,7 @@ export const ExpiryBoard: React.FC<{
             <th className="border border-gray-200 px-1 text-right">DTE</th>
             <th className="border border-gray-200 px-1 text-right">fwd</th>
             <th className="border border-gray-200 px-1 text-right">atmVol</th>
-            <th className="border border-gray-200 px-1 text-right" title="ATM market bid-ask spread in vol units — mean of (ask-bid)/vega over delta 0.15-0.5 options (source OptionPricer). Liquidity / market-making edge gauge. NOTE: port currently defaults 0.2 until the live-spread path is wired">sprd</th>
+            <th className="border border-gray-200 px-1 text-right" title="ATM market bid-ask spread in vol units — mean of (ask-bid)/vega over delta 0.15-0.5 options (ported from source OptionPricer, live-computed on the slow reprice cadence). Liquidity / market-making edge gauge; 1.0 = big-number marker (no valid samples yet)">sprd</th>
             <th className="border border-gray-200 px-1 text-right" title="Δ × forward = CNY notional (delta itself is in underlying units)">$Δ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted gamma (raw, not dollar gamma)">Γ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted theta (CNY/day)">Θ</th>
