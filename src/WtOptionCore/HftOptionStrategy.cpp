@@ -2265,6 +2265,14 @@ void HftOptionStrategy::setupCTG()
                     otd->getQuoteManager()->setRiskFilterChain(_optionFilterChain);
             }
         }
+
+        // 2026-12-09 (ghost futures quotes): re-apply the send wiring to every
+        // already-created OQM with the FINAL gateway/config/orderIssuedFn set.
+        // Futures UTD OQMs created during expiry configuration could predate
+        // this point with sendSingle unwired → sendSingle fell back to the
+        // PAIRED quote-API path (ReqQuoteInsert) → every futures quote
+        // rejected 报单字段有误(15) + immortal ghost orders.
+        _otg->rewireOqmSenders();
     }
 
     // B17 fix: give PositionGuards a clock — without it the cooldown never

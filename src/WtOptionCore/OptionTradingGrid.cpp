@@ -449,6 +449,94 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
 // ============================================================================
 // onSessionBegin - B07: reset lifetime counters of every OQM
 // ============================================================================
+// ============================================================================
+// 2026-12-09: re-apply the OQM send wiring to ALREADY-CREATED OQMs.
+//
+// The creation-time wiring (in the option/future OQM blocks) keys on
+// m_orderGateway + the OQM config captured AT CREATION.  Futures UTDs are
+// created during expiry configuration while the send-callback set was still
+// settling, so a futures OQM could end up with sendSingle unwired — its
+// sendSingle then fell back to the PAIRED quote-API path (CTP
+// ReqQuoteInsert), which the futures venue rejects with 报单字段有误(15)
+// on every submission (2026-12-09 incident).  The strategy calls this once
+// after ALL send-related members (gateway, configs, orderIssuedFn) are set.
+// ============================================================================
+void OptionTradingGrid::rewireOqmSenders()
+{
+    if (!m_orderGateway) return;
+
+    // Futures UTD OQMs — keyed/labelled by their hedge code.
+    for (auto& kv : m_tblUnderlyingTradingData) {
+        auto om = kv.second ? kv.second->getQuoteManager() : nullptr;
+        if (!om) continue;
+        const std::string& code = kv.first;
+        om->setSendQuoteFn([this, code](double bidP, uint32_t bidQ,
+                                         double askP, uint32_t askQ) {
+            return m_orderGateway->submitQuote(code, bidP, bidQ, askP, askQ);
+        });
+        if (m_futureOqmCfg.quote_style == OptionQuoteManager::Config::QS_BUYSELL) {
+            om->setSendSingleFn([this, code](bool isBuy, double px,
+                                              uint32_t qty) -> uint32_t {
+                auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+                if (m_orderIssuedFn) {
+                    for (uint32_t id : ids) {
+                        if (id != 0)
+                            m_orderIssuedFn(code, isBuy, px, qty, id);
+                    }
+                }
+                return ids.empty() ? 0 : ids[0];
+            });
+        } else if (m_orderIssuedFn) {
+            om->setOrderIssuedFn([this, code](bool isBuy, double px,
+                                               uint32_t qty, uint32_t localid) {
+                m_orderIssuedFn(code, isBuy, px, qty, localid);
+            });
+        }
+        om->setCancelOrderFn([this](uint32_t localid) {
+            return m_orderGateway->cancelOrder(localid);
+        });
+        om->setCancelAllFn([this, code]() -> uint32_t {
+            return m_orderGateway->cancelAll(code);
+        });
+    }
+
+    // Option OTD OQMs — keyed/labelled by the option code.
+    for (const auto& od : m_spGrid->getAllOptions()) {
+        if (!od || !od->getTradingData()) continue;
+        auto om = od->getTradingData()->getQuoteManager();
+        if (!om) continue;
+        const std::string code = od->getCode();
+        om->setSendQuoteFn([this, code](double bidP, uint32_t bidQ,
+                                         double askP, uint32_t askQ) {
+            return m_orderGateway->submitQuote(code, bidP, bidQ, askP, askQ);
+        });
+        if (m_optionOqmCfg.quote_style == OptionQuoteManager::Config::QS_BUYSELL) {
+            om->setSendSingleFn([this, code](bool isBuy, double px,
+                                              uint32_t qty) -> uint32_t {
+                auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+                if (m_orderIssuedFn) {
+                    for (uint32_t id : ids) {
+                        if (id != 0)
+                            m_orderIssuedFn(code, isBuy, px, qty, id);
+                    }
+                }
+                return ids.empty() ? 0 : ids[0];
+            });
+        } else if (m_orderIssuedFn) {
+            om->setOrderIssuedFn([this, code](bool isBuy, double px,
+                                               uint32_t qty, uint32_t localid) {
+                m_orderIssuedFn(code, isBuy, px, qty, localid);
+            });
+        }
+        om->setCancelOrderFn([this](uint32_t localid) {
+            return m_orderGateway->cancelOrder(localid);
+        });
+        om->setCancelAllFn([this, code]() -> uint32_t {
+            return m_orderGateway->cancelAll(code);
+        });
+    }
+}
+
 void OptionTradingGrid::onSessionBegin()
 {
     for (auto& pair : m_tblUnderlyingTradingData) {

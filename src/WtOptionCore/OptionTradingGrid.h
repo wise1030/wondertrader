@@ -69,6 +69,7 @@ public:
     /// Production order gateway.  HftOptionStrategy composes price-limit and
     /// issuance-registration policy before supplying this narrow interface.
     void setOrderGateway(OrderGatewayPtr gateway) { m_orderGateway = std::move(gateway); }
+    void rewireOqmSenders();   // 2026-12-09: re-apply send wiring to EXISTING OQMs
 
     /// Continuous time source used by OQM TTL / retry / min-update clocks.
     /// Falls back to raw ctxTimeSeconds(ctx) when not supplied.
