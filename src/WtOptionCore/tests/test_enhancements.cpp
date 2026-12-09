@@ -781,6 +781,11 @@ void test_oqm_pretrade_and_retry() {
 
     OptionQuoteManager::Config cfg;
     cfg.enable_quote_api = false;
+    // 2026-12-09: this test exercises the single-leg issuer (sendSingleFn)
+    // with pre-trade blocking + retry — buy_sell semantics.  The struct
+    // default (QS_PAIRED) would route through the pair intent (sendQuote),
+    // which this test does not wire.
+    cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
     OptionQuoteManager oqm("pre", cfg);
 
     uint32_t nextId = 500;
@@ -836,6 +841,8 @@ void test_oqm_cancel_timeout() {
     cfg.wait_for_cancels = true;
     cfg.cancel_ack_timeout_ms = 500;
     cfg.cancel_max_retries = 2;
+    // 2026-12-09: single-leg issuer semantics (sendSingleFn) — buy_sell.
+    cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
     OptionQuoteManager oqm("ct", cfg);
 
     uint32_t nextId = 700;
@@ -1165,7 +1172,13 @@ void test_native_same_price_replace_side_gate() {
     OptionQuoteManager qm("TEST.OPT", cfg);
     uint32_t nextId = 7000;
     uint32_t sends = 0, cancels = 0;
-    qm.setSendSingleFn([&](bool, double, uint32_t) { ++sends; return nextId++; });
+    // 2026-12-09: paired-mode singles are one-sided PAIR intents — they go
+    // through the pair sender (whose gateway route decides quote API vs
+    // order legs).  Wire the pair sender, not sendSingleFn.
+    qm.setSendQuoteFn([&](double, uint32_t, double, uint32_t) {
+        ++sends;
+        return std::make_pair(nextId++, nextId++);
+    });
     qm.setCancelOrderFn([&](uint32_t) { ++cancels; return true; });
     qm.setGetTimeFn([] { return 100.0; });
     qm.setActive(true);
@@ -2035,6 +2048,9 @@ void test_otg_gateway_senders() {
     std::vector<uint32_t> cancelSent;
     std::vector<uint32_t> issued;
     uint32_t orderCalls = 0;
+    // 2026-12-09: the gateway routes by style + venue capability AT SEND
+    // TIME — the test flips the style to exercise both paths.
+    OrderGateway::SendStyle gatewayStyle = OrderGateway::SendStyle::BuySell;
 
     auto gateway = std::make_shared<OrderGateway>(OrderGateway::Handlers{
         [&](const std::string&, double, uint32_t, double, uint32_t) {
@@ -2051,6 +2067,10 @@ void test_otg_gateway_senders() {
             return true;
         },
         [](const std::string&) -> uint32_t { return 0; }
+    });
+    gateway->setStyleResolver([&](const std::string&) { return gatewayStyle; });
+    gateway->setQuoteCapableFn([](const std::string& code) {
+        return code.find("OPT") != std::string::npos;   // TEST.OPT* are quote-capable
     });
     otg->setOrderGateway(gateway);
     otg->setOrderIssuedFn([&](const std::string&, bool, double,
@@ -2085,6 +2105,8 @@ void test_otg_gateway_senders() {
     ASSERT_EQ(issued[3], 802u);
 
     // Paired quote style must use the gateway paired-quote submission path.
+    // 2026-12-09: the gateway routes at send time — flip the style hot knob.
+    gatewayStyle = OrderGateway::SendStyle::Paired;
     OptionQuoteManager::Config pairedCfg;
     pairedCfg.quote_style = OptionQuoteManager::Config::QS_PAIRED;
     pairedCfg.enable_quote_api = true;

@@ -319,6 +319,12 @@ target_link_libraries(test_enhancements PRIVATE WtOptionCore WtCore WTSTools WTS
 target_include_directories(test_enhancements PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_enhancements COMMAND test_enhancements)
 
+# 2026-12-09: gateway send-style / venue routing regression (futures must
+# never reach the CTP quote API regardless of OQM creation order).
+add_executable(test_order_gateway tests/test_order_gateway.cpp)
+target_include_directories(test_order_gateway PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_order_gateway COMMAND test_order_gateway)
+
 # Test: Scanner factory/lifecycle/signal acceptance
 add_executable(test_scanners tests/test_scanners.cpp)
 target_link_libraries(test_scanners PRIVATE WtOptionCore WtCore WTSTools WTSUtils)

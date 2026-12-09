@@ -128,22 +128,30 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
     if (m_orderGateway) {
         om->setSendQuoteFn([this, code](double bidP, uint32_t bidQ,
                                          double askP, uint32_t askQ) {
+            // 2026-12-09: ROUTED — the gateway resolves style (hot) + venue
+            // capability at send time; a non-quote-capable venue (futures)
+            // is split into order legs here, never reaching the quote API.
             return m_orderGateway->submitQuote(code, bidP, bidQ, askP, askQ);
         });
-        if (omCfg.quote_style == OptionQuoteManager::Config::QS_BUYSELL) {
-            om->setSendSingleFn([this, code](bool isBuy, double px,
-                                              uint32_t qty) -> uint32_t {
-                auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
-                if (m_orderIssuedFn) {
-                    for (uint32_t id : ids) {
-                        if (id != 0)
-                            m_orderIssuedFn(code, isBuy, px, qty, id);
-                    }
+        // 2026-12-09: single-side submissions are ALWAYS ordinary orders
+        // (gateway submitLeg — venue/style independent).  Wiring is now
+        // creation-order independent: both hooks exist whenever the gateway
+        // exists.
+        om->setSendSingleFn([this, code](bool isBuy, double px,
+                                          uint32_t qty) -> uint32_t {
+            auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(code, isBuy, px, qty, id);
                 }
-                return ids.empty() ? 0 : ids[0];
-            });
-        } else if (m_orderIssuedFn) {
-            // Paired-quote path: OQM trackOrder sees the returned side id.
+            }
+            return ids.empty() ? 0 : ids[0];
+        });
+        if (omCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
+            && m_orderIssuedFn) {
+            // Paired-quote path: OQM trackOrder mirrors the pair id.
+            // (Only wired when NOT mirrored by the sendSingleFn lambda above.)
             om->setOrderIssuedFn([this, code](bool isBuy, double px,
                                                uint32_t qty, uint32_t localid) {
                 m_orderIssuedFn(code, isBuy, px, qty, localid);
@@ -386,21 +394,26 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
     if (m_orderGateway) {
         futOm->setSendQuoteFn([this, hedgeCode](double bidP, uint32_t bidQ,
                                                  double askP, uint32_t askQ) {
+            // 2026-12-09: ROUTED — a futures contract can NEVER reach the
+            // quote API (venue capability derived at send time); paired
+            // intent on a non-capable venue is split into order legs.
             return m_orderGateway->submitQuote(hedgeCode, bidP, bidQ, askP, askQ);
         });
-        if (futOmCfg.quote_style == OptionQuoteManager::Config::QS_BUYSELL) {
-            futOm->setSendSingleFn([this, hedgeCode](bool isBuy, double px,
-                                                      uint32_t qty) -> uint32_t {
-                auto ids = m_orderGateway->submitOrder(hedgeCode, isBuy, px, qty);
-                if (m_orderIssuedFn) {
-                    for (uint32_t id : ids) {
-                        if (id != 0)
-                            m_orderIssuedFn(hedgeCode, isBuy, px, qty, id);
-                    }
+        // 2026-12-09: single-side submissions are ALWAYS ordinary orders
+        // (gateway submitLeg) — style/creation-order independent wiring.
+        futOm->setSendSingleFn([this, hedgeCode](bool isBuy, double px,
+                                                  uint32_t qty) -> uint32_t {
+            auto ids = m_orderGateway->submitOrder(hedgeCode, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(hedgeCode, isBuy, px, qty, id);
                 }
-                return ids.empty() ? 0 : ids[0];
-            });
-        } else if (m_orderIssuedFn) {
+            }
+            return ids.empty() ? 0 : ids[0];
+        });
+        if (futOmCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
+            && m_orderIssuedFn) {
             futOm->setOrderIssuedFn([this, hedgeCode](bool isBuy, double px,
                                                        uint32_t qty, uint32_t localid) {
                 m_orderIssuedFn(hedgeCode, isBuy, px, qty, localid);
@@ -466,6 +479,9 @@ void OptionTradingGrid::rewireOqmSenders()
     if (!m_orderGateway) return;
 
     // Futures UTD OQMs — keyed/labelled by their hedge code.
+    // 2026-12-09: wiring is now style-independent (submitQuote routes;
+    // submitLeg is always an order) — this pass is an idempotent consistency
+    // step, no longer carrying style decisions.
     for (auto& kv : m_tblUnderlyingTradingData) {
         auto om = kv.second ? kv.second->getQuoteManager() : nullptr;
         if (!om) continue;
@@ -474,19 +490,19 @@ void OptionTradingGrid::rewireOqmSenders()
                                          double askP, uint32_t askQ) {
             return m_orderGateway->submitQuote(code, bidP, bidQ, askP, askQ);
         });
-        if (m_futureOqmCfg.quote_style == OptionQuoteManager::Config::QS_BUYSELL) {
-            om->setSendSingleFn([this, code](bool isBuy, double px,
-                                              uint32_t qty) -> uint32_t {
-                auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
-                if (m_orderIssuedFn) {
-                    for (uint32_t id : ids) {
-                        if (id != 0)
-                            m_orderIssuedFn(code, isBuy, px, qty, id);
-                    }
+        om->setSendSingleFn([this, code](bool isBuy, double px,
+                                          uint32_t qty) -> uint32_t {
+            auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(code, isBuy, px, qty, id);
                 }
-                return ids.empty() ? 0 : ids[0];
-            });
-        } else if (m_orderIssuedFn) {
+            }
+            return ids.empty() ? 0 : ids[0];
+        });
+        if (m_futureOqmCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
+            && m_orderIssuedFn) {
             om->setOrderIssuedFn([this, code](bool isBuy, double px,
                                                uint32_t qty, uint32_t localid) {
                 m_orderIssuedFn(code, isBuy, px, qty, localid);
@@ -510,19 +526,19 @@ void OptionTradingGrid::rewireOqmSenders()
                                          double askP, uint32_t askQ) {
             return m_orderGateway->submitQuote(code, bidP, bidQ, askP, askQ);
         });
-        if (m_optionOqmCfg.quote_style == OptionQuoteManager::Config::QS_BUYSELL) {
-            om->setSendSingleFn([this, code](bool isBuy, double px,
-                                              uint32_t qty) -> uint32_t {
-                auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
-                if (m_orderIssuedFn) {
-                    for (uint32_t id : ids) {
-                        if (id != 0)
-                            m_orderIssuedFn(code, isBuy, px, qty, id);
-                    }
+        om->setSendSingleFn([this, code](bool isBuy, double px,
+                                          uint32_t qty) -> uint32_t {
+            auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(code, isBuy, px, qty, id);
                 }
-                return ids.empty() ? 0 : ids[0];
-            });
-        } else if (m_orderIssuedFn) {
+            }
+            return ids.empty() ? 0 : ids[0];
+        });
+        if (m_optionOqmCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
+            && m_orderIssuedFn) {
             om->setOrderIssuedFn([this, code](bool isBuy, double px,
                                                uint32_t qty, uint32_t localid) {
                 m_orderIssuedFn(code, isBuy, px, qty, localid);

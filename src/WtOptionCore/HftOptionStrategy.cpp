@@ -1515,6 +1515,25 @@ void HftOptionStrategy::setupPricer()
                 return executeCancel(code);
             }
         });
+    // 2026-12-09: send-style / venue routing — resolved AT SEND TIME, fully
+    // decoupled from OQM creation (the 12-09 incident: futures markup quotes
+    // were hard-wired into the paired quote-API path at OQM creation).
+    _orderGateway->setStyleResolver([this](const std::string& code) {
+        // paired is only meaningful with the quote API enabled; anything
+        // else routes through the order path.
+        const bool isOpt = CodeHelper::isStdChnFutOptCode(code.c_str());
+        const auto& cfg = isOpt ? _optionOqmCfg : _futureOqmCfg;
+        return (cfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED
+                && cfg.enable_quote_api)
+            ? wt_option::OrderGateway::SendStyle::Paired
+            : wt_option::OrderGateway::SendStyle::BuySell;
+    });
+    _orderGateway->setQuoteCapableFn([](const std::string& code) {
+        // Venue capability from the instrument type: only standardized
+        // futures-OPTION codes can carry a CTP combined quote.  A futures
+        // contract can never reach the quote API regardless of configuration.
+        return CodeHelper::isStdChnFutOptCode(code.c_str());
+    });
     _otg->setOrderGateway(_orderGateway);
     _otg->setTimeFn([this]() {
         return _timeService.nowSeconds(_ctx);

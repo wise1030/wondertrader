@@ -914,17 +914,21 @@ std::pair<uint32_t, uint32_t> OptionQuoteManager::sendQuote(
 }
 
 // A4: style-aware single-leg issuer
+// 2026-12-09: the style check happens HERE (OQM semantics), while the
+// venue/interface choice happens in the gateway at send time:
+//   paired  -> a one-sided PAIR intent (gateway routes to the quote API when
+//              the venue/style allows, else splits into an order leg)
+//   buy_sell -> a plain order leg (gateway submitLeg)
 uint32_t OptionQuoteManager::sendSingle(bool isBuy, double price, uint32_t qty)
 {
     if (qty == 0 || price <= 0) return 0;
-    if (m_sendSingle)
-        return m_sendSingle(isBuy, price, qty);
     if (m_cfg.quote_style == OptionQuoteManager::Config::QS_PAIRED) {
-        // Paired API used single-sided (bid-only or ask-only).
         auto ids = sendQuote(isBuy ? price : 0.0, isBuy ? qty : 0,
                              isBuy ? 0.0 : price, isBuy ? 0 : qty);
         return isBuy ? ids.first : ids.second;
     }
+    if (m_sendSingle)
+        return m_sendSingle(isBuy, price, qty);
     return 0;
 }
 

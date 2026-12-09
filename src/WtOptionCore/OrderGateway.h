@@ -41,6 +41,26 @@ public:
 
     explicit OrderGateway(Handlers handlers) : m_handlers(std::move(handlers)) {}
 
+    // ------------------------------------------------------------------
+    // 2026-12-09: send-style / venue routing — decoupled from OQM creation.
+    //
+    // The OQM declares INTENT (a pair or a single leg); the gateway decides
+    // AT SEND TIME which TraderAdapter interface to use:
+    //   Paired + venue quote-capable (options)  → quote handler (quoteInsert)
+    //   everything else (futures, buy_sell, …)  → order handler (orderInsert)
+    // Style is read per code at send time (hot-param friendly); venue
+    // capability is derived from the instrument type — a futures contract can
+    // NEVER reach the quote API regardless of configuration (the 12-09
+    // field-error-15 incident: futures markup quotes submitted as CTP
+    // combined quotes were rejected on every attempt).
+    // ------------------------------------------------------------------
+    enum class SendStyle { Paired, BuySell };
+    using StyleFn = std::function<SendStyle(const std::string& code)>;
+    using QuoteCapableFn = std::function<bool(const std::string& code)>;
+
+    void setStyleResolver(StyleFn fn) { m_styleFn = std::move(fn); }
+    void setQuoteCapableFn(QuoteCapableFn fn) { m_quoteCapableFn = std::move(fn); }
+
     bool ready() const {
         return static_cast<bool>(m_handlers.submitQuote)
             && static_cast<bool>(m_handlers.submitOrder)
@@ -51,8 +71,32 @@ public:
     std::pair<uint32_t, uint32_t> submitQuote(const std::string& code,
                                               double bidP, uint32_t bidQ,
                                               double askP, uint32_t askQ) const {
-        if (!m_handlers.submitQuote) return {0, 0};
-        return m_handlers.submitQuote(code, bidP, bidQ, askP, askQ);
+        if (sendStyle(code) == SendStyle::Paired && quoteCapable(code)
+            && m_handlers.submitQuote)
+            return m_handlers.submitQuote(code, bidP, bidQ, askP, askQ);
+
+        // Split into independent order legs.  A single-sided quote insert
+        // (one zero-volume leg) is itself field-invalid — the old paired
+        // fallback produced exactly that on futures.
+        uint32_t bidId = 0, askId = 0;
+        if (bidQ > 0 && bidP > 0 && m_handlers.submitOrder) {
+            auto ids = m_handlers.submitOrder(code, true, bidP, bidQ);
+            bidId = ids.empty() ? 0 : ids[0];
+        }
+        if (askQ > 0 && askP > 0 && m_handlers.submitOrder) {
+            auto ids = m_handlers.submitOrder(code, false, askP, askQ);
+            askId = ids.empty() ? 0 : ids[0];
+        }
+        return {bidId, askId};
+    }
+
+    /// A single-side submission is ALWAYS an ordinary order — the quote API
+    /// has no single-leg semantics.  Venue/style independent by construction.
+    uint32_t submitLeg(const std::string& code, bool isBuy,
+                       double price, uint32_t qty) const {
+        if (qty == 0 || price <= 0 || !m_handlers.submitOrder) return 0;
+        auto ids = m_handlers.submitOrder(code, isBuy, price, qty);
+        return ids.empty() ? 0 : ids[0];
     }
 
     std::vector<uint32_t> submitOrder(const std::string& code, bool isBuy,
@@ -71,7 +115,19 @@ public:
     }
 
 private:
+    SendStyle sendStyle(const std::string& code) const {
+        // Safe default: BuySell (order path) — a missing resolver must never
+        // route a futures contract into the quote API.
+        return m_styleFn ? m_styleFn(code) : SendStyle::BuySell;
+    }
+    bool quoteCapable(const std::string& code) const {
+        // Safe default: NOT quote-capable — order path only.
+        return m_quoteCapableFn ? m_quoteCapableFn(code) : false;
+    }
+
     Handlers m_handlers;
+    StyleFn m_styleFn;
+    QuoteCapableFn m_quoteCapableFn;
 };
 
 using OrderGatewayPtr = std::shared_ptr<OrderGateway>;
