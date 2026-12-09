@@ -47,6 +47,10 @@ export interface UndView {
   bidSz?: number | null;
   askSz?: number | null;
   pos: number | null;
+  // 2026-12-09 (batch-3 follow-up): futures QuoteMode echo — QM_ON=1, QM_OFF=-1;
+  // active is the effective quoting gate (pricer checks isActive).
+  qmode?: number;
+  active?: boolean;
   // hedge-leg position delta in underlying units (lots x contract size) —
   // same quantity the per-expiry hedge gate uses (audit 11-22 round 2).
   undDelta?: number | null;

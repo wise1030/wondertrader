@@ -119,6 +119,13 @@ struct UiExpiryView
     double undBid = 0, undAsk = 0;
     double undBidSz = 0, undAskSz = 0;   // P1 UI: market depth
     double undPos = 0;
+    // 2026-12-09 (batch-3 follow-up): futures QuoteMode + active echo — the
+    // operator toggle (FUTQMODE) needs the current UTD state to render the
+    // Q lamp.  QuoteMode is the state bit (QM_ON/QM_OFF), active is the
+    // effective quoting gate (pricer computeOurMarketsFuture checks isActive).
+    bool hasUndQmode = false;
+    int32_t undQmode = 0;
+    bool undActive = false;
     // Audit 11-22 (round 2): hedge-leg position delta in UNDERLYING units
     // (pos lots x contract size) — the same quantity the per-expiry hedge
     // gate (OptionHedgeCoordinator::checkMulti via OptionExpiryGreeks::

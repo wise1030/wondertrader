@@ -151,6 +151,11 @@ void UiSnapshotBuilder::buildExpiry(const std::vector<StrikeDataPtr>& strikes,
         out.undBidSz = utd->getBidSize();
         out.undAskSz = utd->getAskSize();
         out.undPos = utd->getPosition();
+        // 2026-12-09 (batch-3 follow-up): futures QuoteMode echo for the UI
+        // FUTQMODE toggle.
+        out.hasUndQmode = true;
+        out.undQmode = static_cast<int32_t>(utd->getQuoteMode());
+        out.undActive = utd->isActive();
         out.undDelta = utd->getPosition() * utd->getContractSize();
         // P1 UI: our futures-leg quotes (symmetric to the option legs'
         // ordBid/ordAsk)
@@ -497,6 +502,11 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
             w.numOrNull("bidSz", e.undBidSz);
             w.numOrNull("askSz", e.undAskSz);
             w.numOrNull("pos", e.undPos);
+            // 2026-12-09 (batch-3 follow-up): futures QuoteMode echo
+            if (e.hasUndQmode) {
+                w.key("qmode"); w.Int(e.undQmode);
+                w.key("active"); w.Bool(e.undActive);
+            }
             // hedge-leg position delta (underlying units) — see UiSnapshotView
             w.numOrNull("undDelta", e.undDelta);
             if (e.hasUndOur) {   // P1 UI: our futures-leg quotes

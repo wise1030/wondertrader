@@ -6224,6 +6224,35 @@ void HftOptionStrategy::registerCommands()
             return true;
         });
 
+    // 2026-12-09 (batch-3 follow-up): futures UTD QuoteMode toggle —
+    // FUTQMODE,<code|ALL>,<on|off>.  Semantics mirror the global
+    // enableAll/disableAll UTD path exactly (active + QuoteMode together):
+    // on  → setActive(true)  + QM_ON  (explicit opt-in, quoting resumes)
+    // off → setActive(false) + QM_OFF (pricer computeOurMarketsFuture gates
+    //       on isActive, so this actually stops futures quoting; QM_OFF is
+    //       the persisted state bit echoed in the UI)
+    _cmdBus.registerCommand("FUTQMODE",
+        [this](const std::vector<std::string>& args, std::string& err) {
+            if (args.size() < 3) { err = "FUTQMODE needs <code|ALL>,<on|off>"; return false; }
+            const std::string& code = args[1];
+            const std::string& mode = args[2];
+            if (mode != "on" && mode != "off") { err = "mode needs on|off"; return false; }
+            if (!_otg) { err = "not initialized"; return false; }
+            const bool on = (mode == "on");
+            int n = 0;
+            for (auto& kv : _otg->getAllUnderlyingTradingData()) {
+                auto utd = kv.second;
+                if (!utd) continue;
+                if (code != "ALL" && kv.first != code) continue;
+                utd->setActive(on);
+                utd->setQuoteMode(on ? wt_option::QuoteMode::QM_ON : wt_option::QuoteMode::QM_OFF);
+                ++n;
+            }
+            WTSLogger::log_by_cat("om_cmd", LL_INFO,
+                "FUTQMODE: {} {} applied to {} underliers", code, mode, n);
+            return true;
+        });
+
     // Hot-param replay is invoked by on_init AFTER setupPricer (not here):
     // this function registers commands while the pricer config mirror is not
     // yet initialized, so replaying here would be overwritten by setupPricer.

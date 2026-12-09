@@ -171,6 +171,30 @@ bool translateCommand(const std::string& line, const std::string& verb,
         wire = fmt::format("QMODEE,{:.0f},{}", it->value.GetDouble(), mode);
         return true;
     }
+    if (verb == "fut_qmode")
+    {
+        // 2026-12-09 (batch-3 follow-up): futures UTD QuoteMode toggle.
+        // code is optional (absent/empty/ALL → every UTD, multi-month hedging).
+        auto md = doc.FindMember("mode");
+        if (md == doc.MemberEnd() || !md->value.IsString())
+        {
+            err = "fut_qmode needs mode=on|off";
+            return false;
+        }
+        std::string mode = md->value.GetString();
+        if (mode != "on" && mode != "off")
+        {
+            err = "fut_qmode mode needs on|off";
+            return false;
+        }
+        std::string code;
+        auto it = doc.FindMember("code");
+        if (it != doc.MemberEnd() && it->value.IsString())
+            code = it->value.GetString();
+        if (code == "ALL") code.clear();
+        wire = fmt::format("FUTQMODE,{},{}", code.empty() ? "ALL" : code, mode);
+        return true;
+    }
     if (verb == "cancel_all")
     {
         wire = "CANCELALL";
