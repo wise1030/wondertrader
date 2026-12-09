@@ -258,6 +258,12 @@ double CompositeOptionPricer::getATMVol(uint32_t exp) const {
     return m_spOptionPricer2 ? m_spOptionPricer2->getATMVol(exp) : 0;
 }
 
+double CompositeOptionPricer::getATMVolSprd(uint32_t exp) const {
+    // 2026-12-09: live value from OptionPricer2::updateAtmVolSprd (slow
+    // compute branch).  0 = no inner pricer (UI treats as no-data).
+    return m_spOptionPricer2 ? m_spOptionPricer2->getATMVolSprd(exp) : 0;
+}
+
 double CompositeOptionPricer::getVol(uint32_t expiry, strike_t strike) const {
     if (!m_spOptionPricer2) return 0;
     IVolCurvePtr vc = m_spOptionPricer2->getVolCurve(expiry);

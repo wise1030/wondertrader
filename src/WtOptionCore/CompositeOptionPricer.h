@@ -305,6 +305,11 @@ public:
     virtual double getMaturity(uint32_t exp) const override;
     virtual void   setATMVol(uint32_t exp, double atmvol) override;
     virtual double getATMVol(uint32_t exp) const override;
+    /// 2026-12-09: forward to the inner OptionPricer2's LIVE atm vol spread
+    /// (updateAtmVolSprd, ported from source OptionPricer.cc) — without this
+    /// override the IOptionPricer default (return 0) swallowed the value and
+    /// the BOARD sprd column showed nothing.
+    virtual double getATMVolSprd(uint32_t exp) const override;
 
     virtual void setReprice(bool bReprice) override { m_bReprice = bReprice; }
 
