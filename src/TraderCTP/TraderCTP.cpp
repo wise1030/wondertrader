@@ -1638,6 +1638,20 @@ bool TraderCTP::IsErrorRspInfo(CThostFtdcRspInfoField *pRspInfo)
 
 void TraderCTP::OnErrRtnOrderInsert(CThostFtdcInputOrderField *pInputOrder, CThostFtdcRspInfoField *pRspInfo)
 {
+	// PROBE 2026-12-09 (extension): the async reject path — dump the input
+	// fields so the field-15 (报单字段有误) root cause is observable.  The
+	// synchronous OnRspOrderInsert probe never fired for these rejects.
+	// REMOVE after diagnosis.
+	if (pInputOrder && IsErrorRspInfo(pRspInfo))
+	{
+		WTSLogger::log_by_cat("om_quote", LL_ERROR,
+			"[PROBE-CTP-INSERT-ERR] path=OnErrRtnOrderInsert inst={} exch={} dir={} offset={} price={:.1f} vol={} tc={} vc={} hf={} orderref={}",
+			pInputOrder->InstrumentID, pInputOrder->ExchangeID, pInputOrder->Direction,
+			pInputOrder->CombOffsetFlag[0], pInputOrder->LimitPrice,
+			pInputOrder->VolumeTotalOriginal, pInputOrder->TimeCondition,
+			pInputOrder->VolumeCondition, pInputOrder->CombHedgeFlag[0],
+			pInputOrder->OrderRef);
+	}
 	WTSEntrust* entrust = makeEntrust(pInputOrder);
 	if (entrust)
 	{
@@ -1647,6 +1661,49 @@ void TraderCTP::OnErrRtnOrderInsert(CThostFtdcInputOrderField *pInputOrder, CTho
 			m_sink->onRspEntrust(entrust, err);
 		entrust->release();
 		err->release();
+	}
+	else if (IsErrorRspInfo(pRspInfo))
+	{
+		// FIX (2026-12-09, ghost-order root cause): a rejected insert whose
+		// echo cannot be converted (makeEntrust NULL — e.g. the OnErrRtn
+		// echo carries an empty ExchangeID so the contract lookup fails)
+		// previously fell through SILENTLY: no onRspEntrust, no terminal —
+		// the order stayed live in the strategy's OQM/registry forever
+		// (field-15 rejects at 09:00:34 / 11:26 / 13:50 on 12-09, each
+		// leaving 2 ghost futures quotes + a frozen OQM).  Recover the
+		// usertag from the OrderRef (the eid cache is populated at SEND
+		// time) and route a minimal entrust through the normal
+		// onRspEntrust → on_entrust(false) → OQM onOrderRejected so the
+		// strategy terminalises the phantom.
+		WTSEntrust* fallback = NULL;
+		if (pInputOrder)
+		{
+			char eid[64] = { 0 };
+			generateEntrustID(eid, m_frontID, m_sessionID, atoi(pInputOrder->OrderRef));
+			const char* usertag = m_eidCache.get(eid);
+			if (usertag && strlen(usertag) > 0)
+			{
+				fallback = WTSEntrust::create(pInputOrder->InstrumentID,
+					pInputOrder->VolumeTotalOriginal, pInputOrder->LimitPrice,
+					pInputOrder->ExchangeID);
+				if (fallback)
+					fallback->setUserTag(usertag);
+			}
+		}
+		WTSError *err = makeError(pRspInfo, WEC_ORDERINSERT);
+		if (fallback && m_sink)
+		{
+			WTSLogger::log_by_cat("om_quote", LL_WARN,
+				"[TraderCTP] rejected insert terminalised via OrderRef recovery: inst={} orderref={}",
+				pInputOrder->InstrumentID, pInputOrder->OrderRef);
+			m_sink->onRspEntrust(fallback, err);
+		}
+		else if (m_sink)
+			m_sink->onTraderError(err);
+		if (err)
+			err->release();
+		if (fallback)
+			fallback->release();
 	}
 }
 
