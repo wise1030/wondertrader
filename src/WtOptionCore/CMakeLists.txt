@@ -38,6 +38,7 @@ set(OPTION_CORE_SOURCES
     # Pricing
     OptionPricer2.cpp
     CompositeOptionPricer.cpp
+    PricerConfigLoader.cpp
     GammaScalpOptionPricer.cpp
 
     # Vol curves (GSL replaced by WLS3)
@@ -316,6 +317,10 @@ add_executable(test_ctg_purge tests/test_ctg_purge.cpp)
 target_link_libraries(test_ctg_purge PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
 target_include_directories(test_ctg_purge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_ctg_purge COMMAND test_ctg_purge)
+add_executable(test_pricer_config_equiv tests/test_pricer_config_equiv.cpp)
+target_link_libraries(test_pricer_config_equiv PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
+target_include_directories(test_pricer_config_equiv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_pricer_config_equiv COMMAND test_pricer_config_equiv)
 
 # Test: Enhancement modules (RiskFilterChain, PositionOffsetMgr, PositionGuard, FillPriceChecker, RiskLimitsEx)
 add_executable(test_enhancements tests/test_enhancements.cpp)

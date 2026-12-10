@@ -60,6 +60,7 @@
 #include "optioncoretypes.h"
 #include "IOptionGridListener.h"
 #include "OptionPricer2.h"
+#include "IPricerCapabilities.h"
 #include "Signals/ISignal.h"
 #include "Signals/AlphaMode.h"
 
@@ -290,6 +291,15 @@ public:
 
     // Set expiry risk config (called by strategy to enable quoting)
     void enableExpiry(uint32_t exp, double deltaMin = 0.0, double deltaMax = 1.0);
+    /// Phase A (2026-12-10): value-object batch push — replaces the 8-call
+    /// per-expiry setter sequence in pushExpiryHotAware.  createIfMissing=true
+    /// mirrors enableExpiry(exp, dMin, dMax); false mirrors the find-only
+    /// setters (setDeltaBand / setExpirySpread / ...).
+    void applyExpiryParams(uint32_t exp, const struct ExpiryParams& p, bool createIfMissing);
+    /// Phase A: value-object batch push for global hot params (replaces the
+    /// ~12 global setters in applyHotParams).  Alpha weights applied only
+    /// when hasLegacyAlphaWeights is set (legacy mode guard stays caller-side).
+    void applyHotParams(const struct CompositeHotParams& p);
     void setMaxPosQty(uint32_t exp, int32_t maxQsize, int32_t maxPosStk, int32_t maxPosOpt,
                       int32_t maxPosFut);
     /// 2026-11-27: per-expiry minimum quote size (market-making obligation floor).
@@ -402,9 +412,12 @@ public:
             m_spOptionPricer2->setTime(t);  // 同步给 OptionPricer2
     }
 
-private:
+public:
+    /// Read-only effective config view (parity with OptionPricer2::config();
+    /// used by hot-param equivalence tests & diagnostics).
     const CompositeOptionPricerConfig& config() const { return m_config; }
 
+private:
     void setupActiveExpiries();
     void setupRiskTolerances();
 

@@ -7,6 +7,7 @@
  */
 // Standard headers FIRST
 #include <cstring>
+#include "PricerConfigLoader.h"
 #include <cmath>
 #include <algorithm>
 #include <chrono>
@@ -1597,132 +1598,14 @@ void HftOptionStrategy::setupPricer()
                 "will fail", ec.message());
     }
 
-    // Create shared theoretical pricer (OptionPricer2) — used by both strategies
-    wt_option::OptionPricer2Config p2cfg;
-    // P1-a: fitter mode. "async" (default) drives AsyncVolFitter; "sync"
-    // re-enables the legacy PeriodicCurveFitter inside OptionPricer2 (used
-    // for backtest determinism / fit debugging). The two chains are mutually
-    // exclusive — only one path may mutate the curves.
-    _volFitMode = "async";
-    p2cfg.enable_fitter = false;
-    p2cfg.use_parallel_for = cfgPtr_->has("use_parallel")
+    // Phase A (2026-12-10): OptionPricer2 config parsing delegated to
+    // component-owned pure loader (identical defaults & warnings).
+    wt_option::ParseDiagnostics _cfgDiag;
+    WTSVariant* pCfg = cfgPtr_->get("pricer");
+    if (!pCfg) pCfg = cfgPtr_;  // backward compat
+    const bool useParallelRoot = cfgPtr_->has("use_parallel")
         ? cfgPtr_->getBoolean("use_parallel") : false;
-
-    // Read fitter config from pricer.blackCalc.volCurve.fitter
-    {
-        WTSVariant* pCfg0 = cfgPtr_->get("pricer");
-        if (!pCfg0) pCfg0 = cfgPtr_;
-        WTSVariant* bcCfg0 = pCfg0->get("blackCalc");
-        if (bcCfg0) {
-            WTSVariant* vcCfg0 = bcCfg0->get("volCurve");
-            if (vcCfg0) {
-                WTSVariant* fitterCfg = vcCfg0->get("fitter");
-                if (fitterCfg) {
-                    // P1-a: mode switch (async default / sync legacy)
-                    if (fitterCfg->has("mode")) {
-                        std::string m = fitterCfg->getCString("mode");
-                        if (m == "async" || m == "sync") {
-                            _volFitMode = m;
-                            p2cfg.enable_fitter = (m == "sync");
-                        } else {
-                            WTSLogger::log_by_cat("om_fit", LL_WARN,
-                                "pricer.blackCalc.volCurve.fitter.mode '{}' invalid (use async|sync), defaulting to async",
-                                m);
-                        }
-                    }
-                    p2cfg.vol_fitting_start_time = fitterCfg->has("start_time")
-                        ? fitterCfg->getDouble("start_time") : 0.0;
-                    p2cfg.vol_fitting_end_time = fitterCfg->has("end_time")
-                        ? fitterCfg->getDouble("end_time") : 86400.0;
-                    p2cfg.vol_fitting_period = fitterCfg->has("period")
-                        ? fitterCfg->getDouble("period") : 60.0;
-                    p2cfg.vol_fitting_decay_window = fitterCfg->has("decay_window")
-                        ? fitterCfg->getDouble("decay_window") : 300.0;
-                    p2cfg.vol_fitting_threshold = fitterCfg->has("threshold")
-                        ? fitterCfg->getDouble("threshold") : 0.0;
-                    p2cfg.vol_fitting_point_count = fitterCfg->has("point_count")
-                        ? fitterCfg->getInt32("point_count") : 15;
-                    p2cfg.vol_fitting_to_all_expiries = fitterCfg->has("fit_all_expiries")
-                        ? fitterCfg->getBoolean("fit_all_expiries") : false;
-                    // P1-④ (audit 2026-11-18): periodic ATM re-anchor knobs.
-                    p2cfg.atm_reanchor_period = fitterCfg->has("atm_reanchor_period")
-                        ? fitterCfg->getDouble("atm_reanchor_period") : 300.0;
-                    p2cfg.atm_reanchor_max_step = fitterCfg->has("atm_reanchor_max_step")
-                        ? fitterCfg->getDouble("atm_reanchor_max_step") : 0.05;
-                    WTSVariant* threshCfg = fitterCfg->get("good_points_thresh");
-                    if (threshCfg && threshCfg->isArray()) {
-                        for (uint32_t i = 0; i < threshCfg->size(); i++) {
-                            WTSVariant* item = threshCfg->get(i);
-                            if (item && item->has("days") && item->has("thresh")) {
-                                p2cfg.vol_fitting_good_points_thresh[item->getInt32("days")] =
-                                    item->getDouble("thresh");
-                            }
-                        }
-                        // Semantic-mismatch warning (R3): need (readiness bar)
-                        // and point_count (fit window) are independent knobs.
-                        // A need > point_count bucket means the market must
-                        // prove deeper than the window we actually fit —
-                        // legal, but usually a config slip; say so once.
-                        for (const auto& [days, thresh] : p2cfg.vol_fitting_good_points_thresh) {
-                            if (thresh > p2cfg.vol_fitting_point_count) {
-                                WTSLogger::log_by_cat("om_fit", LL_WARN,
-                                    "VolFitter: good_points_thresh[{}d]={} > point_count={} — "
-                                    "readiness bar above the fit window (legal, likely unintended)",
-                                    days, thresh, p2cfg.vol_fitting_point_count);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        p2cfg.trace_level = pCfg0->has("trace_level")
-            ? pCfg0->getInt32("trace_level") : 0;
-        p2cfg.fast_use_gamma_correction = pCfg0->has("fast_use_gamma_correction")
-            ? pCfg0->getBoolean("fast_use_gamma_correction") : true;
-        p2cfg.fast_full_reprice_forward_step = pCfg0->has("fast_full_reprice_forward_step")
-            ? pCfg0->getDouble("fast_full_reprice_forward_step") : 0.0;
-
-        // R2/2026-11-26: dual-curve design chosen by CONFIG —
-        //   curve1 `type` = "gvv" | "power" (weight=1 pricing)
-        //   curve2 `curve2_type` = "linear"  (weight=0 pricing)
-        // NO runtime fallback: a curve the current weight requires must fit
-        // or the expiry stays unpublished/not ready ("constant" retired).
-        {
-            WTSVariant* bc = pCfg0->get("blackCalc");
-            WTSVariant* vc = bc ? bc->get("volCurve") : nullptr;
-            if (vc) {
-                if (vc->has("type")) {
-                    std::string t = vc->getCString("type");
-                    if (wt_option::isValidMainCurveType(t))
-                        p2cfg.volcurve_type = t;
-                    else
-                        WTSLogger::log_by_cat("om_fit", LL_WARN,
-                            "pricer.blackCalc.volCurve.type '{}' invalid (use gvv|power)", t);
-                }
-                // P1 (2026-11-18): WLS wing-weight decay — same key as the fit.
-                p2cfg.volcurve_beta = vc->has("beta") ? vc->getDouble("beta") : 0.0;
-                // Audit 11-22 (round 3): alpha search-range override (quantbox
-                // parity; <0 keeps the GvvVolCurve::Config default range).
-                p2cfg.volcurve_alpha_dn = vc->has("alpha_dn") ? vc->getDouble("alpha_dn") : -1.0;
-                p2cfg.volcurve_alpha_up = vc->has("alpha_up") ? vc->getDouble("alpha_up") : -1.0;
-                if (vc->has("curve2_type")) {
-                    std::string t = vc->getCString("curve2_type");
-                    if (wt_option::isValidCurve2Type(t))
-                        p2cfg.curve2_type = t;
-                    else
-                        WTSLogger::log_by_cat("om_fit", LL_WARN,
-                            "pricer.blackCalc.volCurve.curve2_type '{}' invalid (use linear)", t);
-                }
-                // P2 startup protection + P1 freshness (2026-11-26): see
-                // OptionPricer2Config for semantics.
-                p2cfg.volcurve_startup_confirm_versions =
-                    vc->has("startup_confirm_versions")
-                        ? vc->getInt32("startup_confirm_versions") : 2;
-                p2cfg.volcurve_max_age =
-                    vc->has("max_age") ? vc->getDouble("max_age") : 900.0;
-            }
-        }
-    }
+    auto p2cfg = wt_option::parseOptionPricer2Config(pCfg, useParallelRoot, _volFitMode, _cfgDiag);
 
     auto pricer2 = std::make_shared<wt_option::OptionPricer2>(p2cfg, _grid.get(), _risk.get());
     _blackPricer = pricer2;
@@ -1732,20 +1615,12 @@ void HftOptionStrategy::setupPricer()
     _asyncVolFitter.setBeta(p2cfg.volcurve_beta);
     _asyncVolFitter.setAlphaRange(p2cfg.volcurve_alpha_dn, p2cfg.volcurve_alpha_up);
 
-    // Read pricer config from nested section
-    WTSVariant* pCfg = cfgPtr_->get("pricer");
-    if (!pCfg) pCfg = cfgPtr_;  // backward compat
-
-    // Vol curve config (read from pricer.blackCalc.volCurve)
+    // Fit interval from pricer.blackCalc.volCurve.fitter.period (default 60s)
     double fitInterval = 60.0;
-    {
-        WTSVariant* bcCfg = pCfg->get("blackCalc");
-        if (bcCfg) {
-            WTSVariant* vcCfg = bcCfg->get("volCurve");
-            if (vcCfg) {
-                fitInterval = vcCfg->has("fitter") && vcCfg->get("fitter")->has("period")
-                    ? vcCfg->get("fitter")->getDouble("period") : 60.0;
-            }
+    if (WTSVariant* bcCfg = pCfg->get("blackCalc")) {
+        if (WTSVariant* vcCfg = bcCfg->get("volCurve")) {
+            if (vcCfg->has("fitter") && vcCfg->get("fitter")->has("period"))
+                fitInterval = vcCfg->get("fitter")->getDouble("period");
         }
     }
 
@@ -1771,23 +1646,9 @@ void HftOptionStrategy::setupPricer()
         // (returns 0 = disabled; CompositeOptionPricer has its own back-away via setInstrumentLastBuy/Sell)
         _gammaPricer->setFillPriceProvider([](const std::string&, bool) -> double { return 0; });
 
-        // Read gammascalp config
-        wt_option::GammaScalpConfig gsCfg;
+        // Phase A: GammaScalp private config delegated to its loader
         WTSVariant* gsCfgNode = cfgPtr_->get("gammascalp");
-        if (gsCfgNode) {
-            gsCfg.enable = gsCfgNode->has("enable") ? gsCfgNode->getBoolean("enable") : true;
-            gsCfg.targetGamma = gsCfgNode->has("targetGamma") ? gsCfgNode->getDouble("targetGamma") : 1000.0;
-            gsCfg.hedgeThresholdRisk = gsCfgNode->has("hedgeThresholdRisk") ? gsCfgNode->getDouble("hedgeThresholdRisk") : 10.0;
-            gsCfg.transactionCost = gsCfgNode->has("transactionCost") ? gsCfgNode->getDouble("transactionCost") : 0.0005;
-            gsCfg.impliedVolatility = gsCfgNode->has("impliedVolatility") ? gsCfgNode->getDouble("impliedVolatility") : 0.20;
-            gsCfg.maxOrderSize = gsCfgNode->has("maxOrderSize") ? gsCfgNode->getInt32("maxOrderSize") : 10;
-            gsCfg.deltaMin = gsCfgNode->has("deltaMin") ? gsCfgNode->getDouble("deltaMin") : 0.1;
-            gsCfg.deltaMax = gsCfgNode->has("deltaMax") ? gsCfgNode->getDouble("deltaMax") : 0.9;
-            gsCfg.spreadFut = gsCfgNode->has("spreadFut") ? gsCfgNode->getDouble("spreadFut") : 0.0002;
-            gsCfg.spreadVol = gsCfgNode->has("spreadVol") ? gsCfgNode->getDouble("spreadVol") : 0.005;
-            gsCfg.minSpread = gsCfgNode->has("minSpread") ? gsCfgNode->getDouble("minSpread") : 0.0005;
-            gsCfg.shockTicks = gsCfgNode->has("shockTicks") ? gsCfgNode->getInt32("shockTicks") : 2;
-        }
+        wt_option::GammaScalpConfig gsCfg = wt_option::parseGammaScalpConfig(gsCfgNode, _cfgDiag);
 
         for (const auto& [exp, ec] : _expiryConfigs) {
             if (ec.enable) {
@@ -1802,134 +1663,22 @@ void HftOptionStrategy::setupPricer()
             "HftOptionStrategy: gammascalp pricer created");
     } else {
         // --- CompositeOptionPricer (default: market making) ---
-        wt_option::CompositeOptionPricerConfig copCfg;
-        copCfg.slow_compute_interval = _configLoad.values.slowComputeInterval;
-        copCfg.slow_compute_underlying_driven = _configLoad.values.slowComputeUnderlyingDriven;
-        copCfg.slow_compute_move_threshold = _configLoad.values.slowComputeMoveThreshold;
-        copCfg.wgt_vegaflow      = pCfg->has("wgt_vegaflow") ? pCfg->getDouble("wgt_vegaflow") :
-            (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_vegaflow") : 0.0);
-        copCfg.wgt_frontfut_skew = pCfg->has("wgt_frontfut_skew") ? pCfg->getDouble("wgt_frontfut_skew") :
-            (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_frontfut_skew") : 0.0);
-        copCfg.wgt_deltaflow     = pCfg->has("wgt_deltaflow") ? pCfg->getDouble("wgt_deltaflow") :
-            (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_deltaflow") : 0.0);
-        copCfg.wgt_atmsig        = pCfg->has("wgt_atmsig") ? pCfg->getDouble("wgt_atmsig") :
-            (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_atmsig") : 0.0);
-        copCfg.wgt_rollema       = pCfg->has("wgt_rollema") ? pCfg->getDouble("wgt_rollema") :
-            (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_rollema") : 0.0);
-        // P1 (2026-11-18): per-expiry net-delta quote skew (0 = disabled).
-        copCfg.wgt_exp_ddelta    = pCfg->has("wgt_exp_ddelta") ? pCfg->getDouble("wgt_exp_ddelta") :
-            (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_exp_ddelta") : 0.0);
-        // P1 batch-3.2: AS fill-intensity adaptive spread (default off).
-        _intensityEnable = pCfg->has("intensity_enable") ? pCfg->getBoolean("intensity_enable") : false;
-
-        // ---- Explicit alpha architecture (alpha-dimension-design-revision-
-        // ---- 20261204.md P1).  Resolve alpha.mode BEFORE constructing the
-        // pricer: auto resolution needs to know whether a signals.alpha
-        // section exists, and only the strategy config knows that.
-        {
-            const bool hasAlphaCfg = pCfg->has("alpha");
-            WTSVariant* alphaCfg = hasAlphaCfg ? pCfg->get("alpha") : nullptr;
-            // signals.alpha section present (any entries, enabled or not)?
-            bool hasAlphaSignalsSection = false;
-            {
-                WTSVariant* sc = cfgPtr_->get("signals");
-                WTSVariant* arr = sc ? sc->get("alpha") : nullptr;
-                hasAlphaSignalsSection = arr && arr->isArray() && arr->size() > 0;
-            }
-
-            int modeInt = 0;   // 0 = auto
-            bool explicitMode = false;
-            if (alphaCfg && alphaCfg->has("mode")) {
-                auto am = wt_option::AlphaMode::Off;
-                if (wt_option::parseAlphaMode(alphaCfg->getCString("mode"), am)) {
-                    modeInt = static_cast<int>(am);
-                    explicitMode = true;
-                } else {
-                    WTSLogger::log_by_cat("om_fit", LL_ERROR,
-                        "alpha.mode '{}' is not off|signals|legacy — treating as off",
-                        alphaCfg->getCString("mode"));
-                    modeInt = static_cast<int>(wt_option::AlphaMode::Off);
-                    explicitMode = true;
-                }
-            } else {
-                modeInt = static_cast<int>(
-                    wt_option::resolveAlphaMode(0, hasAlphaSignalsSection));
-            }
-
-            // Config-surface conflict guard: legacy wgt_* and signal weights
-            // are two disjoint alpha knobs; when both appear we warn loudly
-            // so the silent-fallback trap cannot recur unnoticed.
-            if (wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)
-                    == wt_option::AlphaMode::Legacy && hasAlphaSignalsSection) {
-                WTSLogger::log_by_cat("om_fit", LL_WARN,
-                    "alpha.mode=legacy while a signals.alpha section exists — "
-                    "signal weights are ignored and the hardcoded fallback "
-                    "alpha (top-level wgt_*) drives the quote center");
-            }
-            if (!explicitMode) {
-                WTSLogger::log_by_cat("om_fit", LL_WARN,
-                    "alpha.mode not set — resolved to {} ({}); set alpha.mode "
-                    "explicitly (off|signals|legacy)",
-                    wt_option::alphaModeName(wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)),
-                    hasAlphaSignalsSection ? "signals.alpha section found" : "no signals.alpha section");
-            }
-
-            copCfg.alpha_mode = modeInt;
-
-            // Per-channel backstop caps in price units (0 = disabled).
-            if (alphaCfg) {
-                WTSVariant* caps = alphaCfg->get("caps");
-                if (caps) {
-                    copCfg.alpha_cap_vega_price  = caps->getDouble("vega_max_price");
-                    copCfg.alpha_cap_delta_price = caps->getDouble("delta_max_price");
-                    copCfg.alpha_cap_total_price = caps->getDouble("total_max_price");
-                }
-            }
-            WTSLogger::log_by_cat("om_fit", LL_INFO,
-                "Alpha mode: {} (caps price vega={} delta={} total={})",
-                wt_option::alphaModeName(wt_option::resolveAlphaMode(modeInt, hasAlphaSignalsSection)),
-                copCfg.alpha_cap_vega_price, copCfg.alpha_cap_delta_price,
-                copCfg.alpha_cap_total_price);
+        // Phase A: copCfg parsing delegated to component-owned pure loader;
+        // strategy-local knobs synced from the parse result below.
+        bool hasAlphaSignalsSection = false;
+        if (WTSVariant* sc = cfgPtr_->get("signals")) {
+            if (WTSVariant* arr = sc->get("alpha"))
+                hasAlphaSignalsSection = arr->isArray() && arr->size() > 0;
         }
-
-        copCfg.sticky_base       = pCfg->has("sticky_base") ? pCfg->getDouble("sticky_base") :
-            (pCfg->has("quoting") ? pCfg->get("quoting")->getDouble("sticky_base") : 0.5);
-        copCfg.improve_retreat_ratio = pCfg->has("improve_retreat_ratio") ? pCfg->getDouble("improve_retreat_ratio") :
-            (pCfg->has("quoting") ? pCfg->get("quoting")->getDouble("improve_retreat_ratio") : 3.0);
-
-        // Hedge ratios and lambda params (P0-D fix)
-        copCfg.hedge_ratio_delta = pCfg->has("hedge_ratio_delta") ? pCfg->getDouble("hedge_ratio_delta") : 0.0;
-        copCfg.hedge_ratio_vega  = pCfg->has("hedge_ratio_vega")  ? pCfg->getDouble("hedge_ratio_vega")  : 0.0;
-        copCfg.lambda_vega_decay = pCfg->has("lambda_vega_decay") ? pCfg->getDouble("lambda_vega_decay") : 0.0;
-        copCfg.lambda_vega_wing  = pCfg->has("lambda_vega_wing")  ? pCfg->getDouble("lambda_vega_wing")  : 0.0;
-
-        // v3 risk-shift params (analysis/quote-shift-design-proposal-v3.md).
-        // risk_prem_opt / risk_prem_vega align the risk tolerances to the
-        //品种限位 (max_delta / max_vega) so normRisk sits at ±1 at the limit;
-        // the L3 quadratic shift + soft-limit size shrink hang off the same
-        // normalization.
-        copCfg.risk_prem_opt     = pCfg->has("risk_prem_opt") ? pCfg->getDouble("risk_prem_opt") : 0.0;
-        copCfg.risk_prem_vega    = pCfg->has("risk_prem_vega") ? pCfg->getDouble("risk_prem_vega") : 0.0;
-        copCfg.risk_shift_distort_delta = pCfg->has("risk_shift_distort_delta") ? pCfg->getDouble("risk_shift_distort_delta") : 0.0;
-        copCfg.risk_shift_max_delta     = pCfg->has("risk_shift_max_delta") ? pCfg->getDouble("risk_shift_max_delta") : 0.0;
-        copCfg.risk_shift_distort_vega  = pCfg->has("risk_shift_distort_vega") ? pCfg->getDouble("risk_shift_distort_vega") : 0.0;
-        copCfg.risk_shift_max_vega      = pCfg->has("risk_shift_max_vega") ? pCfg->getDouble("risk_shift_max_vega") : 0.0;
-        // 2026-11-25 follow-up: vol-space vega shift (preferred when set).
-        copCfg.risk_shift_distort_vega_vol = pCfg->has("risk_shift_distort_vega_vol") ? pCfg->getDouble("risk_shift_distort_vega_vol") : 0.0;
-        copCfg.risk_shift_max_vega_vol     = pCfg->has("risk_shift_max_vega_vol") ? pCfg->getDouble("risk_shift_max_vega_vol") : 0.0;
-        copCfg.risk_shrink_start = pCfg->has("risk_shrink_start") ? pCfg->getDouble("risk_shrink_start") : 1.0;
-        copCfg.enable_teenie_pricing = pCfg->has("enable_teenie_pricing") ? pCfg->getBoolean("enable_teenie_pricing") : false;
-        // v3-P1: depth gate (0 = off)
-        copCfg.min_market_depth_qty = pCfg->has("min_market_depth_qty") ? pCfg->getDouble("min_market_depth_qty") : 0.0;
-
-        // v3-GARCH-lite: second ATM-vol anchor (borrow plan §1). weight=0 = off.
-        _garchWeight = pCfg->has("garch_weight") ? pCfg->getDouble("garch_weight") : 0.0;
+        auto copRes = wt_option::parseCompositePricerConfig(
+            pCfg, useParallelRoot, _configLoad.values, hasAlphaSignalsSection, _cfgDiag);
+        const auto& copCfg = copRes.copCfg;
+        _intensityEnable = copRes.intensityEnable;
+        _garchWeight = copRes.garchWeight;
         if (_garchWeight > 0) {
             wt_option::GarchLiteEstimator::Config gc;
             gc.sampleSec = 60.0;
             _garchEstimator.configure(gc);
-            WTSLogger::log_by_cat("om_fit", LL_INFO,
-                "GARCH-lite ATM-vol anchor enabled (weight={})", _garchWeight);
         }
         // Sync to the hot-param fallback members so applyHotParams (empty hot
         // set) re-asserts the config values instead of zeroing them.
@@ -1940,18 +1689,6 @@ void HftOptionStrategy::setupPricer()
         _riskShrinkStart       = copCfg.risk_shrink_start;
         _riskShiftDistortVegaVol = copCfg.risk_shift_distort_vega_vol;
         _riskShiftMaxVegaVol     = copCfg.risk_shift_max_vega_vol;
-
-        // GVV blend weight
-        {
-            WTSVariant* bcCfg = pCfg->get("blackCalc");
-            if (bcCfg) {
-                WTSVariant* vcCfg = bcCfg->get("volCurve");
-                if (vcCfg) {
-                    copCfg.volcurve_weight = vcCfg->has("volcurve_weight")
-                        ? vcCfg->getDouble("volcurve_weight") : 0.0;
-                }
-            }
-        }
 
         _compositePricer = std::make_shared<wt_option::CompositeOptionPricer>(copCfg, _grid.get(), _risk.get());
         _compositePricer->setBlackPricer(pricer2);
@@ -6021,20 +5758,20 @@ void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
     const int32_t posOpt = static_cast<int32_t>(hget(_hotMaxPosOpt, exp, ec.max_pos_opt));
     const bool autoClose = hget(_hotAutoClose, exp, ec.enable_auto_close ? 1.0 : 0.0) != 0.0;
 
-    if (enableIt)
-        _compositePricer->enableExpiry(exp, dMin, dMax);   // creates the erc when cold
-    else
-        _compositePricer->setDeltaBand(exp, dMin, dMax);   // find-only, no materialize
-    _compositePricer->setExpirySpread(exp, sprdFwd, sprdAtm, sprdCorr);
-    _compositePricer->setSprdFut(exp, sprdFut);
-    // max_pos_fut: config-only (no hot param) — wired to the erc here; the
-    // PROBE-FUTQUOTE finding showed it had never reached the pricer (struct
-    // default 0), which zeroed every futures-leg quote size.
-    _compositePricer->setMaxPosQty(exp, qsize, posStk, posOpt, ec.max_pos_fut);
-    _compositePricer->setMinQuoteQty(exp, ec.min_quote_qty);   // obligation floor: config-only
-    _compositePricer->setExpiryCloseParams(exp, autoClose,
-        static_cast<int32_t>(ec.close_pos_thresh));
-    _compositePricer->setExpiryTargets(exp, targD, targV);
+    // Phase A (2026-12-10): value-object batch push — exact same setter
+    // order inside CompositeOptionPricer::applyExpiryParams (zero behavior
+    // change; preserves cold stock defaults → explicit spread/pos overrides).
+    wt_option::ExpiryParams ep;
+    ep.deltaMin = dMin; ep.deltaMax = dMax;
+    ep.sprdFwd = sprdFwd; ep.sprdAtm = sprdAtm; ep.sprdCorr = sprdCorr; ep.sprdFut = sprdFut;
+    ep.maxQsize = qsize; ep.maxPosStk = posStk; ep.maxPosOpt = posOpt;
+    // max_pos_fut: config-only (no hot param) — wired to the erc here
+    ep.maxPosFut = ec.max_pos_fut;
+    ep.minQuoteQty = ec.min_quote_qty;
+    ep.autoClose = autoClose;
+    ep.closePosThresh = static_cast<int32_t>(ec.close_pos_thresh);
+    ep.targDelta = targD; ep.targVega = targV;
+    _compositePricer->applyExpiryParams(exp, ep, /*createIfMissing=*/enableIt);
 }
 
 // ============================================================================
@@ -6539,18 +6276,37 @@ void HftOptionStrategy::applyHotParams()
         // fallback wgt_* hot-apply ONLY in legacy mode.  In signals/off mode
         // these weights are a dead config surface; applying them anyway was
         // the 12-04 config trap (top-level wgt_* vs signals.alpha[].weight).
+        // Phase A (2026-12-10): merge all global hot values into ONE value
+        // object, then push via CompositeOptionPricer::applyHotParams.
+        wt_option::CompositeHotParams hp;
+        const double gvw = hotVal(_hot.volcurve_weight, _volcurveWeight);
+        const double sb = hotVal(_hot.sticky_base, _sticky_base);
+        const double irr = hotVal(_hot.improve_retreat_ratio, _improve_retreat);
+        const int32_t tst = static_cast<int32_t>(hotVal(_hot.trade_shock_ticks, _tradeShockTicks));
+        hp.gvvWeightDefault = gvw;
+        hp.stickyBase = sb;
+        hp.improveRetreatRatio = irr;
+        hp.tradeShockTicks = tst;
+        hp.riskShiftDistortDelta = hotVal(_hot.risk_shift_distort_delta, _riskShiftDistortDelta);
+        hp.riskShiftMaxDelta     = hotVal(_hot.risk_shift_max_delta, _riskShiftMaxDelta);
+        hp.riskShiftDistortVega  = hotVal(_hot.risk_shift_distort_vega, _riskShiftDistortVega);
+        hp.riskShiftMaxVega      = hotVal(_hot.risk_shift_max_vega, _riskShiftMaxVega);
+        hp.riskShrinkStart       = hotVal(_hot.risk_shrink_start, _riskShrinkStart);
+        hp.riskShiftDistortVegaVol = hotVal(_hot.risk_shift_distort_vega_vol, _riskShiftDistortVegaVol);
+        hp.riskShiftMaxVegaVol     = hotVal(_hot.risk_shift_max_vega_vol, _riskShiftMaxVegaVol);
+
         if (_compositePricer->effectiveAlphaMode() == wt_option::AlphaMode::Legacy) {
-            const double vega = hotVal(_hot.wgt_vegaflow, _wgt_vegaflow);
-            const double front = hotVal(_hot.wgt_frontfut_skew, _wgt_frontfut_skew);
-            const double delta = hotVal(_hot.wgt_deltaflow, _wgt_deltaflow);
-            const double atm = hotVal(_hot.wgt_atmsig, _wgt_atmsig);
-            const double roll = hotVal(_hot.wgt_rollema, _wgt_rollema);
-            _compositePricer->setAlphaWeights(vega, front, delta, atm, roll);
-            _wgt_vegaflow = vega;
-            _wgt_frontfut_skew = front;
-            _wgt_deltaflow = delta;
-            _wgt_atmsig = atm;
-            _wgt_rollema = roll;
+            hp.hasLegacyAlphaWeights = true;
+            hp.wgtVegaflow     = hotVal(_hot.wgt_vegaflow, _wgt_vegaflow);
+            hp.wgtFrontfutSkew = hotVal(_hot.wgt_frontfut_skew, _wgt_frontfut_skew);
+            hp.wgtDeltaflow    = hotVal(_hot.wgt_deltaflow, _wgt_deltaflow);
+            hp.wgtAtmsig       = hotVal(_hot.wgt_atmsig, _wgt_atmsig);
+            hp.wgtRollema      = hotVal(_hot.wgt_rollema, _wgt_rollema);
+            _wgt_vegaflow = hp.wgtVegaflow;
+            _wgt_frontfut_skew = hp.wgtFrontfutSkew;
+            _wgt_deltaflow = hp.wgtDeltaflow;
+            _wgt_atmsig = hp.wgtAtmsig;
+            _wgt_rollema = hp.wgtRollema;
         } else if (!_alphaFallbackSkipLogged) {
             _alphaFallbackSkipLogged = true;
             WTSLogger::log_by_cat("om_cmd", LL_INFO,
@@ -6558,49 +6314,19 @@ void HftOptionStrategy::applyHotParams()
                 "alpha.mode={} (only legacy mode consumes them)",
                 wt_option::alphaModeName(_compositePricer->effectiveAlphaMode()));
         }
-        // Audit 11-22 (round 3): GVV blend weight (quantbox gvv_weight knob).
-        // setGvvWeightDefault re-pushes the effective weight for every active
-        // expiry, per-expiry overrides included.
-        const double gvw = hotVal(_hot.volcurve_weight, _volcurveWeight);
-        _compositePricer->setGvvWeightDefault(gvw);
+        _compositePricer->applyHotParams(hp);
+
         _volcurveWeight = gvw;
-        // Audit 11-23: quoting params (quantbox GUI parity — read at quote/
-        // fill time from the pricer config, so the setters take effect on
-        // the next refresh).
-        const double sb = hotVal(_hot.sticky_base, _sticky_base);
-        const double irr = hotVal(_hot.improve_retreat_ratio, _improve_retreat);
-        const int32_t tst = static_cast<int32_t>(hotVal(_hot.trade_shock_ticks, _tradeShockTicks));
-        _compositePricer->setStickyBase(sb);
-        _compositePricer->setImproveRetreatRatio(irr);
-        _compositePricer->setTradeShockTicks(tst);
         _sticky_base = sb;
         _improve_retreat = irr;
         _tradeShockTicks = tst;
-        // v3 risk-shift hot params (quote-shift-design-proposal-v3.md §7).
-        {
-            const double dd = hotVal(_hot.risk_shift_distort_delta, _riskShiftDistortDelta);
-            const double md = hotVal(_hot.risk_shift_max_delta, _riskShiftMaxDelta);
-            const double dv = hotVal(_hot.risk_shift_distort_vega, _riskShiftDistortVega);
-            const double mv = hotVal(_hot.risk_shift_max_vega, _riskShiftMaxVega);
-            const double rs = hotVal(_hot.risk_shrink_start, _riskShrinkStart);
-            _compositePricer->setRiskShiftDistortDelta(dd);
-            _compositePricer->setRiskShiftMaxDelta(md);
-            _compositePricer->setRiskShiftDistortVega(dv);
-            _compositePricer->setRiskShiftMaxVega(mv);
-            _compositePricer->setRiskShrinkStart(rs);
-            _riskShiftDistortDelta = dd;
-            _riskShiftMaxDelta = md;
-            _riskShiftDistortVega = dv;
-            _riskShiftMaxVega = mv;
-            _riskShrinkStart = rs;
-            // 2026-11-25 follow-up: vol-space vega shift (preferred when set).
-            const double dvv = hotVal(_hot.risk_shift_distort_vega_vol, _riskShiftDistortVegaVol);
-            const double mvv = hotVal(_hot.risk_shift_max_vega_vol, _riskShiftMaxVegaVol);
-            _compositePricer->setRiskShiftDistortVegaVol(dvv);
-            _compositePricer->setRiskShiftMaxVegaVol(mvv);
-            _riskShiftDistortVegaVol = dvv;
-            _riskShiftMaxVegaVol = mvv;
-        }
+        _riskShiftDistortDelta = hp.riskShiftDistortDelta;
+        _riskShiftMaxDelta = hp.riskShiftMaxDelta;
+        _riskShiftDistortVega = hp.riskShiftDistortVega;
+        _riskShiftMaxVega = hp.riskShiftMaxVega;
+        _riskShrinkStart = hp.riskShrinkStart;
+        _riskShiftDistortVegaVol = hp.riskShiftDistortVegaVol;
+        _riskShiftMaxVegaVol = hp.riskShiftMaxVegaVol;
         // Audit 11-23: per-expiry hot params (targ_*/sprd_*:<exp>).  Merge
         // each key with its config default so a single-key hot set never
         // clobbers the sibling parameter's current effective value.

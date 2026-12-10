@@ -194,6 +194,44 @@ void CompositeOptionPricer::enableExpiry(uint32_t exp, double deltaMin, double d
         ret.second ? " (cold defaults)" : " (preserved)");
 }
 
+// ============================================================================
+// Phase A (2026-12-10): value-object batch pushes — delegate to the EXISTING
+// setters in the EXACT same order as the strategy used to call them, so cold
+// stock defaults (enableExpiry) → explicit spread/pos overrides remain
+// bit-for-bit equivalent.  Zero behavior change.
+// ============================================================================
+void CompositeOptionPricer::applyExpiryParams(uint32_t exp, const ExpiryParams& p, bool createIfMissing)
+{
+    if (createIfMissing)
+        enableExpiry(exp, p.deltaMin, p.deltaMax);   // creates the erc when cold
+    else
+        setDeltaBand(exp, p.deltaMin, p.deltaMax);   // find-only, no materialize
+    setExpirySpread(exp, p.sprdFwd, p.sprdAtm, p.sprdCorr);
+    setSprdFut(exp, p.sprdFut);
+    setMaxPosQty(exp, p.maxQsize, p.maxPosStk, p.maxPosOpt, p.maxPosFut);
+    setMinQuoteQty(exp, p.minQuoteQty);
+    setExpiryCloseParams(exp, p.autoClose, p.closePosThresh);
+    setExpiryTargets(exp, p.targDelta, p.targVega);
+}
+
+void CompositeOptionPricer::applyHotParams(const CompositeHotParams& p)
+{
+    if (p.hasLegacyAlphaWeights)
+        setAlphaWeights(p.wgtVegaflow, p.wgtFrontfutSkew, p.wgtDeltaflow,
+                        p.wgtAtmsig, p.wgtRollema);
+    setGvvWeightDefault(p.gvvWeightDefault);
+    setStickyBase(p.stickyBase);
+    setImproveRetreatRatio(p.improveRetreatRatio);
+    setTradeShockTicks(p.tradeShockTicks);
+    setRiskShiftDistortDelta(p.riskShiftDistortDelta);
+    setRiskShiftMaxDelta(p.riskShiftMaxDelta);
+    setRiskShiftDistortVega(p.riskShiftDistortVega);
+    setRiskShiftMaxVega(p.riskShiftMaxVega);
+    setRiskShrinkStart(p.riskShrinkStart);
+    setRiskShiftDistortVegaVol(p.riskShiftDistortVegaVol);
+    setRiskShiftMaxVegaVol(p.riskShiftMaxVegaVol);
+}
+
 void CompositeOptionPricer::setMaxPosQty(uint32_t exp, int32_t maxQsize, int32_t maxPosStk, int32_t maxPosOpt,
                                          int32_t maxPosFut) {
     // Batch 2: find-only — creation belongs to enableExpiry / lazy-init
