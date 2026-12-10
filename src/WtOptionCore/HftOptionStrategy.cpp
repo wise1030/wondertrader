@@ -8,6 +8,7 @@
 // Standard headers FIRST
 #include <cstring>
 #include "PricerConfigLoader.h"
+#include "StrategyComposer.h"
 #include <cmath>
 #include <algorithm>
 #include <chrono>
@@ -118,7 +119,7 @@ void HftOptionStrategy::shutdown()
     if (_grid) {
         if (_risk)  _grid->removeListener(_risk.get());
         if (_otg)   _grid->removeListener(_otg.get());
-        if (_compositePricer) _grid->removeListener(_compositePricer.get());
+        if (_mmPricer) _grid->removeListener(_mmPricer.get());
         if (_ctg)   _grid->removeListener(_ctg.get());
     }
 }
@@ -1598,90 +1599,71 @@ void HftOptionStrategy::setupPricer()
                 "will fail", ec.message());
     }
 
-    // Phase A (2026-12-10): OptionPricer2 config parsing delegated to
-    // component-owned pure loader (identical defaults & warnings).
+    // Phase B (2026-12-10): pricer object-graph assembly delegated to the
+    // StrategyComposer + per-instance ComponentCatalog ({type, ...} subtree
+    // supported; legacy pricerType / top-level gammascalp: warn deprecated).
     wt_option::ParseDiagnostics _cfgDiag;
     WTSVariant* pCfg = cfgPtr_->get("pricer");
     if (!pCfg) pCfg = cfgPtr_;  // backward compat
     const bool useParallelRoot = cfgPtr_->has("use_parallel")
         ? cfgPtr_->getBoolean("use_parallel") : false;
-    auto p2cfg = wt_option::parseOptionPricer2Config(pCfg, useParallelRoot, _volFitMode, _cfgDiag);
 
-    auto pricer2 = std::make_shared<wt_option::OptionPricer2>(p2cfg, _grid.get(), _risk.get());
-    _blackPricer = pricer2;
-    _asyncVolFitter.setCurveType(p2cfg.volcurve_type);
-    _asyncVolFitter.setCurve2Type(p2cfg.curve2_type);
-    _asyncVolFitter.setDecayWindow(p2cfg.vol_fitting_decay_window);
-    _asyncVolFitter.setBeta(p2cfg.volcurve_beta);
-    _asyncVolFitter.setAlphaRange(p2cfg.volcurve_alpha_dn, p2cfg.volcurve_alpha_up);
-
-    // Fit interval from pricer.blackCalc.volCurve.fitter.period (default 60s)
-    double fitInterval = 60.0;
-    if (WTSVariant* bcCfg = pCfg->get("blackCalc")) {
-        if (WTSVariant* vcCfg = bcCfg->get("volCurve")) {
-            if (vcCfg->has("fitter") && vcCfg->get("fitter")->has("period"))
-                fitInterval = vcCfg->get("fitter")->getDouble("period");
-        }
+    bool hasAlphaSignalsSection = false;
+    if (WTSVariant* sc = cfgPtr_->get("signals")) {
+        if (WTSVariant* arr = sc->get("alpha"))
+            hasAlphaSignalsSection = arr->isArray() && arr->size() > 0;
     }
 
-    // === Pluggable pricer factory ===
-    if (_pricerMode == wt_option::OptionPricerMode::GammaScalp) {
-        // --- Gamma Scalping pricer ---
-        _gammaPricer = std::make_shared<wt_option::GammaScalpOptionPricer>();
-        _gammaPricer->setTheoreticalPricer(pricer2);
-        _gammaPricer->setOptionRisk(_risk);
+    if (!_componentCatalog)
+        _componentCatalog = wt_option::ComponentCatalog::createDefault();
+    auto built = wt_option::StrategyComposer::buildPricer(
+        _componentCatalog, _grid.get(), _risk, cfgPtr_, pCfg, useParallelRoot,
+        _configLoad.values, hasAlphaSignalsSection, cfgPtr_->get("gammascalp"), _cfgDiag);
 
-        // Wire order execution for dynamic hedging
-        _gammaPricer->setOrderSender([this](const std::string& code, bool isBuy,
-                                             double price, int32_t qty) {
-            // Gamma-hedge leg — same attribution as the delta hedger.
-            return executeOrderIds(code, isBuy, price, static_cast<uint32_t>(qty),
-                                   wt_option::OrderTag::Hedge);
-        });
-        _gammaPricer->setTimeProvider([this]() {
-            return _timeService.nowSeconds(_ctx);
-        });
+    _pricerType = built.pricerType;
+    _volFitMode = built.volFitMode;
+    _blackPricer = built.blackPricer;
+    _mmPricer = built.bundle.mmDriver;
+    _expiryParamsSink = built.bundle.paramsSink;
+    _panicLatchControl = built.bundle.panicLatch;
+    _pricer = built.bundle.compute;
 
-        // Wire fill price provider for trade shock back-away
-        // (returns 0 = disabled; CompositeOptionPricer has its own back-away via setInstrumentLastBuy/Sell)
-        _gammaPricer->setFillPriceProvider([](const std::string&, bool) -> double { return 0; });
+    // Sync strategy-local knobs from the pricer parse result (unchanged).
+    _asyncVolFitter.setCurveType(_blackPricer ? _blackPricer->config().volcurve_type : "gvv");
+    _asyncVolFitter.setCurve2Type(_blackPricer ? _blackPricer->config().curve2_type : "linear");
+    _asyncVolFitter.setDecayWindow(_blackPricer ? _blackPricer->config().vol_fitting_decay_window : 300.0);
+    _asyncVolFitter.setBeta(_blackPricer ? _blackPricer->config().volcurve_beta : 0.0);
+    _asyncVolFitter.setAlphaRange(
+        _blackPricer ? _blackPricer->config().volcurve_alpha_dn : -1.0,
+        _blackPricer ? _blackPricer->config().volcurve_alpha_up : -1.0);
 
-        // Phase A: GammaScalp private config delegated to its loader
-        WTSVariant* gsCfgNode = cfgPtr_->get("gammascalp");
-        wt_option::GammaScalpConfig gsCfg = wt_option::parseGammaScalpConfig(gsCfgNode, _cfgDiag);
-
-        for (const auto& [exp, ec] : _expiryConfigs) {
-            if (ec.enable) {
-                _gammaPricer->setExpiryConfig(exp, gsCfg);
+    if (_pricerType == "gammascalp") {
+        _gammaPricer = std::dynamic_pointer_cast<wt_option::GammaScalpOptionPricer>(_pricer);
+        if (_gammaPricer) {
+            _gammaPricer->setOrderSender([this](const std::string& code, bool isBuy,
+                                                 double price, int32_t qty) {
+                return executeOrderIds(code, isBuy, price, static_cast<uint32_t>(qty),
+                                       wt_option::OrderTag::Hedge);
+            });
+            _gammaPricer->setTimeProvider([this]() {
+                return _timeService.nowSeconds(_ctx);
+            });
+            _gammaPricer->setFillPriceProvider([](const std::string&, bool) -> double { return 0; });
+            for (const auto& [exp, ec] : _expiryConfigs) {
+                if (ec.enable) _gammaPricer->setExpiryConfig(exp, built.gsCfg);
             }
         }
-
-        _pricer = _gammaPricer;
-        _compositePricer = nullptr;
-
         WTSLogger::log_by_cat("om_fit", LL_INFO,
             "HftOptionStrategy: gammascalp pricer created");
     } else {
-        // --- CompositeOptionPricer (default: market making) ---
-        // Phase A: copCfg parsing delegated to component-owned pure loader;
-        // strategy-local knobs synced from the parse result below.
-        bool hasAlphaSignalsSection = false;
-        if (WTSVariant* sc = cfgPtr_->get("signals")) {
-            if (WTSVariant* arr = sc->get("alpha"))
-                hasAlphaSignalsSection = arr->isArray() && arr->size() > 0;
-        }
-        auto copRes = wt_option::parseCompositePricerConfig(
-            pCfg, useParallelRoot, _configLoad.values, hasAlphaSignalsSection, _cfgDiag);
-        const auto& copCfg = copRes.copCfg;
-        _intensityEnable = copRes.intensityEnable;
-        _garchWeight = copRes.garchWeight;
+        const auto& copCfg = built.copRes.copCfg;
+        _intensityEnable = built.copRes.intensityEnable;
+        _garchWeight = built.copRes.garchWeight;
         if (_garchWeight > 0) {
             wt_option::GarchLiteEstimator::Config gc;
             gc.sampleSec = 60.0;
             _garchEstimator.configure(gc);
         }
-        // Sync to the hot-param fallback members so applyHotParams (empty hot
-        // set) re-asserts the config values instead of zeroing them.
         _riskShiftDistortDelta = copCfg.risk_shift_distort_delta;
         _riskShiftMaxDelta     = copCfg.risk_shift_max_delta;
         _riskShiftDistortVega  = copCfg.risk_shift_distort_vega;
@@ -1690,24 +1672,11 @@ void HftOptionStrategy::setupPricer()
         _riskShiftDistortVegaVol = copCfg.risk_shift_distort_vega_vol;
         _riskShiftMaxVegaVol     = copCfg.risk_shift_max_vega_vol;
 
-        _compositePricer = std::make_shared<wt_option::CompositeOptionPricer>(copCfg, _grid.get(), _risk.get());
-        _compositePricer->setBlackPricer(pricer2);
-        _compositePricer->setFitInterval(fitInterval);
-
-        // Configure expiry risk from _expiryConfigs
         for (const auto& [exp, ec] : _expiryConfigs) {
-            // Batch 2 (hot-params-alignment-plan §A/P0-1): ONE canonical
-            // hot-aware push (config baseline at init — the hot maps are
-            // empty until replay re-pushes through applyHotParams).  This
-            // replaces the five individual setters whose divergent paths let
-            // EXPIRYENABLE on reset operator-tuned sprd values (11-27 P0-1).
             pushExpiryHotAware(exp, ec.enable);
-            if (ec.volcurve_weight >= 0.0)
-                _compositePricer->setGvvWeightPerExpiry(exp, ec.volcurve_weight);
+            if (ec.volcurve_weight >= 0.0 && _expiryParamsSink)
+                _expiryParamsSink->setGvvWeightPerExpiry(exp, ec.volcurve_weight);
         }
-
-        _pricer = _compositePricer;
-        _gammaPricer = nullptr;
     }
 
     // Common per-expiry setup (shared by both pricer types)
@@ -1746,9 +1715,10 @@ void HftOptionStrategy::setupPricer()
         // P1 (2026-11-18): min_strikes_for_synthetic < 0 links the synthetic-
         // forward gate to the vol-fit good-points gate (table passed along),
         // so both quality thresholds share one parameter.
+        static const std::map<int32_t, double> kEmptyThresh;
         _grid->setExpiryForwardConfig(exp, ec.include_future,
                                       ec.min_strikes_for_synthetic,
-                                      p2cfg.vol_fitting_good_points_thresh);
+                                      _blackPricer ? _blackPricer->config().vol_fitting_good_points_thresh : kEmptyThresh);
         if (ec.min_strikes_for_synthetic < 0)
             WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "Expiry {} min_strikes linked to vol-fit good-points gate", exp);
@@ -1810,8 +1780,8 @@ void HftOptionStrategy::setupPricer()
 
     _grid->setOptionPricer(_pricer);
     // Only CompositeOptionPricer needs grid events (onAddOption/onComputeValuesCompleted)
-    if (_compositePricer) {
-        _grid->addListener(_compositePricer.get());
+    if (_mmPricer) {
+        _grid->addListener(_mmPricer.get());
     }
 
     WTSLogger::log_by_cat("om_fit", LL_INFO,
@@ -2151,7 +2121,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // Only for option ticks with non-zero trade volume
             if (!isUnderlying && !isPerExpiryUnderlying && tick.tradeVolume > 0) {
                 auto od = _grid ? _grid->get(code) : nullptr;
-                if (od && od->values(0).isPriced() && _compositePricer) {
+                if (od && od->values(0).isPriced() && _mmPricer) {
                     // Context for the flow signals' reference-vega
                     // normalisation (alpha-dimension-design-revision-
                     // 20261204.md §3.2).  Light on purpose: grid + prices.
@@ -2159,7 +2129,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     sigCtx.time = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
                     sigCtx.grid = _grid.get();
                     if (_grid) sigCtx.underlyingPrice = _grid->getUnderlyingPrice();
-                    for (auto& sig : _compositePricer->getAlphaSignals()) {
+                    for (auto& sig : _mmPricer->getAlphaSignals()) {
                         sig->onTradeTick(code, tick.price, tick.tradeVolume, od.get(), sigCtx);
                     }
                     // P1 batch-3.2: feed the intensity estimator with the
@@ -2333,13 +2303,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
         _batchStartValid = true;
         double timeSec = 0;
         if (_ctx) timeSec = _timeService.nowSeconds(_ctx);
-        if (_compositePricer) {
-            _compositePricer->setTime(timeSec);
+        if (_mmPricer) {
+            _mmPricer->setTime(timeSec);
             // B05/B19 fix: drive the signal clock — Toxicity windows, EMA decay
             // and recovery timers were frozen at t=0 without this.
-            for (auto& sig : _compositePricer->getAlphaSignals())
+            for (auto& sig : _mmPricer->getAlphaSignals())
                 sig->setSignalTime(timeSec);
-            for (auto& sig : _compositePricer->getRiskSignals())
+            for (auto& sig : _mmPricer->getRiskSignals())
                 sig->setSignalTime(timeSec);
         }
         // Record tick batch timestamp for quote latency measurement
@@ -2637,7 +2607,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // illiquid FLAT options may not tick for minutes and must not
             // hold the gate blind.
             if (!pnlSeedWindowOpen())
-                wt_option::QuotePipelineHost::feedPnlLimitSignal(_compositePricer.get(), portfolioPnl);
+                wt_option::QuotePipelineHost::feedPnlLimitSignal(_mmPricer.get(), portfolioPnl);
 
             // Stress results are published only after the generic panic
             // propagation/recovery block above. Publishing beside async volfit
@@ -2655,14 +2625,14 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 cc.minComputeInterval = _minComputeInterval;
                 cc.submitAsyncStress = [this, now]() { submitAsyncStress(now); };
                 cc.setMarketTime = [this, nowMs]() {
-                    if (_compositePricer)
-                        _compositePricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
+                    if (_mmPricer)
+                        _mmPricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
                 };
                 cc.pushIntensityMultipliers = [this]() {
                     // P1 batch-3.2: push per-expiry intensity spread multipliers.
-                    if (_intensityEnable && _compositePricer) {
+                    if (_intensityEnable && _mmPricer) {
                         for (const auto& [exp, est] : _intensity)
-                            _compositePricer->setIntensityMultiplier(exp, est.spreadMultiplier());
+                            _mmPricer->setIntensityMultiplier(exp, est.spreadMultiplier());
                     }
                 };
                 cc.computeValues = [this]() { _grid->computeValues(_pricer.get()); };
@@ -2884,12 +2854,12 @@ void HftOptionStrategy::setupAsyncCallbacks()
         }
 
         // Forward to Pricer onFill (trade-shock back-away + riskShift)
-        if (_compositePricer) {
+        if (_mmPricer) {
             auto stub = std::make_shared<wt_option::OrderStub>();
             stub->code = code;
             stub->dir = isBuy ? 0 : 1;  // 0=buy, 1=sell
             stub->fillPrice = price;
-            _compositePricer->triggerOnFill(stub, price, static_cast<uint32_t>(vol));
+            _mmPricer->triggerOnFill(stub, price, static_cast<uint32_t>(vol));
         }
 
         // Enhancement: FillPriceChecker - monitor fill price deviation.
@@ -2935,10 +2905,10 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (otd) otd->getPnlTracker()->onFill(isBuy, static_cast<uint32_t>(vol), price);
         }
         // Feed risk signals
-        if (_compositePricer) {
+        if (_mmPricer) {
             // B05: refresh signal clock before fill-driven updates
             double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0;
-            for (auto& sig : _compositePricer->getRiskSignals()) {
+            for (auto& sig : _mmPricer->getRiskSignals()) {
                 sig->setSignalTime(nowSec);
                 sig->onFill(code, isBuy, vol, price);
             }
@@ -3433,11 +3403,11 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if ((now - _lastComputeTime) >= _minComputeInterval * 5) {
                 _lastComputeTime = now;
                 _underlyingChanged = false;
-                if (_compositePricer) {
+                if (_mmPricer) {
                     const uint64_t nowMs = static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch()).count());
-                    _compositePricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
+                    _mmPricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
                 }
                 _grid->computeValues(_pricer.get());
             }
@@ -3992,8 +3962,8 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
     };
     H.resetRiskSignals = [this]() {
         // B20 fix: clear risk-signal latches
-        if (_compositePricer) {
-            for (auto& sig : _compositePricer->getRiskSignals())
+        if (_mmPricer) {
+            for (auto& sig : _mmPricer->getRiskSignals())
                 sig->reset();
         }
     };
@@ -4142,7 +4112,7 @@ void HftOptionStrategy::setupSignals()
 {
     // §3.1 step 4: delegated to the SignalHost component.
     if (!_pricer) return;
-    _signalHost.setupSignals(cfgPtr_, _compositePricer.get());
+    _signalHost.setupSignals(cfgPtr_, _mmPricer.get());
 }
 
 // ============================================================================
@@ -5736,7 +5706,7 @@ std::string HftOptionStrategy::hotParamSanityMsg(const ParamDesc& d,
 // ============================================================================
 void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
 {
-    if (!_compositePricer) return;
+    if (!_mmPricer) return;
     auto ecIt = _expiryConfigs.find(exp);
     if (ecIt == _expiryConfigs.end()) return;
     const ExpiryConfig& ec = ecIt->second;
@@ -5771,7 +5741,7 @@ void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
     ep.autoClose = autoClose;
     ep.closePosThresh = static_cast<int32_t>(ec.close_pos_thresh);
     ep.targDelta = targD; ep.targVega = targV;
-    _compositePricer->applyExpiryParams(exp, ep, /*createIfMissing=*/enableIt);
+    _expiryParamsSink->applyExpiryParams(exp, ep, /*createIfMissing=*/enableIt);
 }
 
 // ============================================================================
@@ -5838,7 +5808,7 @@ bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
         return true;
     }
     ec.enable = enable;
-    if (!_compositePricer) return false;
+    if (!_mmPricer) return false;
 
     if (enable) {
         // Batch 2 (P0-1): one canonical hot-aware push — a quoting toggle
@@ -5847,7 +5817,7 @@ bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
         // wiped hot sprd_* while the UI echo kept showing them).
         pushExpiryHotAware(exp, /*enableIt=*/true);
     } else {
-        _compositePricer->setExpiryEnabled(exp, false);
+        _expiryParamsSink->setExpiryEnabled(exp, false);
     }
     WTSLogger::log_by_cat("om_cmd", LL_INFO,
         "EXPIRYENABLE: expiry {} quoting -> {} (hot, effective max_qsize={})",
@@ -5947,7 +5917,7 @@ void HftOptionStrategy::registerCommands()
     // 2026-12-08 (RESUME latch-clear fix): the UI RESUME verb shares the
     // latch-clearing semantics of the hot-param command==3 path.
     hooks.clearPanicLatch = [this]() {
-        if (_compositePricer) _compositePricer->clearPanicLatch();
+        if (_panicLatchControl) _panicLatchControl->clearPanicLatch();
         if (_fillPriceChecker) _fillPriceChecker->clearPanic();
     };
     // P3: cancel every live order. Channel check mirrors executeCancel; each
@@ -6169,7 +6139,7 @@ wt_option::HedgeController::Ctx HftOptionStrategy::buildHedgeCtx()
         }
         return targ;
     };
-    c.riskTolDelta = [this]() { return _compositePricer ? _compositePricer->riskTolDelta() : 10.0; };
+    c.riskTolDelta = [this]() { return _mmPricer ? _mmPricer->riskTolDelta() : 10.0; };
     c.underlying = [this](const std::string& code) {
         wt::HedgeController::UnderlyingData ud;
         if (_otg) {
@@ -6271,7 +6241,7 @@ void HftOptionStrategy::applyHotParams()
 
     // 1. Read hot values into the Composite MM pricer config. GammaScalp is a
     // separate strategy pricer (dynamic hedging), not this alpha-weight path.
-    if (_compositePricer) {
+    if (_mmPricer) {
         // Alpha architecture (alpha-dimension-design-revision-20261204.md):
         // fallback wgt_* hot-apply ONLY in legacy mode.  In signals/off mode
         // these weights are a dead config surface; applying them anyway was
@@ -6295,7 +6265,7 @@ void HftOptionStrategy::applyHotParams()
         hp.riskShiftDistortVegaVol = hotVal(_hot.risk_shift_distort_vega_vol, _riskShiftDistortVegaVol);
         hp.riskShiftMaxVegaVol     = hotVal(_hot.risk_shift_max_vega_vol, _riskShiftMaxVegaVol);
 
-        if (_compositePricer->effectiveAlphaMode() == wt_option::AlphaMode::Legacy) {
+        if (_mmPricer->effectiveAlphaMode() == wt_option::AlphaMode::Legacy) {
             hp.hasLegacyAlphaWeights = true;
             hp.wgtVegaflow     = hotVal(_hot.wgt_vegaflow, _wgt_vegaflow);
             hp.wgtFrontfutSkew = hotVal(_hot.wgt_frontfut_skew, _wgt_frontfut_skew);
@@ -6312,9 +6282,9 @@ void HftOptionStrategy::applyHotParams()
             WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "applyHotParams: fallback alpha weights (wgt_*) skipped — "
                 "alpha.mode={} (only legacy mode consumes them)",
-                wt_option::alphaModeName(_compositePricer->effectiveAlphaMode()));
+                wt_option::alphaModeName(_mmPricer->effectiveAlphaMode()));
         }
-        _compositePricer->applyHotParams(hp);
+        _mmPricer->applyHotParams(hp);
 
         _volcurveWeight = gvw;
         _sticky_base = sb;
@@ -6354,7 +6324,7 @@ void HftOptionStrategy::applyHotParams()
         WTSLogger::log_by_cat("om_cmd", LL_INFO,
             "  alpha weights (mode={}, legacy-only): vega={} frontfut={} delta={} atmsig={} rollema={} | volcurve_weight={}"
             " | sticky_base={} improve_retreat={} shock_ticks={}",
-            wt_option::alphaModeName(_compositePricer->effectiveAlphaMode()),
+            wt_option::alphaModeName(_mmPricer->effectiveAlphaMode()),
             _wgt_vegaflow, _wgt_frontfut_skew, _wgt_deltaflow, _wgt_atmsig, _wgt_rollema,
             gvw, sb, irr, tst);
     }
@@ -6388,7 +6358,7 @@ void HftOptionStrategy::applyHotParams()
                 // timer — without it the latched signal re-forced Panic the
                 // same second (observed twice: resume → Panic within 1s).
                 // Genuine re-breach re-panics on the next batch.
-                if (_compositePricer) _compositePricer->clearPanicLatch();
+                if (_panicLatchControl) _panicLatchControl->clearPanicLatch();
                 break;
         }
         if (_hot.command) *_hot.command = 0;

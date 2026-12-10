@@ -37,7 +37,7 @@ public:
     /// an enabled-but-uncreatable signal under signals.strict (default true)
     /// degrades alpha EXPLICITLY to off (forceAlphaOff), never a silent
     /// fallback to legacy; an all-disabled section means alpha OFF.
-    void setupSignals(wtp::WTSVariant* cfg, CompositeOptionPricer* pricer) {
+    void setupSignals(wtp::WTSVariant* cfg, IStrategyPricer* pricer) {
         if (!pricer || !cfg) return;
 
         WTSVariant* sigCfg = cfg->get("signals");

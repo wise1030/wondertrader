@@ -312,7 +312,7 @@ public:
     /// Feed PnlLimitSignal with portfolio PnL. L3 (live-pressure-test-review
     /// 12-01): evaluated every gated batch (not only inside the debounced
     /// computeValues); onBatchEnd is an idempotent Panic latch.
-    static void feedPnlLimitSignal(CompositeOptionPricer* pricer, double portfolioPnl) {
+    static void feedPnlLimitSignal(IStrategyPricer* pricer, double portfolioPnl) {
         if (!pricer) return;
         for (auto& sig : pricer->getRiskSignals()) {
             auto pnlSig = std::dynamic_pointer_cast<PnlLimitSignal>(sig);

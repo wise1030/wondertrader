@@ -266,8 +266,9 @@ using CompositeOptionPricerConfigPtr = std::shared_ptr<CompositeOptionPricerConf
 // CompositeOptionPricer
 // ----------------------------------------------------------------------------
 class CompositeOptionPricer
-    : public IOptionPricer
-    , public OptionGridListener
+    : public IStrategyPricer
+    , public IExpiryParamsSink
+    , public IPanicLatchControl
 {
 public:
     struct bo_data
@@ -295,11 +296,11 @@ public:
     /// per-expiry setter sequence in pushExpiryHotAware.  createIfMissing=true
     /// mirrors enableExpiry(exp, dMin, dMax); false mirrors the find-only
     /// setters (setDeltaBand / setExpirySpread / ...).
-    void applyExpiryParams(uint32_t exp, const struct ExpiryParams& p, bool createIfMissing);
+    void applyExpiryParams(uint32_t exp, const ExpiryParams& p, bool createIfMissing) override;
     /// Phase A: value-object batch push for global hot params (replaces the
     /// ~12 global setters in applyHotParams).  Alpha weights applied only
     /// when hasLegacyAlphaWeights is set (legacy mode guard stays caller-side).
-    void applyHotParams(const struct CompositeHotParams& p);
+    void applyHotParams(const CompositeHotParams& p) override;
     void setMaxPosQty(uint32_t exp, int32_t maxQsize, int32_t maxPosStk, int32_t maxPosOpt,
                       int32_t maxPosFut);
     /// 2026-11-27: per-expiry minimum quote size (market-making obligation floor).
@@ -337,7 +338,7 @@ public:
     /// 12-07 manual resume (hotcmd 3): clear the session-long PnlLimit latch
     /// and the panic blackout timer so the operator resume sticks.  See
     /// CompositeOptionPricer.cpp for the observed failure loop.
-    void clearPanicLatch();
+    void clearPanicLatch() override;
     virtual void setTraceLevel(int32_t i) override { m_traceLevel = i; }
     virtual int32_t getTraceLevel() const override { return m_traceLevel; }
 
@@ -349,7 +350,7 @@ public:
 
     /// Per-option market freshness used before generating a desired quote.
     /// Timeout 0 disables the check (unit tests / backtests without receive ts).
-    void setMarketTime(uint64_t nowMs, uint64_t staleTimeoutMs) {
+    void setMarketTime(uint64_t nowMs, uint64_t staleTimeoutMs) override {
         m_marketNowMs = nowMs;
         m_marketStaleTimeoutMs = staleTimeoutMs;
     }
@@ -364,10 +365,10 @@ public:
 
     // ---- Explicit alpha architecture (Signals/AlphaMode.h) -----------------
     /// Effective mode: the forced-off latch wins, then the resolved config.
-    AlphaMode effectiveAlphaMode() const;
+    AlphaMode effectiveAlphaMode() const override;
     /// Init-time degrade path: a failed/enabled-but-uncreatable signal forces
     /// alpha OFF (never a silent fallback to legacy).
-    void forceAlphaOff() { m_alphaForcedOff = true; }
+    void forceAlphaOff() override { m_alphaForcedOff = true; }
     /// Per-channel backstop caps, price units (0 = disabled). Init-time only.
     void setAlphaCaps(double vegaPx, double deltaPx, double totalPx) {
         m_config.alpha_cap_vega_price = vegaPx;
@@ -399,14 +400,14 @@ public:
     void setRiskShiftDistortVegaVol(double v) { m_config.risk_shift_distort_vega_vol = v; }
     void setRiskShiftMaxVegaVol(double v)     { m_config.risk_shift_max_vega_vol = v; }
     /// Effective risk tolerances (mirrors setupRiskTolerances incl. fallbacks).
-    double riskTolDelta() const;
+    double riskTolDelta() const override;
     double riskTolVega() const;
     /// Current sticky band downweight (1 = full sticky).
     double stickyScale() const { return m_stickyScale; }
 
     // time (replaces ClockMonitor)
     double getTime() const { return m_time; }
-    void setTime(double t) {
+    void setTime(double t) override {
         m_time = t;
         if (m_spOptionPricer2)
             m_spOptionPricer2->setTime(t);  // 同步给 OptionPricer2
@@ -455,20 +456,20 @@ private:
 
     // Public access for strategy to trigger onFill from on_trade callback
 public:
-    void triggerOnFill(const OrderStubPtr& order, double fill_px, uint32_t fill_qty) {
+    void triggerOnFill(const OrderStubPtr& order, double fill_px, uint32_t fill_qty) override {
         onFill(order, fill_px, fill_qty);
     }
 
     // Fit interval config (fit triggered by OptionPricer2::triggerDoFit)
     void setFitInterval(double seconds) { m_fitInterval = seconds; }
     /// P1 batch-3.2: per-expiry spread multiplier from the intensity estimator.
-    void setIntensityMultiplier(uint32_t exp, double m) { m_intensityMul[exp] = m; }
+    void setIntensityMultiplier(uint32_t exp, double m) override { m_intensityMul[exp] = m; }
 
     /// P1 follow-up: per-expiry GVV blend override (expiries[].volcurve_weight).
     /// Falls back to config().volcurve_weight for expiries not listed.
     /// Audit 11-22 (round 3): re-push immediately so a hot write takes
     /// effect without waiting for a re-init.
-    void setGvvWeightPerExpiry(uint32_t exp, double w) {
+    void setGvvWeightPerExpiry(uint32_t exp, double w) override {
         m_gvvWeightOverride[exp] = w;
         if (m_spOptionPricer2) m_spOptionPricer2->setGvvWeight(exp, w);
     }
@@ -494,7 +495,7 @@ public:
     /// (updateOurMarketSide's valid check), which stages cancels for the
     /// live quotes on the next refresh — the on/off counterpart of
     /// enableExpiry without touching its configured parameters.
-    void setExpiryEnabled(uint32_t exp, bool enable) {
+    void setExpiryEnabled(uint32_t exp, bool enable) override {
         auto it = m_mapExpiryRiskConfig.find(exp);
         if (it != m_mapExpiryRiskConfig.end())
             it->second.enable = enable;
@@ -546,10 +547,10 @@ public:
     }
 
     // Signal management
-    void setAlphaSignals(std::vector<IAlphaSignal::Ptr> sigs) { m_alphaSignals = std::move(sigs); }
-    void setRiskSignals(std::vector<IRiskSignal::Ptr> sigs) { m_riskSignals = std::move(sigs); }
-    const std::vector<IAlphaSignal::Ptr>& getAlphaSignals() const { return m_alphaSignals; }
-    const std::vector<IRiskSignal::Ptr>& getRiskSignals() const { return m_riskSignals; }
+    void setAlphaSignals(std::vector<IAlphaSignal::Ptr> sigs) override { m_alphaSignals = std::move(sigs); }
+    void setRiskSignals(std::vector<IRiskSignal::Ptr> sigs) override { m_riskSignals = std::move(sigs); }
+    const std::vector<IAlphaSignal::Ptr>& getAlphaSignals() const override { return m_alphaSignals; }
+    const std::vector<IRiskSignal::Ptr>& getRiskSignals() const override { return m_riskSignals; }
     double getRiskWidenFactor() const { return m_riskWidenFactor; }
     double getRiskWidenFactorByCode(const std::string& code) const;
     void checkRiskSignals();

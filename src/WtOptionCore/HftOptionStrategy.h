@@ -74,6 +74,7 @@
 #include <chrono>
 
 namespace wt_option {
+class ComponentCatalog;
 class OptionGrid;
 class OptionTradingGrid;
 class CompositeOptionPricer;
@@ -203,7 +204,12 @@ private:
     std::string _volFitMode{"async"};
     double _lastVolFitSubmitTime = -1e9;   // P1-a: fitter.period throttle
     double _lastOqmDumpT = -1e9;           // 2026-11-27: periodic OQM counter dump
-    wt_option::CompositeOptionPricerPtr _compositePricer;  // MM pricer (null when gammascalp)
+    // Phase B (2026-12-10): narrow capability interfaces instead of concrete
+    // CompositeOptionPricer — null when the active pricer is not MM-style.
+    std::shared_ptr<wt_option::ComponentCatalog>   _componentCatalog;
+    std::shared_ptr<wt_option::IStrategyPricer>    _mmPricer;
+    std::shared_ptr<wt_option::IExpiryParamsSink>  _expiryParamsSink;
+    std::shared_ptr<wt_option::IPanicLatchControl> _panicLatchControl;
     wt_option::GammaScalpOptionPricerPtr _gammaPricer;    // gamma scalp pricer (null when composite_mm)
     wt_option::ControllableTradingGridPtr _ctg;
     wt_option::OptionRiskPtr _risk;              // risk instance

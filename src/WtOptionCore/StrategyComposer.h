@@ -1,0 +1,48 @@
+/*!
+ * \file StrategyComposer.h
+ * \brief Composition root for strategy components (Phase B).
+ *
+ * Owns the pricer object-graph assembly that used to live inline in
+ * HftOptionStrategy::setupPricer: pricer config parsing, OptionPricer2
+ * creation, ComponentCatalog dispatch, fit interval wiring, and the
+ * `{ type: ... }` self-describing subtree (with legacy compatibility).
+ */
+#pragma once
+
+#include "ComponentCatalog.h"
+#include "PricerConfigLoader.h"
+#include "ConfigDiagnostics.h"
+#include "IPricerCapabilities.h"
+#include "OptionGrid.h"
+#include "OptionRisk.h"
+#include "WTSVariant.hpp"
+
+#include <memory>
+#include <string>
+
+namespace wt_option {
+
+struct PricerBuildResult {
+    PricerBundle bundle;
+    OptionPricer2Ptr blackPricer;
+    std::string volFitMode = "async";
+    CompositePricerParseResult copRes;
+    GammaScalpConfig gsCfg;
+    std::string pricerType = "composite_mm";
+};
+
+class StrategyComposer {
+public:
+    /// Build the pricer object graph from the strategy config.
+    /// `gsCfgNode` = legacy top-level `gammascalp:` section (compatibility
+    /// shim; warns deprecated when pricer.type=gammascalp).
+    static PricerBuildResult buildPricer(
+        const std::shared_ptr<ComponentCatalog>& catalog,
+        OptionGrid* grid, std::shared_ptr<OptionRisk> risk,
+        WTSVariant* cfgRoot, WTSVariant* pCfg, bool useParallelRoot,
+        const OptionConfigLoader::Values& loadValues,
+        bool hasAlphaSignalsSection, WTSVariant* gsCfgNode,
+        ParseDiagnostics& diag);
+};
+
+} // namespace wt_option
