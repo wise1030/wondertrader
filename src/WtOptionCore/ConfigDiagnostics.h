@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace wt_option {
@@ -58,6 +59,17 @@ inline void checkUnknownKeys(WTSVariant* node, const std::string& path,
     const std::set<std::string> allow(allowed.begin(), allowed.end());
     for (const auto& name : node->memberNames()) {
         if (allow.find(name) == allow.end())
+            diag.warnUnknown(path, name);
+    }
+}
+
+inline void checkUnknownKeys(WTSVariant* node, const std::string& path,
+                             const std::unordered_set<std::string>& allowed,
+                             ParseDiagnostics& diag)
+{
+    if (!node || !node->isObject()) return;
+    for (const auto& name : node->memberNames()) {
+        if (allowed.find(name) == allowed.end())
             diag.warnUnknown(path, name);
     }
 }

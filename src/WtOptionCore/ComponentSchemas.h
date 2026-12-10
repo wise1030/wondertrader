@@ -1,0 +1,227 @@
+/*!
+ * \file ComponentSchemas.h
+ * \brief SINGLE authority for component-owned config key whitelists.
+ *
+ * Step 1 (2026-12-11 convergence): previously ConfigValidator::schema()
+ * duplicated the hardcoded key lists inside PricerConfigLoader /
+ * ScannerConfigLoader / SignalHost (already drifting on gammascalp /
+ * use_cross_expiry_corr / min_market_depth_qty).  Now:
+ *   - ConfigValidator::schema() holds ONLY the strategy root skeleton
+ *     (channels, expiries, riskLimits, delta_hedge, ...).
+ *   - Component-owned sections live HERE; both ConfigValidator and the
+ *     component loaders query this single table.
+ */
+#pragma once
+
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace wt_option {
+namespace schema {
+
+using KeySet = std::unordered_set<std::string>;
+
+inline const KeySet& pricer() {
+    static const KeySet k = {
+        "type", "mode", "trace_level", "fast_use_gamma_correction",
+        "fast_full_reprice_forward_step", "blackCalc",
+        // read by OptionConfigLoader
+        "slow_compute_interval", "slow_compute_underlying_driven",
+        "slow_compute_move_threshold", "trade_shock_interval",
+        "panic_blackout_interval",
+        // CompositeOptionPricer private keys
+        "wgt_vegaflow", "wgt_frontfut_skew", "wgt_deltaflow", "wgt_atmsig",
+        "wgt_rollema", "wgt_exp_ddelta", "alpha", "intensity_enable",
+        "sticky_base", "improve_retreat_ratio", "quoting",
+        "hedge_ratio_delta", "hedge_ratio_vega", "lambda_vega_decay",
+        "lambda_vega_wing", "risk_prem_opt", "risk_prem_vega",
+        "risk_shift_distort_delta", "risk_shift_max_delta",
+        "risk_shift_distort_vega", "risk_shift_max_vega",
+        "risk_shift_distort_vega_vol", "risk_shift_max_vega_vol",
+        "risk_shrink_start", "enable_teenie_pricing", "min_market_depth_qty",
+        "garch_weight", "trade_shock_ticks", "use_cross_expiry_corr"
+    };
+    return k;
+}
+
+inline const KeySet& blackCalc() {
+    static const KeySet k = {"volCurve", "risk_free", "dividend"};
+    return k;
+}
+
+inline const KeySet& volCurve() {
+    static const KeySet k = {
+        "type", "fitter", "volcurve_weight", "curve2_type", "beta",
+        "alpha_dn", "alpha_up", "startup_confirm_versions", "max_age"
+    };
+    return k;
+}
+
+inline const KeySet& fitter() {
+    static const KeySet k = {
+        "mode", "start_time", "end_time", "period", "decay_window",
+        "threshold", "point_count", "fit_all_expiries",
+        "atm_reanchor_period", "atm_reanchor_max_step", "good_points_thresh"
+    };
+    return k;
+}
+
+inline const KeySet& goodPointsThresh() {
+    static const KeySet k = {"days", "thresh"};
+    return k;
+}
+
+inline const KeySet& alpha() {
+    static const KeySet k = {
+        "mode", "caps", "wgt_vegaflow", "wgt_frontfut_skew",
+        "wgt_deltaflow", "wgt_atmsig", "wgt_rollema", "wgt_exp_ddelta"
+    };
+    return k;
+}
+
+inline const KeySet& alphaCaps() {
+    static const KeySet k = {"vega_max_price", "delta_max_price", "total_max_price"};
+    return k;
+}
+
+inline const KeySet& quoting() {
+    static const KeySet k = {"sticky_base", "improve_retreat_ratio"};
+    return k;
+}
+
+inline const KeySet& gammaScalp() {
+    static const KeySet k = {
+        "enable", "targetGamma", "hedgeThresholdRisk", "transactionCost",
+        "impliedVolatility", "maxOrderSize", "deltaMin", "deltaMax",
+        "spreadFut", "spreadVol", "minSpread", "shockTicks"
+    };
+    return k;
+}
+
+inline const KeySet& oqmCommon() {
+    static const KeySet k = {
+        "max_side_orders", "max_position", "time_in_force_ms",
+        "enable_quote_api", "avoid_trade", "check_potential_position",
+        "quote_style", "enable_offset_guard", "wait_for_cancels",
+        "cancel_ack_timeout_ms", "cancel_max_retries", "order_delay_ms",
+        "cancel_buffer", "cancel_soft_max", "reject_max_new_orders",
+        "reject_release_sec", "min_intra_update_period_ms",
+        "cautious_flipping", "scale_factor", "enable_ioc", "right_flag",
+        "presumed_dead_ttl_sec",
+        // option-only keys (superset for future block is harmless, checked by loader)
+        "leave_outer_orders", "max_cancels_allowed", "hard_flat_after_n_fills"
+    };
+    return k;
+}
+
+inline const KeySet& orderManager() {
+    static const KeySet k = {"option", "future", "riskFilters"};
+    return k;
+}
+
+inline const KeySet& riskFilter() {
+    static const KeySet k = {
+        "enabled", "max_order_size", "max_order_size_reject",
+        "min_sell_price", "max_position", "max_position_mode",
+        "max_cancel_soft", "max_cancel_hard", "max_new_orders_hard_flat",
+        "max_new_orders_reject", "option", "future"
+    };
+    return k;
+}
+
+inline const KeySet& scannerThrottle() {
+    static const KeySet k = {"cooldownSec", "refireGrowth", "maxActiveCombos", "comboTimeoutMs"};
+    return k;
+}
+
+inline const KeySet& scannerCommon() {
+    static const KeySet k = {
+        "type", "name", "enable", "priority", "min_edge", "delta_min",
+        "delta_max", "max_spread", "min_size", "expiryOverrides", "params",
+        // GARCH private keys (scoped to GarchScanner by ScannerConfigLoader)
+        "garch_omega", "garch_alpha", "garch_beta",
+        "warmup_returns", "annualization_factor"
+    };
+    return k;
+}
+
+inline const KeySet& signalsRoot() {
+    static const KeySet k = {"alpha", "risk", "strict"};
+    return k;
+}
+
+inline const KeySet& signalEntry() {
+    static const KeySet k = {"type", "enable", "params"};
+    return k;
+}
+
+/// Per-signal-type `params` whitelist (absorbed from ConfigValidator).
+inline const KeySet* signalParams(const std::string& type) {
+    static const std::unordered_map<std::string, KeySet> m = {
+        {"VegaFlow",      {"weight","window_sec","kappa","max_vol_shift",
+                           "min_samples","warmup_sec","stale_sec","per_time_norm"}},
+        {"DeltaFlow",     {"weight","window_sec","kappa","max_pressure_bps",
+                           "delta_ref","min_samples","warmup_sec","stale_sec","per_time_norm"}},
+        {"AtmSig",        {"weight","max_pred_bps"}},
+        {"RollEma",       {"weight","window_sec","max_underlying_move",
+                           "min_samples","warmup_sec","stale_sec"}},
+        {"FrontFutSkew",  {"weight","window_sec","max_skew_bps",
+                           "min_samples","warmup_sec","stale_sec"}},
+        {"FrontAtmvFlow", {"weight","window_sec","max_vol_pts",
+                           "min_samples","warmup_sec","stale_sec"}},
+        {"Toxicity",      {"max_adverse_fills","window_sec","widen_factor",
+                           "recovery_sec","max_fill_rate_per_min","panic_adverse_fills"}},
+        {"PnlLimit",      {"max_daily_loss"}},
+    };
+    auto it = m.find(type);
+    return it == m.end() ? nullptr : &it->second;
+}
+
+inline const KeySet& predictor() {
+    static const KeySet k = {"underlying_direction"};
+    return k;
+}
+
+inline const KeySet& predictorUnderlyingDirection() {
+    static const KeySet k = {"enable", "type", "params"};
+    return k;
+}
+
+inline const KeySet& predictorDirectionParams() {
+    static const KeySet k = {
+        "fast_sec", "warmup_sec", "min_samples", "max_abs_bps",
+        "min_confidence", "min_signal_bps", "noise_floor_bps",
+        "stale_sec", "horizon_sec",
+        // linear_combo / linear_model keys
+        "factors", "bias_bps", "output_ema_sec", "model_file"
+    };
+    return k;
+}
+
+/// Dispatch by section path. Returns nullptr when `path` is not a component section.
+inline const KeySet* forSection(const std::string& path) {
+    if (path == "pricer") return &pricer();
+    if (path == "pricer.blackCalc") return &blackCalc();
+    if (path == "pricer.blackCalc.volCurve") return &volCurve();
+    if (path == "pricer.blackCalc.volCurve.fitter") return &fitter();
+    if (path == "pricer.blackCalc.volCurve.fitter.good_points_thresh[]") return &goodPointsThresh();
+    if (path == "pricer.alpha") return &alpha();
+    if (path == "pricer.alpha.caps") return &alphaCaps();
+    if (path == "pricer.quoting") return &quoting();
+    if (path == "gammascalp") return &gammaScalp();
+    if (path == "orderManager") return &orderManager();
+    if (path == "orderManager.option" || path == "orderManager.future") return &oqmCommon();
+    if (path == "orderManager.riskFilters") return &riskFilter();
+    if (path == "orderManager.riskFilters.option" || path == "orderManager.riskFilters.future") return &riskFilter();
+    if (path == "scannerThrottle") return &scannerThrottle();
+    if (path == "signals") return &signalsRoot();
+    if (path == "signals.alpha[]" || path == "signals.risk[]") return &signalEntry();
+    if (path == "predictor") return &predictor();
+    if (path == "predictor.underlying_direction") return &predictorUnderlyingDirection();
+    if (path == "predictor.underlying_direction.params") return &predictorDirectionParams();
+    return nullptr;
+}
+
+} // namespace schema
+} // namespace wt_option

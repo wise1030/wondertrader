@@ -17,6 +17,7 @@
 
 #include "IPricerCapabilities.h"
 #include "ConfigDiagnostics.h"
+#include "ComponentSchemas.h"
 #include "OptionGrid.h"
 #include "PredictionEvaluator.h"
 #include "Signals/DirectionPredictor.h"
@@ -51,7 +52,7 @@ public:
 
         ParseDiagnostics localDiag;
         if (!diag) diag = &localDiag;
-        checkUnknownKeys(sigCfg, "signals", {"alpha", "risk", "strict"}, *diag);
+        if (const auto* ks = schema::forSection("signals")) checkUnknownKeys(sigCfg, "signals", *ks, *diag);
 
         std::vector<IAlphaSignal::Ptr> alphaSignals;
         WTSVariant* alphaArr = sigCfg->get("alpha");
@@ -59,7 +60,7 @@ public:
             const bool strict = sigCfg->has("strict") ? sigCfg->getBoolean("strict") : true;
             for (uint32_t i = 0; i < alphaArr->size(); i++) {
                 WTSVariant* s = alphaArr->get(i);
-                checkUnknownKeys(s, "signals.alpha[]", {"type", "enable", "params"}, *diag);
+                if (const auto* ks = schema::forSection("signals.alpha[]")) checkUnknownKeys(s, "signals.alpha[]", *ks, *diag);
                 if (!s->getBoolean("enable")) continue;
                 std::string type = s->getCString("type");
                 auto sig = SignalFactory::instance().createAlpha(type);
@@ -96,7 +97,7 @@ public:
         if (riskArr && riskArr->isArray()) {
             for (uint32_t i = 0; i < riskArr->size(); i++) {
                 WTSVariant* s = riskArr->get(i);
-                checkUnknownKeys(s, "signals.risk[]", {"type", "enable", "params"}, *diag);
+                if (const auto* ks = schema::forSection("signals.risk[]")) checkUnknownKeys(s, "signals.risk[]", *ks, *diag);
                 if (!s->getBoolean("enable")) continue;
                 std::string type = s->getCString("type");
                 auto sig = SignalFactory::instance().createRisk(type);

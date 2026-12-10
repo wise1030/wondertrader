@@ -1,4 +1,5 @@
 #include "PricerConfigLoader.h"
+#include "ComponentSchemas.h"
 #include "Signals/AlphaMode.h"
 #include "WTSLogger.h"
 
@@ -18,40 +19,15 @@ OptionPricer2Config parseOptionPricer2Config(
 
     if (!pCfg0) return p2cfg;
 
-    checkUnknownKeys(pCfg0, "pricer",
-        {"type", "mode", "trace_level", "fast_use_gamma_correction",
-         "fast_full_reprice_forward_step", "blackCalc",
-         // read by OptionConfigLoader (documented here so we don't false-warn)
-         "slow_compute_interval", "slow_compute_underlying_driven",
-         "slow_compute_move_threshold", "trade_shock_interval",
-         "panic_blackout_interval",
-         // CompositeOptionPricer legacy flat keys (tolerated here)
-         "wgt_vegaflow", "wgt_frontfut_skew", "wgt_deltaflow", "wgt_atmsig",
-         "wgt_rollema", "wgt_exp_ddelta", "alpha", "intensity_enable",
-         "sticky_base", "improve_retreat_ratio", "quoting",
-         "hedge_ratio_delta", "hedge_ratio_vega", "lambda_vega_decay",
-         "lambda_vega_wing", "risk_prem_opt", "risk_prem_vega",
-         "risk_shift_distort_delta", "risk_shift_max_delta",
-         "risk_shift_distort_vega", "risk_shift_max_vega",
-         "risk_shift_distort_vega_vol", "risk_shift_max_vega_vol",
-         "risk_shrink_start", "enable_teenie_pricing", "min_market_depth_qty",
-         "garch_weight"}, diag);
 
     WTSVariant* bcCfg0 = pCfg0->get("blackCalc");
     if (bcCfg0) {
-        checkUnknownKeys(bcCfg0, "pricer.blackCalc", {"volCurve"}, diag);
+        if (const auto* ks = schema::forSection("pricer.blackCalc")) checkUnknownKeys(bcCfg0, "pricer.blackCalc", *ks, diag);
         WTSVariant* vcCfg0 = bcCfg0->get("volCurve");
         if (vcCfg0) {
-            checkUnknownKeys(vcCfg0, "pricer.blackCalc.volCurve",
-                {"type", "beta", "alpha_dn", "alpha_up", "curve2_type",
-                 "volcurve_weight", "startup_confirm_versions", "max_age",
-                 "fitter"}, diag);
+            if (const auto* ks = schema::forSection("pricer.blackCalc.volCurve")) checkUnknownKeys(vcCfg0, "pricer.blackCalc.volCurve", *ks, diag);
             if (WTSVariant* fitterCfg = vcCfg0->get("fitter")) {
-                checkUnknownKeys(fitterCfg, "pricer.blackCalc.volCurve.fitter",
-                    {"mode", "start_time", "end_time", "period", "decay_window",
-                     "threshold", "point_count", "fit_all_expiries",
-                     "atm_reanchor_period", "atm_reanchor_max_step",
-                     "good_points_thresh"}, diag);
+                if (const auto* ks = schema::forSection("pricer.blackCalc.volCurve.fitter")) checkUnknownKeys(fitterCfg, "pricer.blackCalc.volCurve.fitter", *ks, diag);
                 if (fitterCfg->has("mode")) {
                     std::string m = fitterCfg->getCString("mode");
                     if (m == "async" || m == "sync") {
@@ -86,7 +62,7 @@ OptionPricer2Config parseOptionPricer2Config(
                         for (uint32_t i = 0; i < threshCfg->size(); i++) {
                             WTSVariant* item = threshCfg->get(i);
                             if (item && item->has("days") && item->has("thresh")) {
-                                checkUnknownKeys(item, "good_points_thresh", {"days", "thresh"}, diag);
+                                if (const auto* ks = schema::forSection("pricer.blackCalc.volCurve.fitter.good_points_thresh[]")) checkUnknownKeys(item, "good_points_thresh", *ks, diag);
                                 p2cfg.vol_fitting_good_points_thresh[item->getInt32("days")] =
                                     item->getDouble("thresh");
                             }
@@ -154,6 +130,10 @@ CompositePricerParseResult parseCompositePricerConfig(
     auto& copCfg = res.copCfg;
     if (!pCfg) return res;
 
+    // Single authority: CompositeOptionPricer owns the pricer: section keys
+    if (const auto* ks = schema::forSection("pricer"))
+        checkUnknownKeys(pCfg, "pricer", *ks, diag);
+
     copCfg.slow_compute_interval = loadValues.slowComputeInterval;
     copCfg.slow_compute_underlying_driven = loadValues.slowComputeUnderlyingDriven;
     copCfg.slow_compute_move_threshold = loadValues.slowComputeMoveThreshold;
@@ -176,9 +156,7 @@ CompositePricerParseResult parseCompositePricerConfig(
     int modeInt = 0;
     bool explicitMode = false;
     if (alphaCfg) {
-        checkUnknownKeys(alphaCfg, "pricer.alpha",
-            {"mode", "caps", "wgt_vegaflow", "wgt_frontfut_skew",
-             "wgt_deltaflow", "wgt_atmsig", "wgt_rollema", "wgt_exp_ddelta"}, diag);
+        if (const auto* ks = schema::forSection("pricer.alpha")) checkUnknownKeys(alphaCfg, "pricer.alpha", *ks, diag);
         if (alphaCfg->has("mode")) {
             auto am = wt_option::AlphaMode::Off;
             if (wt_option::parseAlphaMode(alphaCfg->getCString("mode"), am)) {
@@ -215,8 +193,7 @@ CompositePricerParseResult parseCompositePricerConfig(
 
     if (alphaCfg) {
         if (WTSVariant* caps = alphaCfg->get("caps")) {
-            checkUnknownKeys(caps, "pricer.alpha.caps",
-                {"vega_max_price", "delta_max_price", "total_max_price"}, diag);
+            if (const auto* ks = schema::forSection("pricer.alpha.caps")) checkUnknownKeys(caps, "pricer.alpha.caps", *ks, diag);
             copCfg.alpha_cap_vega_price  = caps->getDouble("vega_max_price");
             copCfg.alpha_cap_delta_price = caps->getDouble("delta_max_price");
             copCfg.alpha_cap_total_price = caps->getDouble("total_max_price");
@@ -229,7 +206,7 @@ CompositePricerParseResult parseCompositePricerConfig(
         copCfg.alpha_cap_total_price);
 
     if (WTSVariant* qCfg = pCfg->get("quoting"))
-        checkUnknownKeys(qCfg, "pricer.quoting", {"sticky_base", "improve_retreat_ratio"}, diag);
+        if (const auto* ks = schema::forSection("pricer.quoting")) checkUnknownKeys(qCfg, "pricer.quoting", *ks, diag);
     copCfg.sticky_base = pCfg->has("sticky_base") ? pCfg->getDouble("sticky_base") :
         (pCfg->has("quoting") ? pCfg->get("quoting")->getDouble("sticky_base") : 0.5);
     copCfg.improve_retreat_ratio = pCfg->has("improve_retreat_ratio") ? pCfg->getDouble("improve_retreat_ratio") :
@@ -275,10 +252,7 @@ GammaScalpConfig parseGammaScalpConfig(WTSVariant* gsCfgNode, ParseDiagnostics& 
 {
     GammaScalpConfig gsCfg;
     if (!gsCfgNode) return gsCfg;
-    checkUnknownKeys(gsCfgNode, "gammascalp",
-        {"enable", "targetGamma", "hedgeThresholdRisk", "transactionCost",
-         "impliedVolatility", "maxOrderSize", "deltaMin", "deltaMax",
-         "spreadFut", "spreadVol", "minSpread", "shockTicks"}, diag);
+    if (const auto* ks = schema::forSection("gammascalp")) checkUnknownKeys(gsCfgNode, "gammascalp", *ks, diag);
     gsCfg.enable = gsCfgNode->has("enable") ? gsCfgNode->getBoolean("enable") : true;
     gsCfg.targetGamma = gsCfgNode->has("targetGamma") ? gsCfgNode->getDouble("targetGamma") : 1000.0;
     gsCfg.hedgeThresholdRisk = gsCfgNode->has("hedgeThresholdRisk") ? gsCfgNode->getDouble("hedgeThresholdRisk") : 10.0;

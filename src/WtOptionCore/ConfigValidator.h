@@ -18,6 +18,7 @@
 
 #include "WTSVariant.hpp"
 #include "WTSLogger.h"
+#include "ComponentSchemas.h"
 
 namespace wt_option {
 
@@ -37,63 +38,10 @@ public:
                     "panic","positionGuard","alpha","predictor" } },
             // P0-4: explicit alpha architecture (alpha.mode/caps) + P3 predictor —
             // without these the validator flagged its own new config as UNKNOWN.
-            { "alpha", { "mode","caps","wgt_vegaflow","wgt_frontfut_skew","wgt_deltaflow",
-                         "wgt_atmsig","wgt_rollema","wgt_exp_ddelta" } },
-            { "alpha.caps", { "vega_max_price","delta_max_price","total_max_price" } },
-            { "predictor", { "underlying_direction" } },
-            { "predictor.underlying_direction", { "enable","type","params" } },
-            { "predictor.underlying_direction.params", { "fast_sec","warmup_sec","min_samples",
-                         "max_abs_bps","min_confidence","min_signal_bps","noise_floor_bps",
-                         "stale_sec","horizon_sec" } },
             { "panic", { "enable_fill_price_checker" } },
             { "positionGuard", { "tolerance","alertCooldownSec","disableOnBreach",
                                  "staleFreezeSec","clampLimit","undoWindowSec" } },
-            { "scannerThrottle", { "cooldownSec","refireGrowth","maxActiveCombos","comboTimeoutMs" } },
             { "fillAttribution", { "enable","outputDir","keepMaxRecords","graceSeconds" } },
-            { "pricer", { "wgt_vegaflow","wgt_frontfut_skew","wgt_deltaflow","wgt_atmsig",
-                          "wgt_rollema","sticky_base","improve_retreat_ratio",
-                          "hedge_ratio_delta","hedge_ratio_vega","lambda_vega_decay",
-                          "lambda_vega_wing","alpha","quoting","blackCalc","trace_level",
-                          "gammascalp","trade_shock_ticks","trade_shock_interval",
-                          "panic_blackout_interval",
-                          "fast_use_gamma_correction","fast_full_reprice_forward_step",
-                          "slow_compute_interval","slow_compute_underlying_driven","slow_compute_move_threshold",
-                          "risk_prem_opt","risk_prem_vega","wgt_exp_ddelta",
-                          "risk_shift_distort_delta","risk_shift_max_delta",
-                          "risk_shift_distort_vega","risk_shift_max_vega",
-                          "risk_shift_distort_vega_vol","risk_shift_max_vega_vol",
-                          "risk_shrink_start","enable_teenie_pricing",
-                          "min_market_depth_qty","garch_weight",
-                          "use_cross_expiry_corr" } },
-            { "pricer.blackCalc", { "volCurve","risk_free","dividend" } },
-            { "pricer.blackCalc.volCurve", { "type","fitter","volcurve_weight","curve2_type","beta",
-                              "alpha_dn","alpha_up","startup_confirm_versions","max_age" } },
-            { "pricer.blackCalc.volCurve.fitter", { "start_time","end_time","period",
-                          "decay_window","threshold","fit_all_expiries","good_points_thresh",
-                          "point_count","mode","atm_reanchor_period","atm_reanchor_max_step" } },
-            { "orderManager", { "option","future","riskFilters" } },
-            { "orderManager.option", { "max_side_orders","max_position","time_in_force_ms",
-                          "enable_quote_api","avoid_trade","check_potential_position",
-                          "leave_outer_orders","max_cancels_allowed","hard_flat_after_n_fills",
-                          "quote_style","enable_offset_guard","wait_for_cancels",
-                          "cancel_ack_timeout_ms","cancel_max_retries","order_delay_ms",
-                          "cancel_buffer","cancel_soft_max","reject_max_new_orders",
-                          "reject_release_sec",
-                          "min_intra_update_period_ms","cautious_flipping","scale_factor",
-                          "enable_ioc","right_flag",
-                          "presumed_dead_ttl_sec" } },   // ③ (live-pressure-test): L4 audit 12-01
-            { "orderManager.future", { "max_side_orders","max_position","time_in_force_ms",
-                          "enable_quote_api","avoid_trade","check_potential_position",
-                          "quote_style","enable_offset_guard","wait_for_cancels",
-                          "cancel_ack_timeout_ms","cancel_max_retries","order_delay_ms",
-                          "cancel_buffer","cancel_soft_max","reject_max_new_orders",
-                          "reject_release_sec",
-                          "min_intra_update_period_ms","cautious_flipping","scale_factor",
-                          "enable_ioc","right_flag" } },
-            { "orderManager.riskFilters", { "enabled","max_order_size","max_order_size_reject",
-                          "min_sell_price","max_position","max_position_mode",
-                          "max_cancel_soft","max_cancel_hard","max_new_orders_hard_flat",
-                          "max_new_orders_reject","option","future" } },
             { "margin", { "enable","fut_rate","opt_short_rate","max_margin",
                           "warn_ratio","check_period_sec" } },
             { "pnl", { "fifo_mode" } },
@@ -120,14 +68,6 @@ public:
                               "min_strikes_for_synthetic",
                               "targ_delta","targ_vega",   // P1 batch-5.2 (audit fix: was missing)
                               "volcurve_weight" } },   // P1 follow-up: per-expiry GVV blend
-            { "orderManager.riskFilters.option", { "enabled","max_order_size","max_order_size_reject",
-                              "min_sell_price","max_position","max_position_mode",
-                              "max_cancel_soft","max_cancel_hard","max_new_orders_hard_flat",
-                              "max_new_orders_reject" } },
-            { "orderManager.riskFilters.future", { "enabled","max_order_size","max_order_size_reject",
-                              "min_sell_price","max_position","max_position_mode",
-                              "max_cancel_soft","max_cancel_hard","max_new_orders_hard_flat",
-                              "max_new_orders_reject" } },
         };
         return s;
     }
@@ -157,25 +97,18 @@ public:
     /// defaults — the WTSVariant silent-failure class.  Validate the item
     /// structure (type/enable/params) and the params against the registered
     /// whitelist per signal type.
+    /// Single authority lives in ComponentSchemas.h::schema::signalParams.
     static const std::unordered_map<std::string, std::unordered_set<std::string>>&
     signalParamSchema() {
-        static const std::unordered_map<std::string, std::unordered_set<std::string>> s = {
-            { "VegaFlow",      { "weight","window_sec","kappa","max_vol_shift",
-                                 "min_samples","warmup_sec","stale_sec","per_time_norm" } },
-            { "DeltaFlow",     { "weight","window_sec","kappa","max_pressure_bps",
-                                 "delta_ref","min_samples","warmup_sec","stale_sec","per_time_norm" } },
-            { "AtmSig",        { "weight","max_pred_bps" } },
-            { "RollEma",       { "weight","window_sec","max_underlying_move",
-                                 "min_samples","warmup_sec","stale_sec" } },
-            { "FrontFutSkew",  { "weight","window_sec","max_skew_bps",
-                                 "min_samples","warmup_sec","stale_sec" } },
-            { "FrontAtmvFlow", { "weight","window_sec","max_vol_pts",
-                                 "min_samples","warmup_sec","stale_sec" } },
-            { "Toxicity",      { "max_adverse_fills","window_sec","widen_factor",
-                                 "recovery_sec","max_fill_rate_per_min","panic_adverse_fills" } },
-            { "PnlLimit",      { "max_daily_loss" } },
-        };
-        return s;
+        static const std::unordered_map<std::string, std::unordered_set<std::string>> m = []() {
+            std::unordered_map<std::string, std::unordered_set<std::string>> out;
+            for (const char* t : {"VegaFlow","DeltaFlow","AtmSig","RollEma",
+                                  "FrontFutSkew","FrontAtmvFlow","Toxicity","PnlLimit"}) {
+                if (const auto* ks = schema::signalParams(t)) out[t] = *ks;
+            }
+            return out;
+        }();
+        return m;
     }
 
     static void validateSignals(wtp::WTSVariant* cfg) {
@@ -225,6 +158,7 @@ public:
             return;
 
         const auto& sch = schema();
+        const auto* compKeys = wt_option::schema::forSection(path);
         auto sit = sch.find(path);
 
         if (cfg->type() == wtp::WTSVariant::VT_Object) {
@@ -234,7 +168,9 @@ public:
             const bool dynamic_section = (path == "signals" || path == "scanners"
                 || path == "param_ranges");   // batch 3 (§C3): keys are param base names
             for (const auto& name : cfg->memberNames()) {
-                if (sit != sch.end() && !dynamic_section && sit->second.count(name) == 0) {
+                const bool known = compKeys ? (compKeys->count(name) > 0)
+                                            : (sit != sch.end() && sit->second.count(name) > 0);
+                if (!known && !dynamic_section) {
                     WTSLogger::log_by_cat("om_cmd", LL_WARN,
                         "ConfigValidator: UNKNOWN key '{}' in section '{}' (ignored by loader?)",
                         name, path.empty() ? "<root>" : path);

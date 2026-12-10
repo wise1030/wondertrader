@@ -332,6 +332,10 @@ add_executable(test_signal_predictor_config tests/test_signal_predictor_config.c
 target_link_libraries(test_signal_predictor_config PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
 target_include_directories(test_signal_predictor_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_signal_predictor_config COMMAND test_signal_predictor_config)
+add_executable(test_config_schema tests/test_config_schema.cpp)
+target_link_libraries(test_config_schema PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
+target_include_directories(test_config_schema PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_config_schema COMMAND test_config_schema)
 
 # Test: Enhancement modules (RiskFilterChain, PositionOffsetMgr, PositionGuard, FillPriceChecker, RiskLimitsEx)
 add_executable(test_enhancements tests/test_enhancements.cpp)

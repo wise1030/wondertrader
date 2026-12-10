@@ -82,8 +82,7 @@ StrategyComposer::ScannerBuildResult StrategyComposer::buildScanners(
     if (!cfgRoot) return res;
 
     if (WTSVariant* tCfg = cfgRoot->get("scannerThrottle")) {
-        checkUnknownKeys(tCfg, "scannerThrottle",
-            {"cooldownSec", "refireGrowth", "maxActiveCombos", "comboTimeoutMs"}, diag);
+        if (const auto* ks = schema::forSection("scannerThrottle")) checkUnknownKeys(tCfg, "scannerThrottle", *ks, diag);
         res.throttle.cooldownSec = tCfg->has("cooldownSec") ? tCfg->getDouble("cooldownSec") : 5.0;
         res.throttle.refireGrowth = tCfg->has("refireGrowth") ? tCfg->getDouble("refireGrowth") : 0.25;
         res.throttle.maxActiveCombos = tCfg->has("maxActiveCombos") ? tCfg->getInt32("maxActiveCombos") : 3;

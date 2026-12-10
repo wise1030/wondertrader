@@ -1,4 +1,5 @@
 #include "ScannerConfigLoader.h"
+#include "../ComponentSchemas.h"
 #include "WTSLogger.h"
 
 namespace wt_option {
@@ -28,13 +29,7 @@ ScannerConfig parseScannerConfig(WTSVariant* sCfg, ParseDiagnostics& diag)
     }
 
     const std::string path = "scanners." + (config.name.empty() ? type : config.name);
-    checkUnknownKeys(sCfg, path,
-        {"type", "name", "enable", "priority", "min_edge", "delta_min",
-         "delta_max", "max_spread", "min_size", "expiryOverrides",
-         // GARCH keys allowed in whitelist so non-GARCH scanners get an
-         // explicit "not applicable" diagnostic below instead of silent drop.
-         "garch_omega", "garch_alpha", "garch_beta",
-         "warmup_returns", "annualization_factor"}, diag);
+    checkUnknownKeys(sCfg, path, schema::scannerCommon(), diag);
 
     if (!isGarch) {
         for (const char* gk : {"garch_omega", "garch_alpha", "garch_beta",
