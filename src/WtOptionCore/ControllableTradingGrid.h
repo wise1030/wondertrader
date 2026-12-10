@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <functional>
@@ -92,6 +93,24 @@ public:
         m_sessionStopCb = std::move(cb);
     }
 
+    // ------------------------------------------------------------------
+    // 2026-12-10 (purge mode / C-fix): quote-generation suspended (market
+    // data stale) must NOT suspend order-maintenance.  In purge mode the
+    // desired-fill branches treat the grid like disabled: desired cleared
+    // -> check_markets stages UT_CANCEL only -> drain sends/retries cancels
+    // every batch.  Mechanism REUSES the disabled branch (multiMarket()
+    // .clear(), P0-1/B1) rather than re-running stale reprice data — stale
+    // ourMarket values must never re-stage new quotes.  quantbox
+    // alignment: cancels are explicit state transitions, not passengers of
+    // the reprice flow (ClockMonitor TIF cancels there).
+    // NOTE: purge needs the batch stream to run — a fully dead feed (no
+    // ticks AND no events) has no driver; the OQM watchdog (timer-driven)
+    // remains the last-resort retyer, same as quantbox's TIF clock.
+    // ------------------------------------------------------------------
+    void enterPurgeMode(const char* reason);
+    void exitPurgeMode();
+    bool purgeModeActive() const { return m_purgeMode.load(std::memory_order_acquire); }
+
     // TPS control
     int32_t getMaxTransactionsPerSec() const { return m_maxTransactionsPerSec; }
     void setMaxTransactionsPerSec(int32_t tps) { m_maxTransactionsPerSec = tps; }
@@ -126,6 +145,9 @@ public:
     bool onSetQMode(const std::string& code, const std::string& modeStr);
 
 private:
+    // 2026-12-10 (purge mode): see enterPurgeMode comment above.
+    std::atomic<bool> m_purgeMode{false};
+
     void onRefresh();
 
     int32_t rankOption(const std::shared_ptr<OptionTradingData>& otd, UPDATE_TYPE utype);

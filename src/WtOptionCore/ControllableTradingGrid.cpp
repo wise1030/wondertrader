@@ -224,6 +224,28 @@ void ControllableTradingGrid::onAddExpiry(const ExpiryDataPtr& ed) {
 }
 
 // ============================================================================
+// 2026-12-10 (purge mode) — enter/exit.  See header comment.  Entering fires
+// an immediate maintenance refresh+drain from the CALLER (freshness gate);
+// afterwards every batch's maintenance lane keeps staging cancels while the
+// feed is stale.  Exiting is done by the gate's fresh-again branch.
+// ============================================================================
+void ControllableTradingGrid::enterPurgeMode(const char* reason) {
+    bool expected = false;
+    if (m_purgeMode.compare_exchange_strong(expected, true)) {
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "CTG purge mode ON ({}) — desired markets cleared, cancel-only maintenance", reason);
+    }
+}
+
+void ControllableTradingGrid::exitPurgeMode() {
+    bool expected = true;
+    if (m_purgeMode.compare_exchange_strong(expected, false)) {
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "CTG purge mode OFF — quote generation resumes");
+    }
+}
+
+// ============================================================================
 // refresh - main loop: collect desired markets -> updateOrders
 // ============================================================================
 void ControllableTradingGrid::refresh() {
@@ -231,7 +253,12 @@ void ControllableTradingGrid::refresh() {
 
     // B1: When disabled, clear ALL desired markets (option + future) so
     // existing quotes get cancelled. Matches original behavior.
-    if (!m_ctx->enabled) {
+    // 2026-12-10 (purge mode / C-fix): purge reuses this exact mechanism —
+    // quote-generation is suspended (stale market data) but cancels must
+    // keep flowing.  Desired cleared -> check_markets stages UT_CANCEL only;
+    // stale ourMarket values never re-stage new quotes.
+    const bool purge = m_purgeMode.load(std::memory_order_acquire);
+    if (!m_ctx->enabled || purge) {
         for (const auto& od : m_grid->getAllOptions()) {
             if (!od) continue;
             auto otd = od->getTradingData();
@@ -269,7 +296,10 @@ void ControllableTradingGrid::refresh() {
             // they stayed live on the exchange through the whole break
             // (observed 2026-12-08 10:14:31).  Mirror of the futures-leg
             // P0-1 fix at :356.
-            if (!panicClear && m_ctx->enabled && otd->isActive()
+            // 2026-12-10 (purge mode): same gate — purge must NOT refill
+            // desired from the stale ourMarket, or the maintenance refresh
+            // would re-stage quotes at stale prices instead of cancelling.
+            if (!panicClear && m_ctx->enabled && !purge && otd->isActive()
                 && od->values(0).isPriced()) {
                 our_mkt = od->values(0).ourMarket();
                 // B13: Multi-source market merge - if a secondary source
@@ -367,7 +397,10 @@ void ControllableTradingGrid::refresh() {
             // check_markets stages UT_CANCEL against remaining current
             // markets; OQM::updateOrders(cancel_only=true) still cancels even
             // when inactive.  panicClear keeps hedges live by design (B12).
-            if (!m_ctx->enabled && !panicClear) {
+            // 2026-12-10 (purge mode): same treatment as disabled — desired
+            // cleared for EVERY UTD so the per-batch maintenance refresh
+            // keeps staging cancels while the feed is stale.
+            if ((!m_ctx->enabled && !panicClear) || purge) {
                 utd->multiMarket().clear();
             } else {
                 if (!utd->isActive()) continue;

@@ -2699,9 +2699,22 @@ void HftOptionStrategy::setupAsyncCallbacks()
             fc.marketStaleTimeoutMs = _marketStaleTimeoutMs;
             fc.isMarketFresh = [this](uint64_t ms) { return isMarketFresh(ms); };
             fc.ctgRefreshDrain = [this]() {
-                if (_ctg) { _ctg->refresh(); _ctg->drainPendingQuotes(); }
+                // 2026-12-10 (purge mode / C-fix): entering stale now flips
+                // the CTG into cancel-only maintenance FIRST, so this drain
+                // actually cancels (desired cleared) instead of the old
+                // no-op refresh against stale ourMarket values.  Without
+                // the purge flip the maintenance lane would re-stage quotes
+                // at stale prices — worse than doing nothing.
+                if (_ctg) {
+                    _ctg->enterPurgeMode("market-stale");
+                    _ctg->refresh();
+                    _ctg->drainPendingQuotes();
+                }
             };
-            fc.markNeedsRefresh = [this]() { _needsRefresh = true; _underlyingChanged = true; };
+            fc.markNeedsRefresh = [this]() {
+                if (_ctg) _ctg->exitPurgeMode();
+                _needsRefresh = true; _underlyingChanged = true;
+            };
             marketFresh = wt_option::QuotePipelineHost::applyMarketFreshnessGate(nowMs, fc);
         }
 
@@ -2809,6 +2822,24 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
         }
 
+        // 2026-12-10 (C-fix): gate split.  quantbox alignment — order
+        // maintenance does not ride on fresh market data.  Two lanes:
+        //  - stale: CTG is in purge mode (desired cleared), so a maintenance
+        //    refresh every batch stages CANCELs only and drain sends/retries
+        //    them — closes the ack-loss retry window that stranded the
+        //    12-10 close residuals (cu2702.P.94000 never cancelled, because
+        //    the old gate suspended the whole refresh/drain loop).
+        //  - fresh: quote-generation lane unchanged (compute -> listener
+        //    refresh -> drain inside).
+        // Batch stream: driven by tick/event callbacks — during partial
+        // staleness (some feed behind) batches keep flowing; a fully dead
+        // feed has no driver and falls back to the OQM watchdog (documented
+        // in ControllableTradingGrid::enterPurgeMode).
+        if (_traderCtx && _traderCtx->enabled) {
+            if (!marketFresh) {
+                // maintenance lane (purge active): cancel-only refresh
+                if (_ctg) { _ctg->refresh(); _ctg->drainPendingQuotes(); }
+            } else
         if (_traderCtx && _traderCtx->enabled && marketFresh) {
 
             // P5: Fuse multiple getAllOptions/getAllUnderlyingTradingData passes
@@ -2974,7 +3005,8 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // §3.1 step 5l: delegated to QuotePipelineHost.
             wt_option::QuotePipelineHost::drainCtgQuotes(
                 [this]() { if (_ctg) _ctg->drainPendingQuotes(); });
-        }
+        } // quote-generation lane (enabled && marketFresh)
+        } // 2026-12-10 C-fix: outer enabled lane (maintenance + generation)
 
         // P1 UI snapshot tail — LAMBDA LEVEL, deliberately OUTSIDE the
         // enabled/marketFresh guard above: the whole point of the UI is to

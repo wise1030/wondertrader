@@ -460,7 +460,13 @@ public:
         if (!marketFresh && c.traderEnabled && !*c.marketStaleActive) {
             *c.marketStaleActive = true;
             WTSLogger::log_by_cat("om_recovery", LL_ERROR,
-                "Market data stale (>{} ms); cancelling desired quotes and suspending refresh",
+                // 2026-12-10: wording fixed — the old "cancelling desired
+                // quotes and suspending refresh" was misleading: this drain
+                // ran a PLAIN refresh (desired still filled from stale
+                // ourMarket → it staged nothing unless prices differed).
+                // The actual cancel mechanism is now CTG purge mode (desired
+                // cleared -> UT_CANCEL only) entered via ctgRefreshDrain.
+                "Market data stale (>{} ms); entering CTG purge mode (cancel-only maintenance, quote generation suspended)",
                 c.marketStaleTimeoutMs);
             c.ctgRefreshDrain();
         } else if (marketFresh && *c.marketStaleActive) {
