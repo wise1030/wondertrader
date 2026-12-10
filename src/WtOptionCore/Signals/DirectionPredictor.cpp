@@ -1,7 +1,9 @@
 #include "DirectionPredictor.h"
+#include "LinearComboDirectionPredictor.h"
 #include "WTSVariant.hpp"
 #include "../OptionValues.h"
 #include <cmath>
+#include <map>
 
 namespace wt_option {
 
@@ -119,10 +121,29 @@ public:
     int32_t m_ticks = 0;
 };
 
-DirectionPredictorPtr createDirectionPredictor(const std::string& type) {
-    if (type == "ema_slope")
-        return std::make_shared<EmaSlopeDirectionPredictor>();
+// ============================================================================
+// Extensible predictor registry (2026-12-10)
+// ============================================================================
+static std::map<std::string, DirectionPredictor::Creator>& predictorRegistry() {
+    static std::map<std::string, DirectionPredictor::Creator> reg;
+    return reg;
+}
+
+void DirectionPredictor::registerType(const std::string& type, Creator creator) {
+    predictorRegistry()[type] = std::move(creator);
+}
+
+std::shared_ptr<DirectionPredictor> DirectionPredictor::create(const std::string& type) {
+    auto& reg = predictorRegistry();
+    auto it = reg.find(type);
+    if (it != reg.end()) return it->second();
+    if (type == "ema_slope") return std::make_shared<EmaSlopeDirectionPredictor>();
+    if (type == "linear_combo") return std::make_shared<LinearComboDirectionPredictor>();
     return nullptr;
+}
+
+DirectionPredictorPtr createDirectionPredictor(const std::string& type) {
+    return DirectionPredictor::create(type);
 }
 
 } // namespace wt_option

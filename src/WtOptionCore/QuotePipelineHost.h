@@ -13,7 +13,7 @@
 #pragma once
 
 #include "AnalysisRecorder.h"
-#include "CompositeOptionPricer.h"
+#include "IPricerCapabilities.h"
 #include "FillPriceChecker.h"
 #include "IOptionPricer.h"
 #include "TradingState.h"

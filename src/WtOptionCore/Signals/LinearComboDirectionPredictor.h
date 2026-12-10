@@ -1,0 +1,72 @@
+/*!
+ * \file LinearComboDirectionPredictor.h
+ * \brief Config-driven multi-factor linear direction model ("linear_combo").
+ *
+ * Borrows the good part of quantbox's BaseModel::predict(SigNormal_t)
+ * (TargetWeights.h:42) — normalized factor vector → dot-product model →
+ * bounded prediction — WITHOUT Lua/script reflection or static globals.
+ *
+ * Config (predictor.underlying_direction: { type: "linear_combo", params: {...} }):
+ *   factors: [
+ *     { type: "ema_slope_bps", fast_sec: 20, weight: 1.0, scale_bps: 5.0, clip_abs: 3.0 },
+ *     { type: "vol_change_bps", fast_sec: 20, weight: 0.0, scale_bps: 10.0, clip_abs: 5.0 }
+ *   ]
+ *   bias_bps: 0.0
+ *   output_ema_sec: 20.0       // smooths the dot-product prediction
+ *   noise_floor_bps: 1.0
+ *   min_confidence: 0.6        // |pred| / max(mean|pred|, floor) gate
+ *   min_signal_bps: 1.0
+ *   max_abs_bps: 5.0
+ *   warmup_sec / min_samples / stale_sec / horizon_sec: same semantics as ema_slope
+ *
+ * Anti-feedback (§8.3): consumes underlying prices only — never option theo,
+ * our quote center, or own orders.
+ */
+#pragma once
+
+#include "DirectionPredictor.h"
+#include <string>
+#include <vector>
+
+namespace wt_option {
+
+class LinearComboDirectionPredictor : public DirectionPredictor {
+public:
+    const std::string& getName() const override { return m_name; }
+    bool init(wtp::WTSVariant* cfg) override;
+    void onUnderlyingTick(double nowSec, double price) override;
+    DirectionForecast forecast(double nowSec) const override;
+    double diagSignalBps() const override { return m_predEma.isOK() ? m_predEma.getMean() : 0.0; }
+    double diagNoiseBps() const override { return m_absEma.isOK() ? m_absEma.getMean() : 0.0; }
+
+private:
+    struct Factor {
+        std::string type = "ema_slope_bps";
+        double weight = 1.0;
+        double scaleBps = 5.0;
+        double clipAbs = 3.0;
+        EMAFilter fast;
+        EMAFilter slow;
+        double lastSec = 0.0;
+    };
+
+    std::vector<Factor> m_factors;
+    EMAFilter m_predEma;
+    EMAFilter m_absEma;
+
+    std::string m_name = "linear_combo";
+    double m_biasBps = 0.0;
+    double m_outputEmaSec = 20.0;
+    double m_noiseFloorBps = 1.0;
+    double m_minConf = 0.6;
+    double m_minSigBps = 1.0;
+    double m_maxAbsBps = 5.0;
+    double m_warmupSec = 300.0;
+    int32_t m_minSamples = 50;
+    double m_staleSec = 10.0;
+    double m_horizonSec = 30.0;
+    double m_lastTickSec = 0.0;
+    int32_t m_ticks = 0;
+};
+
+} // namespace wt_option

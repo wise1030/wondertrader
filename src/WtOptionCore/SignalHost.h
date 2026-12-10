@@ -15,7 +15,7 @@
  */
 #pragma once
 
-#include "CompositeOptionPricer.h"
+#include "IPricerCapabilities.h"
 #include "ConfigDiagnostics.h"
 #include "OptionGrid.h"
 #include "PredictionEvaluator.h"

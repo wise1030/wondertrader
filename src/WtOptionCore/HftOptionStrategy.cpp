@@ -1621,6 +1621,8 @@ void HftOptionStrategy::setupPricer()
         _configLoad.values, hasAlphaSignalsSection, cfgPtr_->get("gammascalp"), _cfgDiag);
 
     _pricerType = built.pricerType;
+    if (!wt_option::parseOptionPricerMode(_pricerType, _pricerMode))
+        _pricerMode = wt_option::OptionPricerMode::CompositeMM;
     _volFitMode = built.volFitMode;
     _blackPricer = built.blackPricer;
     _mmPricer = built.bundle.mmDriver;

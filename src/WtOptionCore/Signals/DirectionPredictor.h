@@ -23,6 +23,7 @@
 #pragma once
 
 #include "ISignal.h"
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -58,12 +59,20 @@ public:
     /// noise-scale estimate, both in bps. 0 when the model has no data yet.
     virtual double diagSignalBps() const { return 0.0; }
     virtual double diagNoiseBps() const { return 0.0; }
+
+    using Creator = std::function<std::shared_ptr<DirectionPredictor>()>;
+    /// Extensible predictor registry (2026-12-10): new models register one
+    /// line instead of editing a hardcoded if-chain.  Config still selects
+    /// by `predictor.underlying_direction.type` + `params`.
+    static void registerType(const std::string& type, Creator creator);
+    static std::shared_ptr<DirectionPredictor> create(const std::string& type);
 };
 
 using DirectionPredictorPtr = std::shared_ptr<DirectionPredictor>;
 
-/// Factory: "ema_slope" (first conservative model). Returns nullptr for
-/// unknown types — the strategy treats that as a config error.
+/// Factory: "ema_slope" (default), "linear_combo" (config-driven multi-factor
+/// dot-product model, quantbox BaseModel::predict analog). Returns nullptr
+/// for unknown types — the strategy treats that as a config error.
 DirectionPredictorPtr createDirectionPredictor(const std::string& type);
 
 } // namespace wt_option

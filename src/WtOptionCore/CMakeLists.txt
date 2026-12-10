@@ -105,6 +105,7 @@ set(OPTION_CORE_SOURCES
     Signals/SignalFactory.cpp
     Signals/AlphaSignals.cpp
     Signals/DirectionPredictor.cpp
+    Signals/LinearComboDirectionPredictor.cpp
     Signals/RiskSignals.cpp
 
     # Enhancement modules (borrowed from quantbox)
@@ -327,6 +328,10 @@ add_executable(test_strategy_composer tests/test_strategy_composer.cpp)
 target_link_libraries(test_strategy_composer PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
 target_include_directories(test_strategy_composer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_strategy_composer COMMAND test_strategy_composer)
+add_executable(test_signal_predictor_config tests/test_signal_predictor_config.cpp)
+target_link_libraries(test_signal_predictor_config PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
+target_include_directories(test_signal_predictor_config PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_signal_predictor_config COMMAND test_signal_predictor_config)
 
 # Test: Enhancement modules (RiskFilterChain, PositionOffsetMgr, PositionGuard, FillPriceChecker, RiskLimitsEx)
 add_executable(test_enhancements tests/test_enhancements.cpp)
