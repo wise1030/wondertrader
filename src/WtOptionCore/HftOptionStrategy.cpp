@@ -2145,6 +2145,23 @@ void HftOptionStrategy::setupCTG()
             setState(wt_option::TradingStateType::SessionStopped, "session_stop");
         } else if (_tstate.type != wt_option::TradingStateType::Panic
                    && _tstate.type != wt_option::TradingStateType::Disabled) {
+            // 2026-12-10 (channel gate): session resume must NOT wash away a
+            // live channel_lost.  Observed live: SHFE mini-break ended 10:30
+            // while the SimNow front was still down (8193) — the resume
+            // callback promoted SessionStopped to Normal (channelReady was
+            // NOT in the guard set) AND called enableAll() with the trading
+            // channel down, activating every OQM against a dead channel.
+            // With the channel not ready: defer — stay where the arbiter put
+            // us, skip enableAll, log.  _sessionStopped is already false
+            // (B4, level-triggered, no re-fire); when the channel recovers
+            // the recovery pipeline (channel_ready → sweep → activate →
+            // Normal) takes over and runs enableAll itself, so no semantic
+            // gap — resume is only an early trigger, not the enabler.
+            if (!_tstate.channelReady) {
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                    "Session resume deferred — trading channel not ready (channel_lost persists)");
+                return;
+            }
             // P1-e: session resume must neither downgrade Recovering to
             // Normal before the underlying gate clears, nor clear a risk
             // panic.
