@@ -155,6 +155,10 @@ public:
     // --- Enable/disable all trading data ---
     void enableAll();
     void disableAll();
+    // 2026-12-10 (P0): automatic resume/suspend — never overwrite QuoteMode
+    // (see OptionTradingGrid.cpp for rationale).
+    void resumeActive();
+    void suspendActive();
 
 private:
     ExpiryTradingDataPtr __createExpiryTradingData(const ExpiryDataPtr& ed);

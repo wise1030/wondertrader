@@ -342,6 +342,45 @@ void OptionTradingGrid::disableAll()
 }
 
 // ============================================================================
+// resumeActive / suspendActive — 2026-12-10 (P0 fix, deep-review round 2):
+// channel recovery (:2476), session resume (:2196) and channel_lost/session
+// end (:3960) must NOT overwrite the operator's QuoteMode intent!
+// Batch-3 (c7f3f2c0) put QuoteMode writes into enableAll()/disableAll(), which
+// turned every automatic reconnect / lunch resume into "silently un-off every
+// manually stopped contract" (FUTQMODE stop / QMODE off got wiped).
+// Split:
+//   enableAll()/disableAll() — OPERATOR GLOBAL actions ONLY (write QuoteMode)
+//   resumeActive() — automatic resume: effective active = (qmode != QM_OFF),
+//                    QuoteMode untouched (pricer QM_OFF branch keeps inactive)
+//   suspendActive() — channel_lost / session_end boundary: active=false only
+// ============================================================================
+void OptionTradingGrid::resumeActive()
+{
+    for (const auto& od : m_spGrid->getAllOptions()) {
+        if (od && od->getTradingData()) {
+            auto otd = od->getTradingData();
+            otd->setActive(otd->getQuoteMode() != QuoteMode::QM_OFF);
+        }
+    }
+    for (auto& pair : m_tblUnderlyingTradingData) {
+        if (pair.second)
+            pair.second->setActive(pair.second->getQuoteMode() != QuoteMode::QM_OFF);
+    }
+}
+
+void OptionTradingGrid::suspendActive()
+{
+    for (const auto& od : m_spGrid->getAllOptions()) {
+        if (od && od->getTradingData())
+            od->getTradingData()->setActive(false);
+    }
+    for (auto& pair : m_tblUnderlyingTradingData) {
+        if (pair.second)
+            pair.second->setActive(false);
+    }
+}
+
+// ============================================================================
 // Private — create ExpiryTradingData
 // ============================================================================
 

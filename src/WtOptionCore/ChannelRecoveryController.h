@@ -46,7 +46,7 @@ public:
         // closed-session reconnect does not display "Recovering" for hours.
         std::function<bool()> sessionStopOwns;
         // channel_lost branch
-        std::function<void()> otgDisableAll;              // _otg->disableAll()
+        std::function<void()> otgDisableAll;              // _otg->suspendActive() (2026-12-10 P0: QuoteMode untouched)
         std::function<void()> ctgRefreshDrain;            // _ctg->refresh() + drainPendingQuotes()
     };
 

@@ -2193,7 +2193,7 @@ void HftOptionStrategy::setupCTG()
                 ? wt_option::TradingStateType::Normal
                 : wt_option::TradingStateType::Recovering;
             if (resumeState == wt_option::TradingStateType::Normal && _otg)
-                _otg->enableAll();
+                _otg->resumeActive();   // 2026-12-10 (P0): never wipe manual QM_OFF
             setState(resumeState, "session_resume");
         }
     });
@@ -2473,7 +2473,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     if (!quietElapsed) {
                         // stay in Recovering; retry on the next tick
                     } else {
-                    if (_otg) _otg->enableAll();
+                    if (_otg) _otg->resumeActive();   // 2026-12-10 (P0): never wipe manual QM_OFF
                     // FIX (2026-12-09): sweep restored codes the broker never
                     // reported during the snapshot burst — their trackers
                     // still hold the restored position with no broker-side
@@ -3957,7 +3957,10 @@ wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecov
                     oqmPath, n);
         }
     };
-    H.otgDisableAll = [this]() { if (_otg) _otg->disableAll(); };
+    // 2026-12-10 (P0): channel_lost / session_end boundary — suspend OQM
+    // activity WITHOUT overwriting QuoteMode (manual offs AND normal AUTO
+    // states must survive the boundary).
+    H.otgDisableAll = [this]() { if (_otg) _otg->suspendActive(); };
     H.ctgRefreshDrain = [this]() {
         if (_ctg) { _ctg->refresh(); _ctg->drainPendingQuotes(); }
     };

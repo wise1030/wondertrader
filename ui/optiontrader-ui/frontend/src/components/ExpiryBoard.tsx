@@ -64,7 +64,7 @@ export const ExpiryBoard: React.FC<{
     <div className="bg-white border border-gray-200 rounded overflow-x-auto">
       <div className="max-h-[128px] overflow-y-auto">
       <table className="border-collapse text-[11px] w-full">
-        <thead>
+        <thead className="sticky top-0 z-10">
           <tr className="bg-gray-50 text-gray-500">
             <th className="border border-gray-200 px-1 text-left">F</th>
             <th className="border border-gray-200 px-1 text-left">expiry</th>
@@ -181,7 +181,11 @@ export const ExpiryBoard: React.FC<{
               </td>
             </tr>
           )}
-          {/* TOTAL row — absorbed HedgePanel summary */}
+        </tbody>
+        {/* 2026-12-10: TOTAL moved to sticky <tfoot> — with 5+ expiries inside
+            max-h-[128px], a tbody TOTAL row scrolled out of view (it is the
+            risk summary and must stay pinned at the bottom). */}
+        <tfoot className="sticky bottom-0 z-10">
           {rows.length > 1 && (() => {
             const sD = rows.reduce((a, r) => a + (r.dMoney ?? 0), 0);
             const sDelta = rows.reduce((a, r) => a + (r.d ?? 0), 0);
@@ -206,7 +210,7 @@ export const ExpiryBoard: React.FC<{
               </tr>
             );
           })()}
-        </tbody>
+        </tfoot>
       </table>
       </div>
       <ControlStrip selected={selected} expiries={rows.map(r => r.e)} readonly={readonly}
