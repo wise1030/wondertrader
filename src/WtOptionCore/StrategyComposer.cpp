@@ -8,7 +8,9 @@ PricerBuildResult StrategyComposer::buildPricer(
     WTSVariant* cfgRoot, WTSVariant* pCfg, bool useParallelRoot,
     const OptionConfigLoader::Values& loadValues,
     bool hasAlphaSignalsSection, WTSVariant* gsCfgNode,
-    ParseDiagnostics& diag)
+        ParseDiagnostics& diag,
+        GammaScalpOptionPricer::OrderSender hedgeSender,
+        GammaScalpOptionPricer::TimeProvider timeProvider)
 {
     PricerBuildResult res;
     if (!pCfg) pCfg = cfgRoot;
@@ -33,6 +35,7 @@ PricerBuildResult StrategyComposer::buildPricer(
     // --- Shared theoretical pricer + fitter config ---
     std::string volFitMode = "async";
     auto p2cfg = parseOptionPricer2Config(pCfg, useParallelRoot, volFitMode, diag);
+    res.optionPricer2Config = p2cfg;
     res.volFitMode = volFitMode;
     res.blackPricer = std::make_shared<OptionPricer2>(p2cfg, grid, risk.get());
 
@@ -68,6 +71,15 @@ PricerBuildResult StrategyComposer::buildPricer(
     res.bundle.mmDriver   = std::dynamic_pointer_cast<IStrategyPricer>(res.bundle.compute);
     res.bundle.paramsSink = std::dynamic_pointer_cast<IExpiryParamsSink>(res.bundle.compute);
     res.bundle.panicLatch = std::dynamic_pointer_cast<IPanicLatchControl>(res.bundle.compute);
+
+    // GammaScalp-specific wiring lives in the composer — strategy never
+    // downcasts to a concrete pricer class.
+    if (auto gs = std::dynamic_pointer_cast<GammaScalpOptionPricer>(res.bundle.compute)) {
+        if (hedgeSender) gs->setOrderSender(std::move(hedgeSender));
+        if (timeProvider) gs->setTimeProvider(std::move(timeProvider));
+        gs->setFillPriceProvider([](const std::string&, bool) -> double { return 0; });
+        res.onOrderTerminal = [gs](uint32_t localid) { gs->onOrderTerminal(localid); };
+    }
     return res;
 }
 

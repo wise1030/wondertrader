@@ -46,6 +46,16 @@ public:
     ~AsyncVolFitter() { m_runner.stop(); }
 
     /// Main-curve type: "gvv" (default) | "power" (2026-11-26 whitelist).
+    /// Step 2 (2026-12-11): one-call config sync from OptionPricer2Config
+    /// (replaces the strategy's 6-line per-field copy).
+    void configure(const OptionPricer2Config& cfg) {
+        setCurveType(cfg.volcurve_type);
+        setCurve2Type(cfg.curve2_type);
+        setDecayWindow(cfg.vol_fitting_decay_window);
+        setBeta(cfg.volcurve_beta);
+        setAlphaRange(cfg.volcurve_alpha_dn, cfg.volcurve_alpha_up);
+    }
+
     void setCurveType(const std::string& t) {
         if (isValidMainCurveType(t)) m_curveType = t;
     }

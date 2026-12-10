@@ -119,7 +119,7 @@ void HftOptionStrategy::shutdown()
     if (_grid) {
         if (_risk)  _grid->removeListener(_risk.get());
         if (_otg)   _grid->removeListener(_otg.get());
-        if (_mmPricer) _grid->removeListener(_mmPricer.get());
+        if (_pricerBundle.mmDriver) _grid->removeListener(_pricerBundle.mmDriver.get());
         if (_ctg)   _grid->removeListener(_ctg.get());
     }
 }
@@ -415,14 +415,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     }
 
     _pricerType = cfg->has("pricerType") ? cfg->getCString("pricerType") : "composite_mm";
-    if (!wt_option::parseOptionPricerMode(_pricerType, _pricerMode)) {
-        WTSLogger::log_by_cat("om_recovery", LL_WARN,
-            "Unknown pricerType '{}'; expected composite_mm|gammascalp (defaulting to composite_mm)",
-            _pricerType);
-        _pricerType = "composite_mm";
-        _pricerMode = wt_option::OptionPricerMode::CompositeMM;
-    }
-
+    // Step 2: pricer type resolved by ComponentCatalog in setupPricer.
     // Save config pointer for setupPricer
     cfgPtr_ = cfg;
 
@@ -1320,7 +1313,7 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
 
     WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "HftOptionStrategy[{}] initialized, grid={} pricer={} ctg={}",
-        id(), (bool)_grid, (bool)_pricer, (bool)_ctg);
+        id(), (bool)_grid, (bool)_pricerBundle.compute, (bool)_ctg);
 }
 
 // ============================================================================
@@ -1618,43 +1611,22 @@ void HftOptionStrategy::setupPricer()
         _componentCatalog = wt_option::ComponentCatalog::createDefault();
     auto built = wt_option::StrategyComposer::buildPricer(
         _componentCatalog, _grid.get(), _risk, cfgPtr_, pCfg, useParallelRoot,
-        _configLoad.values, hasAlphaSignalsSection, cfgPtr_->get("gammascalp"), _cfgDiag);
+        _configLoad.values, hasAlphaSignalsSection, cfgPtr_->get("gammascalp"), _cfgDiag,
+        [this](const std::string& code, bool isBuy, double price, int32_t qty) -> std::vector<uint32_t> {
+            return executeOrderIds(code, isBuy, price, static_cast<uint32_t>(qty),
+                                   wt_option::OrderTag::Hedge);
+        },
+        [this]() -> double { return _timeService.nowSeconds(_ctx); });
 
     _pricerType = built.pricerType;
-    if (!wt_option::parseOptionPricerMode(_pricerType, _pricerMode))
-        _pricerMode = wt_option::OptionPricerMode::CompositeMM;
     _volFitMode = built.volFitMode;
     _blackPricer = built.blackPricer;
-    _mmPricer = built.bundle.mmDriver;
-    _expiryParamsSink = built.bundle.paramsSink;
-    _panicLatchControl = built.bundle.panicLatch;
-    _pricer = built.bundle.compute;
-
-    // Sync strategy-local knobs from the pricer parse result (unchanged).
-    _asyncVolFitter.setCurveType(_blackPricer ? _blackPricer->config().volcurve_type : "gvv");
-    _asyncVolFitter.setCurve2Type(_blackPricer ? _blackPricer->config().curve2_type : "linear");
-    _asyncVolFitter.setDecayWindow(_blackPricer ? _blackPricer->config().vol_fitting_decay_window : 300.0);
-    _asyncVolFitter.setBeta(_blackPricer ? _blackPricer->config().volcurve_beta : 0.0);
-    _asyncVolFitter.setAlphaRange(
-        _blackPricer ? _blackPricer->config().volcurve_alpha_dn : -1.0,
-        _blackPricer ? _blackPricer->config().volcurve_alpha_up : -1.0);
+    _optionPricer2Cfg = built.optionPricer2Config;
+    _pricerBundle = built.bundle;
+    _pricerOrderTerminalFn = built.onOrderTerminal;
+    _asyncVolFitter.configure(built.optionPricer2Config);
 
     if (_pricerType == "gammascalp") {
-        _gammaPricer = std::dynamic_pointer_cast<wt_option::GammaScalpOptionPricer>(_pricer);
-        if (_gammaPricer) {
-            _gammaPricer->setOrderSender([this](const std::string& code, bool isBuy,
-                                                 double price, int32_t qty) {
-                return executeOrderIds(code, isBuy, price, static_cast<uint32_t>(qty),
-                                       wt_option::OrderTag::Hedge);
-            });
-            _gammaPricer->setTimeProvider([this]() {
-                return _timeService.nowSeconds(_ctx);
-            });
-            _gammaPricer->setFillPriceProvider([](const std::string&, bool) -> double { return 0; });
-            for (const auto& [exp, ec] : _expiryConfigs) {
-                if (ec.enable) _gammaPricer->setExpiryConfig(exp, built.gsCfg);
-            }
-        }
         WTSLogger::log_by_cat("om_fit", LL_INFO,
             "HftOptionStrategy: gammascalp pricer created");
     } else {
@@ -1676,8 +1648,8 @@ void HftOptionStrategy::setupPricer()
 
         for (const auto& [exp, ec] : _expiryConfigs) {
             pushExpiryHotAware(exp, ec.enable);
-            if (ec.volcurve_weight >= 0.0 && _expiryParamsSink)
-                _expiryParamsSink->setGvvWeightPerExpiry(exp, ec.volcurve_weight);
+            if (ec.volcurve_weight >= 0.0 && _pricerBundle.paramsSink)
+                _pricerBundle.paramsSink->setGvvWeightPerExpiry(exp, ec.volcurve_weight);
         }
     }
 
@@ -1720,7 +1692,7 @@ void HftOptionStrategy::setupPricer()
         static const std::map<int32_t, double> kEmptyThresh;
         _grid->setExpiryForwardConfig(exp, ec.include_future,
                                       ec.min_strikes_for_synthetic,
-                                      _blackPricer ? _blackPricer->config().vol_fitting_good_points_thresh : kEmptyThresh);
+                                      _optionPricer2Cfg.vol_fitting_good_points_thresh);
         if (ec.min_strikes_for_synthetic < 0)
             WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "Expiry {} min_strikes linked to vol-fit good-points gate", exp);
@@ -1780,10 +1752,10 @@ void HftOptionStrategy::setupPricer()
         break;
     }
 
-    _grid->setOptionPricer(_pricer);
+    _grid->setOptionPricer(_pricerBundle.compute);
     // Only CompositeOptionPricer needs grid events (onAddOption/onComputeValuesCompleted)
-    if (_mmPricer) {
-        _grid->addListener(_mmPricer.get());
+    if (_pricerBundle.mmDriver) {
+        _grid->addListener(_pricerBundle.mmDriver.get());
     }
 
     WTSLogger::log_by_cat("om_fit", LL_INFO,
@@ -2123,7 +2095,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // Only for option ticks with non-zero trade volume
             if (!isUnderlying && !isPerExpiryUnderlying && tick.tradeVolume > 0) {
                 auto od = _grid ? _grid->get(code) : nullptr;
-                if (od && od->values(0).isPriced() && _mmPricer) {
+                if (od && od->values(0).isPriced() && _pricerBundle.mmDriver) {
                     // Context for the flow signals' reference-vega
                     // normalisation (alpha-dimension-design-revision-
                     // 20261204.md §3.2).  Light on purpose: grid + prices.
@@ -2131,7 +2103,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     sigCtx.time = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
                     sigCtx.grid = _grid.get();
                     if (_grid) sigCtx.underlyingPrice = _grid->getUnderlyingPrice();
-                    for (auto& sig : _mmPricer->getAlphaSignals()) {
+                    for (auto& sig : _pricerBundle.mmDriver->getAlphaSignals()) {
                         sig->onTradeTick(code, tick.price, tick.tradeVolume, od.get(), sigCtx);
                     }
                     // P1 batch-3.2: feed the intensity estimator with the
@@ -2305,13 +2277,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
         _batchStartValid = true;
         double timeSec = 0;
         if (_ctx) timeSec = _timeService.nowSeconds(_ctx);
-        if (_mmPricer) {
-            _mmPricer->setTime(timeSec);
+        if (_pricerBundle.mmDriver) {
+            _pricerBundle.mmDriver->setTime(timeSec);
             // B05/B19 fix: drive the signal clock — Toxicity windows, EMA decay
             // and recovery timers were frozen at t=0 without this.
-            for (auto& sig : _mmPricer->getAlphaSignals())
+            for (auto& sig : _pricerBundle.mmDriver->getAlphaSignals())
                 sig->setSignalTime(timeSec);
-            for (auto& sig : _mmPricer->getRiskSignals())
+            for (auto& sig : _pricerBundle.mmDriver->getRiskSignals())
                 sig->setSignalTime(timeSec);
         }
         // Record tick batch timestamp for quote latency measurement
@@ -2355,7 +2327,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 return ok;
             });
         }
-        if (!_grid || !_pricer) return;
+        if (!_grid || !_pricerBundle.compute) return;
         publishAsyncVolFit();
 
         // 2026-11-27: periodic OQM counter dump.  The exchange counts cancels
@@ -2502,7 +2474,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             pc.traderCtxValid = (_traderCtx != nullptr);
             pc.panicCheckerEnable = _panicCheckerEnable;
             pc.fillPriceChecker = _fillPriceChecker.get();
-            pc.pricer = _pricer.get();
+            pc.pricer = _pricerBundle.compute.get();
             pc.currentState = [this]() { return _tstate.type; };
             pc.traderPanicked = [this]() { return _traderCtx && _traderCtx->panicked; };
             pc.setState = [this](wt_option::TradingStateType t, const std::string& r) { setState(t, r); };
@@ -2609,7 +2581,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // illiquid FLAT options may not tick for minutes and must not
             // hold the gate blind.
             if (!pnlSeedWindowOpen())
-                wt_option::QuotePipelineHost::feedPnlLimitSignal(_mmPricer.get(), portfolioPnl);
+                wt_option::QuotePipelineHost::feedPnlLimitSignal(_pricerBundle.mmDriver.get(), portfolioPnl);
 
             // Stress results are published only after the generic panic
             // propagation/recovery block above. Publishing beside async volfit
@@ -2627,17 +2599,17 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 cc.minComputeInterval = _minComputeInterval;
                 cc.submitAsyncStress = [this, now]() { submitAsyncStress(now); };
                 cc.setMarketTime = [this, nowMs]() {
-                    if (_mmPricer)
-                        _mmPricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
+                    if (_pricerBundle.mmDriver)
+                        _pricerBundle.mmDriver->setMarketTime(nowMs, _marketStaleTimeoutMs);
                 };
                 cc.pushIntensityMultipliers = [this]() {
                     // P1 batch-3.2: push per-expiry intensity spread multipliers.
-                    if (_intensityEnable && _mmPricer) {
+                    if (_intensityEnable && _pricerBundle.mmDriver) {
                         for (const auto& [exp, est] : _intensity)
-                            _mmPricer->setIntensityMultiplier(exp, est.spreadMultiplier());
+                            _pricerBundle.mmDriver->setIntensityMultiplier(exp, est.spreadMultiplier());
                     }
                 };
-                cc.computeValues = [this]() { _grid->computeValues(_pricer.get()); };
+                cc.computeValues = [this]() { _grid->computeValues(_pricerBundle.compute.get()); };
                 wt_option::QuotePipelineHost::runComputeValues(now, cc);
             }
 
@@ -2657,7 +2629,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 wt_option::QuotePipelineHost::AnalysisCtx ac;
                 ac.enable = _analysisEnable;
                 ac.grid = _grid.get();
-                ac.pricer = _pricer.get();
+                ac.pricer = _pricerBundle.compute.get();
                 ac.risk = _risk.get();
                 ac.recorder = &_analysisRecorder;
                 ac.curSessionDate = _curSessionDate;
@@ -2856,12 +2828,12 @@ void HftOptionStrategy::setupAsyncCallbacks()
         }
 
         // Forward to Pricer onFill (trade-shock back-away + riskShift)
-        if (_mmPricer) {
+        if (_pricerBundle.mmDriver) {
             auto stub = std::make_shared<wt_option::OrderStub>();
             stub->code = code;
             stub->dir = isBuy ? 0 : 1;  // 0=buy, 1=sell
             stub->fillPrice = price;
-            _mmPricer->triggerOnFill(stub, price, static_cast<uint32_t>(vol));
+            _pricerBundle.mmDriver->triggerOnFill(stub, price, static_cast<uint32_t>(vol));
         }
 
         // Enhancement: FillPriceChecker - monitor fill price deviation.
@@ -2907,10 +2879,10 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (otd) otd->getPnlTracker()->onFill(isBuy, static_cast<uint32_t>(vol), price);
         }
         // Feed risk signals
-        if (_mmPricer) {
+        if (_pricerBundle.mmDriver) {
             // B05: refresh signal clock before fill-driven updates
             double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0;
-            for (auto& sig : _mmPricer->getRiskSignals()) {
+            for (auto& sig : _pricerBundle.mmDriver->getRiskSignals()) {
                 sig->setSignalTime(nowSec);
                 sig->onFill(code, isBuy, vol, price);
             }
@@ -3018,7 +2990,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 else
                     _hedgeCoord.onTerminal(localid, TA::Ignore);
             }
-            if (_gammaPricer) _gammaPricer->onOrderTerminal(localid);
+            if (_pricerOrderTerminalFn) _pricerOrderTerminalFn(localid);
         }
         // Combo terminal routing: a canceled leg must reach the combo state
         // machine, otherwise a leg2 cancel silently leaves leg1 exposed.
@@ -3400,18 +3372,18 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // Pricer timeout retry (equivalent to onComputeValuesTimeout):
         // If the underlying hasn't changed but interval elapsed, force a
         // recompute to catch vol curve / time decay changes.
-        if (_grid && _pricer && _traderCtx && _traderCtx->enabled) {
+        if (_grid && _pricerBundle.compute && _traderCtx && _traderCtx->enabled) {
             double now = _timeService.nowSeconds(_ctx);
             if ((now - _lastComputeTime) >= _minComputeInterval * 5) {
                 _lastComputeTime = now;
                 _underlyingChanged = false;
-                if (_mmPricer) {
+                if (_pricerBundle.mmDriver) {
                     const uint64_t nowMs = static_cast<uint64_t>(
                         std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch()).count());
-                    _mmPricer->setMarketTime(nowMs, _marketStaleTimeoutMs);
+                    _pricerBundle.mmDriver->setMarketTime(nowMs, _marketStaleTimeoutMs);
                 }
-                _grid->computeValues(_pricer.get());
+                _grid->computeValues(_pricerBundle.compute.get());
             }
         }
 
@@ -3964,8 +3936,8 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
     };
     H.resetRiskSignals = [this]() {
         // B20 fix: clear risk-signal latches
-        if (_mmPricer) {
-            for (auto& sig : _mmPricer->getRiskSignals())
+        if (_pricerBundle.mmDriver) {
+            for (auto& sig : _pricerBundle.mmDriver->getRiskSignals())
                 sig->reset();
         }
     };
@@ -4113,9 +4085,9 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
 void HftOptionStrategy::setupSignals()
 {
     // Phase C (2026-12-10): signal assembly via StrategyComposer.
-    if (!_mmPricer) return;
+    if (!_pricerBundle.mmDriver) return;
     wt_option::ParseDiagnostics sigDiag;
-    wt_option::StrategyComposer::buildSignals(_mmPricer.get(), _signalHost, cfgPtr_, sigDiag);
+    wt_option::StrategyComposer::buildSignals(_pricerBundle.mmDriver.get(), _signalHost, cfgPtr_, sigDiag);
 }
 
 // ============================================================================
@@ -5642,7 +5614,7 @@ std::string HftOptionStrategy::hotParamSanityMsg(const ParamDesc& d,
 // ============================================================================
 void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
 {
-    if (!_mmPricer) return;
+    if (!_pricerBundle.mmDriver) return;
     auto ecIt = _expiryConfigs.find(exp);
     if (ecIt == _expiryConfigs.end()) return;
     const ExpiryConfig& ec = ecIt->second;
@@ -5677,7 +5649,7 @@ void HftOptionStrategy::pushExpiryHotAware(uint32_t exp, bool enableIt)
     ep.autoClose = autoClose;
     ep.closePosThresh = static_cast<int32_t>(ec.close_pos_thresh);
     ep.targDelta = targD; ep.targVega = targV;
-    _expiryParamsSink->applyExpiryParams(exp, ep, /*createIfMissing=*/enableIt);
+    _pricerBundle.paramsSink->applyExpiryParams(exp, ep, /*createIfMissing=*/enableIt);
 }
 
 // ============================================================================
@@ -5744,7 +5716,7 @@ bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
         return true;
     }
     ec.enable = enable;
-    if (!_mmPricer) return false;
+    if (!_pricerBundle.mmDriver) return false;
 
     if (enable) {
         // Batch 2 (P0-1): one canonical hot-aware push — a quoting toggle
@@ -5753,7 +5725,7 @@ bool HftOptionStrategy::setExpiryEnabled(uint32_t exp, bool enable) {
         // wiped hot sprd_* while the UI echo kept showing them).
         pushExpiryHotAware(exp, /*enableIt=*/true);
     } else {
-        _expiryParamsSink->setExpiryEnabled(exp, false);
+        _pricerBundle.paramsSink->setExpiryEnabled(exp, false);
     }
     WTSLogger::log_by_cat("om_cmd", LL_INFO,
         "EXPIRYENABLE: expiry {} quoting -> {} (hot, effective max_qsize={})",
@@ -5853,7 +5825,7 @@ void HftOptionStrategy::registerCommands()
     // 2026-12-08 (RESUME latch-clear fix): the UI RESUME verb shares the
     // latch-clearing semantics of the hot-param command==3 path.
     hooks.clearPanicLatch = [this]() {
-        if (_panicLatchControl) _panicLatchControl->clearPanicLatch();
+        if (_pricerBundle.panicLatch) _pricerBundle.panicLatch->clearPanicLatch();
         if (_fillPriceChecker) _fillPriceChecker->clearPanic();
     };
     // P3: cancel every live order. Channel check mirrors executeCancel; each
@@ -6075,7 +6047,7 @@ wt_option::HedgeController::Ctx HftOptionStrategy::buildHedgeCtx()
         }
         return targ;
     };
-    c.riskTolDelta = [this]() { return _mmPricer ? _mmPricer->riskTolDelta() : 10.0; };
+    c.riskTolDelta = [this]() { return _pricerBundle.mmDriver ? _pricerBundle.mmDriver->riskTolDelta() : 10.0; };
     c.underlying = [this](const std::string& code) {
         wt::HedgeController::UnderlyingData ud;
         if (_otg) {
@@ -6177,7 +6149,7 @@ void HftOptionStrategy::applyHotParams()
 
     // 1. Read hot values into the Composite MM pricer config. GammaScalp is a
     // separate strategy pricer (dynamic hedging), not this alpha-weight path.
-    if (_mmPricer) {
+    if (_pricerBundle.mmDriver) {
         // Alpha architecture (alpha-dimension-design-revision-20261204.md):
         // fallback wgt_* hot-apply ONLY in legacy mode.  In signals/off mode
         // these weights are a dead config surface; applying them anyway was
@@ -6201,7 +6173,7 @@ void HftOptionStrategy::applyHotParams()
         hp.riskShiftDistortVegaVol = hotVal(_hot.risk_shift_distort_vega_vol, _riskShiftDistortVegaVol);
         hp.riskShiftMaxVegaVol     = hotVal(_hot.risk_shift_max_vega_vol, _riskShiftMaxVegaVol);
 
-        if (_mmPricer->effectiveAlphaMode() == wt_option::AlphaMode::Legacy) {
+        if (_pricerBundle.mmDriver->effectiveAlphaMode() == wt_option::AlphaMode::Legacy) {
             hp.hasLegacyAlphaWeights = true;
             hp.wgtVegaflow     = hotVal(_hot.wgt_vegaflow, _wgt_vegaflow);
             hp.wgtFrontfutSkew = hotVal(_hot.wgt_frontfut_skew, _wgt_frontfut_skew);
@@ -6218,9 +6190,9 @@ void HftOptionStrategy::applyHotParams()
             WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "applyHotParams: fallback alpha weights (wgt_*) skipped — "
                 "alpha.mode={} (only legacy mode consumes them)",
-                wt_option::alphaModeName(_mmPricer->effectiveAlphaMode()));
+                wt_option::alphaModeName(_pricerBundle.mmDriver->effectiveAlphaMode()));
         }
-        _mmPricer->applyHotParams(hp);
+        _pricerBundle.mmDriver->applyHotParams(hp);
 
         _volcurveWeight = gvw;
         _sticky_base = sb;
@@ -6260,7 +6232,7 @@ void HftOptionStrategy::applyHotParams()
         WTSLogger::log_by_cat("om_cmd", LL_INFO,
             "  alpha weights (mode={}, legacy-only): vega={} frontfut={} delta={} atmsig={} rollema={} | volcurve_weight={}"
             " | sticky_base={} improve_retreat={} shock_ticks={}",
-            wt_option::alphaModeName(_mmPricer->effectiveAlphaMode()),
+            wt_option::alphaModeName(_pricerBundle.mmDriver->effectiveAlphaMode()),
             _wgt_vegaflow, _wgt_frontfut_skew, _wgt_deltaflow, _wgt_atmsig, _wgt_rollema,
             gvw, sb, irr, tst);
     }
@@ -6294,7 +6266,7 @@ void HftOptionStrategy::applyHotParams()
                 // timer — without it the latched signal re-forced Panic the
                 // same second (observed twice: resume → Panic within 1s).
                 // Genuine re-breach re-panics on the next batch.
-                if (_panicLatchControl) _panicLatchControl->clearPanicLatch();
+                if (_pricerBundle.panicLatch) _pricerBundle.panicLatch->clearPanicLatch();
                 break;
         }
         if (_hot.command) *_hot.command = 0;
@@ -6496,12 +6468,12 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     }
 
     // Expiries (peek-only risk reads: never lazy-create expiry aggregates)
-    if (_grid && _pricer) {
+    if (_grid && _pricerBundle.compute) {
         for (const auto& kv : _grid->expiries()) {
             const ExpiryData* ed = kv.second.get();
             if (!ed) continue;
-            const double atmVol = _pricer->getATMVol(kv.first);
-            const double atmSprd = _pricer->getATMVolSprd(kv.first);
+            const double atmVol = _pricerBundle.compute->getATMVol(kv.first);
+            const double atmSprd = _pricerBundle.compute->getATMVolSprd(kv.first);
             const OptionExpiryGreeks* eg = _risk ? _risk->peekExpiryGreeks(kv.first) : nullptr;
             UiExpiryView ev;
             UiSnapshotBuilder::buildExpiry(_grid->getStrikesByExpiry(kv.first),

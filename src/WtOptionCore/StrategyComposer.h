@@ -28,6 +28,8 @@ namespace wt_option {
 struct PricerBuildResult {
     PricerBundle bundle;
     OptionPricer2Ptr blackPricer;
+    OptionPricer2Config optionPricer2Config;   // value copy for strategy-side forward/fitter setup
+    std::function<void(uint32_t)> onOrderTerminal;   // non-null only for pricers needing terminal events
     std::string volFitMode = "async";
     CompositePricerParseResult copRes;
     GammaScalpConfig gsCfg;
@@ -45,7 +47,9 @@ public:
         WTSVariant* cfgRoot, WTSVariant* pCfg, bool useParallelRoot,
         const OptionConfigLoader::Values& loadValues,
         bool hasAlphaSignalsSection, WTSVariant* gsCfgNode,
-        ParseDiagnostics& diag);
+        ParseDiagnostics& diag,
+        GammaScalpOptionPricer::OrderSender hedgeSender = nullptr,
+        GammaScalpOptionPricer::TimeProvider timeProvider = nullptr);
 
     struct ScannerThrottleParams {
         double cooldownSec = 5.0;

@@ -197,20 +197,16 @@ private:
     // Core components
     wt_option::OptionGridPtr _grid;
     wt_option::OptionTradingGridPtr _otg;       // middle layer
-    wt_option::IOptionPricerPtr _pricer;          // generic pricer interface
-    std::shared_ptr<wt_option::OptionPricer2> _blackPricer;
+    wt_option::PricerBundle _pricerBundle;        // Step 2: single pricer handle set
+    wt_option::OptionPricer2Ptr _blackPricer;     // shared theoretical pricer (fit/analysis)
+    wt_option::OptionPricer2Config _optionPricer2Cfg;   // value config for forward gate
+    std::function<void(uint32_t)> _pricerOrderTerminalFn;
     wt_option::AsyncVolFitter _asyncVolFitter;
     /// P1-a: "async" (default, AsyncVolFitter) | "sync" (PeriodicCurveFitter)
     std::string _volFitMode{"async"};
     double _lastVolFitSubmitTime = -1e9;   // P1-a: fitter.period throttle
     double _lastOqmDumpT = -1e9;           // 2026-11-27: periodic OQM counter dump
-    // Phase B (2026-12-10): narrow capability interfaces instead of concrete
-    // CompositeOptionPricer — null when the active pricer is not MM-style.
     std::shared_ptr<wt_option::ComponentCatalog>   _componentCatalog;
-    std::shared_ptr<wt_option::IStrategyPricer>    _mmPricer;
-    std::shared_ptr<wt_option::IExpiryParamsSink>  _expiryParamsSink;
-    std::shared_ptr<wt_option::IPanicLatchControl> _panicLatchControl;
-    wt_option::GammaScalpOptionPricerPtr _gammaPricer;    // gamma scalp pricer (null when composite_mm)
     wt_option::ControllableTradingGridPtr _ctg;
     wt_option::OptionRiskPtr _risk;              // risk instance
     std::shared_ptr<wt_option::OptionTraderContext> _traderCtx;
@@ -272,7 +268,6 @@ private:
 
     // Pricer strategy type
     std::string _pricerType = "composite_mm";
-    wt_option::OptionPricerMode _pricerMode = wt_option::OptionPricerMode::CompositeMM;
 
     // Config pointer saved for setupPricer
     wtp::WTSVariant* cfgPtr_ = nullptr;
