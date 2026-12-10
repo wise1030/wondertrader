@@ -39,6 +39,19 @@ ScannerConfig parseScannerConfig(WTSVariant* sCfg, ParseDiagnostics& diag)
         }
     }
 
+    if (WTSVariant* pNode = sCfg->get("params")) {
+        if (pNode->isObject()) {
+            for (const auto& k : pNode->memberNames()) {
+                WTSVariant* v = pNode->get(k.c_str());
+                if (v && (v->type() == WTSVariant::VT_Int32 || v->type() == WTSVariant::VT_Uint32
+                          || v->type() == WTSVariant::VT_Real || v->type() == WTSVariant::VT_Boolean))
+                    config.params[k] = v->asDouble();
+                else
+                    diag.warnUnknown(path + ".params", k);
+            }
+        }
+    }
+
     if (sCfg->has("expiryOverrides")) {
         if (WTSVariant* overrides = sCfg->get("expiryOverrides")) {
             if (overrides->isArray()) {

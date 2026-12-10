@@ -14,6 +14,7 @@
 #include "../Signals/SignalFactory.h"
 #include "../Signals/AlphaSignals.h"
 #include "WTSVariant.hpp"
+#include <fstream>
 #include <iostream>
 #include <cstdlib>
 #include <cmath>
@@ -125,12 +126,68 @@ static void test_atmsig_signal_from_config()
     std::cout << "  PASS" << std::endl;
 }
 
+
+// ============================================================================
+// Test 4 (Step 3): integrated model file ("linear_model") + strict gate
+// ============================================================================
+static void test_linear_model_file()
+{
+    std::cout << "=== test_linear_model_file ===" << std::endl;
+
+    const std::string goodPath = "/tmp/opencode/test_dir_model_good.yaml";
+    const std::string badPath  = "/tmp/opencode/test_dir_model_bad.yaml";
+    {
+        std::ofstream f(goodPath);
+        f << "version: 1\n"
+          << "desc: [slope, vol]\n"
+          << "bias_bps: 0.0\n"
+          << "weights: [2.0, 0.5]\n"
+          << "output_ema_sec: 5.0\n"
+          << "signal:\n"
+          << "  - { type: ema_slope_bps, fast_sec: 5, scale_bps: 4.0, clip_abs: 3.0 }\n"
+          << "  - { type: vol_change_bps, fast_sec: 5, scale_bps: 10.0, clip_abs: 5.0 }\n";
+    }
+    {
+        std::ofstream f(badPath);
+        f << "version: 1\n"
+          << "weights: [2.0, 0.5, 1.0]\n"   // 3 weights vs 1 signal → must reject
+          << "signal:\n"
+          << "  - { type: ema_slope_bps, fast_sec: 5 }\n";
+    }
+
+    WTSVariant* cfg = WTSVariant::createObject();
+    cfg->append("model_file", goodPath.c_str());
+    cfg->append("warmup_sec", 0.0);
+    cfg->append("min_samples", 10);
+    cfg->append("min_confidence", 0.5);
+    cfg->append("max_abs_bps", 4.0);
+    auto pred = DirectionPredictor::create("linear_model");
+    ASSERT_TRUE(pred != nullptr);
+    ASSERT_TRUE(pred->init(cfg));
+
+    double t = 500.0;
+    for (int i = 0; i < 40; ++i) { t += 1.0; pred->onUnderlyingTick(t, 100.0 * (1.0 + 0.0001 * i)); }
+    auto fc = pred->forecast(t);
+    ASSERT_TRUE(fc.ready && fc.expected_move_bps > 0.0 && fc.expected_move_bps <= 4.0 + 1e-12);
+
+    // Mismatched weights vs signal must refuse to load
+    WTSVariant* badCfg = WTSVariant::createObject();
+    badCfg->append("model_file", badPath.c_str());
+    auto badPred = DirectionPredictor::create("linear_model");
+    ASSERT_TRUE(badPred != nullptr);
+    ASSERT_TRUE(badPred->init(badCfg) == false);
+
+    badCfg->release(); cfg->release();
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config-driven signal/predictor tests\n";
     test_linear_combo_from_config();
     test_custom_predictor_registration();
     test_atmsig_signal_from_config();
+    test_linear_model_file();
     std::cout << "All signal/predictor config tests passed\n";
     return 0;
 }

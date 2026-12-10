@@ -171,6 +171,11 @@ struct ScannerConfig {
     /// Per-expiry overrides, keyed by expiry date (e.g. 202505)
     std::map<uint32_t, ScannerExpiryOverrides> expiryOverrides;
 
+    /// Step 3 (2026-12-11): scanner-private numeric params from `params:`
+    /// subtree — lets new scanners read private knobs without editing
+    /// ScannerConfig's C++ struct.
+    std::map<std::string, double> params;
+
     /// Check if scanning is enabled for a specific expiry
     bool isExpiryEnabled(uint32_t expiry) const {
         if (!enabled) return false;

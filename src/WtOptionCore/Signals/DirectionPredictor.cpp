@@ -1,5 +1,6 @@
 #include "DirectionPredictor.h"
 #include "LinearComboDirectionPredictor.h"
+#include "LinearModelDirectionPredictor.h"
 #include "WTSVariant.hpp"
 #include "../OptionValues.h"
 #include <cmath>
@@ -139,6 +140,7 @@ std::shared_ptr<DirectionPredictor> DirectionPredictor::create(const std::string
     if (it != reg.end()) return it->second();
     if (type == "ema_slope") return std::make_shared<EmaSlopeDirectionPredictor>();
     if (type == "linear_combo") return std::make_shared<LinearComboDirectionPredictor>();
+    if (type == "linear_model") return std::make_shared<LinearModelDirectionPredictor>();
     return nullptr;
 }
 

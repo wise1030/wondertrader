@@ -106,6 +106,7 @@ set(OPTION_CORE_SOURCES
     Signals/AlphaSignals.cpp
     Signals/DirectionPredictor.cpp
     Signals/LinearComboDirectionPredictor.cpp
+    Signals/LinearModelDirectionPredictor.cpp
     Signals/RiskSignals.cpp
 
     # Enhancement modules (borrowed from quantbox)
