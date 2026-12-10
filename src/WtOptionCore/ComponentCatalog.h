@@ -17,6 +17,7 @@
 #include "CompositeOptionPricer.h"
 #include "GammaScalpOptionPricer.h"
 #include "IPricerCapabilities.h"
+#include "Scanners/IScanModule.h"
 #include "OptionGrid.h"
 #include "OptionRisk.h"
 #include "WTSLogger.h"
@@ -50,6 +51,18 @@ public:
             p->setOptionRisk(in.risk);
             return std::static_pointer_cast<IOptionPricer>(p);
         });
+        // Scanner types delegate to the built-in ScannerFactory registry
+        // (populated by REGISTER_SCANNER in Scanners/*.cpp), while tests can
+        // override any type on their own instance catalog.
+        for (const char* st : {"MMScanner", "ButterflyScanner", "GarchScanner",
+                               "LowBidsScanner", "OpenScanner", "SimplexScanner",
+                               "StrikeSpreadScanner", "SyntheticFutureScanner",
+                               "VolSpreadScanner"}) {
+            const std::string key = st;
+            cat->registerScanner(key, [key](const ScannerConfig& cfg) {
+                return ScannerFactory::instance().createScanner(key, cfg);
+            });
+        }
         return cat;
     }
 
@@ -74,8 +87,22 @@ public:
         return it->second(in);
     }
 
+    using ScannerFactoryFn = std::function<IScanModulePtr(const ScannerConfig&)>;
+    void registerScanner(const std::string& type, ScannerFactoryFn fn)
+    {
+        _scanners[type] = std::move(fn);
+    }
+
+    IScanModulePtr createScanner(const std::string& type, const ScannerConfig& cfg) const
+    {
+        auto it = _scanners.find(type);
+        if (it == _scanners.end()) return nullptr;
+        return it->second(cfg);
+    }
+
 private:
     std::map<std::string, PricerFactoryFn> _pricers;
+    std::map<std::string, ScannerFactoryFn> _scanners;
 };
 
 } // namespace wt_option

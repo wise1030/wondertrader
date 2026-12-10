@@ -40,6 +40,7 @@ set(OPTION_CORE_SOURCES
     CompositeOptionPricer.cpp
     PricerConfigLoader.cpp
     StrategyComposer.cpp
+    Scanners/ScannerConfigLoader.cpp
     GammaScalpOptionPricer.cpp
 
     # Vol curves (GSL replaced by WLS3)

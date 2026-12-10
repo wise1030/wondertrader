@@ -4110,9 +4110,10 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
 // ============================================================================
 void HftOptionStrategy::setupSignals()
 {
-    // §3.1 step 4: delegated to the SignalHost component.
-    if (!_pricer) return;
-    _signalHost.setupSignals(cfgPtr_, _mmPricer.get());
+    // Phase C (2026-12-10): signal assembly via StrategyComposer.
+    if (!_mmPricer) return;
+    wt_option::ParseDiagnostics sigDiag;
+    wt_option::StrategyComposer::buildSignals(_mmPricer.get(), _signalHost, cfgPtr_, sigDiag);
 }
 
 // ============================================================================
@@ -4175,97 +4176,30 @@ void HftOptionStrategy::setupScanners()
         return _timeService.nowSeconds(_ctx);
     };
 
-    WTSVariant* scannersCfg = cfgPtr_->has("scanners") ? cfgPtr_->get("scanners") : nullptr;
-    // Market-readiness needs no coordinator-side filter: dispatchOption
-    // skips options whose values are not priced, which the pricer enforces
-    // while an expiry has no accepted fit (ExpiryData::isFitReady).
-
-    if (!scannersCfg || !scannersCfg->isArray() || scannersCfg->size() == 0) {
-        WTSLogger::log_by_cat("om_signal", LL_INFO, "No scanners configured");
-        return;
-    }
-
-    // D: scanner throttle — per-code cooldown + refire-on-growth at the CTG
-    // hit entry point, plus a cap on concurrent scanner combos.
-    if (cfgPtr_->has("scannerThrottle")) {
-        WTSVariant* tCfg = cfgPtr_->get("scannerThrottle");
-        _scanThrottleCooldown = tCfg->has("cooldownSec") ? tCfg->getDouble("cooldownSec") : 5.0;
-        _scanThrottleGrowth   = tCfg->has("refireGrowth") ? tCfg->getDouble("refireGrowth") : 0.25;
-        _scanMaxActiveCombos  = tCfg->has("maxActiveCombos") ? tCfg->getInt32("maxActiveCombos") : 3;
-        _comboTimeoutSec      = tCfg->has("comboTimeoutMs")
-            ? tCfg->getDouble("comboTimeoutMs") / 1000.0 : 0.130;
-    }
+    // Phase C (2026-12-10): throttle parsing + scanner instantiation via
+    // StrategyComposer + per-instance ComponentCatalog; strategy only wires
+    // listeners and coordination.
+    wt_option::ParseDiagnostics scanDiag;
+    auto scRes = wt_option::StrategyComposer::buildScanners(_componentCatalog, cfgPtr_, scanDiag);
+    _scanThrottleCooldown = scRes.throttle.cooldownSec;
+    _scanThrottleGrowth   = scRes.throttle.refireGrowth;
+    _scanMaxActiveCombos  = scRes.throttle.maxActiveCombos;
+    _comboTimeoutSec      = scRes.throttle.comboTimeoutSec;
     _ctg->setScannerThrottle(_scanThrottleCooldown, _scanThrottleGrowth);
     WTSLogger::log_by_cat("om_signal", LL_INFO,
         "Scanner throttle: cooldown={}s refireGrowth={} maxActiveCombos={} comboTimeout={}ms",
         _scanThrottleCooldown, _scanThrottleGrowth, _scanMaxActiveCombos,
         _comboTimeoutSec * 1000.0);
 
-    for (uint32_t i = 0; i < scannersCfg->size(); i++) {
-        WTSVariant* sCfg = scannersCfg->get(i);
-        if (sCfg->has("enable") && !sCfg->getBoolean("enable")) continue;  // B09 fix: was inverted
+    if (scRes.scanners.empty()) {
+        WTSLogger::log_by_cat("om_signal", LL_INFO, "No scanners configured");
+        return;
+    }
 
-        std::string type = sCfg->getCString("type");
-        wt_option::ScannerConfig config;
-        config.name = sCfg->has("name") ? sCfg->getCString("name") : type;
-        config.enabled = sCfg->has("enable") ? sCfg->getBoolean("enable") : true;
-        config.priority = sCfg->has("priority") ? sCfg->getInt32("priority") : 0;
-        // R6 follow-up: actually honor per-scanner numeric params instead of
-        // silently running code defaults.
-        config.min_edge = sCfg->has("min_edge") ? sCfg->getDouble("min_edge") : 0.5;
-        config.delta_min = sCfg->has("delta_min") ? sCfg->getDouble("delta_min") : 0.1;
-        config.delta_max = sCfg->has("delta_max") ? sCfg->getDouble("delta_max") : 0.9;
-        config.max_spread = sCfg->has("max_spread") ? sCfg->getDouble("max_spread") : 10.0;
-        config.min_size = sCfg->has("min_size") ? sCfg->getInt32("min_size") : 1;
-        config.garch_omega = sCfg->has("garch_omega") ? sCfg->getDouble("garch_omega") : 1e-10;
-        config.garch_alpha = sCfg->has("garch_alpha") ? sCfg->getDouble("garch_alpha") : 0.08;
-        config.garch_beta = sCfg->has("garch_beta") ? sCfg->getDouble("garch_beta") : 0.90;
-        config.warmup_returns = sCfg->has("warmup_returns") ? sCfg->getInt32("warmup_returns") : 50;
-        config.annualization_factor = sCfg->has("annualization_factor") ? sCfg->getDouble("annualization_factor") : 60480.0;
-
-        // Parse per-expiry overrides (enable-only — see ScannerExpiryOverrides
-        // for why the numeric limits were removed).
-        if (sCfg->has("expiryOverrides")) {
-            WTSVariant* overrides = sCfg->get("expiryOverrides");
-            if (overrides && overrides->isArray()) {
-                bool numericWarned = false;
-                for (uint32_t j = 0; j < overrides->size(); j++) {
-                    WTSVariant* ov = overrides->get(j);
-                    uint32_t exp = ov->getUInt32("expiry");
-                    config.expiryOverrides[exp].enabled =
-                        ov->has("enabled") ? ov->getBoolean("enabled") : true;
-                    if (!numericWarned
-                        && (ov->has("maxPosOpt") || ov->has("maxPosFut")
-                            || ov->has("maxOrderSize") || ov->has("minProfit")
-                            || ov->has("minProfitVol"))) {
-                        numericWarned = true;
-                        WTSLogger::log_by_cat("om_signal", LL_WARN,
-                            "Scanner '{}' expiryOverrides: numeric limits (maxPosOpt/"
-                            "maxPosFut/maxOrderSize/minProfit) are NOT implemented and "
-                            "are ignored. Position limits are enforced globally via "
-                            "orderManager.riskFilters / RiskLimitsEx",
-                            type);
-                    }
-                }
-            }
-        }
-
-        auto scanner = wt_option::ScannerFactory::instance().createScanner(type, config);
-        if (scanner) {
-            scanner->setEnabled(config.enabled);  // B09 fix: was unconditional setEnabled(true)
-            for (const auto& [exp, ov] : config.expiryOverrides)
-                scanner->setExpiryEnabled(exp, ov.enabled);
-            _scanCoord.add(scanner);
-            _ctg->addScanner(scanner);
-            // CTG implements IScannerListener, register it
-            scanner->addListener(_ctg.get());
-            WTSLogger::log_by_cat("om_signal", LL_INFO,
-                "Scanner loaded: {} type={}", config.name, type);
-        } else {
-            WTSLogger::log_by_cat("om_signal", LL_ERROR,
-                "Scanner NOT FOUND: {} (scanner factory has no registered types — "
-                "scanner subsystem is currently DISABLED, config ignored)", type);
-        }
+    for (auto& scanner : scRes.scanners) {
+        _scanCoord.add(scanner);
+        _ctg->addScanner(scanner);
+        scanner->addListener(_ctg.get());   // CTG implements IScannerListener
     }
 
     if (_scanCoord.empty()) {

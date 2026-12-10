@@ -21,6 +21,10 @@ OptionPricer2Config parseOptionPricer2Config(
     checkUnknownKeys(pCfg0, "pricer",
         {"type", "mode", "trace_level", "fast_use_gamma_correction",
          "fast_full_reprice_forward_step", "blackCalc",
+         // read by OptionConfigLoader (documented here so we don't false-warn)
+         "slow_compute_interval", "slow_compute_underlying_driven",
+         "slow_compute_move_threshold", "trade_shock_interval",
+         "panic_blackout_interval",
          // CompositeOptionPricer legacy flat keys (tolerated here)
          "wgt_vegaflow", "wgt_frontfut_skew", "wgt_deltaflow", "wgt_atmsig",
          "wgt_rollema", "wgt_exp_ddelta", "alpha", "intensity_enable",

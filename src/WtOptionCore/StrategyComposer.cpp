@@ -71,4 +71,59 @@ PricerBuildResult StrategyComposer::buildPricer(
     return res;
 }
 
+// ============================================================================
+// Phase C: scanners + signals assembly
+// ============================================================================
+StrategyComposer::ScannerBuildResult StrategyComposer::buildScanners(
+    const std::shared_ptr<ComponentCatalog>& catalog,
+    WTSVariant* cfgRoot, ParseDiagnostics& diag)
+{
+    ScannerBuildResult res;
+    if (!cfgRoot) return res;
+
+    if (WTSVariant* tCfg = cfgRoot->get("scannerThrottle")) {
+        checkUnknownKeys(tCfg, "scannerThrottle",
+            {"cooldownSec", "refireGrowth", "maxActiveCombos", "comboTimeoutMs"}, diag);
+        res.throttle.cooldownSec = tCfg->has("cooldownSec") ? tCfg->getDouble("cooldownSec") : 5.0;
+        res.throttle.refireGrowth = tCfg->has("refireGrowth") ? tCfg->getDouble("refireGrowth") : 0.25;
+        res.throttle.maxActiveCombos = tCfg->has("maxActiveCombos") ? tCfg->getInt32("maxActiveCombos") : 3;
+        res.throttle.comboTimeoutSec = tCfg->has("comboTimeoutMs")
+            ? tCfg->getDouble("comboTimeoutMs") / 1000.0 : 0.130;
+    }
+
+    WTSVariant* scannersCfg = cfgRoot->get("scanners");
+    if (!scannersCfg || !scannersCfg->isArray()) return res;
+
+    for (uint32_t i = 0; i < scannersCfg->size(); i++) {
+        WTSVariant* sCfg = scannersCfg->get(i);
+        if (!sCfg) continue;
+        if (sCfg->has("enable") && !sCfg->getBoolean("enable")) {
+            ++res.skippedDisabled;
+            continue;   // B09 fix: was inverted
+        }
+        std::string type = sCfg->getCString("type");
+        auto config = parseScannerConfig(sCfg, diag);
+        auto scanner = catalog->createScanner(type, config);
+        if (scanner) {
+            scanner->setEnabled(config.enabled);
+            for (const auto& [exp, ov] : config.expiryOverrides)
+                scanner->setExpiryEnabled(exp, ov.enabled);
+            res.scanners.push_back(scanner);
+            WTSLogger::log_by_cat("om_signal", LL_INFO,
+                "Scanner loaded: {} type={}", config.name, type);
+        } else {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "Scanner NOT FOUND: {} (scanner factory has no registered types — "
+                "scanner subsystem is currently DISABLED, config ignored)", type);
+        }
+    }
+    return res;
+}
+
+void StrategyComposer::buildSignals(IStrategyPricer* pricer, SignalHost& host,
+                                    WTSVariant* cfgRoot, ParseDiagnostics& diag)
+{
+    host.setupSignals(cfgRoot, pricer, &diag);
+}
+
 } // namespace wt_option

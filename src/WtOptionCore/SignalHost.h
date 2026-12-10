@@ -16,6 +16,7 @@
 #pragma once
 
 #include "CompositeOptionPricer.h"
+#include "ConfigDiagnostics.h"
 #include "OptionGrid.h"
 #include "PredictionEvaluator.h"
 #include "Signals/DirectionPredictor.h"
@@ -37,7 +38,7 @@ public:
     /// an enabled-but-uncreatable signal under signals.strict (default true)
     /// degrades alpha EXPLICITLY to off (forceAlphaOff), never a silent
     /// fallback to legacy; an all-disabled section means alpha OFF.
-    void setupSignals(wtp::WTSVariant* cfg, IStrategyPricer* pricer) {
+    void setupSignals(wtp::WTSVariant* cfg, IStrategyPricer* pricer, ParseDiagnostics* diag = nullptr) {
         if (!pricer || !cfg) return;
 
         WTSVariant* sigCfg = cfg->get("signals");
@@ -48,12 +49,17 @@ public:
             return;
         }
 
+        ParseDiagnostics localDiag;
+        if (!diag) diag = &localDiag;
+        checkUnknownKeys(sigCfg, "signals", {"alpha", "risk", "strict"}, *diag);
+
         std::vector<IAlphaSignal::Ptr> alphaSignals;
         WTSVariant* alphaArr = sigCfg->get("alpha");
         if (alphaArr && alphaArr->isArray()) {
             const bool strict = sigCfg->has("strict") ? sigCfg->getBoolean("strict") : true;
             for (uint32_t i = 0; i < alphaArr->size(); i++) {
                 WTSVariant* s = alphaArr->get(i);
+                checkUnknownKeys(s, "signals.alpha[]", {"type", "enable", "params"}, *diag);
                 if (!s->getBoolean("enable")) continue;
                 std::string type = s->getCString("type");
                 auto sig = SignalFactory::instance().createAlpha(type);
@@ -90,6 +96,7 @@ public:
         if (riskArr && riskArr->isArray()) {
             for (uint32_t i = 0; i < riskArr->size(); i++) {
                 WTSVariant* s = riskArr->get(i);
+                checkUnknownKeys(s, "signals.risk[]", {"type", "enable", "params"}, *diag);
                 if (!s->getBoolean("enable")) continue;
                 std::string type = s->getCString("type");
                 auto sig = SignalFactory::instance().createRisk(type);

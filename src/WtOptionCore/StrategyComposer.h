@@ -11,6 +11,8 @@
 
 #include "ComponentCatalog.h"
 #include "PricerConfigLoader.h"
+#include "Scanners/ScannerConfigLoader.h"
+#include "SignalHost.h"
 #include "ConfigDiagnostics.h"
 #include "IPricerCapabilities.h"
 #include "OptionGrid.h"
@@ -19,6 +21,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace wt_option {
 
@@ -43,6 +46,29 @@ public:
         const OptionConfigLoader::Values& loadValues,
         bool hasAlphaSignalsSection, WTSVariant* gsCfgNode,
         ParseDiagnostics& diag);
+
+    struct ScannerThrottleParams {
+        double cooldownSec = 5.0;
+        double refireGrowth = 0.25;
+        int32_t maxActiveCombos = 3;
+        double comboTimeoutSec = 0.130;
+    };
+
+    struct ScannerBuildResult {
+        ScannerThrottleParams throttle;
+        std::vector<IScanModulePtr> scanners;
+        int skippedDisabled = 0;
+    };
+
+    /// Parse `scannerThrottle:` + instantiate every enabled entry in
+    /// `scanners:` through the instance catalog (caller wires CTG/listeners).
+    static ScannerBuildResult buildScanners(
+        const std::shared_ptr<ComponentCatalog>& catalog,
+        WTSVariant* cfgRoot, ParseDiagnostics& diag);
+
+    /// Signal assembly (delegates per-signal `init(params)` to SignalHost).
+    static void buildSignals(IStrategyPricer* pricer, SignalHost& host,
+                             WTSVariant* cfgRoot, ParseDiagnostics& diag);
 };
 
 } // namespace wt_option

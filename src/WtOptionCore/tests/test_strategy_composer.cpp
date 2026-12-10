@@ -11,6 +11,7 @@
  *     touching HftOptionStrategy.
  */
 #include "../StrategyComposer.h"
+#include "../Scanners/MMScanner.h"
 #include "../OptionGrid.h"
 #include "../OptionRisk.h"
 #include <iostream>
@@ -149,12 +150,69 @@ static void test_custom_pricer_extension()
     std::cout << "  PASS" << std::endl;
 }
 
+
+// ============================================================================
+// Test 4: Phase C scanners — GARCH knobs scoped to GarchScanner; instance catalog
+// ============================================================================
+static void test_scanner_config_scoping()
+{
+    std::cout << "=== test_scanner_config_scoping ===" << std::endl;
+
+    auto catalog = ComponentCatalog::createDefault();
+    WTSVariant* root = WTSVariant::createObject();
+    WTSVariant* arr = WTSVariant::createArray();
+
+    // 1) GarchScanner reads its private knobs cleanly
+    WTSVariant* g = WTSVariant::createObject();
+    g->append("type", "GarchScanner");
+    g->append("garch_alpha", 0.15);
+    g->append("warmup_returns", 80);
+    arr->append(g);
+
+    // 2) MMScanner carrying a GARCH key → reported via ParseDiagnostics
+    WTSVariant* m = WTSVariant::createObject();
+    m->append("type", "MMScanner");
+    m->append("garch_alpha", 0.15);
+    arr->append(m);
+
+    // 3) Disabled entry skipped
+    WTSVariant* off = WTSVariant::createObject();
+    off->append("type", "ButterflyScanner");
+    off->append("enable", false);
+    arr->append(off);
+
+    root->append("scanners", arr);
+    ParseDiagnostics diag;
+    auto res = StrategyComposer::buildScanners(catalog, root, diag);
+
+    ASSERT_EQ(res.scanners.size(), static_cast<size_t>(2));
+    ASSERT_EQ(res.skippedDisabled, 1);
+    ASSERT_EQ(diag.unknownKeys, 1);   // only MMScanner's misplaced garch_alpha
+    ASSERT_TRUE(diag.warnings[0].find("garch_alpha") != std::string::npos);
+
+    // 4) Custom scanner type on instance catalog — zero strategy edits
+    bool customHit = false;
+    catalog->registerScanner("CustomScanner", [&customHit](const ScannerConfig& cfg) {
+        customHit = true;
+        return std::make_shared<MMScanner>(cfg);
+    });
+    WTSVariant* c = WTSVariant::createObject();
+    c->append("type", "CustomScanner");
+    auto cfg = parseScannerConfig(c, diag);
+    auto inst = catalog->createScanner("CustomScanner", cfg);
+    ASSERT_TRUE(customHit && inst != nullptr);
+
+    c->release(); off->release(); m->release(); g->release(); arr->release(); root->release();
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
-    std::cout << "WtOptionCore strategy composer tests (Phase B)\n";
+    std::cout << "WtOptionCore strategy composer tests (Phase B + C)\n";
     test_composite_mm_capabilities();
     test_gammascalp_downgrade();
     test_custom_pricer_extension();
+    test_scanner_config_scoping();
     std::cout << "All strategy composer tests passed\n";
     return 0;
 }
