@@ -8,6 +8,7 @@
 // Standard headers FIRST
 #include <cstring>
 #include "PricerConfigLoader.h"
+#include "OqmConfigLoader.h"
 #include "StrategyComposer.h"
 #include <cmath>
 #include <algorithm>
@@ -266,102 +267,15 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     WTSVariant* pracerCfg = cfg->get("pricer");
     if (!pracerCfg) pracerCfg = cfg;  // backward compat: flat config
 
-    // Read OQM configs
+    // Step 4 (2026-12-11): OQM config parsing delegated to component loader.
     WTSVariant* omCfg = cfg->get("orderManager");
-    wt_option::OptionQuoteManager::Config optionOqmCfg;
-    wt_option::OptionQuoteManager::Config futureOqmCfg;
+    wt_option::ParseDiagnostics oqmDiag;
+    wt_option::OptionQuoteManager::Config optionOqmCfg, futureOqmCfg;
     if (omCfg) {
-        WTSVariant* optOm = omCfg->get("option");
-        if (optOm) {
-            optionOqmCfg.max_side_orders = optOm->has("max_side_orders") ? optOm->getUInt32("max_side_orders") : 1;
-            optionOqmCfg.max_position = optOm->has("max_position") ? optOm->getUInt32("max_position") : 50;
-            optionOqmCfg.time_in_force_ms = optOm->has("time_in_force_ms") ? optOm->getDouble("time_in_force_ms") : 45000;
-            optionOqmCfg.enable_quote_api = optOm->has("enable_quote_api") ? optOm->getBoolean("enable_quote_api") : true;
-            optionOqmCfg.avoid_trade = optOm->has("avoid_trade") ? optOm->getBoolean("avoid_trade") : false;
-            optionOqmCfg.check_potential_position = optOm->has("check_potential_position") ? optOm->getBoolean("check_potential_position") : false;
-            optionOqmCfg.leave_outer_orders = optOm->has("leave_outer_orders") ? optOm->getBoolean("leave_outer_orders") : true;
-            optionOqmCfg.wait_for_cancels = optOm->has("wait_for_cancels") ? optOm->getBoolean("wait_for_cancels") : false;
-            optionOqmCfg.cancel_ack_timeout_ms = optOm->has("cancel_ack_timeout_ms") ? optOm->getDouble("cancel_ack_timeout_ms") : 2000;
-            optionOqmCfg.cancel_max_retries = optOm->has("cancel_max_retries") ? optOm->getUInt32("cancel_max_retries") : 3;
-            optionOqmCfg.presumed_dead_ttl_sec = optOm->has("presumed_dead_ttl_sec") ? optOm->getDouble("presumed_dead_ttl_sec") : 10.0;
-            optionOqmCfg.max_cancels_allowed = optOm->has("max_cancels_allowed") ? optOm->getInt32("max_cancels_allowed") : 0;
-            optionOqmCfg.hard_flat_after_n_fills = optOm->has("hard_flat_after_n_fills") ? optOm->getInt32("hard_flat_after_n_fills") : 0;
-            // P0 fix (2026-11-24): reject-latch release window (see Config).
-            optionOqmCfg.reject_release_sec = optOm->has("reject_release_sec") ? optOm->getDouble("reject_release_sec") : 300.0;
-            // A4: exchange quoting style
-            {
-                std::string qs = optOm->has("quote_style") ? optOm->getCString("quote_style") : "paired";
-                optionOqmCfg.quote_style = (qs == "buy_sell")
-                    ? wt_option::OptionQuoteManager::Config::QS_BUYSELL
-                    : wt_option::OptionQuoteManager::Config::QS_PAIRED;
-            }
-            // A1: SHFE/INE close-side offset guard
-            optionOqmCfg.enable_offset_guard = optOm->has("enable_offset_guard")
-                ? optOm->getBoolean("enable_offset_guard") : false;
-            // P1-3: keys the schema validates but init() never read — wiring
-            // them in so configuration is not silently dropped.
-            optionOqmCfg.scale_factor = optOm->has("scale_factor") ? optOm->getDouble("scale_factor") : 1.0;
-            optionOqmCfg.min_intra_update_period_ms = optOm->has("min_intra_update_period_ms") ? optOm->getDouble("min_intra_update_period_ms") : 0.0;
-            optionOqmCfg.cautious_flipping = optOm->has("cautious_flipping") ? optOm->getBoolean("cautious_flipping") : false;
-            optionOqmCfg.cancel_buffer = optOm->has("cancel_buffer") ? optOm->getInt32("cancel_buffer") : 0;
-            optionOqmCfg.cancel_soft_max = optOm->has("cancel_soft_max") ? optOm->getInt32("cancel_soft_max") : 0;
-            optionOqmCfg.reject_max_new_orders = optOm->has("reject_max_new_orders") ? optOm->getInt32("reject_max_new_orders") : -1;
-            optionOqmCfg.hard_flat_after_n_new_orders = optOm->has("hard_flat_after_n_new_orders") ? optOm->getInt32("hard_flat_after_n_new_orders") : 0;
-            optionOqmCfg.enable_ioc = optOm->has("enable_ioc") ? optOm->getBoolean("enable_ioc") : false;
-            // order_delay_ms is validated but has no OQM consumer yet — carry
-            // the value and warn once instead of dropping it silently.
-            optionOqmCfg.order_delay_ms = optOm->has("order_delay_ms") ? optOm->getDouble("order_delay_ms") : 0.0;
-            if (optionOqmCfg.order_delay_ms > 0) {
-                WTSLogger::log_by_cat("om_recovery", LL_WARN,
-                    "orderManager.option.order_delay_ms={} set but order delay is not implemented yet — value ignored",
-                    optionOqmCfg.order_delay_ms);
-                optionOqmCfg.order_delay_ms = 0.0;
-            }
-        }
-        WTSVariant* futOm = omCfg->get("future");
-        if (futOm) {
-            futureOqmCfg.max_side_orders = futOm->has("max_side_orders") ? futOm->getUInt32("max_side_orders") : 1;
-            futureOqmCfg.max_position = futOm->has("max_position") ? futOm->getUInt32("max_position") : 10;
-            futureOqmCfg.time_in_force_ms = futOm->has("time_in_force_ms") ? futOm->getDouble("time_in_force_ms") : 45000;
-            futureOqmCfg.enable_quote_api = futOm->has("enable_quote_api") ? futOm->getBoolean("enable_quote_api") : false;
-            futureOqmCfg.check_potential_position = futOm->has("check_potential_position") ? futOm->getBoolean("check_potential_position") : true;
-            futureOqmCfg.avoid_trade = futOm->has("avoid_trade") ? futOm->getBoolean("avoid_trade") : false;
-            futureOqmCfg.wait_for_cancels = futOm->has("wait_for_cancels") ? futOm->getBoolean("wait_for_cancels") : false;
-            futureOqmCfg.cancel_ack_timeout_ms = futOm->has("cancel_ack_timeout_ms") ? futOm->getDouble("cancel_ack_timeout_ms") : 2000;
-            futureOqmCfg.cancel_max_retries = futOm->has("cancel_max_retries") ? futOm->getUInt32("cancel_max_retries") : 3;
-            futureOqmCfg.presumed_dead_ttl_sec = futOm->has("presumed_dead_ttl_sec") ? futOm->getDouble("presumed_dead_ttl_sec") : 10.0;
-            // P0 fix (2026-11-24): reject-latch release window (see Config).
-            futureOqmCfg.reject_release_sec = futOm->has("reject_release_sec") ? futOm->getDouble("reject_release_sec") : 300.0;
-            // 2026-12-10 (safe defaults): futures have NO combined-quote API
-            // (venue capability gate forces order legs regardless), so the
-            // informative defaults are buy_sell + quote_api=false — the old
-            // defaults (paired + true) were a latent footgun: a config that
-            // lost its quote_style key (YAML dup-key override, seen live
-            // 12-10) silently fell back to PAIRED intent and the futures leg
-            // surfaced multi-layer two-sided orders.
-            std::string qs = futOm->has("quote_style") ? futOm->getCString("quote_style") : "buy_sell";
-            futureOqmCfg.quote_style = (qs == "paired")
-                ? wt_option::OptionQuoteManager::Config::QS_PAIRED
-                : wt_option::OptionQuoteManager::Config::QS_BUYSELL;
-            futureOqmCfg.enable_offset_guard = futOm->has("enable_offset_guard")
-                ? futOm->getBoolean("enable_offset_guard") : false;
-            // P1-3: schema-validated keys previously dropped (see option block)
-            futureOqmCfg.scale_factor = futOm->has("scale_factor") ? futOm->getDouble("scale_factor") : 1.0;
-            futureOqmCfg.min_intra_update_period_ms = futOm->has("min_intra_update_period_ms") ? futOm->getDouble("min_intra_update_period_ms") : 0.0;
-            futureOqmCfg.cautious_flipping = futOm->has("cautious_flipping") ? futOm->getBoolean("cautious_flipping") : false;
-            futureOqmCfg.cancel_buffer = futOm->has("cancel_buffer") ? futOm->getInt32("cancel_buffer") : 0;
-            futureOqmCfg.cancel_soft_max = futOm->has("cancel_soft_max") ? futOm->getInt32("cancel_soft_max") : 0;
-            futureOqmCfg.reject_max_new_orders = futOm->has("reject_max_new_orders") ? futOm->getInt32("reject_max_new_orders") : -1;
-            futureOqmCfg.hard_flat_after_n_new_orders = futOm->has("hard_flat_after_n_new_orders") ? futOm->getInt32("hard_flat_after_n_new_orders") : 0;
-            futureOqmCfg.enable_ioc = futOm->has("enable_ioc") ? futOm->getBoolean("enable_ioc") : false;
-            futureOqmCfg.order_delay_ms = futOm->has("order_delay_ms") ? futOm->getDouble("order_delay_ms") : 0.0;
-            if (futureOqmCfg.order_delay_ms > 0) {
-                WTSLogger::log_by_cat("om_recovery", LL_WARN,
-                    "orderManager.future.order_delay_ms={} set but order delay is not implemented yet — value ignored",
-                    futureOqmCfg.order_delay_ms);
-                futureOqmCfg.order_delay_ms = 0.0;
-            }
-        }
+        if (const auto* ks = wt_option::schema::forSection("orderManager"))
+            wt_option::checkUnknownKeys(omCfg, "orderManager", *ks, oqmDiag);
+        optionOqmCfg = wt_option::parseOqmConfig(omCfg->get("option"), false, oqmDiag);
+        futureOqmCfg = wt_option::parseOqmConfig(omCfg->get("future"), true, oqmDiag);
     }
     _optionOqmCfg = optionOqmCfg;
     _futureOqmCfg = futureOqmCfg;
@@ -377,6 +291,9 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         _futureOqmCfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED ? "paired" : "buy_sell",
         _futureOqmCfg.enable_quote_api,
         _futureOqmCfg.max_side_orders, _futureOqmCfg.max_position);
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+        "ConfigDiagnostics summary (OQM): unknown={} deprecated={}",
+        oqmDiag.unknownKeys, oqmDiag.deprecatedKeys);
 
     // Read RiskFilterChain configs from orderManager.riskFilters
     if (omCfg) {
@@ -6331,6 +6248,27 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.enabled = _tstate.enabledFlag();
     v.panicked = _tstate.panickedFlag();
     v.tdate = _curSessionDate;
+
+    // Step 4: active component observability (read-only)
+    v.pricerType = _pricerType;
+    if (_pricerBundle.mmDriver) {
+        for (const auto& s : _pricerBundle.mmDriver->getAlphaSignals()) {
+            if (s) v.signals.push_back({"alpha", s->getName(), s->getWeight()});
+        }
+        for (const auto& s : _pricerBundle.mmDriver->getRiskSignals()) {
+            if (s) v.signals.push_back({"risk", s->getName(), 0.0});
+        }
+    }
+    if (auto pred = _signalHost.dirPredictor()) {
+        const double nowSec = _timeService.nowSeconds(_ctx);
+        const auto fc = pred->forecast(nowSec);
+        v.hasPredictor = true;
+        v.predictorType = pred->getName();
+        v.predReady = fc.ready;
+        v.predBps = fc.expected_move_bps;
+        v.predConf = fc.confidence;
+        v.predNoiseBps = pred->diagNoiseBps();
+    }
 
     if (_risk) {
         auto pg = _risk->getPositionGreeks();

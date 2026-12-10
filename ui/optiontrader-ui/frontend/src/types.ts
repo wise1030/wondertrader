@@ -102,6 +102,16 @@ export interface StateView {
   enabled: boolean;
   panicked: boolean;
   tdate: number;
+  // Step 4 (2026-12-11): active component observability
+  pricerType?: string;
+  signals?: { kind: 'alpha' | 'risk'; name: string; weight?: number }[];
+  predictor?: {
+    type: string;
+    ready: boolean;
+    expectedBps: number;
+    confidence: number;
+    noiseBps: number;
+  } | null;
 }
 
 export interface GreeksView {

@@ -188,6 +188,16 @@ struct UiSnapshotView
     bool panicked = false;
     uint32_t tdate = 0;
 
+    // Step 4 (2026-12-11): active component observability (pricer / signals /
+    // direction predictor diagnostics — read-only, no runtime gating).
+    std::string pricerType = "composite_mm";
+    struct SignalInfo { std::string kind; std::string name; double weight = 0.0; };
+    std::vector<SignalInfo> signals;
+    bool hasPredictor = false;
+    std::string predictorType;
+    bool predReady = false;
+    double predBps = 0.0, predConf = 0.0, predNoiseBps = 0.0;
+
     // Portfolio greeks (OptionRisk::getPositionGreeks — OPTION positions
     // only; the futures-hedge delta lives in pfDelta below)
     bool hasGreeks = false;

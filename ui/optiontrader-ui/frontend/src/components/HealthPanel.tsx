@@ -12,6 +12,11 @@ export const HealthPanel: React.FC = () => {
 
     // Live age (audit batch B, H1) — >3s means the snapshot stream stalled.
     const age = liveAgeMs(snapshot?.snapshotAgeMs, snapshotArrivalMs, nowMs);
+    const st = snapshot?.state;
+    const sigs = st?.signals ?? [];
+    const alphaTxt = sigs.filter(s => s.kind === 'alpha').map(s => `${s.name}:${fmt(s.weight, 2)}`).join(' ') || '-';
+    const riskTxt = sigs.filter(s => s.kind === 'risk').map(s => s.name).join(' ') || '-';
+    const pr = st?.predictor;
 
     const Item: React.FC<{ k: string; v: React.ReactNode; warn?: boolean }> = ({ k, v, warn }) => (
         <div className="flex justify-between gap-2">
@@ -21,7 +26,15 @@ export const HealthPanel: React.FC = () => {
     );
 
     return (
-        <div className="grid grid-cols-3 gap-x-6 gap-y-0.5 px-3 py-1.5 bg-white border border-gray-200 rounded text-[11px]">
+        <div className="grid grid-cols-4 gap-x-6 gap-y-0.5 px-3 py-1.5 bg-white border border-gray-200 rounded text-[11px]">
+            {/* Step 4: active pricer / signals / predictor observability */}
+            <div>
+                <Item k="pricer" v={st?.pricerType ?? '-'} />
+                <Item k="alpha signals" v={alphaTxt} />
+                <Item k="risk signals" v={riskTxt} />
+                <Item k="predictor" v={pr ? `${pr.type} ${pr.ready ? 'ready' : 'warmup'}` : 'off'} warn={!!pr && !pr.ready} />
+                <Item k="pred bps / conf / noise" v={pr ? `${fmt(pr.expectedBps, 2)} / ${fmt(pr.confidence, 2)} / ${fmt(pr.noiseBps, 2)}` : '-'} />
+            </div>
             <div>
                 <Item k="conn" v={connectionStatus} warn={connectionStatus !== 'connected'} />
                 <Item k="snapshot age" v={age != null ? `${age}ms` : '-'} warn={age != null && age > 3000} />

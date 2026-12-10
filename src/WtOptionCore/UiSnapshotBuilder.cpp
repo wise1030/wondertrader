@@ -347,6 +347,30 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("enabled"); w.Bool(v.enabled);
     w.key("panicked"); w.Bool(v.panicked);
     w.key("tdate"); w.Uint(v.tdate);
+    // Step 4: active component observability
+    w.key("pricerType"); w.String(v.pricerType.c_str());
+    w.key("signals"); w.StartArray();
+    for (const auto& s : v.signals) {
+        w.StartObject();
+        w.key("kind"); w.String(s.kind.c_str());
+        w.key("name"); w.String(s.name.c_str());
+        if (s.kind == "alpha") {
+            w.key("weight"); w.Double(s.weight);
+        }
+        w.EndObject();
+    }
+    w.EndArray();
+    if (v.hasPredictor) {
+        w.key("predictor"); w.StartObject();
+        w.key("type"); w.String(v.predictorType.c_str());
+        w.key("ready"); w.Bool(v.predReady);
+        w.key("expectedBps"); w.Double(v.predBps);
+        w.key("confidence"); w.Double(v.predConf);
+        w.key("noiseBps"); w.Double(v.predNoiseBps);
+        w.EndObject();
+    } else {
+        w.key("predictor"); w.Null();
+    }
     w.EndObject();
 
     w.key("greeks"); w.StartObject();

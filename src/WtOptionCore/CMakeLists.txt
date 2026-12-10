@@ -39,6 +39,7 @@ set(OPTION_CORE_SOURCES
     OptionPricer2.cpp
     CompositeOptionPricer.cpp
     PricerConfigLoader.cpp
+    OqmConfigLoader.cpp
     StrategyComposer.cpp
     Scanners/ScannerConfigLoader.cpp
     GammaScalpOptionPricer.cpp

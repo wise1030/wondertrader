@@ -152,6 +152,7 @@ public:
     }
 
     bool hasPredictor() const { return m_dirPredictor != nullptr; }
+    DirectionPredictor::Ptr dirPredictor() const { return m_dirPredictor; }
 
     /// §2.7 alpha 标定闭环: feed the direction predictor's forecasts to a
     /// PredictionEvaluator so ema_slope accuracy (hit rate / MAE) can be
