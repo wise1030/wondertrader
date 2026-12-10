@@ -321,7 +321,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             futureOqmCfg.max_side_orders = futOm->has("max_side_orders") ? futOm->getUInt32("max_side_orders") : 1;
             futureOqmCfg.max_position = futOm->has("max_position") ? futOm->getUInt32("max_position") : 10;
             futureOqmCfg.time_in_force_ms = futOm->has("time_in_force_ms") ? futOm->getDouble("time_in_force_ms") : 45000;
-            futureOqmCfg.enable_quote_api = futOm->has("enable_quote_api") ? futOm->getBoolean("enable_quote_api") : true;
+            futureOqmCfg.enable_quote_api = futOm->has("enable_quote_api") ? futOm->getBoolean("enable_quote_api") : false;
             futureOqmCfg.check_potential_position = futOm->has("check_potential_position") ? futOm->getBoolean("check_potential_position") : true;
             futureOqmCfg.avoid_trade = futOm->has("avoid_trade") ? futOm->getBoolean("avoid_trade") : false;
             futureOqmCfg.wait_for_cancels = futOm->has("wait_for_cancels") ? futOm->getBoolean("wait_for_cancels") : false;
@@ -330,10 +330,17 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
             futureOqmCfg.presumed_dead_ttl_sec = futOm->has("presumed_dead_ttl_sec") ? futOm->getDouble("presumed_dead_ttl_sec") : 10.0;
             // P0 fix (2026-11-24): reject-latch release window (see Config).
             futureOqmCfg.reject_release_sec = futOm->has("reject_release_sec") ? futOm->getDouble("reject_release_sec") : 300.0;
-            std::string qs = futOm->has("quote_style") ? futOm->getCString("quote_style") : "paired";
-            futureOqmCfg.quote_style = (qs == "buy_sell")
-                ? wt_option::OptionQuoteManager::Config::QS_BUYSELL
-                : wt_option::OptionQuoteManager::Config::QS_PAIRED;
+            // 2026-12-10 (safe defaults): futures have NO combined-quote API
+            // (venue capability gate forces order legs regardless), so the
+            // informative defaults are buy_sell + quote_api=false — the old
+            // defaults (paired + true) were a latent footgun: a config that
+            // lost its quote_style key (YAML dup-key override, seen live
+            // 12-10) silently fell back to PAIRED intent and the futures leg
+            // surfaced multi-layer two-sided orders.
+            std::string qs = futOm->has("quote_style") ? futOm->getCString("quote_style") : "buy_sell";
+            futureOqmCfg.quote_style = (qs == "paired")
+                ? wt_option::OptionQuoteManager::Config::QS_PAIRED
+                : wt_option::OptionQuoteManager::Config::QS_BUYSELL;
             futureOqmCfg.enable_offset_guard = futOm->has("enable_offset_guard")
                 ? futOm->getBoolean("enable_offset_guard") : false;
             // P1-3: schema-validated keys previously dropped (see option block)
@@ -356,6 +363,18 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     }
     _optionOqmCfg = optionOqmCfg;
     _futureOqmCfg = futureOqmCfg;
+    // 2026-12-10: dump the EFFECTIVE OQM send config — the YAML dup-key
+    // override incident (12-10) showed the on-disk config and the loaded
+    // config can silently diverge; this line makes the divergence visible
+    // in every startup log.
+    WTSLogger::log_by_cat("om_recovery", LL_INFO,
+        "Effective OQM cfg — option: style={} quote_api={} max_side={} max_pos={} | future: style={} quote_api={} max_side={} max_pos={}",
+        _optionOqmCfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED ? "paired" : "buy_sell",
+        _optionOqmCfg.enable_quote_api,
+        _optionOqmCfg.max_side_orders, _optionOqmCfg.max_position,
+        _futureOqmCfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED ? "paired" : "buy_sell",
+        _futureOqmCfg.enable_quote_api,
+        _futureOqmCfg.max_side_orders, _futureOqmCfg.max_position);
 
     // Read RiskFilterChain configs from orderManager.riskFilters
     if (omCfg) {
