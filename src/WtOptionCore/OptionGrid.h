@@ -181,8 +181,16 @@ public:
     // flat m_riskFreeRate is used.
     void setRateCurve(const std::vector<std::pair<double, double>>& curve) {
         m_rateCurve = curve;
+        // Ch.19 #3 follow-up: re-rate already-created expiries (previously
+        // the curve only took effect on future createExpiry() calls).
+        for (auto& kv : m_expiries)
+            if (kv.second) refreshExpiryRate(kv.second.get());
     }
     double getRateForDays(int32_t days) const;
+
+    /// Re-apply the curve rate (or flat rate when no curve) to `ed` after a
+    /// DTE change. No-op for curve-empty grids (avoids redundant recompute).
+    void refreshExpiryRate(ExpiryData* ed);
 
     // --- ATM strike ---
     StrikeDataPtr getAtmStrike(uint32_t expiry);

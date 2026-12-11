@@ -346,6 +346,41 @@ static void test_riskfilter_side_split()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Test 7 (Ch.19 #3 follow-up): rate curve re-rates existing expiries and
+// re-applies on DTE refresh; clearing the curve restores the flat rate.
+// ============================================================================
+static void test_rate_curve_refresh()
+{
+    std::cout << "=== test_rate_curve_refresh ===" << std::endl;
+    OptionGrid grid("cu", "SHFE.cu.2607", nullptr, nullptr);
+    grid.setRiskFreeRate(0.03);
+    grid.setCurrentDate(20261201);
+    OptionGrid::TickDataRef opt;
+    opt.price = 100.0; opt.bid = 99.0; opt.ask = 101.0;
+    opt.expireDate = 20270115;
+    grid.onTick("SHFE.cu2701.C.100000", opt);   // lazily creates the expiry
+    auto ed = grid.getExpiryData(202701);
+    ASSERT_TRUE(ed != nullptr);
+    ASSERT_TRUE(std::fabs(ed->getRiskFreeRate() - 0.03) < 1e-12);
+
+    // Set curve AFTER expiry creation — existing expiry must be re-rated.
+    grid.setRateCurve({{30.0, 0.01}, {60.0, 0.04}});
+    const double r0 = ed->getRiskFreeRate();
+    ASSERT_TRUE(r0 > 0.01 && r0 < 0.04);   // interpolated, not stuck at flat 0.03
+
+    // Daily session rollover calls refreshExpiryDays(): DTE shrinks → rate
+    // must follow the curve (previously stayed frozen at creation-time rate).
+    grid.setCurrentDate(20261220);   // ~26 days → front point 0.01
+    grid.refreshExpiryDays();
+    ASSERT_TRUE(std::fabs(ed->getRiskFreeRate() - 0.01) < 1e-12);
+
+    // Clearing the curve restores the flat rate.
+    grid.setRateCurve({});
+    ASSERT_TRUE(std::fabs(ed->getRiskFreeRate() - 0.03) < 1e-12);
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config schema single-authority tests\n";
@@ -355,6 +390,7 @@ int main()
     test_registered_signals_have_params_schema();
     test_schema_keys_are_consumed();
     test_riskfilter_side_split();
+    test_rate_curve_refresh();
     std::cout << "All config schema tests passed\n";
     return 0;
 }

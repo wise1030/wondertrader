@@ -218,6 +218,7 @@ void OptionGrid::onTick(const std::string& stdCode, const wtp::WTSTickData* tick
                 if (curDate == 0) return;  // not yet initialized
                 ed->setCurSecOfDay(m_curSecOfDay);
                 ed->updateDaysToExpiration(curDate, ci->getExpireDate());
+                refreshExpiryRate(ed.get());
             }
         }
     }
@@ -330,6 +331,7 @@ void OptionGrid::onTick(const std::string& stdCode, const TickDataRef& tick) {
             if (ed && m_currentDate != 0) {
                 ed->setCurSecOfDay(m_curSecOfDay);
                 ed->updateDaysToExpiration(m_currentDate, tick.expireDate);
+                refreshExpiryRate(ed.get());
             }
         }
     }
@@ -441,6 +443,7 @@ OptionDataPtr OptionGrid::__createOption(const std::string& stdCode) {
         if (cInfo && cInfo->getExpireDate() > 0) {
             ed->setCurSecOfDay(m_curSecOfDay);
             ed->updateDaysToExpiration(m_currentDate, cInfo->getExpireDate());
+            refreshExpiryRate(ed.get());
         }
     }
     od->setExpiryData(ed);
@@ -698,6 +701,7 @@ void OptionGrid::refreshExpiryDays() {
         if (expireDate > 0) {
             ed->setCurSecOfDay(m_curSecOfDay);
             ed->updateDaysToExpiration(m_currentDate, expireDate);
+            refreshExpiryRate(ed.get());
         }
     }
     WTSLogger::log_by_cat("om_fit", LL_INFO,
@@ -999,6 +1003,17 @@ void OptionGrid::__notifyAddExpiry(const ExpiryDataPtr& ed) {
 
 void OptionGrid::__notifyComputeCompleted() {
     for (auto* l : m_listeners) l->onComputeValuesCompleted(this);
+}
+
+// Ch.19 #3 follow-up: apply curve rate (or flat rate if curve cleared).
+void OptionGrid::refreshExpiryRate(ExpiryData* ed)
+{
+    if (!ed) return;
+    if (m_rateCurve.empty()) {
+        ed->setRiskFreeRate(m_riskFreeRate);
+        return;
+    }
+    ed->setRiskFreeRate(getRateForDays(ed->daysToExpiry()));
 }
 
 // B2: Linear interpolation of the rate curve
