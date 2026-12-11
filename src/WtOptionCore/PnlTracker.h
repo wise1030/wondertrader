@@ -103,6 +103,19 @@ public:
         m_curpnl = cp.realizedPnl;   // unrealized recomputed on next price update
         m_wavgEntryQty = static_cast<double>(cp.position);
         m_wavgEntryPx = cp.position != 0 ? cp.costBasis : 0.0;
+        // T5.2 (remediation): rebuild the FIFO ledgers from the restored
+        // position — otherwise a same-day restart in FIFO mode leaves the
+        // ledgers EMPTY and the first closing fill matches nothing, pushing
+        // a phantom opposite-direction lot that corrupts every later FIFO
+        // realized PnL.  The lot price is the checkpointed last-fill price
+        // (cost basis) — an approximation, same convention as initPosition's
+        // broker-basis adoption (P1-5).
+        m_fifoBid.clear();
+        m_fifoAsk.clear();
+        if (cp.position > 0)
+            m_fifoBid.push_back({cp.costBasis, static_cast<uint32_t>(cp.position)});
+        else if (cp.position < 0)
+            m_fifoAsk.push_back({cp.costBasis, static_cast<uint32_t>(-cp.position)});
     }
 
 private:

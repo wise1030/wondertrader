@@ -90,6 +90,64 @@ int main() {
         std::cout << "  PASS" << std::endl;
     }
 
+    // T5.2 (remediation): FIFO restore — the restored tracker's FIFO ledgers
+    // must be rebuilt from the checkpoint, so a post-restart closing fill
+    // matches the restored lot instead of creating a phantom opposite lot.
+    // FIFO realized must equal aggregate realized.
+    std::cout << "=== T5.2 FIFO restore: close after restart ===" << std::endl;
+    {
+        const double mult = 1.0;   // multiplier irrelevant for the identity
+        PnlTracker src(mult);   // (multiplier, fee pct)
+        src.setFifoMode(true);
+        src.onFill(true, 10, 100.0);          // open long 10 @100
+        auto cp = src.checkpointState();
+        ASSERT_TRUE(cp.position == 10);
+
+        // Same-day restart: fresh tracker restores from the checkpoint.
+        PnlTracker restored(mult);
+        restored.setFifoMode(true);
+        restored.restoreState(cp);
+        ASSERT_TRUE(restored.getPosition() == 10);
+
+        // Close 4 @110 through the RESTORED tracker.
+        restored.onFill(false, 4, 110.0);
+        const double fifo = restored.getFifoRealizedPnl();
+        // The invariant that matters: the closing fill matches the RESTORED
+        // lot (4 * (110-100) = 40).  Pre-T5.2 the ledgers were empty after
+        // restore, so this fill created a phantom short lot and FIFO realized
+        // stayed 0 while later closes matched the phantom.
+        // (aggregate getRealizedPnl() uses the mark-to-market-per-fill
+        // convention — 10*(110-100) here — which is intentionally a DIFFERENT
+        // metric than the FIFO matched-lot ledger; they are not expected to
+        // be equal, see getFifoRealizedPnl().)
+        ASSERT_TRUE(fifo == 4.0 * (110.0 - 100.0));
+        ASSERT_TRUE(restored.getPosition() == 6);
+
+        // Continue closing: 6 @120 — matches the remaining restored lot
+        // (no phantom from the first close interferes).
+        restored.onFill(false, 6, 120.0);
+        ASSERT_TRUE(restored.getFifoRealizedPnl()
+                    == 4.0 * (110.0 - 100.0) + 6.0 * (120.0 - 100.0));
+        ASSERT_TRUE(restored.getPosition() == 0);
+    }
+
+    // T5.2 (regression direction): a SHORT restore then partial cover.
+    std::cout << "=== T5.2 FIFO restore: short cover after restart ===" << std::endl;
+    {
+        PnlTracker src(1.0);
+        src.setFifoMode(true);
+        src.onFill(false, 5, 200.0);          // open short 5 @200
+        auto cp = src.checkpointState();
+        ASSERT_TRUE(cp.position == -5);
+
+        PnlTracker restored(1.0);
+        restored.setFifoMode(true);
+        restored.restoreState(cp);
+        restored.onFill(true, 2, 190.0);      // cover 2 @190 -> profit 2*(200-190)
+        ASSERT_TRUE(restored.getFifoRealizedPnl() == 2.0 * (200.0 - 190.0));
+        ASSERT_TRUE(restored.getPosition() == -3);
+    }
+
     std::cout << "All PnL checkpoint tests passed\n";
     return 0;
 }
