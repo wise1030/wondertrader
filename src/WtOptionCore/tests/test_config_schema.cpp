@@ -51,6 +51,15 @@ static void test_no_dual_authority()
         ASSERT_TRUE(keys != nullptr);
         ASSERT_TRUE(ConfigValidator::schema().find(sec) == ConfigValidator::schema().end());
     }
+    // T9.4: every skeleton child section in schema() must be listed in the
+    // root "" whitelist (analysis was missing — flagged UNKNOWN despite a
+    // real consumer in HftOptionStrategy).
+    const auto& rootKeys = ConfigValidator::schema().at("");
+    for (const auto& [sec, keys] : ConfigValidator::schema()) {
+        if (sec.empty()) continue;
+        const std::string base = sec.substr(0, sec.find('['));
+        ASSERT_TRUE(rootKeys.count(base) > 0);
+    }
     std::cout << "  PASS" << std::endl;
 }
 
