@@ -209,6 +209,52 @@ set(OPTION_CORE_HEADERS
     UiBridge.h
     UiSnapshotBuilder.h
     UiSnapshotView.h
+
+    # T7.1 (remediation): public headers added by the 2026-12-10 refactor and
+    # the remediation itself were absent from the ABI hash — a stale test
+    # binary would not detect a changed .so. Included-by-HftOptionStrategy.h
+    # composition headers are part of the ABI surface too.
+    IPricerCapabilities.h
+    StrategyComposer.h
+    ComponentCatalog.h
+    ComponentSchemas.h
+    ConfigValidator.h
+    ConfigDiagnostics.h
+    PricerConfigLoader.h
+    OqmConfigLoader.h
+    ChannelRecoveryController.h
+    QuotePipelineHost.h
+    SignalHost.h
+    PnlCheckpoint.h
+    HotParamStore.h
+    ParamRegistry.h
+    MmMetrics.h
+    Sha256.h
+    PredictionEvaluator.h
+    Signals/LinearComboDirectionPredictor.h
+    Signals/LinearModelDirectionPredictor.h
+
+    # T7.2 (remediation): transitive closure of the listed headers — every
+    # one of these participates in the ABI surface (scripts/check_abi_headers.py
+    # guards this list against future additions).
+    AnalysisRecorder.h
+    AttributePublisher.h
+    BaseOrder.h
+    BatchQuoteValidator.h
+    DeltaHedgeExecutor.h
+    ExpirationSimulator.h
+    GarchLiteEstimator.h
+    HedgeController.h
+    IHedgeExecuteUnit.h
+    OptionOrder.h
+    OptionValueWriter.h
+    OrderJournal.h
+    Predictor.h
+    RiskSourceRegistry.h
+    Scanners/ScannerConfigLoader.h
+    Signals/TradingIntensity.h
+    TelemetryBus.h
+    TradingState.h
 )
 
 add_library(WtOptionCore SHARED ${OPTION_CORE_SOURCES} ${OPTION_CORE_HEADERS})
