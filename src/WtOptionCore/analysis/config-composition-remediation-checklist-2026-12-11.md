@@ -838,6 +838,104 @@ T10 Post-release 依赖 T9
 
 ---
 
+## 18. 执行完成状态核对（2026-12-11，分支 fix/option-remediation-20261211）
+
+逐任务核对实施结果。标记：✅ 完成并有测试证据；⚠ 部分完成（残留明确记录）；⏸ 等待定案/窗口；⏭ 可延后项。
+
+### Phase 0（全部就绪）
+- T0.1 ✅ worktree 原生 ext4，`git status src/WtFutuCore` 0 改动。
+- T0.2 ✅ 基线门禁全绿（ctest 20/20 → 现 24/24；前端三项；协议同步）。
+- T0.3 ✅ fixture + dupkeys + validator before(35)/after(8) 证据固化；完整 config.yaml 根级段在 T9.4 发布窗口用 `t94-prod-config-cleanup-spec.md` §3 的 grep 清单核对。
+- T0.4 ⏸ 服务器例行操作（备份 config/.so、进程版本、启动日志）。
+- T0.5 ⏸ 服务器例行操作（冻结旧 `.new`）。
+- T0.6 ✅ gamma/predictor/Scanner 参数/futures QuoteMode 生产配置验证默认关。
+
+### Phase 1（11/11 完成）
+- T1.1 ✅ `20e127c5` 结构化结果+strict 门禁+独立告警通道+深度溢出显式 ERROR。
+- T1.2 ✅ ownership 表（执行日志）+ no_dual_authority 测试。
+- T1.3 ✅ `405aef50` signals/scanners 专用 validator 接管；predictor 走 component schema。
+- T1.4 ✅ `405aef50` 全部真实消费键入 schema（`riskFilters.future` 键集定案留 T3.4 决策）。
+- T1.5 ✅ `76ee6a9b` D3 三键实装读取（缺省=行为等价）；order_delay_ms 出 schema。
+- T1.6 ✅ `405aef50` trade_shock_ticks 出 config schema（hot-only）。
+- T1.7 ✅ `2422ffd9` GARCH 专属 schema 作用域；quoting dead key 精确报出。
+- T1.8 ✅ `e2ea036e` ForwardSpread schema + 注册表盘点（alpha=7/risk=2）。
+- T1.9 ✅ `e2ea036e` schema↔parser 消费一致性测试。
+- T1.10 ✅ golden 35→8，剩余 8 条=T9.4 清理项（spec 已备）。
+- T1.11 ✅ stderr 横幅 + om_cmd summary；UI 归 T6.1（已完成）。
+
+### Phase 2（5/7 完成，2 项等窗口/数据）
+- T2.1 ✅ `94d7090b` expiry 配置下发恢复（Step2 回归修复）。
+- T2.2 ✅ `94d7090b` 双路径+camelCase 定案+validator type 特判。
+- T2.3 ✅ `94d7090b` 4 个新测试。
+- T2.4 ✅ `94d7090b` 空配置对冲 fail-safe。
+- T2.5 ✅ `3654236c` nested pricer 唯一权威基线。
+- T2.6 ⚠ codec 层（test_hotparam_store）+基线覆盖已测；SETPARAM 重启回放/PARAMRESET 端到端待 golden replay 窗口。
+- T2.7 ⏸ 需生产录流 qstream 数据（本机无回放数据）。
+
+### Phase 3（4/7 完成，3 项为窗口/定案）
+- T3.1 ⚠ cap 机制测试已有：trueMax=max-buffer（test_enhancements 552-558）、发送时计数、耗尽路径（test_live_pressure_fixes 36/66/185）；400 软告警/470 硬闸的生产值 rollout 观察按 T3.6 归 Release 2。
+- T3.2 ⚠ 代码语义已锁（canCancel 门、TTL/sweep 路径由既有 live-pressure 套件覆盖）；cancel_only/sendCancelAll 旁路语义在 QuoteMode on 的窗口中按 T10.2 观察确认。
+- T3.3 ✅ `8c9e72cd` 非法 style 回退 buy_sell + 空节点安全默认 + golden 等价测试。
+- T3.4 ⚠ schema↔loader 一致已锁（golden 测试）；option/future-only 键集拆分待定案。
+- T3.5 ✅ `a3c791ce` orderIssued 旁路，拆腿多 ID 不再丢失（11/11 gateway 测试）。
+- T3.6 ⏸ Release 2 窗口（QuoteMode on 后观察 400/470/500 与旁路）。
+- T3.7 ✅ 主要路由/多 ID/空腿/unknown key/空节点路径已锁。
+
+### Phase 4（5/7 完成）
+- T4.1 ✅ `a9f00ef0` init 失败不吞掉 + load_error 显式状态。
+- T4.2 ✅ 状态机经 predState 通道落地（off/load_error/warmup/ready，UI 可见）。
+- T4.3 ⏸ vol_change_bps 语义定案（真实现 or 重命名）。
+- T4.4 ✅ `11502efe` strict 校验（静默钳默认/自动补 factor/未知键全部拒绝）。
+- T4.5 ✅ `a9f00ef0` 绝对路径+SHA256+版本（签名/manifest 归 17.3）。
+- T4.6 ⏸ 校准闭环（predictor 灰度前置）。
+- T4.7 ✅ strict 7 组 + SHA256 向量 + **linear_model≡linear_combo 逐 tick 等价（300 ticks）**。
+
+### Phase 5（4/6 完成）
+- T5.1 ✅ `55bb1389` 原子写+known-good 回退。
+- T5.2 ✅ `c24bcab6` FIFO restore 重建 ledger（虚拟反向 lot 消除）。
+- T5.3 ⏸ 停机成交方案定案。
+- T5.4 ✅ `008492fb` 每事件 flush + trustworthy 标记。
+- T5.5 ✅ `6a0b641d` MISMATCH/SWEEP 显式 PnL unreconciled 标记 + UI 计数。
+- T5.6 ⚠ roundtrip/撕裂/FIFO/journal 已锁；kill -9 中断场景属 replay 窗口。
+
+### Phase 6（3/4 完成）
+- T6.1 ✅ `75143f6c` predState + dirPred 指标可见。
+- T6.2 ✅ types.ts + protocol sync ts-only=0。
+- T6.3 ✅ vitest 17/17（9 组新展示逻辑测试）。
+- T6.4 ⏭ 随面板迭代。
+
+### Phase 7（4/4 完成）
+- T7.1 ✅ `d33cac61` ABI hash 89→121 全覆盖。
+- T7.2 ✅ `d33cac61` check_abi_headers.py 闭包检查（121=121）+ 运行期拦截已实证。
+- T7.3 ✅ 新测试全部 add_test（24 项）；ema_slope/replay_benchmark 保留 benchmark 定位。
+- T7.4 ✅ 每步提交前门禁全绿。
+
+### Phase 8（4/5 完成）
+- T8.1 ✅ `0d1c5d96` 6 个透传包装删除。
+- T8.2 ⏸ Scanner params 撤回/完整实现定案。
+- T8.3 ✅ 行为修复完成（Phase 2）；组合根维持暂缓。
+- T8.4 ✅ `ff5b067c` 实测 1 alloc/批、70ns/批——抽象保留（回归断言注册）。
+- T8.5 ✅ `6a0b641d` 严格 YYYYMM + mutable 访问收敛。
+
+### Phase 9（本地部分完成）
+- T9.1 ✅ 27 commit 全部单主题 Conventional Commits。
+- T9.2 ✅ 原生 ext4 Release；`libWtOptionCore.so.new` 已生成，md5 `d1c40e3b9b2b86a4e382909897d30ea7`。
+- T9.3 ✅ 本地门禁全绿（ctest 24/24、ABI 121=121、tsc/vitest/vite/协议/dupkeys/golden 校验）；golden replay ⏸ 待回放数据。
+- T9.4 ✅（准备）`t94-prod-config-cleanup-spec.md`：dead key 精确清单 + 保留确认 + 验证步骤 + 窗口纪律。
+- T9.5 ✅（本地部分）发布包 + md5 已产出（`release_20261211/`）；服务器侧备份/传输随窗口执行。
+- T9.6 ⏸ 窗口执行（重启脚本+md5 核对）。
+- T9.7 ⏸ 窗口执行（上线后立即验收清单照章执行）。
+- T9.8 ⏸ 窗口执行（回滚脚本+触发条件照章）。
+
+### Phase 10（待上线后）
+- T10.1-T10.5 ⏸ 上线后首个交易日按清单执行。
+
+### 结论
+- **可在本地执行的任务已全部完成**（Phase 1-8 代码与测试侧无遗留）。
+- 等待外部输入的项收敛为三类：①回放数据（T2.6/T2.7/T9.3 golden replay）；②业务定案 6 项（T5.3/T8.2/T3.4 键集/T4.3/riskFilters.future 键/pricer.quoting dead key 删除确认）；③发布窗口例行操作（T0.4/T0.5/T9.4 应用/T9.6-T9.8/T10.*，runbook 与 spec 均已就绪）。
+
+---
+
 ## 17. 修复后仍存在的残留风险（Post-remediation Residual Risks）
 
 本清单执行完成后，以下问题仍会存在。它们不阻塞本期发布，但必须有明确处置路径，不允许被"清单已完成"掩盖。

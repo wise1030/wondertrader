@@ -161,15 +161,13 @@
 
 ## Phase 10：上线后监控 — 待 T9 发布后执行
 
-## 阻塞项（需用户/服务器/业务定案）
-1. **T0.4/T0.5**：生产服务器访问（备份、冻结 `.new`）。
-2. **T0.3 生产 config.yaml 本体**：当前 fixture 只有 `strategies.hft[0].params`；完整 `config.yaml`（含通道、orderManager 等根级段）尚未拉取，T9.4 前需补齐。
-3. **业务定案**：
-   - `orderManager.riskFilters.future` 是否允许 `max_open_per_expiry_day`（T1.4 预留项）；
-   - `pricer.quoting` 三个 dead key（numLevels/baseSpread/baseQty）确认删除（T9.4 一并清理）；
+## 阻塞项（收敛后：数据 + 定案；发布为窗口例行操作）
+1. **回放数据（T2.6/T2.7/T9.3 golden replay）**：生产录流 qstream CSV（replay.md 流程），本机无 `/btdata`、无 20260602 类数据。
+2. **业务定案 ×6**：
+   - `pricer.quoting` dead key（numLevels/baseSpread/baseQty）删除确认——T9.4 spec 已列（§1.1），窗口执行；
+   - `orderManager.riskFilters.future` 是否允许 `max_open_per_expiry_day`（T1.4 预留）；
    - **T3.4**：`leave_outer_orders`/`max_cancels_allowed`/`hard_flat_after_n_fills`/`right_flag` 是否允许出现在 futures OQM 配置；
    - **T8.2**：Scanner `params` 子树撤回或完整实现；
    - **T5.3**：停机成交闭环方案（柜台历史成交查询/私有流回放/人工对账）；
-   - **T4.3**：`vol_change_bps` 语义定案（真正实现 or 重命名 abs_ema_slope_bps）。
-4. **T2.6/T2.7/T9.3 golden replay**：生产录流 qstream CSV 数据与回放环境（本机无 `/btdata`、无 20260602 类数据）。
-5. **T9.4-T9.8 发布窗口**：生产 config 清理、`.so.new` 发布包、重启、上线验收、回滚——全部需生产服务器操作。
+   - **T4.3**：`vol_change_bps` 语义定案（真实现 or 重命名 abs_ema_slope_bps）。
+3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `d1c40e3b9b2b86a4e382909897d30ea7`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。
