@@ -159,7 +159,10 @@ inline const KeySet& oqmCommon() {
         // schema no longer masks the dead key.
         "cancel_buffer", "cancel_soft_max", "reject_max_new_orders",
         "reject_release_sec", "min_intra_update_period_ms",
-        "cautious_flipping", "scale_factor", "enable_ioc", "right_flag",
+        "cautious_flipping", "scale_factor", "enable_ioc",
+        // Ch.19 #3: right_flag removed from the config schema — the loader
+        // never reads it; OptionTradingGrid injects it from od->getRight()
+        // (programmatic injection is the single authority).
         "presumed_dead_ttl_sec",
         // Ch.19 #3 (finalized): leave_outer_orders removed — dead autogen key
         // (zero consumers in both quantbox and WtOptionCore).

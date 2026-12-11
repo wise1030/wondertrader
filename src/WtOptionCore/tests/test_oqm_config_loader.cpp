@@ -169,6 +169,16 @@ static void test_unknown_key_reported()
     parseOqmConfig(d5, /*isFuture=*/false, diag2);
     check(diag2.unknownKeys == 1, "Ch.19 D5: leave_outer_orders rejected as dead key");
     d5->release();
+
+    // Ch.19 #3: right_flag is programmatically injected (OptionTradingGrid),
+    // never read from config — rejected on both sides.
+    WTSVariant* rf = WTSVariant::createObject();
+    rf->append("right_flag", 1);
+    ParseDiagnostics diag3;
+    parseOqmConfig(rf, /*isFuture=*/false, diag3);
+    parseOqmConfig(rf, /*isFuture=*/true, diag3);
+    check(diag3.unknownKeys == 2, "Ch.19 #3: right_flag rejected on option & future");
+    rf->release();
 }
 
 int main() {
