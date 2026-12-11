@@ -108,10 +108,21 @@
 | T4.1 init 失败不吞掉 | ✅ | `a9f00ef0` | init false → 不保存实例/不打 loaded；`dirPredictorLoadError()` 显式 load_error 状态；策略启动输出 Predictor state 三态 |
 | T4.5 模型 artifact 治理 | ✅（基础） | `a9f00ef0` | linear_model 日志带绝对路径+SHA256（FIPS 180-4 四向量验证）+版本号；签名/manifest 归 17.3 技术债 |
 | T4.2 显式状态机 | ⚠ 部分 | `a9f00ef0` | load_error/not_configured/ready 已实现（日志+访问器）；warming_up/stale/low_confidence 细分与 UI 展示归 T6.1 |
-| T4.3/T4.4/T4.6/T4.7 | ⛔ | — | 待执行（vol_change_bps 语义定案、linear_model 严格校验、校准闭环、全量 predictor 测试） |
+| T4.3/T4.6/T4.7 | ⛔ | — | 待执行（vol_change_bps 语义定案、校准闭环、全量 predictor 测试） |
+| T4.4 linear_model 严格校验 | ✅ | `11502efe` | initStrict 路径：未知类型/缺 scale_bps|clip_abs|fast_sec/非finite/越界 gate 一律拒绝；模型文件未知键（误放 gate）硬错误；物化 factor 数二次校验；linear_combo 直接配置路径保持容忍 |
 
-## Phase 5-10：待执行
-- Phase 3（OQM/OrderGateway/futures 风控）、Phase 4（predictor）、Phase 5（PnL）、Phase 6（UI）、Phase 7（ABI）、Phase 8（可维护性）、Phase 9（发布）、Phase 10（上线监控）尚未开始。
+## Phase 5：PnL / checkpoint / 对账（主体完成）
+
+| 任务 | 状态 | commit | 关键结果 |
+|---|---|---|---|
+| T5.1 checkpoint 原子写 | ✅ | `55bb1389` | 临时文件+fsync+原子 rename；.good known-good 备份；read 撕裂主文件→回退备份并告警恢复数量；双损坏显式 LOST |
+| T5.2 FIFO restore 完整化 | ✅ | `c24bcab6` | restoreState 重建 FIFO ledger（原实现为空→重启后首笔平仓产生虚拟反向 lot，后续 FIFO realized 全失真）；分笔平仓精确配对测试 |
+| T5.4 OrderJournal 可靠性 | ✅ | `008492fb` | 每事件 flush（4 类事件全关键，丢失窗口 32→0）；writeFailures 计流错误；loadReconcile 新增 badLines/tornTail/trustworthy，启动对账显式输出可信/PARTIALLY TRUSTED |
+| T5.3 停机成交闭环 | ⛔ | — | 需方案定案（柜台历史成交查询/私有流回放/人工对账）+ 服务器访问验证，见阻塞项 |
+| T5.5 checkpoint/柜台交叉校验 | ⛔ | — | 待执行（position mismatch 修正路径） |
+| T5.6 PnL 测试 | ⚠ 部分 | `55bb1389`/`c24bcab6`/`008492fb` | roundtrip/撕裂恢复/FIFO restore/journal 持久性已锁；"checkpoint 写入中断"（kill -9 场景）属 replay 窗口 |
+## Phase 6-10：待执行
+- Phase 6（UI：dirPredMae/predictor 状态/protocol 同步）、Phase 7（ABI hash 覆盖新增公共头 + 防陈旧脚本）、Phase 8（可维护性）、Phase 9（构建/发布/回滚）、Phase 10（上线监控）尚未开始。
 - 注意：**本分支不在生产部署**——Phase 9 发布/重启/回滚各项均需生产服务器访问，属用户侧操作。
 
 ## 阻塞项（需用户/服务器）
