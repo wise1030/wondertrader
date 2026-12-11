@@ -121,9 +121,28 @@
 | T5.3 停机成交闭环 | ⛔ | — | 需方案定案（柜台历史成交查询/私有流回放/人工对账）+ 服务器访问验证，见阻塞项 |
 | T5.5 checkpoint/柜台交叉校验 | ⛔ | — | 待执行（position mismatch 修正路径） |
 | T5.6 PnL 测试 | ⚠ 部分 | `55bb1389`/`c24bcab6`/`008492fb` | roundtrip/撕裂恢复/FIFO restore/journal 持久性已锁；"checkpoint 写入中断"（kill -9 场景）属 replay 窗口 |
-## Phase 6-10：待执行
-- Phase 6（UI：dirPredMae/predictor 状态/protocol 同步）、Phase 7（ABI hash 覆盖新增公共头 + 防陈旧脚本）、Phase 8（可维护性）、Phase 9（构建/发布/回滚）、Phase 10（上线监控）尚未开始。
+## Phase 6：UI 可观测性 ✅（T6.1/T6.3 完成）
+
+| 任务 | 状态 | commit | 关键结果 |
+|---|---|---|---|
+| T6.1 predictor 状态 + dirPred 指标 | ✅ | `75143f6c` | UiSnapshotView.predState（off/load_error/warmup/ready，load_error 优先）；HealthPanel 显式状态标签 + dirPred resolved/hit/mae 首次可见（原 UI 只有通用 pred.mae）；null 渲染 '-' 而非 '-%' |
+| T6.2 types/protocol 同步 | ✅ | `75143f6c` | types.ts 补 predictor.state?；check_protocol_sync 通过 ts-only=0 |
+| T6.3 UI 测试 | ✅ | `75143f6c` | 展示逻辑提取为纯函数 predictorLabel/predictorWarn/dirPredText；HealthPanel.test.tsx 9 组（vitest 17/17，未引入 jsdom 新依赖） |
+| T6.4 布局评审 | ⏭ | — | 随后续面板迭代（可延后项） |
+
+## Phase 7：ABI / 构建 / 测试基础设施 ✅（T7.1/T7.2 完成）
+
+| 任务 | 状态 | commit | 关键结果 |
+|---|---|---|---|
+| T7.1 ABI hash 覆盖新增公共头 | ✅ | `d33cac61` | OPTION_CORE_HEADERS 89→121（闭包全覆盖）；新 ABI hash 57d51d52... |
+| T7.2 ABI 防陈旧 | ✅ | `d33cac61` | scripts/check_abi_headers.py：#include 传递闭包 vs 列表，缺失即 fail（121=121 无缺口）；已实证的运行期拦截（Phase 3 期间 15 failed→重编恢复）+ 编译期 force-include 自检双保险 |
+| T7.3 测试注册统一 | ✅ | 渐进 | 新增测试全部 add_test（oqm_config_loader/pnl_checkpoint）；ema_slope_calibration/replay_benchmark 保留 benchmark 定位 |
+| T7.4 构建验证 | ✅ | 每步 | 每次提交前 ctest 全绿；前端三项门禁 + 协议同步通过 |
+
+## Phase 8-10：待执行
+- Phase 8（可维护性收缩 T8.1-T8.5）、Phase 9（构建/发布/回滚）、Phase 10（上线监控）尚未开始。
 - 注意：**本分支不在生产部署**——Phase 9 发布/重启/回滚各项均需生产服务器访问，属用户侧操作。
+- T9.3 测试门禁清单应纳入 `scripts/check_abi_headers.py`（T7.2 防陈旧检查随门禁执行）。
 
 ## 阻塞项（需用户/服务器）
 1. **T0.4/T0.5**：生产服务器访问（备份、冻结 `.new`）。
