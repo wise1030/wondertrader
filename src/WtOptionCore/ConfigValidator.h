@@ -165,7 +165,8 @@ public:
         static const std::unordered_map<std::string, std::unordered_set<std::string>> m = []() {
             std::unordered_map<std::string, std::unordered_set<std::string>> out;
             for (const char* t : {"VegaFlow","DeltaFlow","AtmSig","RollEma",
-                                  "FrontFutSkew","FrontAtmvFlow","Toxicity","PnlLimit"}) {
+                                  "FrontFutSkew","FrontAtmvFlow","ForwardSpread",
+                                  "Toxicity","PnlLimit"}) {
                 if (const auto* ks = schema::signalParams(t)) out[t] = *ks;
             }
             return out;

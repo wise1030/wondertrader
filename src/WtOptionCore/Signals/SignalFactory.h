@@ -33,6 +33,11 @@ public:
     IAlphaSignal::Ptr createAlpha(const std::string& type);
     IRiskSignal::Ptr  createRisk(const std::string& type);
 
+    /// T1.8 D6 (remediation): inventory access — lets tests and the config
+    /// validator assert that every registered signal type has a params schema.
+    const std::map<std::string, AlphaCreator>& alphaCreators() const { return m_alphaCreators; }
+    const std::map<std::string, RiskCreator>&  riskCreators() const { return m_riskCreators; }
+
 private:
     std::map<std::string, AlphaCreator> m_alphaCreators;
     std::map<std::string, RiskCreator>  m_riskCreators;

@@ -14,6 +14,7 @@
 #include "../PricerConfigLoader.h"
 #include "../Scanners/ScannerConfigLoader.h"
 #include "../SignalHost.h"
+#include "../Signals/SignalFactory.h"
 #include "../OptionGrid.h"
 #include "../OptionRisk.h"
 #include "../CompositeOptionPricer.h"
@@ -243,12 +244,68 @@ static void test_structured_validation_result()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Test 4 (T1.8 D6, remediation): every registered signal type has a params
+// whitelist — registration without schema is the D6 blind spot.
+// ============================================================================
+static void test_registered_signals_have_params_schema()
+{
+    std::cout << "=== test_registered_signals_have_params_schema ===" << std::endl;
+    auto& f = SignalFactory::instance();
+    ASSERT_TRUE(f.alphaCreators().size() >= 7);
+    ASSERT_TRUE(f.riskCreators().size() >= 2);
+    for (const auto& kv : f.alphaCreators()) {
+        const auto* ks = schema::signalParams(kv.first);
+        ASSERT_TRUE(ks != nullptr);
+        ASSERT_TRUE(ks->count("weight") > 0);   // every alpha signal consumes weight
+    }
+    for (const auto& kv : f.riskCreators())
+        ASSERT_TRUE(schema::signalParams(kv.first) != nullptr);
+    std::cout << "  PASS (alpha=" << f.alphaCreators().size()
+              << " risk=" << f.riskCreators().size() << ")" << std::endl;
+}
+
+// ============================================================================
+// Test 5 (T1.9, remediation): schema keys must be consumed by the parser —
+// the D3 keys (schema-accepted, loader-ignored) are the regression case.
+// ============================================================================
+static void test_schema_keys_are_consumed()
+{
+    std::cout << "=== test_schema_keys_are_consumed ===" << std::endl;
+
+    WTSVariant* p = WTSVariant::createObject();
+    p->append("use_cross_expiry_corr", false);       // struct default = true
+    p->append("trade_shock_interval", 90.0);         // struct default = 60.0
+    p->append("panic_blackout_interval", 450.0);     // struct default = 300.0
+
+    ParseDiagnostics diag;
+    OptionConfigLoader::Values vals;
+    auto res = parseCompositePricerConfig(p, false, vals, false, diag);
+    ASSERT_EQ(diag.unknownKeys, 0);
+    ASSERT_TRUE(res.copCfg.use_cross_expiry_corr == false);
+    ASSERT_TRUE(res.copCfg.trade_shock_interval == 90.0);
+    ASSERT_TRUE(res.copCfg.panic_blackout_interval == 450.0);
+
+    // Absent keys → struct defaults (behavior-identical to pre-T1.5).
+    WTSVariant* p2 = WTSVariant::createObject();
+    ParseDiagnostics diag2;
+    auto res2 = parseCompositePricerConfig(p2, false, vals, false, diag2);
+    ASSERT_TRUE(res2.copCfg.use_cross_expiry_corr == true);
+    ASSERT_TRUE(res2.copCfg.trade_shock_interval == 60.0);
+    ASSERT_TRUE(res2.copCfg.panic_blackout_interval == 300.0);
+
+    p->release(); p2->release();
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config schema single-authority tests\n";
     test_no_dual_authority();
     test_production_style_zero_false_positives();
     test_structured_validation_result();
+    test_registered_signals_have_params_schema();
+    test_schema_keys_are_consumed();
     std::cout << "All config schema tests passed\n";
     return 0;
 }

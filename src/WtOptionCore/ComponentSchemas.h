@@ -217,6 +217,10 @@ inline const KeySet* signalParams(const std::string& type) {
         {"Toxicity",      {"max_adverse_fills","window_sec","widen_factor",
                            "recovery_sec","max_fill_rate_per_min","panic_adverse_fills"}},
         {"PnlLimit",      {"max_daily_loss"}},
+        // T1.8 D6 (remediation): ForwardSpread was registered but had no
+        // params whitelist — every param key on it was flagged UNKNOWN (or,
+        // before T1.3, silently accepted). Its init() consumes only `weight`.
+        {"ForwardSpread", {"weight"}},
     };
     auto it = m.find(type);
     return it == m.end() ? nullptr : &it->second;
