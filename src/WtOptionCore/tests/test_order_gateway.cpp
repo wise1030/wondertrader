@@ -28,6 +28,8 @@ struct Probe {
     std::vector<uint32_t> issuedIds;
     std::vector<std::string> issuedCodes;
     bool wireIssued = true;         // false = legacy wiring (no 5th handler)
+    int issuedBatchCalls = 0;       // T3.5: full-vector batch calls
+    std::vector<uint32_t> issuedBatchIds;
 
     OrderGateway::Handlers handlers() {
         OrderGateway::Handlers h{
@@ -50,9 +52,15 @@ struct Probe {
         };
         if (wireIssued) {
             h.orderIssued = [this](const std::string& code, bool isBuy,
-                                   double price, uint32_t qty, uint32_t localid) {
-                issuedCodes.push_back(code);
-                issuedIds.push_back(localid);
+                                   double price, uint32_t qty,
+                                   const std::vector<uint32_t>& ids) {
+                issuedBatchCalls++;
+                issuedBatchIds = ids;      // capture the full vector per call
+                for (uint32_t id : ids)
+                    if (id != 0) {
+                        issuedCodes.push_back(code);
+                        issuedIds.push_back(id);
+                    }
             };
         }
         return h;
@@ -172,6 +180,8 @@ int main() {
         auto ids = gw.submitQuote("SHFE.cu.2701", 94020.0, 3, 94040.0, 0);
         check(ids.first == 9001 && ids.second == 0, "pair maps to ids[0] per side");
         check(p.issuedIds.size() == 3, "all 3 split-leg ids reported via orderIssued");
+        check(p.issuedBatchCalls == 1 && p.issuedBatchIds.size() == 3,
+              "reported as ONE batch with the full vector (preserves splitUnknown)");
         check(p.issuedIds[0] == 9001 && p.issuedIds[1] == 9002 && p.issuedIds[2] == 9003,
               "every overflow localid captured (no ghosts)");
         check(p.issuedCodes.size() == 3 && p.issuedCodes[0] == "SHFE.cu.2701",

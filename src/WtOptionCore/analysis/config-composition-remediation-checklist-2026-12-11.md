@@ -877,7 +877,7 @@ T10 Post-release 依赖 T9
 - T3.2 ⚠ 代码语义已锁（canCancel 门、TTL/sweep 路径由既有 live-pressure 套件覆盖）；cancel_only/sendCancelAll 旁路语义在 QuoteMode on 的窗口中按 T10.2 观察确认。
 - T3.3 ✅ `8c9e72cd` 非法 style 回退 buy_sell + 空节点安全默认 + golden 等价测试。
 - T3.4 ⚠ schema↔loader 一致已锁（golden 测试）；option/future-only 键集拆分待定案。
-- T3.5 ✅ `a3c791ce` orderIssued 旁路，拆腿多 ID 不再丢失（11/11 gateway 测试）。
+- T3.5 ✅ `a3c791ce` orderIssued 旁路，拆腿多 ID 不再丢失；复核修正为**整向量一次批量上报**（保留 splitUnknown 语义）。
 - T3.6 ⏸ Release 2 窗口（QuoteMode on 后观察 400/470/500 与旁路）。
 - T3.7 ✅ 主要路由/多 ID/空腿/unknown key/空节点路径已锁。
 
@@ -895,7 +895,7 @@ T10 Post-release 依赖 T9
 - T5.2 ✅ `c24bcab6` FIFO restore 重建 ledger（虚拟反向 lot 消除）。
 - T5.3 ⏸ 停机成交方案定案。
 - T5.4 ✅ `008492fb` 每事件 flush + trustworthy 标记。
-- T5.5 ✅ `6a0b641d` MISMATCH/SWEEP 显式 PnL unreconciled 标记 + UI 计数。
+- T5.5 ✅ `6a0b641d` MISMATCH/SWEEP 显式 PnL unreconciled 标记 + UI 计数；复核补 session 边界清零（跨日不残留）。
 - T5.6 ⚠ roundtrip/撕裂/FIFO/journal 已锁；kill -9 中断场景属 replay 窗口。
 
 ### Phase 6（3/4 完成）
@@ -919,7 +919,7 @@ T10 Post-release 依赖 T9
 
 ### Phase 9（本地部分完成）
 - T9.1 ✅ 27 commit 全部单主题 Conventional Commits。
-- T9.2 ✅ 原生 ext4 Release；`libWtOptionCore.so.new` 已生成，md5 `d1c40e3b9b2b86a4e382909897d30ea7`。
+- T9.2 ✅ 原生 ext4 Release；`libWtOptionCore.so.new` 已生成，最新 md5 `24a2791eecd7e9057d7f51bd9a378b74`（第 2 轮复核修正后重产，以执行日志为准）。
 - T9.3 ✅ 本地门禁全绿（ctest 24/24、ABI 121=121、tsc/vitest/vite/协议/dupkeys/golden 校验）；golden replay ⏸ 待回放数据。
 - T9.4 ✅（准备）`t94-prod-config-cleanup-spec.md`：dead key 精确清单 + 保留确认 + 验证步骤 + 窗口纪律。
 - T9.5 ✅（本地部分）发布包 + md5 已产出（`release_20261211/`）；服务器侧备份/传输随窗口执行。
@@ -933,6 +933,13 @@ T10 Post-release 依赖 T9
 ### 结论
 - **可在本地执行的任务已全部完成**（Phase 1-8 代码与测试侧无遗留）。
 - 等待外部输入的项收敛为三类：①回放数据（T2.6/T2.7/T9.3 golden replay）；②业务定案 6 项（T5.3/T8.2/T3.4 键集/T4.3/riskFilters.future 键/pricer.quoting dead key 删除确认）；③发布窗口例行操作（T0.4/T0.5/T9.4 应用/T9.6-T9.8/T10.*，runbook 与 spec 均已就绪）。
+
+### 第 2 轮正确性复核修正（2026-12-11 补充）
+复核全部改动后修正 2 处隐蔽问题：
+1. **T3.5 旁路粒度**：初版 `orderIssued` 逐 ID 调用 `registerIssuedOrderIds({id})`，会丢失该函数的 `splitUnknown`（`ids.size()>1` 时跳过 overfill 比较）语义。已改为每次提交一次性传完整 `vector<uint32_t>`（OrderGateway.h / 策略 lambda / gateway 测试断言 1 次批量调用）。
+2. **T5.5 跨日残留**：`_pnlUnreconciled` 未在 session 边界清零，前一日存疑 PnL 标记会带进次日。已在 `resetPnlTrackers` 开头 `clear()`。
+3. **兼容性核查**：dist 生产配置无 `linear_model` 模型文件（predictor 默认关），T4.4 严格校验（含模型文件未知键拒绝）不影响既有部署；gateway 空腿由 `qty>0 && px>0` 守卫，不产生 qty=0 幽灵记录。
+4. **可见性修正**：此前 29 个 commit 仅存在于 worktree 分支；已 fast-forward 合并回主目录 `master`（主目录 19 个未提交改动与分支 48 个改动文件交集为空、0 触碰 `WtFutuCore`，合并前后未提交列表逐行一致）。
 
 ---
 

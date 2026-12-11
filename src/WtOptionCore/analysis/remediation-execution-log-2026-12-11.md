@@ -154,7 +154,7 @@
 | 任务 | 状态 | 结果 |
 |---|---|---|
 | T9.1 代码收口 | ✅ | 26 个 commit 全部单主题 Conventional Commits，message 含根因/修复/验证 |
-| T9.2 构建 | ✅ | 原生 ext4 Release；`libWtOptionCore.so` md5 `d1c40e3b9b2b86a4e382909897d30ea7`（2026-12-11 16:07，3.75MB）；**生产 `.so.new` 未生成**（属 T9.5 服务器窗口） |
+| T9.2 构建 | ✅ | 原生 ext4 Release；`libWtOptionCore.so` md5 `24a2791eecd7e9057d7f51bd9a378b74`（2026-12-11 16:07，3.75MB）；**生产 `.so.new` 未生成**（属 T9.5 服务器窗口） |
 | T9.3 测试门禁 | ✅ 本地可执行项 | ctest **24/24**（+param_registry/hedge_ctx_alloc）；ABI 闭包 121=121；`tsc -b` rc=0；vitest **17/17**；vite build OK；协议同步 ts-only=0；dupkeys OK；生产参数 golden errors=0/warnings=8（全部为 T9.4 清理项） |
 | T9.3 golden replay | ⛔ | 生产录流 qstream CSV 与回放数据环境本机不存在（replay.md 流程需 20260602 类实测数据）——需用户提供数据 |
 | T9.4-T9.8 | ⛔ | 生产服务器窗口（配置清理/发布包/重启/验收/回滚） |
@@ -170,4 +170,4 @@
    - **T8.2**：Scanner `params` 子树撤回或完整实现；
    - **T5.3**：停机成交闭环方案（柜台历史成交查询/私有流回放/人工对账）；
    - **T4.3**：`vol_change_bps` 语义定案（真实现 or 重命名 abs_ema_slope_bps）。
-3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `d1c40e3b9b2b86a4e382909897d30ea7`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。
+3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `24a2791eecd7e9057d7f51bd9a378b74`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。

@@ -1483,12 +1483,11 @@ void HftOptionStrategy::setupPricer()
                 return executeCancel(code);
             },
             [this](const std::string& code, bool isBuy, double price,
-                   uint32_t qty, uint32_t localid) {
-                // T3.5 (remediation): gateway-internal split legs / submitLeg
-                // collapse to ids[0] — the overflow localids must still enter
-                // the issued registry (OQM/journal/UI), exactly like the
-                // submitOrder path does via OTG's m_orderIssuedFn loop.
-                registerIssuedOrderIds(code, {localid}, price, qty, isBuy);
+                   uint32_t qty, const std::vector<uint32_t>& ids) {
+                // T3.5 (remediation): pass the FULL id vector — preserves
+                // registerIssuedOrderIds' splitUnknown overfill semantics
+                // (ids.size() > 1) and single-call idempotent registration.
+                registerIssuedOrderIds(code, ids, price, qty, isBuy);
             }
         });
     // 2026-12-09: send-style / venue routing — resolved AT SEND TIME, fully
@@ -3864,6 +3863,10 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         }
     };
     H.resetPnlTrackers = [this]() {
+        // T5.5 (remediation audit fix): clear last session's unreconciled
+        // flags before this session's reset+checkpoint-restore — a prior
+        // day's suspect PnL must not linger into a new trading day.
+        _pnlUnreconciled.clear();
         // B20b: reset per-instrument PnL ledgers at the session boundary.
         // P1-5: seed the carried position + last known preClose.
         // User rule (2026-12-07): codes whose ticks carry no preClose have

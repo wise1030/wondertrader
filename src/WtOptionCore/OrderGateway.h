@@ -31,15 +31,15 @@ public:
     /// volume — the sweep path bypasses the OQM canCancel() gate entirely
     /// and confirm-time counting let contracts blow past the daily cap.
     using CancelAllFn = std::function<uint32_t(const std::string& code)>;
-    /// T3.5 (remediation): invoked for EVERY localid produced by the
-    /// gateway's internal submissions — submitQuote split legs and submitLeg
-    /// collapse multiple ids to ids[0], but a split leg (qty above the
-    /// per-order unit / action-rule clip, TraderAdapter::buy loops
-    /// openLong/openShort) leaves real orders at the venue. Without this
-    /// callback those ids never reach the issued registry / journal / UI:
-    /// ghost orders outside OQM state tracking.
+    /// T3.5 (remediation): invoked ONCE per internal submission with the FULL
+    /// id vector produced — submitQuote split legs and submitLeg collapse
+    /// multiple ids to ids[0], but a split leg (qty above the per-order unit /
+    /// action-rule clip, TraderAdapter::buy loops openLong/openShort) leaves
+    /// real orders at the venue. The full vector preserves the caller's
+    /// `splitUnknown` overfill semantics (ids.size() > 1) AND batch-register
+    /// idempotency in registerIssuedOrderIds.
     using OrderIssuedFn = std::function<void(const std::string& code, bool isBuy,
-        double price, uint32_t qty, uint32_t localid)>;
+        double price, uint32_t qty, const std::vector<uint32_t>& localids)>;
 
     struct Handlers {
         SubmitQuoteFn submitQuote;
@@ -128,14 +128,13 @@ public:
     }
 
 private:
-    /// T3.5: report every non-zero localid from a gateway-internal submission.
+    /// T3.5: report the full id vector from a gateway-internal submission.
     /// The public submitOrder path is NOT reported here — its caller (OTG
     /// SendSingleFn) already loops the full id vector into the registry.
     void reportIssued(const std::string& code, bool isBuy, double price,
                       uint32_t qty, const std::vector<uint32_t>& ids) const {
-        if (!m_handlers.orderIssued) return;
-        for (uint32_t id : ids)
-            if (id != 0) m_handlers.orderIssued(code, isBuy, price, qty, id);
+        if (!m_handlers.orderIssued || ids.empty()) return;
+        m_handlers.orderIssued(code, isBuy, price, qty, ids);
     }
 
     SendStyle sendStyle(const std::string& code) const {
