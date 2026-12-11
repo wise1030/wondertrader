@@ -44,6 +44,27 @@ bool LinearModelDirectionPredictor::init(wtp::WTSVariant* cfg)
         return false;
     }
 
+    // T4.4 (remediation): the model file carries ONLY the model spec —
+    // version/weights/signal/desc/bias_bps/output_ema_sec. Any other key
+    // (e.g. a runtime gate like min_confidence, which is IGNORED here) is a
+    // hard error: a silently-ignored key is exactly the D3/D5 drift class.
+    {
+        static const char* allowed[] = {"version", "weights", "signal", "desc",
+                                        "bias_bps", "output_ema_sec"};
+        for (const auto& name : mf->memberNames()) {
+            bool known = false;
+            for (const char* k : allowed)
+                if (name == k) { known = true; break; }
+            if (!known) {
+                WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                    "linear_model '{}': unknown model-file key '{}' (runtime gates "
+                    "belong in predictor params, not the model file)", path, name);
+                mf->release();
+                return false;
+            }
+        }
+    }
+
     // Build the effective params node: model-file factors+weights+bias/ema,
     // runtime gates from main config.
     WTSVariant* eff = WTSVariant::createObject();
@@ -69,17 +90,57 @@ bool LinearModelDirectionPredictor::init(wtp::WTSVariant* cfg)
             ok = false;
             break;
         }
+        // T4.4 (remediation): the model file is the factor spec — a missing
+        // or invalid scale_bps/clip_abs/fast_sec is a hard error, NOT a
+        // silent default (previously 5.0/3.0/20.0 were quietly substituted).
+        const double fastSec = s->has("fast_sec") ? s->getDouble("fast_sec") : 0.0;
+        const double scaleBps = s->has("scale_bps") ? s->getDouble("scale_bps") : 0.0;
+        const double clipAbs = s->has("clip_abs") ? s->getDouble("clip_abs") : 0.0;
+        const double weight = weights->get(i)->asDouble();
+        if (!s->has("fast_sec") || !std::isfinite(fastSec) || fastSec <= 0.01) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "linear_model '{}': signal[{}] ({}) fast_sec missing/non-finite/<=0.01",
+                path, i, ftype);
+            ok = false; break;
+        }
+        if (!s->has("scale_bps") || !std::isfinite(scaleBps) || scaleBps <= 0.0) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "linear_model '{}': signal[{}] ({}) scale_bps missing/non-finite/<=0",
+                path, i, ftype);
+            ok = false; break;
+        }
+        if (!s->has("clip_abs") || !std::isfinite(clipAbs) || clipAbs <= 0.0) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "linear_model '{}': signal[{}] ({}) clip_abs missing/non-finite/<=0",
+                path, i, ftype);
+            ok = false; break;
+        }
+        if (!std::isfinite(weight)) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "linear_model '{}': weights[{}] not finite", path, i);
+            ok = false; break;
+        }
         WTSVariant* f = WTSVariant::createObject();
         f->append("type", ftype.c_str());
-        f->append("fast_sec", s->has("fast_sec") ? s->getDouble("fast_sec") : 20.0);
-        f->append("scale_bps", s->has("scale_bps") ? s->getDouble("scale_bps") : 5.0);
-        f->append("clip_abs", s->has("clip_abs") ? s->getDouble("clip_abs") : 3.0);
-        f->append("weight", weights->get(i)->asDouble());
+        f->append("fast_sec", fastSec);
+        f->append("scale_bps", scaleBps);
+        f->append("clip_abs", clipAbs);
+        f->append("weight", weight);
         factors->append(f);
     }
+    // T4.4: runtime gates from the main config must be finite/in-range —
+    // checked by LinearComboDirectionPredictor::initStrict below.
     if (ok) {
         eff->append("factors", factors);   // eff owns factors after append
-        ok = LinearComboDirectionPredictor::init(eff);
+        ok = LinearComboDirectionPredictor::initStrict(eff);
+        // T4.4: second check — materialized factor count must equal the
+        // weights count (a strict-init drop or a wrapper bug must not pass).
+        if (ok && factors->size() != weights->size()) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "linear_model '{}': materialized factor count {} != weights count {}",
+                path, factors->size(), weights->size());
+            ok = false;
+        }
     } else {
         factors->release();
     }
@@ -87,7 +148,8 @@ bool LinearModelDirectionPredictor::init(wtp::WTSVariant* cfg)
     if (ok) {
         // T4.5 (remediation): model artifact audit trail — absolute path +
         // SHA256 content fingerprint + declared version, so a live process
-        // can be tied to the exact model file it loaded.
+        // can be tied to the exact model file it loaded. Logs the ACTUAL
+        // materialized factor count (not the raw signal array size).
         std::string absPath = path;
         std::string sha = Sha256::hexOfFile(path.c_str());
         try {
@@ -95,7 +157,7 @@ bool LinearModelDirectionPredictor::init(wtp::WTSVariant* cfg)
         } catch (...) { /* relative path stays */ }
         WTSLogger::log_by_cat("om_signal", LL_INFO,
             "linear_model loaded '{}' [sha256={} version={}] ({} factors, weights matched)",
-            absPath, sha.empty() ? "UNAVAILABLE" : sha, version, signal->size());
+            absPath, sha.empty() ? "UNAVAILABLE" : sha, version, factors->size());
     }
     eff->release();   // releases owned children (incl. factors)
     mf->release();

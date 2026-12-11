@@ -282,6 +282,88 @@ static void test_sha256_vectors()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Test (T4.4, remediation): linear_model STRICT validation — a bad model
+// file or out-of-range runtime gate is a hard load failure, never a silent
+// default substitution or skipped factor.
+// ============================================================================
+static void test_linear_model_strict_validation()
+{
+    std::cout << "=== test_linear_model_strict_validation ===" << std::endl;
+
+    auto loadModel = [](const std::string& body,
+                        const std::string& runtimeParams = "") -> bool {
+        static int caseId = 0;
+        const std::string path = "/tmp/opencode/test_lm_strict_" + std::to_string(++caseId) + ".yaml";
+        { std::ofstream f(path); f << body; }
+        WTSVariant* cfg = WTSVariant::createObject();
+        cfg->append("model_file", path.c_str());
+        // runtimeParams: "key:value;" pairs appended as numeric gates
+        if (!runtimeParams.empty()) {
+            size_t pos = 0;
+            while (pos < runtimeParams.size()) {
+                size_t semi = runtimeParams.find(';', pos);
+                if (semi == std::string::npos) semi = runtimeParams.size();
+                const std::string kv = runtimeParams.substr(pos, semi - pos);
+                const size_t colon = kv.find(':');
+                if (colon != std::string::npos)
+                    cfg->append(kv.substr(0, colon).c_str(),
+                                std::atof(kv.substr(colon + 1).c_str()));
+                pos = semi + 1;
+            }
+        }
+        auto pred = DirectionPredictor::create("linear_model");
+        const bool ok = pred && pred->init(cfg);
+        cfg->release();
+        return ok;
+    };
+
+    const std::string goodFactors =
+        "version: 1\n"
+        "signal:\n"
+        "  - { type: ema_slope_bps, fast_sec: 5, scale_bps: 4.0, clip_abs: 3.0 }\n"
+        "weights: [1.0]\n";
+
+    // 1) missing scale_bps → refuse (was silently defaulted to 5.0)
+    ASSERT_TRUE(!loadModel(
+        "version: 1\nsignal:\n"
+        "  - { type: ema_slope_bps, fast_sec: 5, clip_abs: 3.0 }\nweights: [1.0]\n"));
+
+    // 2) negative clip_abs → refuse (was silently clamped to 3.0)
+    ASSERT_TRUE(!loadModel(
+        "version: 1\nsignal:\n"
+        "  - { type: ema_slope_bps, fast_sec: 5, scale_bps: 4.0, clip_abs: -1.0 }\n"
+        "weights: [1.0]\n"));
+
+    // 3) missing fast_sec → refuse (was silently defaulted to 20.0)
+    ASSERT_TRUE(!loadModel(
+        "version: 1\nsignal:\n"
+        "  - { type: ema_slope_bps, scale_bps: 4.0, clip_abs: 3.0 }\nweights: [1.0]\n"));
+
+    // 4) unknown factor type → refuse (was silently skipped in linear_combo)
+    ASSERT_TRUE(!loadModel(
+        "version: 1\nsignal:\n"
+        "  - { type: no_such_factor, fast_sec: 5, scale_bps: 4.0, clip_abs: 3.0 }\n"
+        "weights: [1.0]\n"));
+
+    // 5) unknown model-file key (runtime gate misplaced into the model file)
+    //    must refuse — a silently-ignored key is the D3/D5 drift class.
+    ASSERT_TRUE(!loadModel(goodFactors +
+        "min_confidence: 1.5\n"));
+
+    // 5b) out-of-range runtime gate on the MAIN config: min_confidence > 1
+    //     must refuse (strict gate validation).
+    ASSERT_TRUE(!loadModel(goodFactors, "min_confidence:1.5;"));
+
+    // 6) max_abs_bps <= 0 (runtime gate) must refuse.
+    ASSERT_TRUE(!loadModel(goodFactors, "max_abs_bps:0.0;"));
+
+    // 7) a fully-specified valid model + in-range gates still load.
+    ASSERT_TRUE(loadModel(goodFactors, "min_confidence:0.5;"));
+
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config-driven signal/predictor tests\n";
@@ -291,6 +373,7 @@ int main()
     test_linear_model_file();
     test_signalhost_load_error_states();
     test_sha256_vectors();
+    test_linear_model_strict_validation();
     std::cout << "All signal/predictor config tests passed\n";
     return 0;
 }

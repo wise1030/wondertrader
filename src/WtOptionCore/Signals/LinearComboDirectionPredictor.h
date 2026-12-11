@@ -34,12 +34,21 @@ class LinearComboDirectionPredictor : public DirectionPredictor {
 public:
     const std::string& getName() const override { return m_name; }
     bool init(wtp::WTSVariant* cfg) override;
+    /// T4.4 (remediation): strict validation path used by `linear_model` —
+    /// unknown factor types, missing/invalid scale_bps|clip_abs|weight,
+    /// non-finite gates and an empty factor list are hard ERRORS (no silent
+    /// clamping to defaults, no auto-added default factor, no skipped
+    /// factors). `init()` keeps the tolerant legacy behavior for the direct
+    /// `linear_combo` config path.
+    bool initStrict(wtp::WTSVariant* cfg);
     void onUnderlyingTick(double nowSec, double price) override;
     DirectionForecast forecast(double nowSec) const override;
     double diagSignalBps() const override { return m_predEma.isOK() ? m_predEma.getMean() : 0.0; }
     double diagNoiseBps() const override { return m_absEma.isOK() ? m_absEma.getMean() : 0.0; }
 
 private:
+    bool initImpl(wtp::WTSVariant* cfg, bool strict);
+
     struct Factor {
         std::string type = "ema_slope_bps";
         double weight = 1.0;
