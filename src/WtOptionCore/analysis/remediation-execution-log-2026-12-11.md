@@ -101,7 +101,16 @@
 
 **T7.2 机制实证**：本阶段公共头变更后，旧测试二进制在 ctest 中被 ABI 自检正确拦截（15 failed），全量重编后 21/21 通过——防陈旧机制按设计工作。
 
-## Phase 4-10：待执行
+## Phase 4：Predictor / 模型 artifact / 校准（部分完成）
+
+| 任务 | 状态 | commit | 关键结果 |
+|---|---|---|---|
+| T4.1 init 失败不吞掉 | ✅ | `a9f00ef0` | init false → 不保存实例/不打 loaded；`dirPredictorLoadError()` 显式 load_error 状态；策略启动输出 Predictor state 三态 |
+| T4.5 模型 artifact 治理 | ✅（基础） | `a9f00ef0` | linear_model 日志带绝对路径+SHA256（FIPS 180-4 四向量验证）+版本号；签名/manifest 归 17.3 技术债 |
+| T4.2 显式状态机 | ⚠ 部分 | `a9f00ef0` | load_error/not_configured/ready 已实现（日志+访问器）；warming_up/stale/low_confidence 细分与 UI 展示归 T6.1 |
+| T4.3/T4.4/T4.6/T4.7 | ⛔ | — | 待执行（vol_change_bps 语义定案、linear_model 严格校验、校准闭环、全量 predictor 测试） |
+
+## Phase 5-10：待执行
 - Phase 3（OQM/OrderGateway/futures 风控）、Phase 4（predictor）、Phase 5（PnL）、Phase 6（UI）、Phase 7（ABI）、Phase 8（可维护性）、Phase 9（发布）、Phase 10（上线监控）尚未开始。
 - 注意：**本分支不在生产部署**——Phase 9 发布/重启/回滚各项均需生产服务器访问，属用户侧操作。
 
