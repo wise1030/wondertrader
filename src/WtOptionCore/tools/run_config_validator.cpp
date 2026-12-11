@@ -41,11 +41,16 @@ int main(int argc, char** argv)
 		return 2;
 	}
 
-	wt_option::ConfigValidator::validateStructure(root);
-	wt_option::ConfigValidator::validate(root);
-	wt_option::ConfigValidator::validateSignals(root);
+	wt_option::ValidationResult res;
+	res.merge(wt_option::ConfigValidator::validateStructure(root));
+	res.merge(wt_option::ConfigValidator::validate(root));
+	res.merge(wt_option::ConfigValidator::validateSignals(root));
+
+	// Structured summary (T1.1): issues were already printed by the validator's
+	// console sink; counts come from the structured result, not log parsing.
+	fprintf(stderr, "[CONFIG-VALIDATION] %s\n", res.summaryLine().c_str());
 
 	WTSLogger::stop();
 	root->release();
-	return 0;
+	return res.ok() ? 0 : 1;
 }

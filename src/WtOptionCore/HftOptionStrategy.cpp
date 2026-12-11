@@ -661,9 +661,36 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     // 2026-11-25: plus required-section structural check (dropped `pricer:` header).
     // P0-4: plus per-signal-type param whitelist (signals is a dynamic section
     // the generic walker skips).
-    wt_option::ConfigValidator::validateStructure(cfg);
-    wt_option::ConfigValidator::validate(cfg);
-    wt_option::ConfigValidator::validateSignals(cfg);
+    // T1.1 (remediation 2026-12-11): structured ValidationResult; summary is
+    // printed to stderr (independent of WTSLogger — whose default LL_NONE
+    // level silently swallows all validator warnings, confirmed in Phase 0);
+    // `config_strict: true` turns any ERROR into an init failure.
+    {
+        _lastCfgValidation = wt_option::ConfigValidator::validateStructure(cfg);
+        _lastCfgValidation.merge(wt_option::ConfigValidator::validate(cfg));
+        _lastCfgValidation.merge(wt_option::ConfigValidator::validateSignals(cfg));
+
+        fprintf(stderr, "[CONFIG-VALIDATION] %s\n",
+            _lastCfgValidation.summaryLine().c_str());
+        for (const auto& is : _lastCfgValidation.issues) {
+            fprintf(stderr, "[CONFIG-VALIDATION] %s %s: %s\n",
+                is.severity == wt_option::ValidationIssue::ERROR ? "ERROR" : "WARN",
+                is.code.c_str(), is.message.c_str());
+        }
+        WTSLogger::log_by_cat("om_cmd", _lastCfgValidation.errorCount > 0 ? LL_ERROR : LL_INFO,
+            "ConfigDiagnostics summary (schema walk): {}",
+            _lastCfgValidation.summaryLine());
+
+        const bool strict = cfg->has("config_strict") && cfg->getBoolean("config_strict");
+        if (strict && !_lastCfgValidation.ok()) {
+            WTSLogger::log_by_cat("om_cmd", LL_ERROR,
+                "config_strict=true: {} validation errors — startup ABORTED",
+                _lastCfgValidation.errorCount);
+            fprintf(stderr, "[CONFIG-VALIDATION] strict mode: init ABORTED (%d errors)\n",
+                _lastCfgValidation.errorCount);
+            return false;
+        }
+    }
     return true;
 }
 

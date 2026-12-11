@@ -23,6 +23,7 @@
 #include "OptionAsyncEventProcessor.h"
 #include "OptionTimeService.h"
 #include "OptionConfigLoader.h"
+#include "ConfigValidator.h"   // T1.1: ValidationResult member for UI/startup
 #include "LatencyHistogram.h"
 #include "AsyncVolFitter.h"
 #include "OrderGateway.h"
@@ -565,6 +566,9 @@ private:
     // by default: backtest loads the same .so untouched.
     wt_option::UiBridge::Config _uiCfg;
     std::unique_ptr<wt_option::UiBridge> _uiBridge;
+    // T1.1 (remediation): last startup validation result — UI snapshot surface
+    // (T6) reads this; kept even when strict mode is off.
+    wt_option::ValidationResult _lastCfgValidation;
     // Worker-thread flags consumed by on_batch_complete (never locked).
     bool _uiForceSnapshot = false;
     bool _uiFillsPending = false;

@@ -8,6 +8,12 @@
  *
  * The schema is a static name→child-set table; it intentionally does NOT try
  * to be a full type system — its job is catching typos and stale configs.
+ *
+ * T1.1 (remediation 2026-12-11): the three validators now return a structured
+ * ValidationResult (severity/path/key/code/message + counters) so callers can
+ * gate startup (strict/fail-fast) and tests can assert on issues instead of
+ * parsing logs.  Log output is kept unchanged.  Depth overflow is now an
+ * explicit ERROR instead of a silent stop ("假通过" eliminated).
  */
 #pragma once
 
@@ -15,12 +21,62 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "WTSVariant.hpp"
 #include "WTSLogger.h"
 #include "ComponentSchemas.h"
 
 namespace wt_option {
+
+struct ValidationIssue {
+    enum Severity { WARN, ERROR };
+    Severity severity;
+    std::string path;
+    std::string key;
+    std::string code;
+    std::string message;
+};
+
+struct ValidationResult {
+    std::vector<ValidationIssue> issues;
+    int errorCount      = 0;
+    int warningCount    = 0;
+    int unknownCount    = 0;
+    int deprecatedCount = 0;
+
+    bool ok() const { return errorCount == 0; }
+
+    void add(ValidationIssue::Severity sev, const std::string& codeIn,
+             const std::string& pathIn, const std::string& keyIn,
+             const std::string& msg) {
+        issues.push_back(ValidationIssue{sev, pathIn, keyIn, codeIn, msg});
+        if (sev == ValidationIssue::ERROR) ++errorCount;
+        else ++warningCount;
+        if (codeIn == "unknown_key" || codeIn == "unknown_signal_type" ||
+            codeIn == "unknown_signal_param")
+            ++unknownCount;
+        if (codeIn == "deprecated_key")
+            ++deprecatedCount;
+    }
+
+    void merge(const ValidationResult& o) {
+        issues.insert(issues.end(), o.issues.begin(), o.issues.end());
+        errorCount      += o.errorCount;
+        warningCount    += o.warningCount;
+        unknownCount    += o.unknownCount;
+        deprecatedCount += o.deprecatedCount;
+    }
+
+    /// One-line summary for startup banners / UI.
+    std::string summaryLine() const {
+        char buf[160];
+        snprintf(buf, sizeof(buf),
+            "errors=%d warnings=%d unknown=%d deprecated=%d",
+            errorCount, warningCount, unknownCount, deprecatedCount);
+        return std::string(buf);
+    }
+};
 
 class ConfigValidator {
 public:
@@ -35,7 +91,8 @@ public:
                     "pricerType","wgt_vegaflow","wgt_frontfut_skew","wgt_deltaflow",
                     "wgt_atmsig","wgt_rollema","sticky_base","improve_retreat_ratio",
                     "gammascalp","delta_hedge","fillAttribution","scannerThrottle","ui",
-                    "panic","positionGuard","alpha","predictor" } },
+                    "panic","positionGuard","alpha","predictor",
+                    "config_strict" } },   // T1.1: strict/fail-fast switch (default off)
             // P0-4: explicit alpha architecture (alpha.mode/caps) + P3 predictor —
             // without these the validator flagged its own new config as UNKNOWN.
             { "panic", { "enable_fill_price_checker" } },
@@ -72,9 +129,10 @@ public:
         return s;
     }
 
-    /// Recursively validate `cfg`. `path` is the section path ("" = root).
-    /// Arrays are validated element-wise for known array-of-object sections.
-    static void validateStructure(wtp::WTSVariant* cfg) {
+    /// Required-section structural check (dropped `pricer:` header incident).
+    static ValidationResult validateStructure(wtp::WTSVariant* cfg) {
+        ValidationResult out;
+        if (!cfg) return out;
         // 2026-11-25 follow-up (config patch incident): a swallowed section
         // header (e.g. `pricer:`) silently DEMOTES every following key into
         // the previous section — the pricer then runs on defaults while the
@@ -83,12 +141,15 @@ public:
         static const char* required[] = {"pricer", "expiries", "orderManager"};
         for (const char* sec : required) {
             if (!cfg->has(sec)) {
-                WTSLogger::log_by_cat("om_cmd", LL_ERROR,
-                    "CONFIG-STRUCTURE: required section '{}' MISSING — keys below it "
-                    "are silently demoted into the previous section. Fix the YAML "
-                    "(the section header was likely dropped by a config patch).", sec);
+                std::string msg = std::string("CONFIG-STRUCTURE: required section '") + sec +
+                    "' MISSING — keys below it are silently demoted into the previous "
+                    "section. Fix the YAML (the section header was likely dropped by a "
+                    "config patch).";
+                out.add(ValidationIssue::ERROR, "missing_required_section", "", sec, msg);
+                WTSLogger::log_by_cat("om_cmd", LL_ERROR, "{}", msg);
             }
         }
+        return out;
     }
 
     /// P0-4: per-signal-type parameter whitelist.  The generic walker skips
@@ -111,10 +172,11 @@ public:
         return m;
     }
 
-    static void validateSignals(wtp::WTSVariant* cfg) {
-        if (!cfg) return;
+    static ValidationResult validateSignals(wtp::WTSVariant* cfg) {
+        ValidationResult out;
+        if (!cfg) return out;
         wtp::WTSVariant* sigCfg = cfg->get("signals");
-        if (!sigCfg) return;
+        if (!sigCfg) return out;
         const auto& sch = signalParamSchema();
         for (const char* group : {"alpha", "risk"}) {
             wtp::WTSVariant* arr = sigCfg->get(group);
@@ -123,8 +185,12 @@ public:
                 wtp::WTSVariant* item = arr->get(i);
                 if (!item || item->type() != wtp::WTSVariant::VT_Object) continue;
                 if (!item->has("type")) {
+                    char buf[128];
+                    snprintf(buf, sizeof(buf), "signals.%s[%u] has no 'type' key", group, i);
+                    out.add(ValidationIssue::WARN, "missing_signal_type",
+                            "signals", std::string(group) + "[" + std::to_string(i) + "]", buf);
                     WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                        "ConfigValidator: signals.{}[{}] has no 'type' key", group, i);
+                        "ConfigValidator: {}", buf);
                     continue;
                 }
                 const char* type = item->getCString("type");
@@ -132,27 +198,61 @@ public:
                 if (sit == sch.end()) {
                     // Unknown types are also caught by setupSignals (factory);
                     // warn here so the config review sees it at validation time.
+                    char buf[192];
+                    snprintf(buf, sizeof(buf),
+                        "signals.%s[%u] unknown signal type '%s' (not in validator "
+                        "whitelist — new plugin or typo?)", group, i,
+                        type ? type : "");
+                    out.add(ValidationIssue::WARN, "unknown_signal_type",
+                            "signals", std::string(group) + "[" + std::to_string(i) + "]", buf);
                     WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                        "ConfigValidator: signals.{}[{}] unknown signal type '{}' "
-                        "(not in validator whitelist — new plugin or typo?)", group, i, type);
+                        "ConfigValidator: {}", buf);
                     continue;
                 }
                 wtp::WTSVariant* params = item->get("params");
                 if (!params || params->type() != wtp::WTSVariant::VT_Object) continue;
                 for (const auto& name : params->memberNames()) {
                     if (sit->second.count(name) == 0) {
+                        char buf[224];
+                        snprintf(buf, sizeof(buf),
+                            "UNKNOWN param '%s' for signal '%s' (signals.%s[%u]) — "
+                            "silently ignored by the loader (typo?)",
+                            name.c_str(), type, group, i);
+                        out.add(ValidationIssue::WARN, "unknown_signal_param",
+                                "signals." + std::string(group) + "[]", name, buf);
                         WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                            "ConfigValidator: UNKNOWN param '{}' for signal '{}' "
-                            "(signals.{}[{}]) — silently ignored by the loader (typo?)",
-                            name, type, group, i);
+                            "ConfigValidator: {}", buf);
                     }
                 }
             }
         }
+        return out;
     }
 
-    static void validate(wtp::WTSVariant* cfg, const std::string& path = "", int depth = 0) {
-        if (!cfg || depth > 8) return;
+    /// Public entry: full recursive walk with a fresh ValidationResult.
+    static ValidationResult validate(wtp::WTSVariant* cfg) {
+        ValidationResult out;
+        validateWalk(cfg, "", 0, out);
+        return out;
+    }
+
+private:
+    static void validateWalk(wtp::WTSVariant* cfg, const std::string& path, int depth,
+                             ValidationResult& out) {
+        if (!cfg) return;
+        // T1.1: depth limit no longer silently truncates — an explicit ERROR is
+        // recorded once at the cut-off point (deeply nested config would
+        // otherwise be "validated" while only partially inspected).
+        if (depth > 8) {
+            if (depth == 9) {
+                out.add(ValidationIssue::ERROR, "depth_overflow", path, "",
+                    "config nesting exceeds depth 8 — subtree NOT validated "
+                    "(explicit cut-off, no silent pass)");
+                WTSLogger::log_by_cat("om_cmd", LL_ERROR,
+                    "ConfigValidator: {}", out.issues.back().message);
+            }
+            return;
+        }
         if (cfg->type() != wtp::WTSVariant::VT_Object &&
             cfg->type() != wtp::WTSVariant::VT_Array)
             return;
@@ -171,20 +271,25 @@ public:
                 const bool known = compKeys ? (compKeys->count(name) > 0)
                                             : (sit != sch.end() && sit->second.count(name) > 0);
                 if (!known && !dynamic_section) {
+                    std::string sect = path.empty() ? "<root>" : path;
+                    char buf[192];
+                    snprintf(buf, sizeof(buf),
+                        "UNKNOWN key '%s' in section '%s' (ignored by loader?)",
+                        name.c_str(), sect.c_str());
+                    out.add(ValidationIssue::WARN, "unknown_key", sect, name, buf);
                     WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                        "ConfigValidator: UNKNOWN key '{}' in section '{}' (ignored by loader?)",
-                        name, path.empty() ? "<root>" : path);
+                        "ConfigValidator: {}", buf);
                 }
                 wtp::WTSVariant* child = cfg->get(name.c_str());
                 if (!child) continue;
                 std::string child_path = path.empty() ? name : path + "." + name;
                 if (child->type() == wtp::WTSVariant::VT_Object) {
-                    validate(child, child_path, depth + 1);
+                    validateWalk(child, child_path, depth + 1, out);
                 } else if (child->type() == wtp::WTSVariant::VT_Array) {
                     for (uint32_t i = 0; i < child->size(); ++i) {
                         wtp::WTSVariant* elem = child->get(i);
                         if (elem && elem->type() == wtp::WTSVariant::VT_Object)
-                            validate(elem, child_path + "[]", depth + 1);
+                            validateWalk(elem, child_path + "[]", depth + 1, out);
                     }
                 }
             }

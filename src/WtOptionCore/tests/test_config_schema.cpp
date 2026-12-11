@@ -143,11 +143,112 @@ static void test_production_style_zero_false_positives()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Test 3 (T1.1, remediation): structured ValidationResult — counts, path,
+// severity and codes asserted directly instead of via logs.
+// ============================================================================
+static void test_structured_validation_result()
+{
+    std::cout << "=== test_structured_validation_result ===" << std::endl;
+
+    // a) missing required sections → ERROR issues with code+key
+    {
+        WTSVariant* root = WTSVariant::createObject();
+        root->append("exchange", "SHFE");
+        auto res = ConfigValidator::validateStructure(root);
+        ASSERT_EQ(res.errorCount, 3);
+        ASSERT_EQ(res.warningCount, 0);
+        ASSERT_TRUE(res.ok() == false);
+        int found = 0;
+        for (const auto& is : res.issues) {
+            ASSERT_TRUE(is.severity == ValidationIssue::ERROR);
+            ASSERT_TRUE(is.code == "missing_required_section");
+            if (is.key == "pricer" || is.key == "expiries" || is.key == "orderManager")
+                ++found;
+        }
+        ASSERT_EQ(found, 3);
+        root->release();
+    }
+
+    // b) unknown root key → WARN unknown_key, exact path/key
+    {
+        WTSVariant* root = WTSVariant::createObject();
+        root->append("exchange", "SHFE");
+        root->append("pricer", WTSVariant::createObject());
+        root->append("expiries", WTSVariant::createArray());
+        root->append("orderManager", WTSVariant::createObject());
+        root->append("confg_strict", true);   // typo
+        auto res = ConfigValidator::validate(root);
+        ASSERT_EQ(res.errorCount, 0);
+        ASSERT_EQ(res.unknownCount, 1);
+        ASSERT_TRUE(res.ok());   // warnings only → ok()
+        const auto& is = res.issues[0];
+        ASSERT_TRUE(is.severity == ValidationIssue::WARN);
+        ASSERT_TRUE(is.code == "unknown_key");
+        ASSERT_TRUE(is.path == "<root>");
+        ASSERT_TRUE(is.key == "confg_strict");
+        root->release();
+    }
+
+    // c) depth overflow → exactly one explicit ERROR, no silent pass
+    {
+        WTSVariant* root = WTSVariant::createObject();
+        root->append("pricer", WTSVariant::createObject());
+        root->append("expiries", WTSVariant::createArray());
+        root->append("orderManager", WTSVariant::createObject());
+        WTSVariant* cur = root;
+        const char* chain[] = {"l1","l2","l3","l4","l5","l6","l7","l8","l9","l10"};
+        for (const char* k : chain) {
+            WTSVariant* next = WTSVariant::createObject();
+            cur->append(k, next);
+            cur = next;
+        }
+        cur->append("totally_bogus_leaf", 1);   // beyond depth 8 — must not pass silently
+        auto res = ConfigValidator::validate(root);
+        int depthErrs = 0;
+        for (const auto& is : res.issues)
+            if (is.code == "depth_overflow") {
+                ++depthErrs;
+                ASSERT_TRUE(is.severity == ValidationIssue::ERROR);
+            }
+        ASSERT_EQ(depthErrs, 1);
+        ASSERT_EQ(res.errorCount, 1);
+        ASSERT_TRUE(res.ok() == false);
+        root->release();
+    }
+
+    // d) signal typo param → unknown_signal_param with array path
+    {
+        WTSVariant* root = WTSVariant::createObject();
+        WTSVariant* sig = WTSVariant::createObject();
+        WTSVariant* alpha = WTSVariant::createArray();
+        WTSVariant* atm = WTSVariant::createObject();
+        atm->append("type", "AtmSig");
+        WTSVariant* params = WTSVariant::createObject();
+        params->append("kappp", 1.0);   // typo of kappa
+        atm->append("params", params);
+        alpha->append(atm);
+        sig->append("alpha", alpha);
+        root->append("signals", sig);
+        auto res = ConfigValidator::validateSignals(root);
+        ASSERT_EQ(res.unknownCount, 1);
+        const auto& is = res.issues[0];
+        ASSERT_TRUE(is.severity == ValidationIssue::WARN);
+        ASSERT_TRUE(is.code == "unknown_signal_param");
+        ASSERT_TRUE(is.key == "kappp");
+        ASSERT_TRUE(is.path == "signals.alpha[]");
+        root->release();
+    }
+
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config schema single-authority tests\n";
     test_no_dual_authority();
     test_production_style_zero_false_positives();
+    test_structured_validation_result();
     std::cout << "All config schema tests passed\n";
     return 0;
 }
