@@ -1,0 +1,9 @@
+ConfigValidator: UNKNOWN key 'numLevels' in section 'pricer.quoting' (ignored by loader?)
+ConfigValidator: UNKNOWN key 'baseSpread' in section 'pricer.quoting' (ignored by loader?)
+ConfigValidator: UNKNOWN key 'baseQty' in section 'pricer.quoting' (ignored by loader?)
+ConfigValidator: GARCH key 'garch_omega' on non-GarchScanner scanner 'StrikeSpreadScanner' (scanners[0]) — read only by GarchScanner, ignored here
+ConfigValidator: GARCH key 'garch_alpha' on non-GarchScanner scanner 'StrikeSpreadScanner' (scanners[0]) — read only by GarchScanner, ignored here
+ConfigValidator: GARCH key 'garch_beta' on non-GarchScanner scanner 'StrikeSpreadScanner' (scanners[0]) — read only by GarchScanner, ignored here
+ConfigValidator: GARCH key 'warmup_returns' on non-GarchScanner scanner 'StrikeSpreadScanner' (scanners[0]) — read only by GarchScanner, ignored here
+ConfigValidator: GARCH key 'annualization_factor' on non-GarchScanner scanner 'StrikeSpreadScanner' (scanners[0]) — read only by GarchScanner, ignored here
+[CONFIG-VALIDATION] errors=0 warnings=8 unknown=3 deprecated=0

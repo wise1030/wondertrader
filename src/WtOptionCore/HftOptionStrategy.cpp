@@ -669,6 +669,7 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
         _lastCfgValidation = wt_option::ConfigValidator::validateStructure(cfg);
         _lastCfgValidation.merge(wt_option::ConfigValidator::validate(cfg));
         _lastCfgValidation.merge(wt_option::ConfigValidator::validateSignals(cfg));
+        _lastCfgValidation.merge(wt_option::ConfigValidator::validateScanners(cfg));
 
         fprintf(stderr, "[CONFIG-VALIDATION] %s\n",
             _lastCfgValidation.summaryLine().c_str());

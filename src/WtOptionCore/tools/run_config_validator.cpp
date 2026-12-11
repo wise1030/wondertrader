@@ -45,6 +45,7 @@ int main(int argc, char** argv)
 	res.merge(wt_option::ConfigValidator::validateStructure(root));
 	res.merge(wt_option::ConfigValidator::validate(root));
 	res.merge(wt_option::ConfigValidator::validateSignals(root));
+	res.merge(wt_option::ConfigValidator::validateScanners(root));
 
 	// Structured summary (T1.1): issues were already printed by the validator's
 	// console sink; counts come from the structured result, not log parsing.

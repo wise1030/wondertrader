@@ -107,7 +107,8 @@ public:
                           "minSellPrice","maxPositionPerOption","maxTotalPosition",
                           "maxDelta","maxGamma","maxVega","maxLossPerDay",
                           "maxShortCallPerSymbol","maxShortPutPerSymbol",
-                          "maxStressLoss" } },
+                          "maxStressLoss",
+                          "pnlMarkGuardEnable","pnlMarkGuardMaxDev" } },   // T1.4 D2: real consumers
             { "optionValueWriter", { "enable","outputDir","startTime","endTime","outputPeriod" } },
             { "analysis", { "enable","interval_sec","outputDir","qstream_sec" } },
             { "delta_hedge", { "enable","threshold_delta","target_delta","max_order_size",
@@ -184,6 +185,21 @@ public:
             for (uint32_t i = 0; i < arr->size(); ++i) {
                 wtp::WTSVariant* item = arr->get(i);
                 if (!item || item->type() != wtp::WTSVariant::VT_Object) continue;
+                // T1.3 D1 takeover: entry-level keys (type/enable/params) are also
+                // validated — the generic walker no longer descends into `signals`.
+                const auto& entryKeys = schema::signalEntry();
+                for (const auto& name : item->memberNames()) {
+                    if (entryKeys.count(name) == 0) {
+                        char buf[192];
+                        snprintf(buf, sizeof(buf),
+                            "UNKNOWN key '%s' in signals.%s[%u] (entry keys: "
+                            "type/enable/params)", name.c_str(), group, i);
+                        out.add(ValidationIssue::WARN, "unknown_key",
+                                std::string("signals.") + group + "[]", name, buf);
+                        WTSLogger::log_by_cat("om_cmd", LL_WARN,
+                            "ConfigValidator: {}", buf);
+                    }
+                }
                 if (!item->has("type")) {
                     char buf[128];
                     snprintf(buf, sizeof(buf), "signals.%s[%u] has no 'type' key", group, i);
@@ -229,6 +245,56 @@ public:
         return out;
     }
 
+    /// T1.3 D1 (remediation): dedicated scanners validator — the generic walker
+    /// no longer descends into `scanners`. Mirrors ScannerConfigLoader scoping:
+    /// GARCH private knobs are only legal on GarchScanner.
+    static ValidationResult validateScanners(wtp::WTSVariant* cfg) {
+        ValidationResult out;
+        if (!cfg) return out;
+        wtp::WTSVariant* arr = cfg->get("scanners");
+        if (!arr || !arr->isArray()) return out;
+        const auto& common = schema::scannerCommon();
+        static const char* garchKeys[] = {"garch_omega", "garch_alpha", "garch_beta",
+                                          "warmup_returns", "annualization_factor"};
+        for (uint32_t i = 0; i < arr->size(); ++i) {
+            wtp::WTSVariant* item = arr->get(i);
+            if (!item || item->type() != wtp::WTSVariant::VT_Object) continue;
+            const bool isGarch =
+                item->has("type") && strcmp(item->getCString("type"), "GarchScanner") == 0;
+            std::string sect = "scanners[]";
+            for (const auto& name : item->memberNames()) {
+                if (common.count(name) > 0) {
+                    // GARCH knobs on a non-GarchScanner: legal per common whitelist,
+                    // but the loader ignores them — warn with the loader's semantics.
+                    bool isGarchKey = false;
+                    for (const char* gk : garchKeys)
+                        if (name == gk) { isGarchKey = true; break; }
+                    if (isGarchKey && !isGarch) {
+                        char buf[224];
+                        snprintf(buf, sizeof(buf),
+                            "GARCH key '%s' on non-GarchScanner scanner '%s' "
+                            "(scanners[%u]) — read only by GarchScanner, ignored here",
+                            name.c_str(),
+                            item->has("type") ? item->getCString("type") : "?", i);
+                        out.add(ValidationIssue::WARN, "garch_key_on_non_garch_scanner",
+                                sect, name, buf);
+                        WTSLogger::log_by_cat("om_cmd", LL_WARN,
+                            "ConfigValidator: {}", buf);
+                    }
+                    continue;
+                }
+                char buf[192];
+                snprintf(buf, sizeof(buf),
+                    "UNKNOWN key '%s' in scanners[%u] (ignored by loader?)",
+                    name.c_str(), i);
+                out.add(ValidationIssue::WARN, "unknown_key", sect, name, buf);
+                WTSLogger::log_by_cat("om_cmd", LL_WARN,
+                    "ConfigValidator: {}", buf);
+            }
+        }
+        return out;
+    }
+
     /// Public entry: full recursive walk with a fresh ValidationResult.
     static ValidationResult validate(wtp::WTSVariant* cfg) {
         ValidationResult out;
@@ -262,15 +328,18 @@ private:
         auto sit = sch.find(path);
 
         if (cfg->type() == wtp::WTSVariant::VT_Object) {
-            // Generic walk: WTSVariant::memberNames() is available in this tree.
-            // Skip sections whose keys are intentionally free-form (signal /
-            // scanner plugin config) to avoid false positives.
-            const bool dynamic_section = (path == "signals" || path == "scanners"
-                || path == "param_ranges");   // batch 3 (§C3): keys are param base names
+            // T1.3 D1 (remediation): signals/scanners subtrees are owned by the
+            // dedicated validators (validateSignals / validateScanners) — the
+            // generic walker neither warns nor recurses into them, so every
+            // issue is reported exactly once with loader-accurate semantics.
+            // predictor keeps generic-walk coverage via its component schemas
+            // (single authority in ComponentSchemas.h).
             for (const auto& name : cfg->memberNames()) {
+                if (path.empty() && (name == "signals" || name == "scanners"))
+                    continue;
                 const bool known = compKeys ? (compKeys->count(name) > 0)
                                             : (sit != sch.end() && sit->second.count(name) > 0);
-                if (!known && !dynamic_section) {
+                if (!known) {
                     std::string sect = path.empty() ? "<root>" : path;
                     char buf[192];
                     snprintf(buf, sizeof(buf),

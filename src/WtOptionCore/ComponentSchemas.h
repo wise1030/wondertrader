@@ -40,7 +40,11 @@ inline const KeySet& pricer() {
         "risk_shift_distort_vega", "risk_shift_max_vega",
         "risk_shift_distort_vega_vol", "risk_shift_max_vega_vol",
         "risk_shrink_start", "enable_teenie_pricing", "min_market_depth_qty",
-        "garch_weight", "trade_shock_ticks", "use_cross_expiry_corr"
+        "garch_weight", "use_cross_expiry_corr",
+        // T1.6 D4 (remediation): trade_shock_ticks removed from the config
+        // schema — it is a HOT-ONLY key (effective via SETPARAM / hot_params.json),
+        // not a config-read key; keeping it here masked that distinction.
+        "batch_validate"   // T1.4 D2: section header for pricer.batch_validate.*
     };
     return k;
 }
@@ -90,6 +94,24 @@ inline const KeySet& quoting() {
     return k;
 }
 
+/// T1.4 D2: whole-batch pre-send validation (P1 batch-4.2), consumer
+/// HftOptionStrategy.cpp — pricer.batch_validate.*.
+inline const KeySet& batchValidate() {
+    static const KeySet k = {
+        "enable", "max_exp_delta_add", "max_exp_short_add", "max_portfolio_delta"
+    };
+    return k;
+}
+
+/// T1.4 D2: UI bridge section (consumer HftOptionStrategy.cpp::init).
+inline const KeySet& uiSection() {
+    static const KeySet k = {
+        "enabled", "bind", "port", "snapshot_interval", "heartbeat",
+        "readonly", "token", "allow_remote"
+    };
+    return k;
+}
+
 inline const KeySet& gammaScalp() {
     static const KeySet k = {
         "enable", "targetGamma", "hedgeThresholdRisk", "transactionCost",
@@ -110,7 +132,8 @@ inline const KeySet& oqmCommon() {
         "cautious_flipping", "scale_factor", "enable_ioc", "right_flag",
         "presumed_dead_ttl_sec",
         // option-only keys (superset for future block is harmless, checked by loader)
-        "leave_outer_orders", "max_cancels_allowed", "hard_flat_after_n_fills"
+        "leave_outer_orders", "max_cancels_allowed", "hard_flat_after_n_fills",
+        "hard_flat_after_n_new_orders"   // T1.4 D2: real consumer OqmConfigLoader.cpp
     };
     return k;
 }
@@ -125,7 +148,8 @@ inline const KeySet& riskFilter() {
         "enabled", "max_order_size", "max_order_size_reject",
         "min_sell_price", "max_position", "max_position_mode",
         "max_cancel_soft", "max_cancel_hard", "max_new_orders_hard_flat",
-        "max_new_orders_reject", "option", "future"
+        "max_new_orders_reject", "option", "future",
+        "max_open_per_expiry_day"   // T1.4 D2: consumer HftOptionStrategy.cpp (option side)
     };
     return k;
 }
@@ -202,6 +226,7 @@ inline const KeySet& predictorDirectionParams() {
 /// Dispatch by section path. Returns nullptr when `path` is not a component section.
 inline const KeySet* forSection(const std::string& path) {
     if (path == "pricer") return &pricer();
+    if (path == "pricer.batch_validate") return &batchValidate();   // T1.4 D2
     if (path == "pricer.blackCalc") return &blackCalc();
     if (path == "pricer.blackCalc.volCurve") return &volCurve();
     if (path == "pricer.blackCalc.volCurve.fitter") return &fitter();
@@ -215,6 +240,7 @@ inline const KeySet* forSection(const std::string& path) {
     if (path == "orderManager.riskFilters") return &riskFilter();
     if (path == "orderManager.riskFilters.option" || path == "orderManager.riskFilters.future") return &riskFilter();
     if (path == "scannerThrottle") return &scannerThrottle();
+    if (path == "ui") return &uiSection();   // T1.4 D2: real consumer, not a dynamic blind spot
     if (path == "signals") return &signalsRoot();
     if (path == "signals.alpha[]" || path == "signals.risk[]") return &signalEntry();
     if (path == "predictor") return &predictor();
