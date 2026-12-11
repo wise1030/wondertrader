@@ -226,7 +226,9 @@ inline const KeySet& scannerThrottle() {
 inline const KeySet& scannerCommon() {
     static const KeySet k = {
         "type", "name", "enable", "priority", "min_edge", "delta_min",
-        "delta_max", "max_spread", "min_size", "expiryOverrides", "params"
+        "delta_max", "max_spread", "min_size", "expiryOverrides"
+        // Ch.19 #4 (finalized): generic `params` subtree withdrawn (option A).
+        // Future scanner-private knobs get a typed per-scanner schema.
         // T1.7 D5 (remediation): GARCH private keys moved out of the common
         // whitelist — they are only legal on GarchScanner (scannerGarch()).
     };

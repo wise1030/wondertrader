@@ -181,14 +181,23 @@ static void test_scanner_config_scoping()
     off->append("enable", false);
     arr->append(off);
 
+    // 5) Ch.19 #4: generic `params` subtree withdrawn → rejected
+    WTSVariant* withParams = WTSVariant::createObject();
+    withParams->append("type", "MMScanner");
+    WTSVariant* pnode = WTSVariant::createObject();
+    pnode->append("min_edge", 0.1);
+    withParams->append("params", pnode);
+    arr->append(withParams);
+
     root->append("scanners", arr);
     ParseDiagnostics diag;
     auto res = StrategyComposer::buildScanners(catalog, root, diag);
 
-    ASSERT_EQ(res.scanners.size(), static_cast<size_t>(2));
+    ASSERT_EQ(res.scanners.size(), static_cast<size_t>(3));
     ASSERT_EQ(res.skippedDisabled, 1);
-    ASSERT_EQ(diag.unknownKeys, 1);   // only MMScanner's misplaced garch_alpha
+    ASSERT_EQ(diag.unknownKeys, 2);   // misplaced garch_alpha + withdrawn params
     ASSERT_TRUE(diag.warnings[0].find("garch_alpha") != std::string::npos);
+    ASSERT_TRUE(diag.warnings[1].find("params") != std::string::npos);
 
     // 4) Custom scanner type on instance catalog — zero strategy edits
     bool customHit = false;
@@ -202,7 +211,8 @@ static void test_scanner_config_scoping()
     auto inst = catalog->createScanner("CustomScanner", cfg);
     ASSERT_TRUE(customHit && inst != nullptr);
 
-    c->release(); off->release(); m->release(); g->release(); arr->release(); root->release();
+    c->release(); off->release(); m->release(); g->release();
+    pnode->release(); withParams->release(); arr->release(); root->release();
     std::cout << "  PASS" << std::endl;
 }
 

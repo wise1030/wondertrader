@@ -37,8 +37,8 @@ public:
         m_config.delta_max = sc.delta_max;
         m_config.max_spread = sc.max_spread;
         m_config.min_size = sc.min_size;
-        if (auto it = sc.params.find("min_edge"); it != sc.params.end())
-            m_config.min_edge = it->second;
+        // Ch.19 #4: top-level `min_edge` is the single knob (generic params
+        // fallback removed).
     }
     virtual ~MMScanner() {}
 

@@ -36,18 +36,9 @@ ScannerConfig parseScannerConfig(WTSVariant* sCfg, ParseDiagnostics& diag)
     else
         checkUnknownKeys(sCfg, path, schema::scannerCommon(), diag);
 
-    if (WTSVariant* pNode = sCfg->get("params")) {
-        if (pNode->isObject()) {
-            for (const auto& k : pNode->memberNames()) {
-                WTSVariant* v = pNode->get(k.c_str());
-                if (v && (v->type() == WTSVariant::VT_Int32 || v->type() == WTSVariant::VT_Uint32
-                          || v->type() == WTSVariant::VT_Real || v->type() == WTSVariant::VT_Boolean))
-                    config.params[k] = v->asDouble();
-                else
-                    diag.warnUnknown(path + ".params", k);
-            }
-        }
-    }
+    // Ch.19 #4 (finalized): generic `params:` subtree withdrawn — it accepted
+    // arbitrary numeric keys while only MMScanner read one duplicate key.
+    // Typed top-level fields + per-scanner schemas are the only channels.
 
     if (sCfg->has("expiryOverrides")) {
         if (WTSVariant* overrides = sCfg->get("expiryOverrides")) {

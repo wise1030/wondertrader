@@ -171,10 +171,8 @@ struct ScannerConfig {
     /// Per-expiry overrides, keyed by expiry date (e.g. 202505)
     std::map<uint32_t, ScannerExpiryOverrides> expiryOverrides;
 
-    /// Step 3 (2026-12-11): scanner-private numeric params from `params:`
-    /// subtree — lets new scanners read private knobs without editing
-    /// ScannerConfig's C++ struct.
-    std::map<std::string, double> params;
+    // Ch.19 #4: generic `params` map removed (option A). Scanner-private
+    // knobs are added as typed fields (see garch_* above).
 
     /// Check if scanning is enabled for a specific expiry
     bool isExpiryEnabled(uint32_t expiry) const {
