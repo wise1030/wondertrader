@@ -526,6 +526,11 @@ private:
     uint64_t _marketStaleTimeoutMs = 3000;
     double _recoveryQuietSec = 2.0;    // 2026-12-09: post-sweep quiet window (flow-control isolation)
     double _recoverySweepTime = 0.0;   // sim-seconds when the recovery sweep was issued (0 = none)
+    // 2026-12-12 independent fix: gate the unconfirmed-tracker sweep until
+    // the broker position burst has gone quiet (SimNow midnight settlement
+    // lag), with a bounded max-wait fail-safe when checkpoint state exists.
+    double _lastPositionCbSec = 0.0;
+    double _recoverySnapshotWaitSec = 30.0;
     bool _marketStaleActive = false;
     bool isMarketFresh(uint64_t nowMs) const;
 

@@ -2144,9 +2144,22 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     const double nowAct = _timeService.nowSeconds(_ctx);
                     const bool quietElapsed = (_recoverySweepTime == 0.0) ||
                         (nowAct - _recoverySweepTime >= _recoveryQuietSec);
-                    if (!quietElapsed) {
+                    // 2026-12-12 independent fix: when checkpoint positions were
+                    // restored, do NOT sweep unconfirmed trackers until the
+                    // broker position burst has settled (or 30s fail-safe).
+                    const bool sweepReady = wt_option::ChannelRecoveryController::snapshotSweepReady(
+                        !_pnlRestoredPos.empty(), _brokerSnapshotSeen, nowAct,
+                        _recoverySweepTime, _lastPositionCbSec,
+                        _recoveryQuietSec, _recoverySnapshotWaitSec);
+                    if (!quietElapsed || !sweepReady) {
                         // stay in Recovering; retry on the next tick
                     } else {
+                    if (!_brokerSnapshotSeen && !_pnlRestoredPos.empty()) {
+                        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                            "Recovery snapshot wait hit {:.0f}s timeout with {} unconfirmed "
+                            "restored code(s) — sweeping before broker snapshot",
+                            _recoverySnapshotWaitSec, _pnlRestoredPos.size());
+                    }
                     if (_otg) _otg->resumeActive();   // 2026-12-10 (P0): never wipe manual QM_OFF
                     // FIX (2026-12-09): sweep restored codes the broker never
                     // reported during the snapshot burst — their trackers
@@ -3414,6 +3427,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // is alive — pnlSeedWindowOpen stops treating never-reported pending
         // codes as "unknown" from here on.
         _brokerSnapshotSeen = true;
+        _lastPositionCbSec = _timeService.nowSeconds(_ctx);   // burst-quiet gate
         // PositionBook is the sole authoritative store for long/short plus
         // prev/new availability; all net consumers read this same update.
         _positionBook.onBrokerPosition(code, isLong, prevol, preavail, newvol, newavail);

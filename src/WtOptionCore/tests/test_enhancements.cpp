@@ -4260,6 +4260,25 @@ void test_oqm_counter_restore() {
 // generated/*_checkpoint_<tdate>.json via _curSessionDate) actually fire on a
 // cold start instead of silently returning on _curSessionDate==0.
 // ============================================================================
+// 2026-12-12 independent fix: SWEEP must wait for the broker snapshot burst
+// when checkpoint positions were restored (the 00:16:14 production race).
+void test_snapshot_sweep_gate() {
+    std::cout << "=== test_snapshot_sweep_gate ===" << std::endl;
+    using CRC = wt_option::ChannelRecoveryController;
+    // 1) nothing restored → ready immediately (no startup latency regression)
+    ASSERT_TRUE(CRC::snapshotSweepReady(false, false, 100.0, 98.0, 0.0, 2.0, 30.0));
+    // 2) restored + snapshot NOT yet arrived at +2s → NOT ready (prod 00:16:14)
+    ASSERT_TRUE(!CRC::snapshotSweepReady(true, false, 100.0, 98.0, 0.0, 2.0, 30.0));
+    // 3) first snapshot arrived 0.5s ago, burst still streaming → NOT ready
+    ASSERT_TRUE(!CRC::snapshotSweepReady(true, true, 100.0, 98.0, 99.5, 2.0, 30.0));
+    // 4) burst quiet for 2.5s → ready
+    ASSERT_TRUE(CRC::snapshotSweepReady(true, true, 100.0, 98.0, 97.5, 2.0, 30.0));
+    // 5) snapshot never arrives → bounded 30s fail-safe fires
+    ASSERT_TRUE(!CRC::snapshotSweepReady(true, false, 127.9, 98.0, 0.0, 2.0, 30.0));
+    ASSERT_TRUE(CRC::snapshotSweepReady(true, false, 128.0, 98.0, 0.0, 2.0, 30.0));
+    std::cout << "  PASS" << std::endl;
+}
+
 void test_session_begin_hook_order() {
     std::cout << "=== test_session_begin_hook_order ===" << std::endl;
     using namespace wt_option;
@@ -4536,6 +4555,7 @@ int main() {
     test_listed_strike_finder();
     test_telemetry_bus();
     test_risk_source_registry();
+    test_snapshot_sweep_gate();
     test_session_begin_hook_order();
     test_pnl_mark_guard();
     test_pnl_limit_latch_clear();

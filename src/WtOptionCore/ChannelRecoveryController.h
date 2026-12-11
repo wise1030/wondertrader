@@ -24,6 +24,27 @@ namespace wt_option {
 
 class ChannelRecoveryController {
 public:
+    /// Independent fix (2026-12-12 production observation): on a mid-session
+    /// restart with restored checkpoint positions, the first underlying tick
+    /// can arrive BEFORE the broker position burst finishes (SimNow midnight
+    /// settlement lag: first tick at +2s, snapshots at +21..29s).  Sweeping
+    /// unconfirmed trackers at that point wipes their checkpoint cost basis
+    /// before the snapshot lands.  Wait until the snapshot burst has gone
+    /// quiet for `quietSec` — bounded by `maxWaitSec` so a silent/flat broker
+    /// can never block activation.  Nothing restored => nothing to sweep.
+    static bool snapshotSweepReady(bool restoredPending, bool snapshotSeen,
+                                   double nowSec, double sweepTimeSec,
+                                   double lastPosCbSec, double quietSec,
+                                   double maxWaitSec) {
+        if (!restoredPending) return true;
+        if (maxWaitSec > 0.0 && nowSec - sweepTimeSec >= maxWaitSec)
+            return true;
+        if (!snapshotSeen) return false;
+        if (lastPosCbSec > 0.0 && nowSec - lastPosCbSec < quietSec)
+            return false;
+        return true;
+    }
+
     /// Strategy-side dependencies of the recovery orchestration.  Every
     /// callback maps 1:1 to a pre-extraction operation; logging that does not
     /// touch strategy state stays in the component (verbatim log lines).
