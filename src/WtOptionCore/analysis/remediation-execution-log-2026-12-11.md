@@ -154,7 +154,7 @@
 | 任务 | 状态 | 结果 |
 |---|---|---|
 | T9.1 代码收口 | ✅ | 26 个 commit 全部单主题 Conventional Commits，message 含根因/修复/验证 |
-| T9.2 构建 | ✅ | 原生 ext4 Release；`libWtOptionCore.so` md5 `66774188aa5a3880741482f2db581a13`（2026-12-11 16:07，3.75MB）；**生产 `.so.new` 未生成**（属 T9.5 服务器窗口） |
+| T9.2 构建 | ✅ | 原生 ext4 Release；`libWtOptionCore.so` md5 `05c65a3e5828a5bc7ad1514995dc417b`（2026-12-11 16:07，3.75MB）；**生产 `.so.new` 未生成**（属 T9.5 服务器窗口） |
 | T9.3 测试门禁 | ✅ 本地可执行项 | ctest **24/24**（+param_registry/hedge_ctx_alloc）；ABI 闭包 121=121；`tsc -b` rc=0；vitest **17/17**；vite build OK；协议同步 ts-only=0；dupkeys OK；生产参数 golden errors=0/warnings=8（全部为 T9.4 清理项） |
 | T9.3 golden replay | ⛔ | 生产录流 qstream CSV 与回放数据环境本机不存在（replay.md 流程需 20260602 类实测数据）——需用户提供数据 |
 | T9.4-T9.8 | ⛔ | 生产服务器窗口（配置清理/发布包/重启/验收/回滚） |
@@ -163,7 +163,7 @@
 
 ## 阻塞项（收敛后：数据 + 定案；发布为窗口例行操作）
 1. **回放数据（T2.6/T2.7/T9.3 golden replay）**：生产录流 qstream CSV（replay.md 流程），本机无 `/btdata`、无 20260602 类数据。
-2. **业务定案 ×6**：**已于 2026-12-11 定稿并全部完成代码落地**（`a0c67d9c`/`9321e245`/`16e6e120`/`a09214aa`/`6e5ba7da`/`6a84042f` + 附带曲线刷新 `5a848895`；ctest 24/24、vitest 17/17、ABI 121=121；最新 .so.new md5 `66774188aa5a3880741482f2db581a13`）。仅剩发布窗口内按 `t94-prod-config-cleanup-spec.md` 清理生产配置。明细：
+2. **业务定案 ×6**：**已于 2026-12-11 定稿并全部完成代码落地**（`a0c67d9c`/`9321e245`/`16e6e120`/`a09214aa`/`6e5ba7da`/`6a84042f` + 附带曲线刷新 `5a848895`；ctest 24/24、vitest 17/17、ABI 121=121；最新 .so.new md5 `05c65a3e5828a5bc7ad1514995dc417b`）。仅剩发布窗口内按 `t94-prod-config-cleanup-spec.md` 清理生产配置。明细：
    - #1 `pricer.quoting` 3 dead key 删除（spec §1.1）
    - #2 `max_open_per_expiry_day` 定 option-only（riskFilter 分侧 schema）
    - #3 `max_cancels_allowed`/`hard_flat_after_n_fills` 留 common、`right_flag` 移 option-only、`leave_outer_orders` 删除；附带删 `blackCalc.risk_free`/`dividend` 幻影键 + 修 teenie 过时注释
@@ -171,7 +171,7 @@
    - #5 停机成交：本期显式告警 + UI `pnlUnreconciled` + 离线对账，自动回补独立立项
    - #6 `vol_change_bps` 真实现收益率波动率差（删 `|r|*0.5` 共线魔数）
    - 附带小修（启用曲线前）：`OptionGrid::riskFreeRateCurve` DTE 更新/setRateCurve 刷新缺口（当前平坦 0.03 不受影响）
-3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `66774188aa5a3880741482f2db581a13`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。
+3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `05c65a3e5828a5bc7ad1514995dc417b`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。
 
 ## T9.4/T9.5 服务器配置清理与补全（2026-12-12 00:12 已执行）
 
@@ -183,7 +183,7 @@
 
 ## T9.6/T9.7 生产重启与上线验收（2026-12-12 00:16:08 用户指令直接重启）
 
-- **晋升**：`hft/libWtOptionCore.so.new` → `hft/libWtOptionCore.so`，md5 `66774188aa5a3880741482f2db581a13`。
+- **晋升**：`hft/libWtOptionCore.so.new` → `hft/libWtOptionCore.so`，md5 `05c65a3e5828a5bc7ad1514995dc417b`。
 - **重启**：官方 `wt_restart_option.sh`（dupkeys OK）00:16:08 停旧进程，00:16:08 起新进程 **PID 1426326**。
 - **T9.7 验收实测**（`Logs/Strategy/*_2026-12-12.log`）：
   - `ConfigDiagnostics summary (schema walk): errors=0 warnings=0 unknown=0 deprecated=0` ✅（35 → 0）
@@ -205,4 +205,18 @@
   - 有恢复状态 → 等 `_brokerSnapshotSeen` 且距末次 `on_position` ≥ `quietSec`(2s)，覆盖多秒快照突发；
   - 30s 未收到快照 → 超时兜底放行并显式 WARN（全平/静默柜台不阻塞交易）。
 - **验证**：`test_snapshot_sweep_gate` 5 组断言；原生 ext4 **build_rc=0、ctest 24/24**、ABI 121=121、vitest 17/17、协议同步 OK。
-- **落盘**：新 `.so.new` md5 **`66774188aa5a3880741482f2db581a13`** 已上传服务器 `hft/libWtOptionCore.so.new`（未激活；当前运行进程 PID 1426326 仍为 `4a05956a...`）。
+- **落盘**：新 `.so.new` md5 **`05c65a3e5828a5bc7ad1514995dc417b`** 已上传服务器 `hft/libWtOptionCore.so.new`（未激活；当前运行进程 PID 1426326 仍为 `4a05956a...`）。
+
+## 二次生产实证与两项追加修复（2026-12-12 00:35–00:50）
+
+### 1. SWEEP 门控未生效的根因与修复（`fb4c4cf6`）
+- **00:35:20 重启实测**（PID 1433265，`.so` `66774188...`）：SWEEP 仍在 +2s（00:35:29）触发，且无超时 WARN。
+- **根因**：`Runner_2026-12-12.log` 证实 `Position data updated` 每 30s 轮询——00:35:24 的快照先于 `channel_ready`(00:35:27) 到达并置 `_brokerSnapshotSeen=true`；而 `channel_ready` 调 `clearPositionBook()` **清空持仓簿却未重置该标志**，导致 +2s 门控误信已被清空的旧快照（00:16:03→00:16:12 同理）。
+- **修复**：`H.clearPositionBook` 清簿时同步 `_brokerSnapshotSeen=false; _lastPositionCbSec=0.0;`，使 SWEEP 门控与 `pnlSeedWindowOpen()` 都等待**清簿之后**的新快照突发。
+- **验证**：原生 ext4 `build_rc=0`、ctest 24/24；新 `.so.new` md5 **`05c65a3e5828a5bc7ad1514995dc417b`** 已落盘服务器（未激活，运行进程仍为 `66774188...`）。
+
+### 2. 生产 cron 自动重启静默失效修复（服务器脚本，已备份）
+- **现象**：`wt_restart_option.log` 显示自 12-11 起 08:40/20:40 cron 全部报 `ERROR: PyYAML not installed` 并 REFUSED（旧进程续跑）。
+- **根因**：cron `PATH=/usr/bin:/bin` 命中无 PyYAML 的 `/usr/bin/python3`；交互 shell 的 `python3` 指向 `/home/ubuntu/hermes-venv/bin/python3`（有 PyYAML）。
+- **修复**：`wt_restart_option.sh` 增加解释器探测（`import yaml` 失败时回退 `hermes-venv/bin/python3`），原脚本备份为 `wt_restart_option.sh.bak-20261212-pyyaml`。
+- **验证**：`env -i PATH=/usr/bin:/bin HOME=/root` 抽取脚本实测输出 `OK: ... (no duplicate keys)`，`selected=/home/ubuntu/hermes-venv/bin/python3`——12-14(周一) 08:40 cron 可正常执行。

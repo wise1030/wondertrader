@@ -1044,5 +1044,5 @@ T10 Post-release 依赖 T9
   `a0c67d9c`（D5 清理+teenie 注释）→ `9321e245`（riskFilter 分侧）→ `16e6e120`（OQM 键集/right_flag）→ `a09214aa`（Scanner params 撤回）→ `6e5ba7da`（停机成交告警/UI）→ `6a84042f`（真实 vol_change_bps）→ `5a848895`（OptionGrid 曲线刷新）。
 - 验证（原生 ext4）：build_rc=0；**ctest 24/24**；ABI 闭包 121=121；协议同步 ts-only=0；`tsc -b` rc=0；**vitest 17/17**；vite build OK。
 - 追加修复：`b653755a` 补登 root 白名单漏掉的 `analysis` 段（11-20 遗留，非 12-11 重构引入；补骨架可达性回归测试）。
-- 最新发布包 md5：`66774188aa5a3880741482f2db581a13`（已落盘服务器 `hft/libWtOptionCore.so.new`）。
+- 最新发布包 md5：`05c65a3e5828a5bc7ad1514995dc417b`（已落盘服务器 `hft/libWtOptionCore.so.new`）。
 - **生效条件**：服务器 crontab 仅周一至五 08:40/20:40 重启；配置与新 `.so.new` 均已就位，待重启窗口将 `.new` 晋升为 `.so` 后重启生效（详见执行日志）。
