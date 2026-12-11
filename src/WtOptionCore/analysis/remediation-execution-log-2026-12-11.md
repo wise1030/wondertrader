@@ -180,3 +180,19 @@
 - **补全项**：`pricer.type: composite_mm`（替代 root 旧 `pricerType`，消除弃用回退）、`config_strict: false`（T1.1 门禁开关，默认关）、`analysis` 段（显式默认值，`qstream_sec: 0`，为 T2.7 录流预留开关）、`signals.strict: true`；修正头部过期注释 `cu2612`→`cu2701`。
 - **验证**：本地与服务端 `check_yaml_dupkeys.py` 均 OK；服务端新版 `run_config_validator`（`dist/monitor/cfg_validator/`）实测 **errors=0 warnings=0 unknown=0 deprecated=0**；解析级语义 diff 确认除预期删补外 0 变化。
 - **落盘与未激活说明**：`config.yaml` 已原子替换；新 `.so.new`(md5 `4a05956a...`) 已就位，但 `wt_restart_option.sh` 只加载 `libWtOptionCore.so`，故**运行中进程与运行 `.so` 均未改变**。服务器 crontab 仅周一至五 08:40/20:40 重启——下一个计划重启为 2026-12-14(周一) 08:40，或人工在交易时段外先 `cp hft/libWtOptionCore.so.new hft/libWtOptionCore.so` 再执行 `wt_restart_option.sh` 提前生效。
+
+## T9.6/T9.7 生产重启与上线验收（2026-12-12 00:16:08 用户指令直接重启）
+
+- **晋升**：`hft/libWtOptionCore.so.new` → `hft/libWtOptionCore.so`，md5 `4a05956a10dfea4c96ad4502a14596d5`。
+- **重启**：官方 `wt_restart_option.sh`（dupkeys OK）00:16:08 停旧进程，00:16:08 起新进程 **PID 1426326**。
+- **T9.7 验收实测**（`Logs/Strategy/*_2026-12-12.log`）：
+  - `ConfigDiagnostics summary (schema walk): errors=0 warnings=0 unknown=0 deprecated=0` ✅（35 → 0）
+  - `ConfigDiagnostics summary (OQM): unknown=0 deprecated=0` ✅
+  - `Effective OQM cfg — option: style=buy_sell quote_api=false max_side=1 max_pos=50 | future: style=buy_sell quote_api=false max_side=1 max_pos=10` ✅
+  - `Predictor state: not_configured / disabled` ✅（默认关）
+  - `UI bridge configured: 127.0.0.1:8710` + `ss -ltn` 确认 8710 LISTEN ✅
+  - `enabled=true`，batch p95 ≈158–183µs，无 PANIC ✅
+  - **新增 T5.3/T5.5 告警按设计触发**：
+    - `PnL UNRECONCILED (downtime fills): 28 contract(s) restored after restart (checkpoint age 251s) — fills during downtime are UNVERIFIED`
+    - `Daily-loss-limit input credibility: DEGRADED — 36 unreconciled contract(s) (position mismatch/sweep: 8, downtime fills unverified: 28)`
+- **运行观察（12-09 既有竞态，非本次引入）**：00:16:14 首个标的 tick 先于 SimNow 持仓快照突发完成到达，触发既有 `SWEEP` 清零了 8 个尚未被快照确认的合约；00:16:33–00:16:41 快照陆续到达后，这些合约经 `PnlTracker init ... pos=<broker> basis(preClose)=...` 按柜台真值重建仓位（**仓位=柜台真值，成本基准则用了 preClose 而非 checkpoint 基差**，已被 DEGRADED 告警捕获）。周一 T10 观察时可评估将 SWEEP 门控推迟到 `_brokerSnapshotSeen` 之后（独立小修候选）。
