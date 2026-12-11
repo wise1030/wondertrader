@@ -21,9 +21,16 @@ struct Probe {
     int orderCalls = 0;
     std::vector<std::string> orderCodes;
     std::vector<bool> orderSides;   // true = buy
+    // T3.5: submitOrder return override — empty = single id {9000+call#};
+    // non-empty = the next order call returns exactly these ids (split leg).
+    std::vector<uint32_t> nextIds;
+    // T3.5: gateway orderIssued side-channel capture.
+    std::vector<uint32_t> issuedIds;
+    std::vector<std::string> issuedCodes;
+    bool wireIssued = true;         // false = legacy wiring (no 5th handler)
 
     OrderGateway::Handlers handlers() {
-        return OrderGateway::Handlers{
+        OrderGateway::Handlers h{
             [this](const std::string& code, double bidP, uint32_t bidQ,
                    double askP, uint32_t askQ) {
                 ++quoteCalls;
@@ -34,11 +41,21 @@ struct Probe {
                 ++orderCalls;
                 orderCodes.push_back(code);
                 orderSides.push_back(isBuy);
+                if (!nextIds.empty()) return nextIds;
                 return std::vector<uint32_t>{9000 + orderCalls};
             },
             [this](uint32_t localid) { return true; },
             [this](const std::string& code) { return 0; },
+            nullptr,
         };
+        if (wireIssued) {
+            h.orderIssued = [this](const std::string& code, bool isBuy,
+                                   double price, uint32_t qty, uint32_t localid) {
+                issuedCodes.push_back(code);
+                issuedIds.push_back(localid);
+            };
+        }
+        return h;
     }
 };
 
@@ -142,6 +159,58 @@ int main() {
         auto askOnly = gw.submitQuote("SHFE.cu.2701", 0.0, 0, 94040.0, 2);
         check(askOnly.first == 0 && askOnly.second != 0, "ask-only pair");
         check(p.orderCalls == 2, "exactly two legs submitted");
+    }
+
+    std::printf("[8] T3.5: split leg with MULTIPLE localids (order split) -> all ids reported, none ghosted\n");
+    {
+        Probe p;
+        p.nextIds = {9001, 9002, 9003};   // TraderAdapter split: qty > unitQty
+        OrderGateway gw(p.handlers());
+        gw.setStyleResolver([](const std::string&) {
+            return OrderGateway::SendStyle::BuySell;
+        });
+        auto ids = gw.submitQuote("SHFE.cu.2701", 94020.0, 3, 94040.0, 0);
+        check(ids.first == 9001 && ids.second == 0, "pair maps to ids[0] per side");
+        check(p.issuedIds.size() == 3, "all 3 split-leg ids reported via orderIssued");
+        check(p.issuedIds[0] == 9001 && p.issuedIds[1] == 9002 && p.issuedIds[2] == 9003,
+              "every overflow localid captured (no ghosts)");
+        check(p.issuedCodes.size() == 3 && p.issuedCodes[0] == "SHFE.cu.2701",
+              "issued ids carry the code for registry routing");
+    }
+
+    std::printf("[9] T3.5: submitLeg with multiple localids -> first returned, all reported\n");
+    {
+        Probe p;
+        p.nextIds = {7001, 7002};
+        OrderGateway gw(p.handlers());
+        auto id = gw.submitLeg("SHFE.cu.2701", true, 94020.0, 4);
+        check(id == 7001, "submitLeg returns ids[0]");
+        check(p.issuedIds.size() == 2 && p.issuedIds[0] == 7001 && p.issuedIds[1] == 7002,
+              "both localids reported (no ghost orders)");
+    }
+
+    std::printf("[10] T3.5: legacy wiring (no orderIssued handler) unchanged\n");
+    {
+        Probe p;
+        p.wireIssued = false;
+        p.nextIds = {8001, 8002};
+        OrderGateway gw(p.handlers());
+        auto id = gw.submitLeg("SHFE.cu.2701", false, 94030.0, 4);
+        check(id == 8001, "ids[0] still returned without the side channel");
+        check(p.issuedIds.empty(), "no callback invoked when handler absent");
+    }
+
+    std::printf("[11] T3.5: paired quote path does NOT emit orderIssued (quote ids are not order ids)\n");
+    {
+        Probe p;
+        OrderGateway gw(p.handlers());
+        gw.setStyleResolver([](const std::string&) {
+            return OrderGateway::SendStyle::Paired;
+        });
+        gw.setQuoteCapableFn([](const std::string&) { return true; });
+        gw.submitQuote("SHFE.cu2701.C.94000", 1900.0, 2, 1910.0, 2);
+        check(p.quoteCalls == 1 && p.issuedIds.empty(),
+              "quote-API path bypasses the order-issued side channel");
     }
 
     if (g_failures == 0) {

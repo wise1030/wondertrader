@@ -31,12 +31,22 @@ public:
     /// volume — the sweep path bypasses the OQM canCancel() gate entirely
     /// and confirm-time counting let contracts blow past the daily cap.
     using CancelAllFn = std::function<uint32_t(const std::string& code)>;
+    /// T3.5 (remediation): invoked for EVERY localid produced by the
+    /// gateway's internal submissions — submitQuote split legs and submitLeg
+    /// collapse multiple ids to ids[0], but a split leg (qty above the
+    /// per-order unit / action-rule clip, TraderAdapter::buy loops
+    /// openLong/openShort) leaves real orders at the venue. Without this
+    /// callback those ids never reach the issued registry / journal / UI:
+    /// ghost orders outside OQM state tracking.
+    using OrderIssuedFn = std::function<void(const std::string& code, bool isBuy,
+        double price, uint32_t qty, uint32_t localid)>;
 
     struct Handlers {
         SubmitQuoteFn submitQuote;
         SubmitOrderFn submitOrder;
         CancelOrderFn cancelOrder;
         CancelAllFn cancelAll;
+        OrderIssuedFn orderIssued;   // optional; submitOrder path is reported by the caller
     };
 
     explicit OrderGateway(Handlers handlers) : m_handlers(std::move(handlers)) {}
@@ -81,10 +91,12 @@ public:
         uint32_t bidId = 0, askId = 0;
         if (bidQ > 0 && bidP > 0 && m_handlers.submitOrder) {
             auto ids = m_handlers.submitOrder(code, true, bidP, bidQ);
+            reportIssued(code, true, bidP, bidQ, ids);   // T3.5: no ghost ids
             bidId = ids.empty() ? 0 : ids[0];
         }
         if (askQ > 0 && askP > 0 && m_handlers.submitOrder) {
             auto ids = m_handlers.submitOrder(code, false, askP, askQ);
+            reportIssued(code, false, askP, askQ, ids);  // T3.5
             askId = ids.empty() ? 0 : ids[0];
         }
         return {bidId, askId};
@@ -96,6 +108,7 @@ public:
                        double price, uint32_t qty) const {
         if (qty == 0 || price <= 0 || !m_handlers.submitOrder) return 0;
         auto ids = m_handlers.submitOrder(code, isBuy, price, qty);
+        reportIssued(code, isBuy, price, qty, ids);   // T3.5: no ghost ids
         return ids.empty() ? 0 : ids[0];
     }
 
@@ -115,6 +128,16 @@ public:
     }
 
 private:
+    /// T3.5: report every non-zero localid from a gateway-internal submission.
+    /// The public submitOrder path is NOT reported here — its caller (OTG
+    /// SendSingleFn) already loops the full id vector into the registry.
+    void reportIssued(const std::string& code, bool isBuy, double price,
+                      uint32_t qty, const std::vector<uint32_t>& ids) const {
+        if (!m_handlers.orderIssued) return;
+        for (uint32_t id : ids)
+            if (id != 0) m_handlers.orderIssued(code, isBuy, price, qty, id);
+    }
+
     SendStyle sendStyle(const std::string& code) const {
         // Safe default: BuySell (order path) — a missing resolver must never
         // route a futures contract into the quote API.

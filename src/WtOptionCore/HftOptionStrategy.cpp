@@ -1481,6 +1481,14 @@ void HftOptionStrategy::setupPricer()
             },
             [this](const std::string& code) -> uint32_t {
                 return executeCancel(code);
+            },
+            [this](const std::string& code, bool isBuy, double price,
+                   uint32_t qty, uint32_t localid) {
+                // T3.5 (remediation): gateway-internal split legs / submitLeg
+                // collapse to ids[0] — the overflow localids must still enter
+                // the issued registry (OQM/journal/UI), exactly like the
+                // submitOrder path does via OTG's m_orderIssuedFn loop.
+                registerIssuedOrderIds(code, {localid}, price, qty, isBuy);
             }
         });
     // 2026-12-09: send-style / venue routing — resolved AT SEND TIME, fully
