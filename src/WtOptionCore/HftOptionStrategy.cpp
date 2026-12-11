@@ -3593,7 +3593,17 @@ wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecov
     wt::ChannelRecoveryController::Hooks H;
     H.setChannelReady = [this](bool v) { _tstate.channelReady = v; };
     H.setUnderlyingReady = [this](bool v) { _tstate.underlyingReady = v; };
-    H.clearPositionBook = [this]() { _positionBook.clearAll(); };
+    H.clearPositionBook = [this]() {
+        _positionBook.clearAll();
+        // 2026-12-12 production trace (00:16:03 / 00:35:24): a PRE-channel_ready
+        // snapshot sets _brokerSnapshotSeen BEFORE clearAll() wipes the book
+        // (00:16:12 / 00:35:27).  Without re-arming here, the sweep gate at
+        // +2s trusts the WIPED pre-ready snapshot instead of waiting for the
+        // post-clear burst (+26s).  Re-arm so both the sweep gate and
+        // pnlSeedWindowOpen() wait for a snapshot AFTER this clearAll().
+        _brokerSnapshotSeen = false;
+        _lastPositionCbSec = 0.0;
+    };
     H.currentState = [this]() { return _tstate.type; };
     H.setState = [this](wt::TradingStateType t, const std::string& r) { setState(t, r); };
     // 2026-12-07 (session-stop display fix): channel_ready lands
