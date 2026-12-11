@@ -513,3 +513,9 @@ add_executable(test_param_registry tests/test_param_registry.cpp)
 target_link_libraries(test_param_registry PRIVATE WtOptionCore WTSTools WTSUtils)
 target_include_directories(test_param_registry PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_param_registry COMMAND test_param_registry)
+
+# Test: T8.4 (remediation) buildHedgeCtx allocation/latency measurement
+add_executable(test_hedge_ctx_alloc tests/test_hedge_ctx_alloc.cpp)
+target_link_libraries(test_hedge_ctx_alloc PRIVATE WtOptionCore WTSTools WTSUtils)
+target_include_directories(test_hedge_ctx_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_hedge_ctx_alloc COMMAND test_hedge_ctx_alloc)
