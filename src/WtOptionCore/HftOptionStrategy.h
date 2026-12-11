@@ -628,6 +628,10 @@ private:
     // §2.3 follow-up: positions restored from the PnL checkpoint, awaiting
     // cross-check against the first broker snapshot (one-shot per contract).
     std::unordered_map<std::string, int32_t> _pnlRestoredPos;
+    // T5.5 (remediation): contracts whose checkpoint realized PnL is suspect
+    // (position mismatch corrected / never-confirmed sweep). UI-visible via
+    // risk.pnlUnreconciled count — a suspect daily-loss input is never silent.
+    std::set<std::string> _pnlUnreconciled;
     // D1 layer-2 (2026-12-07): checkpoint states stashed at session begin.
     // OTDs are created lazily on first ticks, so most trackers do not exist
     // when restorePnlCheckpoint runs — the first-tick init path applies the

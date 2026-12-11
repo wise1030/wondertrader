@@ -2161,6 +2161,8 @@ void HftOptionStrategy::setupAsyncCallbacks()
                         WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                             "PnL checkpoint cross-check SWEEP: {} restored={} never confirmed by broker snapshot — tracker zeroed",
                             rcCode, rpos);
+                        // T5.5: zeroed tracker = checkpoint PnL not reconcilable.
+                        _pnlUnreconciled.insert(rcCode);
                         if (_otg) {
                             auto utd = _otg->getUnderlyingTradingData(rcCode);
                             if (utd && utd->getPnlTracker())
@@ -3510,6 +3512,17 @@ void HftOptionStrategy::setupAsyncCallbacks()
                     WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                         "PnL checkpoint cross-check MISMATCH: {} restored={} broker={} — trackers corrected to broker truth",
                         code, restoredPos, static_cast<int32_t>(pos));
+                    // T5.5 (remediation): the checkpoint realized PnL was
+                    // booked against the WRONG position — it cannot be
+                    // auto-rebuilt to broker truth. Explicitly mark the
+                    // contract PnL-unreconciled (UI visible) instead of
+                    // silently feeding a suspect daily-loss input.
+                    _pnlUnreconciled.insert(code);
+                    WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                        "PnL UNRECONCILED: {} checkpoint realized PnL is suspect "
+                        "(position corrected to broker truth) — daily-loss input may "
+                        "deviate from broker until the next fill",
+                        code);
                     if (_otg) {
                         auto utd = _otg->getUnderlyingTradingData(code);
                         if (utd && utd->getPnlTracker())
@@ -5416,7 +5429,7 @@ void HftOptionStrategy::buildParamRegistry()
     // lambdas capture member POINTERS, not the pointer values.
     auto mk = [&](double* HotParams::*mp, double HftOptionStrategy::*mm,
                   double lo, double hi, const char* name) {
-        _paramReg.entries().push_back({name, lo, hi, false, true, nullptr,
+        _paramReg.addEntry({name, lo, hi, false, true, nullptr,
             [this, mp, mm](uint32_t, double v) {
                 if (this->_hot.*mp) *(this->_hot.*mp) = v; else this->*mm = v;
             },
@@ -5446,7 +5459,7 @@ void HftOptionStrategy::buildParamRegistry()
     mk(&HotParams::risk_shift_distort_vega_vol, &HftOptionStrategy::_riskShiftDistortVegaVol, 0, 0.1, "risk_shift_distort_vega_vol");
     mk(&HotParams::risk_shift_max_vega_vol, &HftOptionStrategy::_riskShiftMaxVegaVol, 0, 0.1, "risk_shift_max_vega_vol");
     // max_tps (int-typed storage)
-    _paramReg.entries().push_back({"max_tps", 1, 10000, false, true, nullptr,
+    _paramReg.addEntry({"max_tps", 1, 10000, false, true, nullptr,
         [this](uint32_t, double v) {
             const int32_t t = static_cast<int32_t>(v);
             if (_hot.max_tps) *_hot.max_tps = t; else _maxTPS = t;
@@ -5460,7 +5473,7 @@ void HftOptionStrategy::buildParamRegistry()
     auto mkExp = [&](const char* name, double lo, double hi, const char* field,
                      std::map<uint32_t, double>& m,
                      const std::function<double(const ExpiryConfig&)>& cfgVal) {
-        _paramReg.entries().push_back({name, lo, hi, true, true, field,
+        _paramReg.addEntry({name, lo, hi, true, true, field,
             [this, &m](uint32_t exp, double v) { m[exp] = v; },
             [this, &m, cfgVal](uint32_t exp) {
                 auto it = m.find(exp);
@@ -5542,13 +5555,7 @@ void HftOptionStrategy::applyParamRangesFromConfig()
                 base);
             continue;
         }
-        bool matched = false;
-        for (auto& d : _paramReg.entries()) {
-            if (d.base != base) continue;
-            d.min = lo;
-            d.max = hi;
-            matched = true;
-        }
+        bool matched = _paramReg.applyParamRange(base, lo, hi);
         if (matched)
             WTSLogger::log_by_cat("om_cmd", LL_INFO,
                 "param_ranges: {} = [{}, {}]", base, lo, hi);
@@ -6440,6 +6447,8 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.reconcileExpectedLive = static_cast<uint32_t>(_journalLiveExpected.size());
     v.reconcileKnownSurvivor = _knownSurvivorCount;
     v.reconcileUnknownLive = _unknownLiveCount;
+    // T5.5 (remediation): surface suspect checkpoint PnL contracts.
+    v.pnlUnreconciled = static_cast<uint32_t>(_pnlUnreconciled.size());
     // P1/UI-1: PositionGuard health aggregate (per-contract guards).
     v.guardTotal = static_cast<uint32_t>(_positionGuards.size());
     uint32_t notOk = 0;

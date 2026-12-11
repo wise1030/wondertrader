@@ -16,6 +16,7 @@
 
 #include "HotParamStore.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -41,13 +42,26 @@ public:
         std::function<double(uint32_t exp)> defaultRead;
     };
 
-    std::vector<ParamDesc>& entries() { return m_entries; }
     const std::vector<ParamDesc>& entries() const { return m_entries; }
+    /// T8.5 (remediation): setup-time registration — the only sanctioned way
+    /// to grow the registry. The old mutable `entries()` vector allowed
+    /// post-setup structural mutation from anywhere.
+    void addEntry(ParamDesc d) { m_entries.push_back(std::move(d)); }
+    /// T8.5: `param_ranges` range override — scoped mutation replacing the
+    /// publicly-mutable entries vector. Returns false when no entry matches.
+    bool applyParamRange(const std::string& base, double lo, double hi) {
+        bool matched = false;
+        for (auto& d : m_entries) {
+            if (d.base != base) continue;
+            d.min = lo;
+            d.max = hi;
+            matched = true;
+        }
+        return matched;
+    }
 
-    std::map<std::string, hotparam::HotParamStamp>& stamps() { return m_stamps; }
     const std::map<std::string, hotparam::HotParamStamp>& stamps() const { return m_stamps; }
 
-    bool& replaying() { return m_replaying; }
     bool replaying() const { return m_replaying; }
 
     /// Lookup by full key.  Global keys ("wgt_vegaflow") match a non-perExpiry
@@ -64,8 +78,20 @@ public:
         const std::string base = key.substr(0, colon);
         for (const auto& d : m_entries) {
             if (!d.perExpiry || d.base != base) continue;
-            try { exp = std::stoul(key.substr(colon + 1)); }
-            catch (...) { exp = 0; return nullptr; }
+            // T8.5 (remediation): strict YYYYMM parse. std::stoul alone
+            // accepts garbage suffixes ("202607x" -> 202607) and wraps
+            // negatives ("-5" -> a huge unsigned) — both must be rejected,
+            // not silently matched to a wrong expiry.
+            const std::string s = key.substr(colon + 1);
+            // YYYYMM is exactly six digits.
+            if (s.size() != 6 ||
+                !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+                exp = 0;
+                return nullptr;
+            }
+            const unsigned mm = static_cast<unsigned>(s[4] - '0') * 10 + static_cast<unsigned>(s[5] - '0');
+            if (mm < 1 || mm > 12) { exp = 0; return nullptr; }
+            exp = static_cast<uint32_t>(std::stoul(s));
             return &d;
         }
         return nullptr;

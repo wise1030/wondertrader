@@ -153,6 +153,7 @@ export interface RiskView {
     expectedLive: number;      // journal expected-live at session begin
     knownSurvivor: number;     // broker survivors reconciled to the journal
     unknownLive: number;       // broker orders with NO journal record
+    pnlUnreconciled?: number;  // T5.5: checkpoint PnL suspect contracts (position mismatch/sweep)
   };
   // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
   guardNotOk?: number;

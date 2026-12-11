@@ -507,3 +507,9 @@ add_executable(test_pnl_checkpoint tests/test_pnl_checkpoint.cpp)
 target_link_libraries(test_pnl_checkpoint PRIVATE WtOptionCore WTSTools WTSUtils)
 target_include_directories(test_pnl_checkpoint PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_pnl_checkpoint COMMAND test_pnl_checkpoint)
+
+# Test: T8.5 (remediation) ParamRegistry strict expiry parse + scoped mutation
+add_executable(test_param_registry tests/test_param_registry.cpp)
+target_link_libraries(test_param_registry PRIVATE WtOptionCore WTSTools WTSUtils)
+target_include_directories(test_param_registry PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_param_registry COMMAND test_param_registry)

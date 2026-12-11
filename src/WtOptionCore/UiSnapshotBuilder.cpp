@@ -413,6 +413,8 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("expectedLive"); w.Uint(v.reconcileExpectedLive);
     w.key("knownSurvivor"); w.Uint(v.reconcileKnownSurvivor);
     w.key("unknownLive"); w.Uint(v.reconcileUnknownLive);
+    // T5.5 (remediation): suspect checkpoint PnL contracts (UI warn-worthy).
+    w.key("pnlUnreconciled"); w.Uint(v.pnlUnreconciled);
     w.EndObject();
     // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
     w.key("guardNotOk"); w.Uint(v.guardNotOk);
