@@ -364,6 +364,90 @@ static void test_linear_model_strict_validation()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Test (T4.7, remediation): linear_model must be tick-for-tick equivalent to
+// an explicit linear_combo with the same factors/weights/bias/gates.
+// ============================================================================
+static void test_linear_model_equals_linear_combo()
+{
+    std::cout << "=== test_linear_model_equals_linear_combo ===" << std::endl;
+    const std::string path = "/tmp/opencode/test_lm_equiv.yaml";
+    {
+        std::ofstream f(path);
+        f << "version: 1\n"
+          << "bias_bps: 0.5\n"
+          << "output_ema_sec: 3.0\n"
+          << "weights: [2.0, 1.0]\n"
+          << "signal:\n"
+          << "  - { type: ema_slope_bps, fast_sec: 5, scale_bps: 4.0, clip_abs: 3.0 }\n"
+          << "  - { type: vol_change_bps, fast_sec: 5, scale_bps: 10.0, clip_abs: 5.0 }\n";
+    }
+
+    // linear_model via model file (runtime gates on the params)
+    WTSVariant* mcfg = WTSVariant::createObject();
+    mcfg->append("model_file", path.c_str());
+    mcfg->append("warmup_sec", 0.0);
+    mcfg->append("min_samples", 10);
+    mcfg->append("min_confidence", 0.5);
+    mcfg->append("max_abs_bps", 6.0);
+    auto m = DirectionPredictor::create("linear_model");
+    ASSERT_TRUE(m != nullptr);
+    ASSERT_TRUE(m->init(mcfg));
+
+    // equivalent explicit linear_combo
+    WTSVariant* ccfg = WTSVariant::createObject();
+    WTSVariant* factors = WTSVariant::createArray();
+    const char* types[] = {"ema_slope_bps", "vol_change_bps"};
+    const double fasts[] = {5.0, 5.0};
+    const double scales[] = {4.0, 10.0};
+    const double clips[] = {3.0, 5.0};
+    const double weights[] = {2.0, 1.0};
+    for (int i = 0; i < 2; ++i) {
+        WTSVariant* f = WTSVariant::createObject();
+        f->append("type", types[i]);
+        f->append("fast_sec", fasts[i]);
+        f->append("scale_bps", scales[i]);
+        f->append("clip_abs", clips[i]);
+        f->append("weight", weights[i]);
+        factors->append(f);
+        f->release();
+    }
+    ccfg->append("factors", factors);   // ccfg owns it
+    ccfg->append("bias_bps", 0.5);
+    ccfg->append("output_ema_sec", 3.0);
+    ccfg->append("warmup_sec", 0.0);
+    ccfg->append("min_samples", 10);
+    ccfg->append("min_confidence", 0.5);
+    ccfg->append("max_abs_bps", 6.0);
+    auto c = DirectionPredictor::create("linear_combo");
+    ASSERT_TRUE(c != nullptr);
+    ASSERT_TRUE(c->init(ccfg));
+
+    // identical deterministic price path — forecasts must match every tick
+    double t = 1000.0;
+    double price = 100.0;
+    int compared = 0;
+    for (int i = 0; i < 300; ++i) {
+        t += 1.0;
+        price *= 1.0 + 0.0004 * (((i % 9) - 4) / 9.0);
+        m->onUnderlyingTick(t, price);
+        c->onUnderlyingTick(t, price);
+        const auto fm = m->forecast(t);
+        const auto fc = c->forecast(t);
+        ASSERT_TRUE(fm.ready == fc.ready);
+        ASSERT_TRUE(std::fabs(fm.expected_move_bps - fc.expected_move_bps) < 1e-12);
+        ASSERT_TRUE(std::fabs(fm.confidence - fc.confidence) < 1e-12);
+        ASSERT_TRUE(fm.horizon_sec == fc.horizon_sec);
+        ++compared;
+    }
+    ASSERT_TRUE(compared == 300);
+    std::cout << "  compared " << compared << " ticks: forecasts identical" << std::endl;
+
+    mcfg->release();
+    ccfg->release();
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config-driven signal/predictor tests\n";
@@ -374,6 +458,7 @@ int main()
     test_signalhost_load_error_states();
     test_sha256_vectors();
     test_linear_model_strict_validation();
+    test_linear_model_equals_linear_combo();
     std::cout << "All signal/predictor config tests passed\n";
     return 0;
 }
