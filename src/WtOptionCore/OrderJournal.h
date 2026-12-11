@@ -101,6 +101,11 @@ public:
     struct Reconcile {
         std::unordered_map<uint32_t, LiveRec> live;
         std::unordered_map<uint32_t, LiveRec> allIssued;
+        // T5.4 (remediation): journal trustworthiness — surfaced at startup
+        // so reconciliation states HOW reliable its input is.
+        size_t badLines = 0;    // lines that failed to parse (corruption)
+        bool tornTail = false;  // last line lacks a newline (crash mid-write)
+        bool trustworthy() const { return badLines == 0 && !tornTail; }
     };
 
     /// Reconstruct the reconcile view from a journal file.  Fills do not
@@ -110,13 +115,28 @@ public:
         Reconcile rc;
         std::ifstream in(path);
         if (!in.good()) return rc;
+        // T5.4: a journal whose last byte is not '\n' ends in a torn line —
+        // the process died mid-write; that trailing event was never durably
+        // committed (with per-event flush it can only be lost whole).
+        {
+            std::ifstream bin(path, std::ios::binary);
+            bin.seekg(0, std::ios::end);
+            if (bin.tellg() > 0) {
+                bin.seekg(-1, std::ios::end);
+                char last = 0;
+                bin.get(last);
+                rc.tornTail = (last != '\n');
+            }
+        }
         std::string line;
         rapidjson::Document doc;
         while (std::getline(in, line)) {
             if (line.empty()) continue;
             doc.Parse(line.c_str());
-            if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("ev"))
+            if (doc.HasParseError() || !doc.IsObject() || !doc.HasMember("ev")) {
+                ++rc.badLines;
                 continue;
+            }
             const char* ev = doc["ev"].GetString();
             const uint32_t id = doc.HasMember("id") ? doc["id"].GetUint() : 0;
             if (id == 0) continue;
@@ -144,16 +164,19 @@ private:
     void write(const char* buf) {
         if (!_out.is_open()) { ++_failures; return; }
         _out << buf;
-        // Buffered flush per event would defeat the async logging discipline;
-        // flush periodically (every 32 events) to bound loss on crash.
-        if ((++_sinceFlush & 31) == 0) _out.flush();
+        // T5.4 (remediation): every journal event type (issued/fill/done/
+        // rejected) is order-critical — flush per event bounds crash loss to
+        // ZERO instead of the previous 32-event window. Event rate is
+        // per-order-action, not per-tick, so the syscall cost is negligible
+        // for an audit trail. Stream errors are counted in writeFailures().
+        _out.flush();
+        if (!_out.good()) ++_failures;
     }
 
     std::ofstream _out;
     std::string _path;
     uint32_t _tdate = 0;
     uint64_t _failures = 0;
-    uint32_t _sinceFlush = 0;
 };
 
 } // namespace wt_option

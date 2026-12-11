@@ -3803,6 +3803,16 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         auto rc = wt::OrderJournal::loadReconcile(_orderJournal.path());
         _journalLiveExpected = std::move(rc.live);
         _journalAllIssued = std::move(rc.allIssued);
+        // T5.4 (remediation): state HOW trustworthy the journal input is.
+        if (rc.tornTail || rc.badLines > 0) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "P0-3 journal reconcile: journal PARTIALLY TRUSTED — badLines={} tornTail={} "
+                "(crash mid-write; trailing event may be missing)",
+                rc.badLines, rc.tornTail ? 1 : 0);
+        } else if (!_journalLiveExpected.empty() || !_journalAllIssued.empty()) {
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "P0-3 journal reconcile: journal trusted (badLines=0, no torn tail)");
+        }
         if (!_journalLiveExpected.empty() || !_journalAllIssued.empty()) {
             WTSLogger::log_by_cat("om_recovery", LL_INFO,
                 "P0-3 journal reconcile: tdate={} expectedLive={} allIssued={} (from previous run)",
