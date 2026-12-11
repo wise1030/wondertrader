@@ -89,10 +89,23 @@
 | T2.6 热参覆盖迁移测试 | ⚠ 部分 | — | codec 层（test_hotparam_store）+ 基线覆盖逻辑已测；SETPARAM 重启回放/PARAMRESET 端到端需策略级 harness，归入 T2.7 replay 窗口验证 |
 | T2.7 回放验证 | ⛔ | — | golden replay 需 replay 数据与运行环境，见阻塞项 |
 
-## Phase 3-10：待执行
+## Phase 3：OQM / OrderGateway / futures 风控（部分完成）
+
+| 任务 | 状态 | commit | 关键结果 |
+|---|---|---|---|
+| T3.5 OrderGateway 多 ID | ✅ | `a3c791ce` | Handlers.orderIssued 旁路：拆腿/submitLeg 溢出 localid 全量上报进 issued registry（原 ids[0] 之外成幽灵单）；11/11 gateway 测试 |
+| T3.3 quote_style 安全缺省 | ✅ | `8c9e72cd` | 非法值回退 buy_sell+WARN（不再静默 paired）；空节点走 loader 完整安全默认；option/future 全字段 golden 测试 |
+| T3.4 OQM schema 拆分 | ⚠ 部分 | `8c9e72cd` | schema↔loader 键集已完全一致（golden 测试锁定）；option-only/future-only 集合拆分（leave_outer_orders/max_cancels_allowed 是否允许 futures）**需业务定案**，见阻塞项 |
+| T3.7 OQM/OrderGateway 回归 | ⚠ 部分 | `a3c791ce`/`8c9e72cd` | gateway 11 项 + OQM loader 4 组测试；paired/futures 路由、多ID、空腿、cap 字段、unknown key 已锁；cancel cap 行为归 T3.1/T3.2 |
+| T3.1/T3.2/T3.6 futures 撤单 cap | ⛔ | — | 保持 QuoteMode off；cap 行为验收属 Release 2 生产 rollout（清单第 15/17.1 节），代码侧暂无变更 |
+
+**T7.2 机制实证**：本阶段公共头变更后，旧测试二进制在 ctest 中被 ABI 自检正确拦截（15 failed），全量重编后 21/21 通过——防陈旧机制按设计工作。
+
+## Phase 4-10：待执行
 - Phase 3（OQM/OrderGateway/futures 风控）、Phase 4（predictor）、Phase 5（PnL）、Phase 6（UI）、Phase 7（ABI）、Phase 8（可维护性）、Phase 9（发布）、Phase 10（上线监控）尚未开始。
 - 注意：**本分支不在生产部署**——Phase 9 发布/重启/回滚各项均需生产服务器访问，属用户侧操作。
 
 ## 阻塞项（需用户/服务器）
 1. **T0.4/T0.5**：生产服务器访问（备份、冻结 `.new`）。
 2. **T0.3 生产 config.yaml 本体**：当前 fixture 只有 `strategies.hft[0].params`；完整 `config.yaml`（含通道、orderManager 等根级段）尚未拉取，T9.4 前需补齐。
+3. **业务定案**：`orderManager.riskFilters.future` 是否允许 `max_open_per_expiry_day`（T1.4 预留项）；`pricer.quoting` 三个 dead key 确认删除（T9.4 一并清理）；**T3.4**：`leave_outer_orders`/`max_cancels_allowed`/`hard_flat_after_n_fills`/`right_flag` 是否允许出现在 futures OQM 配置（当前 schema=loader 同键集，拆分需定案）。
