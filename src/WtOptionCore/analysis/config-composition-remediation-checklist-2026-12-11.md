@@ -890,7 +890,7 @@ T10 Post-release 依赖 T9
 - T1.1 ✅ `20e127c5` 结构化结果+strict 门禁+独立告警通道+深度溢出显式 ERROR。
 - T1.2 ✅ ownership 表（执行日志）+ no_dual_authority 测试。
 - T1.3 ✅ `405aef50` signals/scanners 专用 validator 接管；predictor 走 component schema。
-- T1.4 ✅ `405aef50` 全部真实消费键入 schema（`riskFilters.future` 键集已定稿 option-only，见第 19 章 #2，分侧待落地）。
+- T1.4 ✅ `405aef50` + `9321e245` 全部真实消费键入 schema，`riskFilters.future` 已按定稿拆为 option-only。
 - T1.5 ✅ `76ee6a9b` D3 三键实装读取（缺省=行为等价）；order_delay_ms 出 schema。
 - T1.6 ✅ `405aef50` trade_shock_ticks 出 config schema（hot-only）。
 - T1.7 ✅ `2422ffd9` GARCH 专属 schema 作用域；quoting dead key 精确报出。
@@ -912,7 +912,7 @@ T10 Post-release 依赖 T9
 - T3.1 ⚠ cap 机制测试已有：trueMax=max-buffer（test_enhancements 552-558）、发送时计数、耗尽路径（test_live_pressure_fixes 36/66/185）；400 软告警/470 硬闸的生产值 rollout 观察按 T3.6 归 Release 2。
 - T3.2 ⚠ 代码语义已锁（canCancel 门、TTL/sweep 路径由既有 live-pressure 套件覆盖）；cancel_only/sendCancelAll 旁路语义在 QuoteMode on 的窗口中按 T10.2 观察确认。
 - T3.3 ✅ `8c9e72cd` 非法 style 回退 buy_sell + 空节点安全默认 + golden 等价测试。
-- T3.4 ⚠ schema↔loader 一致已锁；键集拆分**已定稿**（见第 19 章 #3），分侧 schema+golden 待落地。
+- T3.4 ✅ `a0c67d9c` + `16e6e120` 键集拆分已落地（`max_cancels`/`hard_flat` 留 common，`right_flag` 核查为程序注入幻影键已出 schema，`leave_outer_orders` 删除）。
 - T3.5 ✅ `a3c791ce` orderIssued 旁路，拆腿多 ID 不再丢失；复核修正为**整向量一次批量上报**（保留 splitUnknown 语义）。
 - T3.6 ⏸ Release 2 窗口（QuoteMode on 后观察 400/470/500 与旁路）。
 - T3.7 ✅ 主要路由/多 ID/空腿/unknown key/空节点路径已锁。
@@ -920,7 +920,7 @@ T10 Post-release 依赖 T9
 ### Phase 4（5/7 完成）
 - T4.1 ✅ `a9f00ef0` init 失败不吞掉 + load_error 显式状态。
 - T4.2 ✅ 状态机经 predState 通道落地（off/load_error/warmup/ready，UI 可见）。
-- T4.3 ⏸ vol_change_bps **已定稿**为真实收益率波动率差（删 0.5 共线魔数，见第 19 章 #6），实现待落地。
+- T4.3 ✅ `6a84042f` 真实 1s 对数收益率波动率差已落地（删 0.5 共线魔数；去共线/扩张/收缩单测通过）。
 - T4.4 ✅ `11502efe` strict 校验（静默钳默认/自动补 factor/未知键全部拒绝）。
 - T4.5 ✅ `a9f00ef0` 绝对路径+SHA256+版本（签名/manifest 归 17.3）。
 - T4.6 ⏸ 校准闭环（predictor 灰度前置）。
@@ -929,7 +929,7 @@ T10 Post-release 依赖 T9
 ### Phase 5（4/6 完成）
 - T5.1 ✅ `55bb1389` 原子写+known-good 回退。
 - T5.2 ✅ `c24bcab6` FIFO restore 重建 ledger（虚拟反向 lot 消除）。
-- T5.3 ⏸ 停机成交**已定稿**（显式告警+UI+离线对账，自动回补独立立项，见第 19 章 #5），告警/UI 待落地。
+- T5.3 ✅ `6e5ba7da` 停机成交显式告警 + 日亏限额 DEGRADED 标注 + UI `downtimeSuspect` 已落地；自动回补按定稿独立立项。
 - T5.4 ✅ `008492fb` 每事件 flush + trustworthy 标记。
 - T5.5 ✅ `6a0b641d` MISMATCH/SWEEP 显式 PnL unreconciled 标记 + UI 计数；复核补 session 边界清零（跨日不残留）。
 - T5.6 ⚠ roundtrip/撕裂/FIFO/journal 已锁；kill -9 中断场景属 replay 窗口。
@@ -948,7 +948,7 @@ T10 Post-release 依赖 T9
 
 ### Phase 8（4/5 完成）
 - T8.1 ✅ `0d1c5d96` 6 个透传包装删除。
-- T8.2 ⏸ Scanner params **已定稿撤回**（选项 A，见第 19 章 #4），移除待落地。
+- T8.2 ✅ `a09214aa` 通用 `params` 子树已撤回（schema/loader/struct/MMScanner 回退全删）。
 - T8.3 ✅ 行为修复完成（Phase 2）；组合根维持暂缓。
 - T8.4 ✅ `ff5b067c` 实测 1 alloc/批、70ns/批——抽象保留（回归断言注册）。
 - T8.5 ✅ `6a0b641d` 严格 YYYYMM + mutable 访问收敛。
@@ -968,7 +968,7 @@ T10 Post-release 依赖 T9
 
 ### 结论
 - **可在本地执行的任务已全部完成**（Phase 1-8 代码与测试侧无遗留）。
-- 等待外部输入的项收敛为三类：①回放数据（T2.6/T2.7/T9.3 golden replay）；②业务定案 6 项（**已于第 19 章定稿**，待代码/配置落地）；③发布窗口例行操作（T0.4/T0.5/T9.4 应用/T9.6-T9.8/T10.*，runbook 与 spec 均已就绪）。
+- 等待外部输入的项收敛为三类：①回放数据（T2.6/T2.7/T9.3 golden replay）；②业务定案 6 项（**代码侧已全部落地**，见第 19 章末“落地记录”；仅剩窗口内配置清理）；③发布窗口例行操作（T0.4/T0.5/T9.4 应用/T9.6-T9.8/T10.*，runbook 与 spec 均已就绪）。
 
 ### 第 2 轮正确性复核修正（2026-12-11 补充）
 复核全部改动后修正 2 处隐蔽问题：
@@ -993,7 +993,7 @@ T10 Post-release 依赖 T9
 ### #2 `orderManager.riskFilters.future.max_open_per_expiry_day` → **定为 option-only**
 - **定稿**：从 future 白名单移出，仅保留在 option。
 - **依据**：策略侧 `HftOptionStrategy.cpp:324` 与 `:1919` 硬编码仅在 `_optionFilterCfg` 分支消费，期货路径从不读取；“每到期日开仓数上限”也是期权语义。
-- **代码落地**：schema 拆分为 `riskFilterOption()`（含此键）与 `riskFilterFuture()`（不含），loader/validator 按 option/future 分侧校验，future 出现即 WARN；补 golden 测试。
+- **代码落地**：schema 拆分为 `riskFilterOption()`（含此键）与 `riskFilterFuture()`（不含），loader/validator 按 option/future 分侧校验，future 出现即 WARN；补 golden 测试。**→ 已落地 `9321e245`**
 
 ### #3 T3.4 futures OQM 键归属 → **分项定稿（不一刀切）**
 
@@ -1007,28 +1007,28 @@ T10 Post-release 依赖 T9
 - **附带 D5 清理（同窗口执行）**：
   - `blackCalc.risk_free`、`blackCalc.dividend` **出 schema**：无风险利率唯一权威为根级 `riskFreeRate`/`riskFreeRateCurve`（生产已用 `riskFreeRate: 0.03`）；期货期权远期由平价合成（`synFwd`），股息已隐含其中，单独扣减会重复计息。quantbox optioncore 亦无 `blackCalc.risk_free`。
   - `orderManager.*.order_delay_ms` 维持 T1.5 已删除（读后归零存根）。
-- **代码落地**：新增 `schema::oqmFuture()`（common 去掉 `leave_outer_orders` 后全集，与 option 区分 `right_flag`）；同步更新 `test_oqm_config_loader` golden。
+- **代码落地**：`right_flag` 经核查在 loader 中从不读取（由 `OptionTradingGrid.cpp:113` 程序注入），已从 schema 删除——option/future 共用精确公共键集；同步更新 `test_oqm_config_loader` golden。**→ 已落地 `16e6e120`**
 - **附带发现（独立小修，不塞入大重构）**：
-  1. `OptionGrid` 的 `riskFreeRateCurve` 只在 `createExpiry()`（:579）取一次利率，后续 DTE 更新与 `setRateCurve` 不重算——当前生产平坦利率不受影响；启用曲线前须补刷新+单测。
-  2. `CompositeOptionPricer.h:164-170` 中 `enable_teenie_pricing` 的 UNSUPPORTED 注释已过时（11-25 已实装），顺手更正注释防止误删。
+  1. `OptionGrid` 的 `riskFreeRateCurve` 只在 `createExpiry()`（:579）取一次利率，后续 DTE 更新与 `setRateCurve` 不重算——**已修复 `5a848895`**（4 处 DTE 更新 + `setRateCurve` 重算 + 清空回平坦 + `test_rate_curve_refresh` 端到端测试）。
+  2. `CompositeOptionPricer.h:164-170` 中 `enable_teenie_pricing` 的 UNSUPPORTED 注释已过时（11-25 已实装），顺手更正注释防止误删。**→ 已落地 `a0c67d9c`**
 
 ### #4 T8.2 Scanner `params` 通用子树 → **撤回通用 `params`（选项 A）**
 - **定稿**：从 `scannerCommon()` 与 loader 中移除通用 `params` 子树。
 - **依据**：13 种 Scanner 仅 `MMScanner.h:40` 读取 `params["min_edge"]` 一个键，与顶层 `min_edge` 重复；生产配置使用率 0；保留中间态即“接受任意数值键但静默忽略”（D5 类）。
-- **代码落地**：出 schema 后配置出现即报 unknown；未来有真实 Scanner 私有需求时按 `scannerGarch()` 模式做 per-scanner 专属 schema。
+- **代码落地**：出 schema 后配置出现即报 unknown；未来有真实 Scanner 私有需求时按 `scannerGarch()` 模式做 per-scanner 专属 schema。**→ 已落地 `a09214aa`**
 
 ### #5 T5.3 停机期间成交闭环 → **显式告警 + 离线对账先行；自动回补独立立项**
 - **定稿**：本期不实现策略内自动柜台成交回补。
 - **依据**：框架 `TraderAdapter` 登录后已 `queryTrades()`（`TraderAdapter.cpp:1895`）并重建持仓，且框架核心文件不在本期改动范围；自动回补涉及 TradeID 跨日去重/私有流双计，处理不当会直接算错日亏限额。
 - **本期落地**：
   1. 同日重启且距上次 checkpoint 存在交易时段空档（或持仓/挂单非空）时，启动打 `PnL UNRECONCILED (downtime fills)` 并置 `_pnlUnreconciled`（复用已落地的 UI `pnlUnreconciled` 红字通道，日亏限额输入标注可信度）；
-  2. 发布窗口执行离线对账（柜台持仓/PnL 导出 vs checkpoint），差异人工确认。
+  2. 发布窗口执行离线对账（柜台持仓/PnL 导出 vs checkpoint），差异人工确认。**→ 代码部分已落地 `6e5ba7da`**（`isDowntimeSuspect` 谓词 + 启动/恢复 WARN + `risk.reconcile.downtimeSuspect` + UI 显示）
 - **后续立项**：TradeID 去重回补 PnlTracker + FIFO lot 重建，独立设计评审。
 
 ### #6 T4.3 `vol_change_bps` 语义 → **真实现收益率波动率差（改良选项 A）**
 - **定稿**：改为快/慢窗口对数收益率波动率差，删除魔数 `0.5`。
 - **依据**：`LinearComboDirectionPredictor.cpp:150-151` 现实现为 `0.5 * |ema_slope_bps|`，不仅名不副实，且与 `ema_slope_bps` **完全共线**（线性回归权重不可辨识，无法标定）。仅重命名（原选项 B）仍留一个无用重复因子。
-- **代码落地**：按 tick 计算 `std(r_fast) - std(r_slow)`（单位波动点/bps，慢窗 4× 快窗），归一化至 [-clip_abs, +clip_abs]；同步更新离线标定脚本与文档示例。predictor 默认关、生产无模型文件引用，零兼容负担。
+- **代码落地**：按 tick 计算 `std(r_fast) - std(r_slow)`（单位波动点/bps，慢窗 4× 快窗），归一化至 [-clip_abs, +clip_abs]；同步更新文档示例。predictor 默认关、生产无模型文件引用，零兼容负担。**→ 已落地 `6a84042f`**（全仓核查离线标定脚本无 `vol_change_bps` 引用，已在 `config-composition-refactor-plan-2026-12-10.md` 补量纲说明）
 
 ### 定稿汇总与落地顺序
 1. **单主题 commit 1**：D5 清理（`leave_outer_orders`、`blackCalc.risk_free`、`blackCalc.dividend`）+ teenie 过时注释更正 + spec 同步。
@@ -1038,3 +1038,9 @@ T10 Post-release 依赖 T9
 5. **单主题 commit 5**：#5 停机成交显式告警 + UI/日亏输入可信度标注。
 6. **单主题 commit 6**：#6 真实 `vol_change_bps` 实现 + 单测 + 离线标定同步。
 7. **窗口/数据项**：T9.4 配置清理（spec 已含 #1/#3 附带项）+ T2.6/T2.7 golden replay + Release 2 期货撤单 cap 验收。
+
+### 落地执行记录（2026-12-11）
+- 7 个单主题 commit 已全部合入 `master`：
+  `a0c67d9c`（D5 清理+teenie 注释）→ `9321e245`（riskFilter 分侧）→ `16e6e120`（OQM 键集/right_flag）→ `a09214aa`（Scanner params 撤回）→ `6e5ba7da`（停机成交告警/UI）→ `6a84042f`（真实 vol_change_bps）→ `5a848895`（OptionGrid 曲线刷新）。
+- 验证（原生 ext4）：build_rc=0；**ctest 24/24**；ABI 闭包 121=121；协议同步 ts-only=0；`tsc -b` rc=0；**vitest 17/17**；vite build OK。
+- 最新发布包 md5：`972f03ab97b7d1a4985dcd32819d78f8`（`release_20261211/libWtOptionCore.so.new`）。
