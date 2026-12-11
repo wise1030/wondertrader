@@ -448,6 +448,81 @@ static void test_linear_model_equals_linear_combo()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Test (Ch.19 #6, finalized): vol_change_bps is REAL 1s log-return volatility
+// change — steady drift has zero return-std diff (decollinear with slope),
+// vol expansion is positive, vol contraction is negative.
+// ============================================================================
+static void test_vol_change_bps_real_volatility()
+{
+    std::cout << "=== test_vol_change_bps_real_volatility ===" << std::endl;
+
+    auto runPath = [](const std::vector<double>& prices) -> DirectionForecast {
+        WTSVariant* cfg = WTSVariant::createObject();
+        cfg->append("warmup_sec", 0.0);
+        cfg->append("min_samples", 4);
+        cfg->append("min_confidence", 0.0);
+        cfg->append("min_signal_bps", 0.0);
+        cfg->append("output_ema_sec", 1.0);
+        cfg->append("max_abs_bps", 10.0);
+        WTSVariant* factors = WTSVariant::createArray();
+        WTSVariant* f = WTSVariant::createObject();
+        f->append("type", "vol_change_bps");
+        f->append("fast_sec", 5.0);
+        f->append("scale_bps", 2.0);
+        f->append("clip_abs", 5.0);
+        f->append("weight", 1.0);
+        factors->append(f);
+        cfg->append("factors", factors);
+
+        auto pred = DirectionPredictor::create("linear_combo");
+        const bool ok = pred && pred->init(cfg);
+        ASSERT_TRUE(ok);
+        double t = 2000.0;
+        for (double p : prices) {
+            t += 1.0;
+            pred->onUnderlyingTick(t, p);
+        }
+        auto fc = pred->forecast(t);
+        f->release(); factors->release(); cfg->release();
+        return fc;
+    };
+
+    // 1) Steady log-drift: every 1s return identical → std=0 → ~0 feature.
+    {
+        std::vector<double> px;
+        double p = 100.0;
+        for (int i = 0; i < 50; ++i) { px.push_back(p); p *= std::exp(0.0006); }
+        auto fc = runPath(px);
+        ASSERT_TRUE(fc.ready);
+        ASSERT_TRUE(std::fabs(fc.expected_move_bps) < 1e-6);   // decollinear with slope
+    }
+
+    // 2) Vol expansion: quiet slow regime then large alternating fast steps.
+    {
+        std::vector<double> px;
+        double p = 100.0;
+        for (int i = 0; i < 40; ++i) { p *= std::exp((i % 2 ? 1 : -1) * 0.00002); px.push_back(p); }
+        for (int i = 0; i < 5; ++i)  { p *= std::exp((i % 2 ? 1 : -1) * 0.0020);  px.push_back(p); }
+        auto fc = runPath(px);
+        ASSERT_TRUE(fc.ready);
+        ASSERT_TRUE(fc.expected_move_bps > 0.5);   // fast std >> slow std → positive
+    }
+
+    // 3) Vol contraction: large slow-regime swings then quiet fast steps.
+    {
+        std::vector<double> px;
+        double p = 100.0;
+        for (int i = 0; i < 40; ++i) { p *= std::exp((i % 2 ? 1 : -1) * 0.0020);  px.push_back(p); }
+        for (int i = 0; i < 5; ++i)  { p *= std::exp((i % 2 ? 1 : -1) * 0.00002); px.push_back(p); }
+        auto fc = runPath(px);
+        ASSERT_TRUE(fc.ready);
+        ASSERT_TRUE(fc.expected_move_bps < -0.5);  // fast std << slow std → negative
+    }
+
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config-driven signal/predictor tests\n";
@@ -459,6 +534,7 @@ int main()
     test_sha256_vectors();
     test_linear_model_strict_validation();
     test_linear_model_equals_linear_combo();
+    test_vol_change_bps_real_volatility();
     std::cout << "All signal/predictor config tests passed\n";
     return 0;
 }

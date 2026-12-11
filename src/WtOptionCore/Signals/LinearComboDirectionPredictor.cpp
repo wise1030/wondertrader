@@ -100,6 +100,9 @@ bool LinearComboDirectionPredictor::initImpl(wtp::WTSVariant* cfg, bool strict)
                     }
                     fac.fast.setWindow(fastSec);
                     fac.slow.setWindow(fastSec * 4.0);
+                    fac.fastRetCap = std::max(2, static_cast<int>(std::lround(fastSec)));
+                    fac.slowRetCap = std::max(fac.fastRetCap + 1,
+                                              static_cast<int>(std::lround(fastSec * 4.0)));
                     m_factors.push_back(std::move(fac));
                 }
             } else if (strict) {
@@ -130,6 +133,8 @@ void LinearComboDirectionPredictor::onUnderlyingTick(double nowSec, double price
     for (auto& fac : m_factors) {
         fac.fast.update(nowSec, price);
         fac.slow.update(nowSec, price);
+        if (fac.type == "vol_change_bps")
+            updateReturnVol(fac, nowSec, price);   // Ch.19 #6
         fac.lastSec = nowSec;
     }
     m_lastTickSec = nowSec;
@@ -146,9 +151,15 @@ void LinearComboDirectionPredictor::onUnderlyingTick(double nowSec, double price
         double feat = 0.0;
         if (fac.type == "ema_slope_bps") {
             feat = (fastMean - slowMean) / slowMean * 1e4;
-        } else {   // vol_change_bps: fast-vs-slow return dispersion shift
-            const double r = (fastMean - slowMean) / slowMean * 1e4;
-            feat = std::fabs(r) * 0.5;   // bounded magnitude feature
+        } else {   // Ch.19 #6: vol_change_bps = std(r_1s, fast) - std(r_1s, slow) [bps]
+            double sdFast = 0.0, sdSlow = 0.0;
+            const int needFast = std::min<int>(m_minSamples, fac.fastRetCap);
+            const int needSlow = std::max(needFast + 1,
+                                          std::min<int>(m_minSamples, fac.slowRetCap));
+            if (!windowStd(fac.retWin, needFast, sdFast) ||
+                !windowStd(fac.retWin, needSlow, sdSlow))
+                continue;   // not enough 1s returns yet — no fabricated feature
+            feat = (sdFast - sdSlow) * 1e4;   // per-1s log-return std diff, bps
         }
         double x = std::min(std::max(feat, -fac.clipAbs), fac.clipAbs) / fac.scaleBps;
         raw += fac.weight * x;
@@ -158,6 +169,50 @@ void LinearComboDirectionPredictor::onUnderlyingTick(double nowSec, double price
         m_predEma.update(nowSec, raw);
         m_absEma.update(nowSec, std::fabs(raw));
     }
+}
+
+// Ch.19 #6: 1-second bucket log-return sampler. Last price in each bucket is
+// kept; consecutive buckets produce r / sqrt(dt); a gap longer than the slow
+// window clears stale return history.
+void LinearComboDirectionPredictor::updateReturnVol(Factor& fac, double nowSec, double price)
+{
+    if (!std::isfinite(nowSec) || !(price > 0)) return;
+    const uint64_t bucket = static_cast<uint64_t>(std::floor(nowSec));
+    const double lp = std::log(price);
+    if (fac.retBucket == 0) {
+        fac.retBucket = bucket;
+        fac.retLogPx = lp;
+        return;
+    }
+    if (bucket <= fac.retBucket) {
+        fac.retLogPx = lp;   // same 1s bucket: last price wins
+        return;
+    }
+    const double dt = static_cast<double>(bucket - fac.retBucket);
+    if (dt > static_cast<double>(fac.slowRetCap))
+        fac.retWin.clear();   // stale history — restart window
+    const double r = (lp - fac.retLogPx) / std::sqrt(dt);
+    fac.retWin.push_back(r);
+    while (static_cast<int>(fac.retWin.size()) > fac.slowRetCap)
+        fac.retWin.pop_front();
+    fac.retBucket = bucket;
+    fac.retLogPx = lp;
+}
+
+bool LinearComboDirectionPredictor::windowStd(const std::deque<double>& w, int n, double& sd)
+{
+    if (n < 2 || static_cast<int>(w.size()) < n) return false;
+    const size_t base = w.size() - static_cast<size_t>(n);
+    double sum = 0.0;
+    for (size_t i = base; i < w.size(); ++i) sum += w[i];
+    const double mean = sum / n;
+    double acc = 0.0;
+    for (size_t i = base; i < w.size(); ++i) {
+        const double d = w[i] - mean;
+        acc += d * d;
+    }
+    sd = std::sqrt(acc / static_cast<double>(n - 1));
+    return std::isfinite(sd);
 }
 
 DirectionForecast LinearComboDirectionPredictor::forecast(double nowSec) const

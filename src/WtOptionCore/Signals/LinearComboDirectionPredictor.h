@@ -11,6 +11,15 @@
  *     { type: "ema_slope_bps", fast_sec: 20, weight: 1.0, scale_bps: 5.0, clip_abs: 3.0 },
  *     { type: "vol_change_bps", fast_sec: 20, weight: 0.0, scale_bps: 10.0, clip_abs: 5.0 }
  *   ]
+ *
+ * Factor semantics (Ch.19 #6, finalized 2026-12-11):
+ *   - ema_slope_bps:  (EMA_fast - EMA_slow) / EMA_slow * 1e4  (signed trend)
+ *   - vol_change_bps: std(r_1s, fast) - std(r_1s, slow), in bps of 1-second
+ *     log-return std.  r_1s is sampled once per 1-second bucket (last price
+ *     in bucket; multi-second gaps use r / sqrt(dt) and reset history when
+ *     dt > slow window).  Slow window = 4 × fast_sec.  Positive = volatility
+ *     expanding vs recent norm; steady drift has std ≈ 0 (no collinearity
+ *     with ema_slope_bps).
  *   bias_bps: 0.0
  *   output_ema_sec: 20.0       // smooths the dot-product prediction
  *   noise_floor_bps: 1.0
@@ -25,6 +34,8 @@
 #pragma once
 
 #include "DirectionPredictor.h"
+#include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
 
@@ -57,7 +68,16 @@ private:
         EMAFilter fast;
         EMAFilter slow;
         double lastSec = 0.0;
+        // Ch.19 #6: 1s-bucket log-return window for vol_change_bps.
+        std::deque<double> retWin;
+        uint64_t retBucket = 0;
+        double retLogPx = 0.0;
+        int fastRetCap = 5;
+        int slowRetCap = 20;
     };
+
+    static void updateReturnVol(Factor& fac, double nowSec, double price);
+    static bool windowStd(const std::deque<double>& w, int n, double& sd);
 
     std::vector<Factor> m_factors;
     EMAFilter m_predEma;

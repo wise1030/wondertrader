@@ -230,6 +230,7 @@ signal:                                   # 对应 signal.input 特征规格
     - { type: vol_change_bps, fast_sec: 20, scale_bps: 10.0, clip_abs: 5.0 }
 output_ema_sec: 20.0
 ```
+> 特征量纲（2026-12-11 定稿 #6）：`vol_change_bps` = `std(r_1s, fast) - std(r_1s, slow)`，单位为 1 秒对数收益率标准差之差（bps，慢窗 = 4×fast_sec，跨秒缺口按 r/√dt 归一化，缺口超过慢窗则清空历史）。稳态趋势下 std≈0，与 `ema_slope_bps` 不共线。
 **主配置引用**：
 ```yaml
 predictor:
