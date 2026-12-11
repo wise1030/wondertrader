@@ -36,6 +36,9 @@ CompositePricerParseResult parseCompositePricerConfig(
     bool hasAlphaSignalsSection, ParseDiagnostics& diag);
 
 /// Parse GammaScalp private config (`gammascalp:` node, may be null).
-GammaScalpConfig parseGammaScalpConfig(WTSVariant* gsCfgNode, ParseDiagnostics& diag);
+/// T2.2: `pathLabel` distinguishes the legacy `gammascalp:` section from the
+/// self-contained `pricer: { type: gammascalp }` subtree in diagnostics.
+GammaScalpConfig parseGammaScalpConfig(WTSVariant* gsCfgNode, ParseDiagnostics& diag,
+                                       const std::string& pathLabel = "gammascalp");
 
 } // namespace wt_option

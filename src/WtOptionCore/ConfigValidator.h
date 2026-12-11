@@ -326,6 +326,14 @@ private:
 
         const auto& sch = schema();
         const auto* compKeys = wt_option::schema::forSection(path);
+        // T2.2 (remediation): a `pricer: { type: gammascalp, ... }` subtree
+        // carries gamma private keys — use the gamma subtree schema when the
+        // node's type says gammascalp.
+        if (path == "pricer" && cfg->type() == wtp::WTSVariant::VT_Object &&
+            cfg->has("type") &&
+            strcmp(cfg->getCString("type"), "gammascalp") == 0) {
+            compKeys = &wt_option::schema::gammaPricerSubtree();
+        }
         auto sit = sch.find(path);
 
         if (cfg->type() == wtp::WTSVariant::VT_Object) {

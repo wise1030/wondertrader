@@ -10,7 +10,8 @@ PricerBuildResult StrategyComposer::buildPricer(
     bool hasAlphaSignalsSection, WTSVariant* gsCfgNode,
         ParseDiagnostics& diag,
         GammaScalpOptionPricer::OrderSender hedgeSender,
-        GammaScalpOptionPricer::TimeProvider timeProvider)
+        GammaScalpOptionPricer::TimeProvider timeProvider,
+        const std::vector<uint32_t>& enabledExpiries)
 {
     PricerBuildResult res;
     if (!pCfg) pCfg = cfgRoot;
@@ -54,7 +55,21 @@ PricerBuildResult StrategyComposer::buildPricer(
     in.fitInterval = fitInterval;
 
     if (pricerType == "gammascalp") {
-        res.gsCfg = parseGammaScalpConfig(gsCfgNode, diag);
+        // T2.2 (remediation): gamma config source resolution — legacy top-level
+        // `gammascalp:` wins when both are present (explicit priority; the
+        // deprecated warn below marks it), otherwise the self-contained
+        // `pricer: { type: gammascalp, ... }` subtree carries the same keys.
+        WTSVariant* gsSource = gsCfgNode;
+        std::string gammaPath = "gammascalp";
+        if (!gsSource && pCfg && pCfg != cfgRoot) {
+            gsSource = pCfg;
+            gammaPath = "pricer";
+        }
+        res.gsCfg = parseGammaScalpConfig(gsSource, diag, gammaPath);
+        if (!gsSource)
+            diag.warn("pricer.type 'gammascalp' but no gammascalp config section "
+                      "(legacy 'gammascalp:' or pricer-subtree keys) — pricer will "
+                      "run on struct defaults and stay inert");
     } else {
         if (pricerType != "composite_mm" && !catalog->hasPricer(pricerType)) {
             diag.warn("pricer.type '" + pricerType + "' unknown — falling back to composite_mm");
@@ -78,6 +93,12 @@ PricerBuildResult StrategyComposer::buildPricer(
         if (hedgeSender) gs->setOrderSender(std::move(hedgeSender));
         if (timeProvider) gs->setTimeProvider(std::move(timeProvider));
         gs->setFillPriceProvider([](const std::string&, bool) -> double { return 0; });
+        // T2.1 (remediation): restore per-expiry config delivery (dropped in
+        // Step 2). Only enabled expiries receive the config — same semantics
+        // as the pre-composer wiring. Residual (checklist 17.2 A3): fill-price
+        // provider is still a null stub; first-expiry-only hedging unchanged.
+        for (uint32_t exp : enabledExpiries)
+            gs->setExpiryConfig(exp, res.gsCfg);
         res.onOrderTerminal = [gs](uint32_t localid) { gs->onOrderTerminal(localid); };
     }
     return res;

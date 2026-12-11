@@ -319,10 +319,22 @@ void GammaScalpOptionPricer::evaluateDynamicHedging(OptionGrid* grid)
     const UnderlyingTradingData* hedgeUtd = ed->getHedgeUTD();
 
     GammaScalpConfig activeConfig;
-    if (!m_expiryConfigs.empty()) {
-        auto cfgIt = m_expiryConfigs.find(ed->getExpiry());
-        activeConfig = (cfgIt != m_expiryConfigs.end()) ? cfgIt->second : m_expiryConfigs.begin()->second;
+    if (m_expiryConfigs.empty()) {
+        // T2.4 (remediation): without a delivered expiry config the struct
+        // defaults (targetGamma=1000, transactionCost=0.0005, ...) would drive
+        // real hedge orders silently. Fail-safe: skip hedging entirely and
+        // warn once — quoting is also inert (computeOurMarkets skips every
+        // expiry), so this state is clearly visible in logs/UI.
+        if (!m_noExpiryConfigWarned) {
+            m_noExpiryConfigWarned = true;
+            WTSLogger::log_by_cat("om_hedge", LL_WARN,
+                "GammaScalp: no expiry config delivered (setExpiryConfig) — "
+                "dynamic hedging DISABLED; check gammascalp config and enabled expiries");
+        }
+        return;
     }
+    auto cfgIt = m_expiryConfigs.find(ed->getExpiry());
+    activeConfig = (cfgIt != m_expiryConfigs.end()) ? cfgIt->second : m_expiryConfigs.begin()->second;
 
     const double cost = activeConfig.transactionCost;
     const double vol = activeConfig.impliedVolatility;

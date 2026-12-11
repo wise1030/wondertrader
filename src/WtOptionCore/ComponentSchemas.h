@@ -114,10 +114,32 @@ inline const KeySet& uiSection() {
 
 inline const KeySet& gammaScalp() {
     static const KeySet k = {
-        "enable", "targetGamma", "hedgeThresholdRisk", "transactionCost",
+        // "type" appears in the self-contained pricer: { type: gammascalp }
+        // subtree (T2.2); harmless in the legacy section.
+        "type", "enable", "targetGamma", "hedgeThresholdRisk", "transactionCost",
         "impliedVolatility", "maxOrderSize", "deltaMin", "deltaMax",
         "spreadFut", "spreadVol", "minSpread", "shockTicks"
     };
+    return k;
+}
+
+/// T2.2 (remediation): schema for the self-contained
+/// `pricer: { type: gammascalp, ... }` subtree — gamma private keys plus the
+/// theoretical-pricer keys the subtree still consumes (OptionPricer2 config
+/// is parsed from the same node). Canonical field naming is camelCase
+/// (targetGamma/transactionCost) — matches the legacy section; snake_case is
+/// deliberately NOT accepted.
+inline const KeySet& gammaPricerSubtree() {
+    static const KeySet k = []() {
+        KeySet k = gammaScalp();
+        for (const char* s : {"type", "mode", "trace_level",
+             "fast_use_gamma_correction", "fast_full_reprice_forward_step",
+             "blackCalc", "slow_compute_interval",
+             "slow_compute_underlying_driven", "slow_compute_move_threshold",
+             "trade_shock_interval", "panic_blackout_interval", "batch_validate"})
+            k.insert(s);
+        return k;
+    }();
     return k;
 }
 

@@ -259,11 +259,12 @@ CompositePricerParseResult parseCompositePricerConfig(
 // ============================================================================
 // GammaScalpOptionPricer
 // ============================================================================
-GammaScalpConfig parseGammaScalpConfig(WTSVariant* gsCfgNode, ParseDiagnostics& diag)
+GammaScalpConfig parseGammaScalpConfig(WTSVariant* gsCfgNode, ParseDiagnostics& diag,
+                                       const std::string& pathLabel)
 {
     GammaScalpConfig gsCfg;
     if (!gsCfgNode) return gsCfg;
-    if (const auto* ks = schema::forSection("gammascalp")) checkUnknownKeys(gsCfgNode, "gammascalp", *ks, diag);
+    if (const auto* ks = schema::forSection("gammascalp")) checkUnknownKeys(gsCfgNode, pathLabel, *ks, diag);
     gsCfg.enable = gsCfgNode->has("enable") ? gsCfgNode->getBoolean("enable") : true;
     gsCfg.targetGamma = gsCfgNode->has("targetGamma") ? gsCfgNode->getDouble("targetGamma") : 1000.0;
     gsCfg.hedgeThresholdRisk = gsCfgNode->has("hedgeThresholdRisk") ? gsCfgNode->getDouble("hedgeThresholdRisk") : 10.0;

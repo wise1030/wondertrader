@@ -41,6 +41,10 @@ public:
     /// Build the pricer object graph from the strategy config.
     /// `gsCfgNode` = legacy top-level `gammascalp:` section (compatibility
     /// shim; warns deprecated when pricer.type=gammascalp).
+    /// `enabledExpiries` = expiries with ec.enable=true — T2.1 (remediation):
+    /// the composer delivers the gamma config to every enabled expiry via
+    /// setExpiryConfig (Step-2 regression: delivery was dropped, gamma quotes
+    /// stayed empty because m_expiryConfigs was always empty).
     static PricerBuildResult buildPricer(
         const std::shared_ptr<ComponentCatalog>& catalog,
         OptionGrid* grid, std::shared_ptr<OptionRisk> risk,
@@ -49,7 +53,8 @@ public:
         bool hasAlphaSignalsSection, WTSVariant* gsCfgNode,
         ParseDiagnostics& diag,
         GammaScalpOptionPricer::OrderSender hedgeSender = nullptr,
-        GammaScalpOptionPricer::TimeProvider timeProvider = nullptr);
+        GammaScalpOptionPricer::TimeProvider timeProvider = nullptr,
+        const std::vector<uint32_t>& enabledExpiries = {});
 
     struct ScannerThrottleParams {
         double cooldownSec = 5.0;

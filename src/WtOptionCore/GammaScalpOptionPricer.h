@@ -109,6 +109,14 @@ public:
     void setOptionRisk(OptionRiskPtr risk) { m_risk = risk; }
     void setExpiryConfig(uint32_t expiry, const GammaScalpConfig& config);
 
+    /// T2.3 (remediation): test/diagnostics accessors — was the expiry
+    /// config actually delivered? (computeOurMarkets/hedge both depend on it.)
+    const GammaScalpConfig* expiryConfig(uint32_t expiry) const {
+        auto it = m_expiryConfigs.find(expiry);
+        return it == m_expiryConfigs.end() ? nullptr : &it->second;
+    }
+    size_t expiryConfigCount() const { return m_expiryConfigs.size(); }
+
     // Order execution callback (replaces direct strategy dependency).
     // Must return every framework localid produced for the hedge batch.
     using OrderSender = std::function<std::vector<uint32_t>(const std::string& code,
@@ -149,6 +157,9 @@ private:
     FillPriceProvider m_fillPriceProvider;
     std::map<uint32_t, GammaScalpConfig> m_expiryConfigs;
     bool m_bReprice;
+    /// T2.4 (remediation): one-shot warning when hedging is skipped because no
+    /// expiry config was delivered (never hedge on struct defaults).
+    bool m_noExpiryConfigWarned = false;
 
     // FAST/SLOW timing
     using clock_t = std::chrono::steady_clock;

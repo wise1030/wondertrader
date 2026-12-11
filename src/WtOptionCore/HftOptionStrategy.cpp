@@ -1554,6 +1554,11 @@ void HftOptionStrategy::setupPricer()
 
     if (!_componentCatalog)
         _componentCatalog = wt_option::ComponentCatalog::createDefault();
+    // T2.1 (remediation): enabled expiries for the composer's gamma
+    // setExpiryConfig delivery (Step-2 regression fix).
+    std::vector<uint32_t> gammaEnabledExpiries;
+    for (const auto& [exp, ec] : _expiryConfigs)
+        if (ec.enable) gammaEnabledExpiries.push_back(exp);
     auto built = wt_option::StrategyComposer::buildPricer(
         _componentCatalog, _grid.get(), _risk, cfgPtr_, pCfg, useParallelRoot,
         _configLoad.values, hasAlphaSignalsSection, cfgPtr_->get("gammascalp"), _cfgDiag,
@@ -1561,7 +1566,8 @@ void HftOptionStrategy::setupPricer()
             return executeOrderIds(code, isBuy, price, static_cast<uint32_t>(qty),
                                    wt_option::OrderTag::Hedge);
         },
-        [this]() -> double { return _timeService.nowSeconds(_ctx); });
+        [this]() -> double { return _timeService.nowSeconds(_ctx); },
+        gammaEnabledExpiries);
 
     _pricerType = built.pricerType;
     _volFitMode = built.volFitMode;
@@ -1573,7 +1579,8 @@ void HftOptionStrategy::setupPricer()
 
     if (_pricerType == "gammascalp") {
         WTSLogger::log_by_cat("om_fit", LL_INFO,
-            "HftOptionStrategy: gammascalp pricer created");
+            "HftOptionStrategy: gammascalp pricer created (expiry config delivered to {} enabled expiries)",
+            gammaEnabledExpiries.size());
     } else {
         const auto& copCfg = built.copRes.copCfg;
         _intensityEnable = built.copRes.intensityEnable;
