@@ -220,3 +220,10 @@
 - **根因**：cron `PATH=/usr/bin:/bin` 命中无 PyYAML 的 `/usr/bin/python3`；交互 shell 的 `python3` 指向 `/home/ubuntu/hermes-venv/bin/python3`（有 PyYAML）。
 - **修复**：`wt_restart_option.sh` 增加解释器探测（`import yaml` 失败时回退 `hermes-venv/bin/python3`），原脚本备份为 `wt_restart_option.sh.bak-20261212-pyyaml`。
 - **验证**：`env -i PATH=/usr/bin:/bin HOME=/root` 抽取脚本实测输出 `OK: ... (no duplicate keys)`，`selected=/home/ubuntu/hermes-venv/bin/python3`——12-14(周一) 08:40 cron 可正常执行。
+
+## 第三次重启（`fb4c4cf6` 激活，2026-12-12 01:50:33 用户指令立即重启）
+
+- **晋升**：`hft/libWtOptionCore.so` md5 **`05c65a3e5828a5bc7ad1514995dc417b`**；官方 `wt_restart_option.sh` 重启，新进程 **PID 1463646**（01:50:36 启动）。
+- **启动验收**：`ConfigDiagnostics summary (schema walk): errors=0 warnings=0 unknown=0 deprecated=0`；OQM `unknown=0 deprecated=0`；`Predictor state: not_configured / disabled`；UI 8710 LISTEN。
+- **清簿后快照已确认流入**：`channel_ready` 01:50:41 清簿后，`Position data updated` 于 01:52:37 / 01:53:07 / 01:53:37 / 01:54:07 每 30s 持续到达。
+- **当前状态**：cu 夜盘已于 01:00 收盘（下次标的 tick 在 09:00），策略处于等待开盘首 tick 状态，**+2s 提前 SWEEP 未再发生**。09:00 首 tick 到达时，门控将基于清簿后的快照直接完成持仓交叉校验（仓位一致即保留 checkpoint 成本基差）。
