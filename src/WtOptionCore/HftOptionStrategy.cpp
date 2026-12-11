@@ -253,6 +253,15 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     _wgt_rollema       = cfg->has("wgt_rollema") ? cfg->getDouble("wgt_rollema") : 0.0;
     _sticky_base       = cfg->has("sticky_base") ? cfg->getDouble("sticky_base") : 0.5;
     _improve_retreat   = cfg->has("improve_retreat_ratio") ? cfg->getDouble("improve_retreat_ratio") : 3.0;
+    // T2.5 (remediation): these root-level keys are only the LEGACY fallback
+    // baseline. The nested `pricer:` subtree is the single authority —
+    // setupPricer overrides the baselines from the canonical loader result and
+    // warns deprecated when root keys were explicitly set.
+    _rootHotBaselineExplicit =
+        cfg->has("wgt_vegaflow") || cfg->has("wgt_frontfut_skew") ||
+        cfg->has("wgt_deltaflow") || cfg->has("wgt_atmsig") ||
+        cfg->has("wgt_rollema") || cfg->has("sticky_base") ||
+        cfg->has("improve_retreat_ratio");
     // GVV blend weight lives under pricer.blackCalc.volCurve (same place the
     // pricer config block reads it); load it here so sync_param seeds from it.
     {
@@ -1597,6 +1606,31 @@ void HftOptionStrategy::setupPricer()
         _riskShrinkStart       = copCfg.risk_shrink_start;
         _riskShiftDistortVegaVol = copCfg.risk_shift_distort_vega_vol;
         _riskShiftMaxVegaVol     = copCfg.risk_shift_max_vega_vol;
+
+        // T2.5 (remediation): the nested pricer subtree is the ONLY
+        // authoritative hot-param baseline. sync_param (later in init flow)
+        // seeds from these overridden values, so PARAMRESET returns to the
+        // canonical config rather than a root legacy default.
+        const bool nestedPricer = (pCfg != nullptr && pCfg != cfgPtr_);
+        if (nestedPricer && _rootHotBaselineExplicit)
+            WTSLogger::log_by_cat("om_fit", LL_WARN,
+                "T2.5: root-level wgt_*/sticky_base/improve_retreat_ratio are deprecated — "
+                "nested pricer subtree is the authoritative hot-param baseline");
+        auto overrideBaseline = [&](double& dst, double fromLoader, const char* key) {
+            if (dst != fromLoader) {
+                WTSLogger::log_by_cat("om_fit", LL_INFO,
+                    "T2.5: hot-param baseline '{}' root={} -> pricer-subtree={} (pricer config wins)",
+                    key, dst, fromLoader);
+                dst = fromLoader;
+            }
+        };
+        overrideBaseline(_wgt_vegaflow,      copCfg.wgt_vegaflow,      "wgt_vegaflow");
+        overrideBaseline(_wgt_frontfut_skew, copCfg.wgt_frontfut_skew, "wgt_frontfut_skew");
+        overrideBaseline(_wgt_deltaflow,     copCfg.wgt_deltaflow,     "wgt_deltaflow");
+        overrideBaseline(_wgt_atmsig,        copCfg.wgt_atmsig,        "wgt_atmsig");
+        overrideBaseline(_wgt_rollema,       copCfg.wgt_rollema,       "wgt_rollema");
+        overrideBaseline(_sticky_base,       copCfg.sticky_base,       "sticky_base");
+        overrideBaseline(_improve_retreat,   copCfg.improve_retreat_ratio, "improve_retreat_ratio");
 
         for (const auto& [exp, ec] : _expiryConfigs) {
             pushExpiryHotAware(exp, ec.enable);

@@ -569,6 +569,9 @@ private:
     // T1.1 (remediation): last startup validation result — UI snapshot surface
     // (T6) reads this; kept even when strict mode is off.
     wt_option::ValidationResult _lastCfgValidation;
+    /// T2.5 (remediation): root-level hot-param baseline keys were explicitly
+    /// set in config (they lose to the nested pricer subtree — with WARN).
+    bool _rootHotBaselineExplicit = false;
     // Worker-thread flags consumed by on_batch_complete (never locked).
     bool _uiForceSnapshot = false;
     bool _uiFillsPending = false;
