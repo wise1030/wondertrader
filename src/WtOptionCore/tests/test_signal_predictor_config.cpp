@@ -13,6 +13,8 @@
 #include "../Signals/LinearComboDirectionPredictor.h"
 #include "../Signals/SignalFactory.h"
 #include "../Signals/AlphaSignals.h"
+#include "../SignalHost.h"
+#include "../Sha256.h"
 #include "WTSVariant.hpp"
 #include <fstream>
 #include <iostream>
@@ -181,6 +183,105 @@ static void test_linear_model_file()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Tests (T4.1/T4.5, remediation): SignalHost must not swallow predictor init
+// failures; model artifact fingerprint (sha256) via the audit trail.
+// ============================================================================
+static void test_signalhost_load_error_states()
+{
+    std::cout << "=== test_signalhost_load_error_states ===" << std::endl;
+
+    // a) unknown predictor type → explicit load_error, no instance
+    {
+        WTSVariant* root = WTSVariant::createObject();
+        WTSVariant* pred = WTSVariant::createObject();
+        WTSVariant* ud = WTSVariant::createObject();
+        ud->append("enable", true);
+        ud->append("type", "no_such_predictor");
+        pred->append("underlying_direction", ud);
+        root->append("predictor", pred);
+
+        SignalHost host;
+        host.setupPredictor(root);
+        ASSERT_TRUE(!host.hasPredictor());
+        ASSERT_TRUE(host.dirPredictorLoadError().find("unknown predictor type")
+                    != std::string::npos);
+        ud->release(); pred->release(); root->release();
+    }
+
+    // b) linear_model with a MISSING model_file → init fails → load_error
+    //    (regression: pre-T4.1 the instance was kept and logged as loaded)
+    {
+        WTSVariant* root = WTSVariant::createObject();
+        WTSVariant* pred = WTSVariant::createObject();
+        WTSVariant* ud = WTSVariant::createObject();
+        ud->append("enable", true);
+        ud->append("type", "linear_model");
+        WTSVariant* params = WTSVariant::createObject();
+        params->append("model_file", "/tmp/opencode/no_such_model_file.yaml");
+        ud->append("params", params);
+        pred->append("underlying_direction", ud);
+        root->append("predictor", pred);
+
+        SignalHost host;
+        host.setupPredictor(root);
+        ASSERT_TRUE(!host.hasPredictor());
+        ASSERT_TRUE(host.dirPredictorLoadError().find("init failed")
+                    != std::string::npos);
+        params->release(); ud->release(); pred->release(); root->release();
+    }
+
+    // c) valid ema_slope config → loaded, no error
+    {
+        WTSVariant* root = WTSVariant::createObject();
+        WTSVariant* pred = WTSVariant::createObject();
+        WTSVariant* ud = WTSVariant::createObject();
+        ud->append("enable", true);
+        ud->append("type", "ema_slope");
+        WTSVariant* params = WTSVariant::createObject();
+        params->append("fast_sec", 5.0);
+        params->append("warmup_sec", 0.0);
+        params->append("min_samples", 3);
+        ud->append("params", params);
+        pred->append("underlying_direction", ud);
+        root->append("predictor", pred);
+
+        SignalHost host;
+        host.setupPredictor(root);
+        ASSERT_TRUE(host.hasPredictor());
+        ASSERT_TRUE(host.dirPredictorLoadError().empty());
+        params->release(); ud->release(); pred->release(); root->release();
+    }
+
+    std::cout << "  PASS" << std::endl;
+}
+
+static void test_sha256_vectors()
+{
+    std::cout << "=== test_sha256_vectors ===" << std::endl;
+    // FIPS 180-4 test vectors via file digests (incl. the 56-byte block
+    // boundary edge and a multi-block input).
+    const char* emptyP = "/tmp/opencode/sha_vec_empty.bin";
+    const char* abcP   = "/tmp/opencode/sha_vec_abc.bin";
+    const char* b56P   = "/tmp/opencode/sha_vec_56.bin";
+    const char* a1kP   = "/tmp/opencode/sha_vec_1k.bin";
+    { std::ofstream f(emptyP); }
+    { std::ofstream f(abcP);   f << "abc"; }
+    { std::ofstream f(b56P);   f << "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"; }
+    { std::ofstream f(a1kP);   for (int i = 0; i < 1000; ++i) f << 'a'; }
+
+    ASSERT_TRUE(Sha256::hexOfFile(emptyP)
+        == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    ASSERT_TRUE(Sha256::hexOfFile(abcP)
+        == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    ASSERT_TRUE(Sha256::hexOfFile(b56P)
+        == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    ASSERT_TRUE(Sha256::hexOfFile(a1kP)
+        == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+    ASSERT_TRUE(Sha256::hexOfFile("/tmp/opencode/sha_vec_missing.bin").empty());
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config-driven signal/predictor tests\n";
@@ -188,6 +289,8 @@ int main()
     test_custom_predictor_registration();
     test_atmsig_signal_from_config();
     test_linear_model_file();
+    test_signalhost_load_error_states();
+    test_sha256_vectors();
     std::cout << "All signal/predictor config tests passed\n";
     return 0;
 }

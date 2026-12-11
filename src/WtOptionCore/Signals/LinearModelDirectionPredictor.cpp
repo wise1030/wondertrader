@@ -1,8 +1,11 @@
 #include "LinearModelDirectionPredictor.h"
 #include "../ComponentSchemas.h"
+#include "../Sha256.h"
 #include "WTSVariant.hpp"
 #include "WTSCfgLoader.h"
 #include "WTSLogger.h"
+
+#include <filesystem>
 
 USING_NS_WTP;
 
@@ -82,9 +85,17 @@ bool LinearModelDirectionPredictor::init(wtp::WTSVariant* cfg)
     }
 
     if (ok) {
+        // T4.5 (remediation): model artifact audit trail — absolute path +
+        // SHA256 content fingerprint + declared version, so a live process
+        // can be tied to the exact model file it loaded.
+        std::string absPath = path;
+        std::string sha = Sha256::hexOfFile(path.c_str());
+        try {
+            absPath = std::filesystem::absolute(path).lexically_normal().string();
+        } catch (...) { /* relative path stays */ }
         WTSLogger::log_by_cat("om_signal", LL_INFO,
-            "linear_model loaded '{}' ({} factors, weights matched)",
-            path, signal->size());
+            "linear_model loaded '{}' [sha256={} version={}] ({} factors, weights matched)",
+            absPath, sha.empty() ? "UNAVAILABLE" : sha, version, signal->size());
     }
     eff->release();   // releases owned children (incl. factors)
     mf->release();

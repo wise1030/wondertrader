@@ -4113,6 +4113,19 @@ void HftOptionStrategy::setupPredictor()
 {
     // §3.1 step 4: delegated to the SignalHost component (owns the predictor).
     _signalHost.setupPredictor(cfgPtr_);
+    // T4.1 (remediation): surface the explicit load state — a failed predictor
+    // init no longer prints "loaded"; this line names the state in the startup
+    // log either way (T4.2 UI states read the same accessor).
+    if (!_signalHost.dirPredictorLoadError().empty()) {
+        WTSLogger::log_by_cat("om_signal", LL_ERROR,
+            "Predictor state: load_error ({}) — forecast disabled",
+            _signalHost.dirPredictorLoadError());
+    } else {
+        WTSLogger::log_by_cat("om_signal", LL_INFO,
+            "Predictor state: {}",
+            _signalHost.hasPredictor() ? "ready_nonzero (loaded)"
+                                       : "not_configured / disabled");
+    }
 }
 
 void HftOptionStrategy::publishDirectionForecast(double nowSec)

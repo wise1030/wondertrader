@@ -142,9 +142,22 @@ public:
             WTSLogger::log_by_cat("om_signal", LL_ERROR,
                 "predictor.underlying_direction type '{}' not found — no "
                 "forecast will be published (AtmSig alpha stays 0)", type);
+            m_dirPredLoadError = std::string("unknown predictor type '") + type + "'";
             return;
         }
-        pred->init(udCfg->get("params"));
+        // T4.1 (remediation): an init failure (bad model file, schema
+        // mismatch, invalid params) must NOT be masked by a "loaded" log —
+        // the instance is dropped and an explicit load_error state is kept
+        // for the strategy/UI (T4.2 states).
+        if (!pred->init(udCfg->get("params"))) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "predictor.underlying_direction '{}' init FAILED (model file "
+                "or params invalid) — forecast slot stays EMPTY (load_error), "
+                "AtmSig alpha stays 0", type);
+            m_dirPredLoadError = std::string("init failed for '") + type + "'";
+            return;
+        }
+        m_dirPredLoadError.clear();
         m_dirPredictor = std::move(pred);
         WTSLogger::log_by_cat("om_signal", LL_INFO,
             "Direction predictor loaded: {} (forecast slot live; AtmSigSignal "
@@ -153,6 +166,9 @@ public:
 
     bool hasPredictor() const { return m_dirPredictor != nullptr; }
     DirectionPredictor::Ptr dirPredictor() const { return m_dirPredictor; }
+    /// T4.1: empty = OK; non-empty = explicit load error ("load_error" state
+    /// for T4.2 UI states / diagnostics).
+    const std::string& dirPredictorLoadError() const { return m_dirPredLoadError; }
 
     /// §2.7 alpha 标定闭环: feed the direction predictor's forecasts to a
     /// PredictionEvaluator so ema_slope accuracy (hit rate / MAE) can be
@@ -197,6 +213,10 @@ public:
 
 private:
     DirectionPredictorPtr m_dirPredictor;
+    /// T4.1 (remediation): explicit predictor load state — empty when the
+    /// predictor loaded OK, non-empty for load_error (kept even when the
+    /// instance is dropped so the strategy/UI can surface it).
+    std::string m_dirPredLoadError;
     double m_dirPredictorLastLogSec = -1e9;
     PredictionEvaluator* m_predEval = nullptr;   // §2.7 (not owned)
 };
