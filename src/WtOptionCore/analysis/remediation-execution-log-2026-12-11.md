@@ -163,11 +163,12 @@
 
 ## 阻塞项（收敛后：数据 + 定案；发布为窗口例行操作）
 1. **回放数据（T2.6/T2.7/T9.3 golden replay）**：生产录流 qstream CSV（replay.md 流程），本机无 `/btdata`、无 20260602 类数据。
-2. **业务定案 ×6**：
-   - `pricer.quoting` dead key（numLevels/baseSpread/baseQty）删除确认——T9.4 spec 已列（§1.1），窗口执行；
-   - `orderManager.riskFilters.future` 是否允许 `max_open_per_expiry_day`（T1.4 预留）；
-   - **T3.4**：`leave_outer_orders`/`max_cancels_allowed`/`hard_flat_after_n_fills`/`right_flag` 是否允许出现在 futures OQM 配置；
-   - **T8.2**：Scanner `params` 子树撤回或完整实现；
-   - **T5.3**：停机成交闭环方案（柜台历史成交查询/私有流回放/人工对账）；
-   - **T4.3**：`vol_change_bps` 语义定案（真实现 or 重命名 abs_ema_slope_bps）。
+2. **业务定案 ×6**：**已于 2026-12-11 定稿**（详见清单第 19 章与 `t94-prod-config-cleanup-spec.md`）。落地分 6 个单主题 commit：
+   - #1 `pricer.quoting` 3 dead key 删除（spec §1.1）
+   - #2 `max_open_per_expiry_day` 定 option-only（riskFilter 分侧 schema）
+   - #3 `max_cancels_allowed`/`hard_flat_after_n_fills` 留 common、`right_flag` 移 option-only、`leave_outer_orders` 删除；附带删 `blackCalc.risk_free`/`dividend` 幻影键 + 修 teenie 过时注释
+   - #4 Scanner 通用 `params` 撤回（选项 A）
+   - #5 停机成交：本期显式告警 + UI `pnlUnreconciled` + 离线对账，自动回补独立立项
+   - #6 `vol_change_bps` 真实现收益率波动率差（删 `|r|*0.5` 共线魔数）
+   - 附带小修（启用曲线前）：`OptionGrid::riskFreeRateCurve` DTE 更新/setRateCurve 刷新缺口（当前平坦 0.03 不受影响）
 3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `24a2791eecd7e9057d7f51bd9a378b74`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。
