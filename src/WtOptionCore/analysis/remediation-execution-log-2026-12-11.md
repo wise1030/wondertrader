@@ -139,12 +139,37 @@
 | T7.3 测试注册统一 | ✅ | 渐进 | 新增测试全部 add_test（oqm_config_loader/pnl_checkpoint）；ema_slope_calibration/replay_benchmark 保留 benchmark 定位 |
 | T7.4 构建验证 | ✅ | 每步 | 每次提交前 ctest 全绿；前端三项门禁 + 协议同步通过 |
 
-## Phase 8-10：待执行
-- Phase 8（可维护性收缩 T8.1-T8.5）、Phase 9（构建/发布/回滚）、Phase 10（上线监控）尚未开始。
-- 注意：**本分支不在生产部署**——Phase 9 发布/重启/回滚各项均需生产服务器访问，属用户侧操作。
-- T9.3 测试门禁清单应纳入 `scripts/check_abi_headers.py`（T7.2 防陈旧检查随门禁执行）。
+## Phase 8：可维护性收缩（T8.1/T8.4/T8.5 完成）
 
-## 阻塞项（需用户/服务器）
+| 任务 | 状态 | commit | 关键结果 |
+|---|---|---|---|
+| T8.5 ParamRegistry 加固 | ✅ | `6a0b641d` | find() 严格 YYYYMM（stoul 原接受垃圾后缀/负数回绕）；entries() 改只读+addEntry；param_ranges 走 applyParamRange；移除未用 mutable stamps()/replaying() |
+| T8.1 QuotePipelineHost 收缩 | ✅ | `0d1c5d96` | 6 个 `if(f) f()` 透传包装删除，策略直接调用；语义成员保留；未新增抽象层 |
+| T8.4 HedgeController 热路径测量 | ✅ | `ff5b067c` | 实测 1.00 alloc/批（hedgeLegs 拷贝）、70ns/批——[this] 捕获全落 SSO 零堆分配；抽象保留不回退（回归断言 ≤2 alloc 且 <5µs） |
+| T8.2 Scanner params 定案 | ⏸ | — | 选项 A（撤回通用 params）/选项 B（完整 per-scanner schema）**需业务定案**，见阻塞项 |
+| T8.3 Composer 边界 | ✅ | Phase 2 | 行为修复已完成（T2.1-T2.5）；完整 StrategyBundle 组合根维持暂缓（清单"暂缓"项） |
+
+## Phase 9：构建 / replay / 发布 / 回滚（本地部分完成）
+
+| 任务 | 状态 | 结果 |
+|---|---|---|
+| T9.1 代码收口 | ✅ | 26 个 commit 全部单主题 Conventional Commits，message 含根因/修复/验证 |
+| T9.2 构建 | ✅ | 原生 ext4 Release；`libWtOptionCore.so` md5 `d1c40e3b9b2b86a4e382909897d30ea7`（2026-12-11 16:07，3.75MB）；**生产 `.so.new` 未生成**（属 T9.5 服务器窗口） |
+| T9.3 测试门禁 | ✅ 本地可执行项 | ctest **24/24**（+param_registry/hedge_ctx_alloc）；ABI 闭包 121=121；`tsc -b` rc=0；vitest **17/17**；vite build OK；协议同步 ts-only=0；dupkeys OK；生产参数 golden errors=0/warnings=8（全部为 T9.4 清理项） |
+| T9.3 golden replay | ⛔ | 生产录流 qstream CSV 与回放数据环境本机不存在（replay.md 流程需 20260602 类实测数据）——需用户提供数据 |
+| T9.4-T9.8 | ⛔ | 生产服务器窗口（配置清理/发布包/重启/验收/回滚） |
+
+## Phase 10：上线后监控 — 待 T9 发布后执行
+
+## 阻塞项（需用户/服务器/业务定案）
 1. **T0.4/T0.5**：生产服务器访问（备份、冻结 `.new`）。
 2. **T0.3 生产 config.yaml 本体**：当前 fixture 只有 `strategies.hft[0].params`；完整 `config.yaml`（含通道、orderManager 等根级段）尚未拉取，T9.4 前需补齐。
-3. **业务定案**：`orderManager.riskFilters.future` 是否允许 `max_open_per_expiry_day`（T1.4 预留项）；`pricer.quoting` 三个 dead key 确认删除（T9.4 一并清理）；**T3.4**：`leave_outer_orders`/`max_cancels_allowed`/`hard_flat_after_n_fills`/`right_flag` 是否允许出现在 futures OQM 配置（当前 schema=loader 同键集，拆分需定案）。
+3. **业务定案**：
+   - `orderManager.riskFilters.future` 是否允许 `max_open_per_expiry_day`（T1.4 预留项）；
+   - `pricer.quoting` 三个 dead key（numLevels/baseSpread/baseQty）确认删除（T9.4 一并清理）；
+   - **T3.4**：`leave_outer_orders`/`max_cancels_allowed`/`hard_flat_after_n_fills`/`right_flag` 是否允许出现在 futures OQM 配置；
+   - **T8.2**：Scanner `params` 子树撤回或完整实现；
+   - **T5.3**：停机成交闭环方案（柜台历史成交查询/私有流回放/人工对账）；
+   - **T4.3**：`vol_change_bps` 语义定案（真正实现 or 重命名 abs_ema_slope_bps）。
+4. **T2.6/T2.7/T9.3 golden replay**：生产录流 qstream CSV 数据与回放环境（本机无 `/btdata`、无 20260602 类数据）。
+5. **T9.4-T9.8 发布窗口**：生产 config 清理、`.so.new` 发布包、重启、上线验收、回滚——全部需生产服务器操作。
