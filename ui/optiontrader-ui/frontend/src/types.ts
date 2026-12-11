@@ -107,6 +107,9 @@ export interface StateView {
   signals?: { kind: 'alpha' | 'risk'; name: string; weight?: number }[];
   predictor?: {
     type: string;
+    // T4.2 (remediation): explicit state — "off" | "load_error" | "warmup" | "ready".
+    // Optional for wire compatibility with an old .so (field absent → undefined).
+    state?: string;
     ready: boolean;
     expectedBps: number;
     confidence: number;

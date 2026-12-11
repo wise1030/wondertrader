@@ -363,6 +363,9 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     if (v.hasPredictor) {
         w.key("predictor"); w.StartObject();
         w.key("type"); w.String(v.predictorType.c_str());
+        // T4.2 (remediation): explicit state string — off/load_error/warmup/ready.
+        // UI no longer infers state from the boolean `ready`.
+        w.key("state"); w.String(v.predState.c_str());
         w.key("ready"); w.Bool(v.predReady);
         w.key("expectedBps"); w.Double(v.predBps);
         w.key("confidence"); w.Double(v.predConf);

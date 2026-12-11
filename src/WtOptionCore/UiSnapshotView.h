@@ -196,6 +196,9 @@ struct UiSnapshotView
     bool hasPredictor = false;
     std::string predictorType;
     bool predReady = false;
+    /// T4.2 (remediation): explicit predictor state for UI — one of
+    /// "off" | "load_error" | "warmup" | "ready" (never just a boolean).
+    std::string predState = "off";
     double predBps = 0.0, predConf = 0.0, predNoiseBps = 0.0;
 
     // Portfolio greeks (OptionRisk::getPositionGreeks — OPTION positions

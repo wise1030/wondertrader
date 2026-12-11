@@ -6368,7 +6368,12 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
         v.predBps = fc.expected_move_bps;
         v.predConf = fc.confidence;
         v.predNoiseBps = pred->diagNoiseBps();
+        v.predState = fc.ready ? "ready" : "warmup";
     }
+    // T4.2: load_error outranks the forecast state — a predictor that failed
+    // to init must never display as "off"/"warmup" (it was CONFIGURED).
+    if (!_signalHost.dirPredictorLoadError().empty())
+        v.predState = "load_error";
 
     if (_risk) {
         auto pg = _risk->getPositionGreeks();

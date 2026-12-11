@@ -4,6 +4,26 @@ import { useNowMs, liveAgeMs } from '../hooks/useNow';
 
 const fmt = (v: number | null | undefined, d = 0) => (v == null ? '-' : v.toFixed(d));
 
+// T4.2/T6.1 (remediation): predictor display logic as pure functions — the
+// explicit `state` string drives label/warn (never inferred from `ready`
+// alone); exported for vitest coverage without a DOM dependency.
+export function predictorLabel(pr: { type: string; state?: string; ready: boolean } | null | undefined): string {
+    return pr ? `${pr.type} ${pr.state ?? (pr.ready ? 'ready' : 'warmup')}` : 'off';
+}
+export function predictorWarn(pr: { state?: string; ready: boolean } | null | undefined): boolean {
+    return !!pr && (pr.state === 'load_error' || pr.state === 'warmup'
+                 || (pr.state === undefined && !pr.ready));
+}
+// T6.1: DirectionPredictor calibration metrics — generic pred.* is the AtmSig
+// slot; dirPred* is the actual direction model (PredView, snapshot.pred).
+export function dirPredText(pred: {
+    dirPredResolved?: number; dirPredHitRate?: number | null; dirPredMae?: number | null;
+} | null | undefined): string {
+    if (pred?.dirPredResolved == null) return '-';
+    const hit = pred.dirPredHitRate == null ? '-' : `${pred.dirPredHitRate.toFixed(1)}%`;
+    return `${pred.dirPredResolved} / ${hit} / ${fmt(pred.dirPredMae, 2)}`;
+}
+
 export const HealthPanel: React.FC = () => {
     const { snapshot, snapshotArrivalMs, connectionStatus, eventGapCount } = useData();
     const nowMs = useNowMs(1000);
@@ -32,8 +52,9 @@ export const HealthPanel: React.FC = () => {
                 <Item k="pricer" v={st?.pricerType ?? '-'} />
                 <Item k="alpha signals" v={alphaTxt} />
                 <Item k="risk signals" v={riskTxt} />
-                <Item k="predictor" v={pr ? `${pr.type} ${pr.ready ? 'ready' : 'warmup'}` : 'off'} warn={!!pr && !pr.ready} />
+                <Item k="predictor" v={predictorLabel(pr)} warn={predictorWarn(pr)} />
                 <Item k="pred bps / conf / noise" v={pr ? `${fmt(pr.expectedBps, 2)} / ${fmt(pr.confidence, 2)} / ${fmt(pr.noiseBps, 2)}` : '-'} />
+                <Item k="dirPred resolved/hit/mae" v={dirPredText(snapshot?.pred)} />
             </div>
             <div>
                 <Item k="conn" v={connectionStatus} warn={connectionStatus !== 'connected'} />
