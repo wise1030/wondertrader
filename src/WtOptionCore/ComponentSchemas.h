@@ -126,7 +126,11 @@ inline const KeySet& oqmCommon() {
         "max_side_orders", "max_position", "time_in_force_ms",
         "enable_quote_api", "avoid_trade", "check_potential_position",
         "quote_style", "enable_offset_guard", "wait_for_cancels",
-        "cancel_ack_timeout_ms", "cancel_max_retries", "order_delay_ms",
+        "cancel_ack_timeout_ms", "cancel_max_retries",
+        // T1.5 D3 (remediation): order_delay_ms removed from the schema — the
+        // loader reads it but zeroes it (delayed ordering not implemented);
+        // OqmConfigLoader still emits an explicit warn when it is set, so the
+        // schema no longer masks the dead key.
         "cancel_buffer", "cancel_soft_max", "reject_max_new_orders",
         "reject_release_sec", "min_intra_update_period_ms",
         "cautious_flipping", "scale_factor", "enable_ioc", "right_flag",
@@ -162,11 +166,27 @@ inline const KeySet& scannerThrottle() {
 inline const KeySet& scannerCommon() {
     static const KeySet k = {
         "type", "name", "enable", "priority", "min_edge", "delta_min",
-        "delta_max", "max_spread", "min_size", "expiryOverrides", "params",
-        // GARCH private keys (scoped to GarchScanner by ScannerConfigLoader)
+        "delta_max", "max_spread", "min_size", "expiryOverrides", "params"
+        // T1.7 D5 (remediation): GARCH private keys moved out of the common
+        // whitelist — they are only legal on GarchScanner (scannerGarch()).
+    };
+    return k;
+}
+
+/// T1.7 D5: GARCH-scanner-only knobs. Loader reads them solely for
+/// type == "GarchScanner"; on other scanners they are dead keys.
+inline const KeySet& scannerGarch() {
+    static const KeySet k = {
         "garch_omega", "garch_alpha", "garch_beta",
         "warmup_returns", "annualization_factor"
     };
+    return k;
+}
+
+/// common + GARCH keys (for GarchScanner whitelist checks).
+inline KeySet scannerCommonPlusGarch() {
+    KeySet k = scannerCommon();
+    k.insert(scannerGarch().begin(), scannerGarch().end());
     return k;
 }
 

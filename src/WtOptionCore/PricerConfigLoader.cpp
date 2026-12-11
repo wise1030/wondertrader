@@ -138,6 +138,17 @@ CompositePricerParseResult parseCompositePricerConfig(
     copCfg.slow_compute_underlying_driven = loadValues.slowComputeUnderlyingDriven;
     copCfg.slow_compute_move_threshold = loadValues.slowComputeMoveThreshold;
 
+    // T1.5 D3 (remediation): schema accepted these keys but the loader never
+    // read them — config intent silently differed from the struct defaults.
+    // Defaults below match CompositeOptionPricerConfig so absence keeps
+    // behavior identical.
+    copCfg.use_cross_expiry_corr = pCfg->has("use_cross_expiry_corr")
+        ? pCfg->getBoolean("use_cross_expiry_corr") : true;
+    copCfg.trade_shock_interval = pCfg->has("trade_shock_interval")
+        ? pCfg->getDouble("trade_shock_interval") : 60.0;
+    copCfg.panic_blackout_interval = pCfg->has("panic_blackout_interval")
+        ? pCfg->getDouble("panic_blackout_interval") : 300.0;
+
     copCfg.wgt_vegaflow = pCfg->has("wgt_vegaflow") ? pCfg->getDouble("wgt_vegaflow") :
         (pCfg->has("alpha") ? pCfg->get("alpha")->getDouble("wgt_vegaflow") : 0.0);
     copCfg.wgt_frontfut_skew = pCfg->has("wgt_frontfut_skew") ? pCfg->getDouble("wgt_frontfut_skew") :
