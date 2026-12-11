@@ -29,7 +29,6 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.avoid_trade = node->has("avoid_trade") ? node->getBoolean("avoid_trade") : false;
     cfg.check_potential_position = node->has("check_potential_position")
         ? node->getBoolean("check_potential_position") : isFuture;
-    cfg.leave_outer_orders = node->has("leave_outer_orders") ? node->getBoolean("leave_outer_orders") : true;
     cfg.wait_for_cancels = node->has("wait_for_cancels") ? node->getBoolean("wait_for_cancels") : false;
     cfg.cancel_ack_timeout_ms = node->has("cancel_ack_timeout_ms") ? node->getDouble("cancel_ack_timeout_ms") : 2000;
     cfg.cancel_max_retries = node->has("cancel_max_retries") ? node->getUInt32("cancel_max_retries") : 3;

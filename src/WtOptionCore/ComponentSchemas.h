@@ -50,7 +50,11 @@ inline const KeySet& pricer() {
 }
 
 inline const KeySet& blackCalc() {
-    static const KeySet k = {"volCurve", "risk_free", "dividend"};
+    // Ch.19 #3 (finalized): risk_free / dividend removed — phantom keys with
+    // zero consumers (even in quantbox). Risk-free rate lives at root
+    // `riskFreeRate` / `riskFreeRateCurve`; futures-option forwards come from
+    // put-call parity (dividends already implied in synFwd).
+    static const KeySet k = {"volCurve"};
     return k;
 }
 
@@ -157,8 +161,11 @@ inline const KeySet& oqmCommon() {
         "reject_release_sec", "min_intra_update_period_ms",
         "cautious_flipping", "scale_factor", "enable_ioc", "right_flag",
         "presumed_dead_ttl_sec",
-        // option-only keys (superset for future block is harmless, checked by loader)
-        "leave_outer_orders", "max_cancels_allowed", "hard_flat_after_n_fills",
+        // Ch.19 #3 (finalized): leave_outer_orders removed — dead autogen key
+        // (zero consumers in both quantbox and WtOptionCore).
+        // Ch.19 #3: max_cancels_allowed / hard_flat_after_n_fills stay common
+        // (futures risk brakes; hard_flat=0 disables).
+        "max_cancels_allowed", "hard_flat_after_n_fills",
         "hard_flat_after_n_new_orders"   // T1.4 D2: real consumer OqmConfigLoader.cpp
     };
     return k;

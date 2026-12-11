@@ -107,7 +107,6 @@ static void test_full_field_golden()
     o->append("cautious_flipping", true);
     o->append("scale_factor", 1.5);
     o->append("enable_ioc", true);
-    o->append("leave_outer_orders", false);
     o->append("max_cancels_allowed", 500);
     o->append("hard_flat_after_n_fills", 6);
     o->append("hard_flat_after_n_new_orders", 8);
@@ -129,7 +128,6 @@ static void test_full_field_golden()
           && c.reject_release_sec == 111.0
           && c.min_intra_update_period_ms == 33.0
           && c.cautious_flipping && c.scale_factor == 1.5 && c.enable_ioc
-          && !c.leave_outer_orders
           && c.max_cancels_allowed == 500
           && c.hard_flat_after_n_fills == 6
           && c.hard_flat_after_n_new_orders == 8,
@@ -163,6 +161,14 @@ static void test_unknown_key_reported()
     parseOqmConfig(n, /*isFuture=*/false, diag);
     check(diag.unknownKeys == 1, "typo'd key reported exactly once");
     n->release();
+
+    // Ch.19 #3 (D5 finalized): leave_outer_orders removed from schema.
+    WTSVariant* d5 = WTSVariant::createObject();
+    d5->append("leave_outer_orders", true);
+    ParseDiagnostics diag2;
+    parseOqmConfig(d5, /*isFuture=*/false, diag2);
+    check(diag2.unknownKeys == 1, "Ch.19 D5: leave_outer_orders rejected as dead key");
+    d5->release();
 }
 
 int main() {

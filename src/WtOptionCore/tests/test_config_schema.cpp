@@ -294,7 +294,19 @@ static void test_schema_keys_are_consumed()
     ASSERT_TRUE(res2.copCfg.trade_shock_interval == 60.0);
     ASSERT_TRUE(res2.copCfg.panic_blackout_interval == 300.0);
 
-    p->release(); p2->release();
+    // Ch.19 #3 (D5 finalized): blackCalc.risk_free / dividend are phantom keys
+    // (root riskFreeRate/riskFreeRateCurve is the single authority).
+    WTSVariant* p3 = WTSVariant::createObject();
+    WTSVariant* bc = WTSVariant::createObject();
+    bc->append("risk_free", 0.02);
+    bc->append("dividend", 0.0);
+    p3->append("blackCalc", bc);
+    ParseDiagnostics diag3;
+    std::string fitMode3;
+    parseOptionPricer2Config(p3, false, fitMode3, diag3);   // owns blackCalc sub-key checks
+    ASSERT_EQ(diag3.unknownKeys, 2);
+
+    p->release(); p2->release(); bc->release(); p3->release();
     std::cout << "  PASS" << std::endl;
 }
 

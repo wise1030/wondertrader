@@ -44,7 +44,6 @@ public:
 
         // --- DefaultOM 功能补齐 ---
         bool check_potential_position = false;
-        bool leave_outer_orders = true;
         bool wait_for_cancels = false;
         double order_delay_ms = 0;
         // Cancel-ack watchdog: a lost cancel callback must not freeze a side forever.

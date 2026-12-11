@@ -162,12 +162,11 @@ public:
     // sticky / teenie
     double sticky_base         = 0.0;
     double improve_retreat_ratio = 1.0;
-    // P1 follow-up (4.1 audit 2026-11-20): UNSUPPORTED — the futures branch
-    // is an arithmetic no-op (min(bid, bid+bts) == bid) and the options
-    // branch returns false unconditionally (empty-book placeholder), so
-    // enabling it would silently FREEZE all quote updates.  The constructor
-    // forces this off and logs an error; a real implementation needs the
-    // visible book wired into these paths first.
+    // Ch.19 #3 comment correction: the 4.1-audit UNSUPPORTED placeholder was
+    // REPLACED on 2026-11-25 — teenie now follows the original MMPricer
+    // semantics (bid ≤ mkt_best + 1 tick, mirrored for ask; a missing market
+    // price on a side skips that side, see computeOurMarkets). Default off;
+    // the constructor no longer force-disables it.
     bool   enable_teenie_pricing = false;
 
     // EMA windows (seconds)
