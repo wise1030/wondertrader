@@ -1,0 +1,330 @@
+# WtOptionCore 期权做市 - 主配置文件 (v2 配置格式)
+# 标的: cu2701 (沪铜), 期权品种: cu_o (自动推导)
+# 参考: src/WtOptionCore/README.md
+
+basefiles:
+    commodity: ./common/commodities.json
+    contract: ./common/contracts.json
+    holiday: ./common/holidays.json
+    hot: ./common/hots.json
+    session: ./common/sessions.json
+
+data:
+    store:
+        path: ./storage/
+
+strategies:
+    hft:
+    -   active: true
+        id: option_mm_ag
+        name: OptionStraFact.OptionMM
+        params:
+            # 交易所
+            exchange: "SHFE"
+            # 期货品种 (期权品种自动推导为 cu_o)
+            futuresProduct: "cu"
+            # 全局定价标的 (三段式: 交易所.品种.月份)
+            underlyingCode: "SHFE.cu.2701"
+            # 标的类型: future=期货合约, index=现货指数(不可交易)
+            underlyingType: "future"
+            riskFreeRate: 0.03
+            maxTPS: 30
+            # T1.1: strict启动门禁(默认off; 清理验收通过后可切true)
+            config_strict: false
+            use_parallel: false
+            minComputeInterval: 0.02
+
+            # PositionGuard 配置链（保守默认；clamp/undo/stale 显式关闭）
+            positionGuard:
+                tolerance: 5
+                alertCooldownSec: 10
+                disableOnBreach: true
+                staleFreezeSec: 0
+                clampLimit: 0
+                undoWindowSec: 0
+
+            # Alpha 信号权重
+            wgt_vegaflow: 0.0
+            wgt_frontfut_skew: 0.0
+            wgt_deltaflow: 0.0
+            wgt_atmsig: 0.0
+            wgt_rollema: 0.0
+            sticky_base: 0.5
+            improve_retreat_ratio: 3.0
+
+            # P1 UI 监控桥 (127.0.0.1:8710 JSON Lines; middleware: ui/optiontrader-ui)
+            # enabled=false 时不创建对象——回测加载同一 .so 零影响
+            ui:
+                enabled: true
+                bind: 127.0.0.1
+                port: 8710
+                snapshot_interval: 1.0
+                heartbeat: 1.0        # 仅在有客户端时生效; golden/回测必须 false
+                readonly: false       # 已切可操作模式（2026-11-20 用户要求）
+
+            # 到期月配置 (YYYYMM格式, per-expiry underlyingCode/hedgeCode)
+            # SHFE 一期货对一期权：cu2612 <-> 202612、cu2701 <-> 202701
+            # (多到期路由 2026-11-13 修复：global=主月，per-expiry 独占)
+            expiries:
+                -   expiry: 202612
+                    enable: false
+                    underlyingCode: "SHFE.cu.2612"
+                    hedgeCode: "SHFE.cu.2612"
+                    delta_min: 0.05
+                    delta_max: 0.95
+                    sprd_fwd: 10.0
+                    sprd_atmvol: 0.1
+                    sprd_corr: 0.0
+                    max_pos_fut: 2
+                    max_pos_stk: 20
+                    max_pos_opt: 20
+                    max_qsize: 2
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202701
+                    enable: true
+                    underlyingCode: "SHFE.cu.2701"
+                    hedgeCode: "SHFE.cu.2701"
+                    delta_min: 0.10
+                    delta_max: 0.90
+                    sprd_fwd: 10.0
+                    sprd_atmvol: 0.15
+                    sprd_corr: 0.0
+                    max_pos_fut: 2
+                    max_pos_stk: 10
+                    max_pos_opt: 10
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202702
+                    enable: false
+                    underlyingCode: "SHFE.cu.2702"
+                    hedgeCode: "SHFE.cu.2702"
+                    sprd_fwd: 10.0
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202703
+                    enable: false
+                    underlyingCode: "SHFE.cu.2703"
+                    hedgeCode: "SHFE.cu.2703"
+                    sprd_fwd: 10.0
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202704
+                    enable: false
+                    underlyingCode: "SHFE.cu.2704"
+                    hedgeCode: "SHFE.cu.2704"
+                    sprd_fwd: 10.0
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+
+            # Delta 对冲 + 收盘 flatten（保守起步）
+            delta_hedge:
+                enable: true
+                threshold_delta: 30
+                max_order_size: 10
+                cooldown_sec: 1
+                delta_per_lot: 5
+                flatten_lead_seconds: 60
+                flatten_aggr_ticks: 2
+                # v3: futures hedge = risk bail-out tier (quote-shift owns daily delta)
+                bail_pgn: 0.8
+                bail_threshold_delta: 250
+                # v4: panic = market shocks + proven reducing-channel failure
+                # (static severity ratio removed — original quantbox never
+                # panics on position risk; see analysis/panic-design-benchmark-plan.md)
+                # v4.1: fail params are ALERT thresholds now (failStreak removed
+                # from panic sources — analysis/panic-source-evaluation-failstreak.md);
+                # streak pinned unreachable as belt-and-braces against rollback.
+                panic_fail_streak_sec: 999999
+                panic_fail_rate: 0.8
+                # 2026-12-01 ⑧: 对冲单终态丢失时 in-flight 锁超时解锁（0=旧行为）
+                inflight_timeout_sec: 15
+
+            # 定价器参数
+            pricer:
+                type: composite_mm   # 自描述pricer类型(替代root旧pricerType)
+                # P0-1c (framework-alignment-upgrade-plan-20261204 §3.4): 显式 alpha 模式
+                # + 通道价格兜底 cap。信号当前全 disabled（alpha 恒 0），cap 仅在信号
+                # 重启用后生效；灰度期（AtmSig 1-2bps）远不触碰，仅拦截多通道失控叠加。
+                alpha:
+                    mode: signals
+                    caps:
+                        vega_max_price: 5      # 单信号上界 vega*max_vol_shift ~ 107*0.02 = 2.1
+                        delta_max_price: 50    # 灰度期 AtmSig 1-2bps -> delta_px 5-9，50 仅拦失控
+                        total_max_price: 60    # 通道合计兜底
+                slow_compute_interval: 60   # v3-latency-A: SLOW period 10s->60s (onFitCompleted still forces SLOW)
+                # v3 risk-shift (quote-shift-design-proposal-v3): tolerances align
+                # to the limits so normRisk sits at +-1; L3 quadratic shift + soft
+                # limit size shrink + teenie queue priority.
+                risk_prem_opt: 1000
+                risk_prem_vega: 10000
+                wgt_exp_ddelta: 0.05
+                enable_teenie_pricing: true
+                # NOTE: shift is in price-units MULTIPLIED by the leg greek
+                # (delta<=1, vega~100-200/unit) — vega values above are scaled
+                # accordingly (30 would translate quotes by ~3-6k yuan).
+                risk_shift_distort_delta: 3
+                risk_shift_max_delta: 10
+                # B12 numeric contract: shift in vol percentage points,
+                # 0.005 = 0.005 vol points (no implicit 100x conversion).
+                # Legacy risk_shift_*_vega price keys are deprecated fallbacks.
+                # 2026-11-27 义务合规修订（二次，回归源项目语义）：
+                # 源项目 quantbox 的 L3 显式 shift（distort×pgn²）整段注释、从未启用；
+                # 风险价格表达只由 vega_risk2/delta_risk2（pgn × 腿交易成本，
+                # 天然有界 1-3 tick、随腿 vega 与市场价差自适应）承担。
+                # 本项目启用 L3 后实测失控（0.02 → 激进侧 spread 封底贴 mid，
+                # 25 分钟 172 笔被动成交 + 撤单风暴），故禁用（0=off）。
+                # size 收缩同步禁用（1.0=off）——增险边由 cost 倾斜表达，永在场。
+                risk_shift_distort_vega_vol: 0
+                risk_shift_max_vega_vol: 0
+                risk_shrink_start: 1.0
+                blackCalc:
+                    volCurve:
+                        # 2026-11-26 定稿：曲线组合纯由配置选择，无运行时 fallback。
+                        # curve1 = gvv|power（weight=1 定价）；curve2 = linear
+                        # （weight=0 定价，即生产现状）；constant 已废弃。
+                        type: gvv
+                        beta: 1
+                        # 启动保护：新发布需连续 2 次被接受才解锁报价（默认 2）。
+                        startup_confirm_versions: 2
+                        # 新鲜度：距上次被接受的发布超过 900s 停止 theo 报价（默认 900，0 关闭）。
+                        max_age: 900
+                        fitter:
+                            start_time: 0
+                            end_time: 86400
+                            period: 60
+                            decay_window: 300
+                            threshold: 0
+                            fit_all_expiries: false
+                            atm_reanchor_period: 300
+                            atm_reanchor_max_step: 0.05
+                            good_points_thresh:
+                                - days: 0
+                                  thresh: 8
+                trade_shock_interval: 60
+                panic_blackout_interval: 300
+
+            # 订单管理参数
+            orderManager:
+                option:
+                    enable_quote_api: false
+                    quote_style: buy_sell
+                future:
+                    enable_quote_api: false   # 2026-12-09: 期货不支持CTP组合报价API——paired+quote_api每单必拒字段15
+                    quote_style: buy_sell     # 与option/DeltaHedger同路径(普通报单), 经此修复期货报价首次可用
+                    avoid_trade: true
+                    check_potential_position: false
+                    reject_max_new_orders: 3
+                    # 2026-11-29 止血回滚（11-27 深夜实测）：确认丢失 ~50% 环境
+                    # 下 wait_for_cancels 使单轮改价撤单流量 ×4（峰值 358/min vs
+                    # 116/min），适得其反；改用反向组合——少发撤单（retries 1）+
+                    # 给慢确认更多时间（timeout 5s），降低 OrderAction 总量。
+                    wait_for_cancels: false
+                    # 2026-12-01 压测修复批次：presumed-dead 清簿已落地，retries
+                    # 回 3 配套（判死前多给确认机会）；清簿改标记不再遗忘 ghost。
+                    cancel_max_retries: 3
+                    presumed_dead_ttl_sec: 10
+                    cancel_ack_timeout_ms: 5000
+                    # 2026-11-27: OQM 层单合约单日撤单限额（交易所口径镜像）——
+                    # 按交易日计数（session begin 重置 + 同日重启从
+                    # outputs_option/oqm_counters_<tdate>.csv 续接），全部撤单
+                    # 路径过 canCancel() 总闸，超限停发撤单（留单在场，非排除）。
+                    # 500 = 交易所单合约单日上限，buffer 30 → 实际闸 470，
+                    # 400 起软告警。
+                    max_cancels_allowed: 500
+                    cancel_buffer: 30
+                    cancel_soft_max: 400
+            panic:
+                enable_fill_price_checker: true
+            riskLimits:
+                # D2 (2026-12-07): futures-leg PnL mark sanity guard — stray
+                # illiquid quotes (SimNow cu2612 @100k vs option-implied fwd
+                # ~91k) must not reach the PnlLimit panic gate.
+                pnlMarkGuardEnable: true
+                pnlMarkGuardMaxDev: 0.02
+            # 分析侧车 (analysis sidecars; qstream_sec=0 关, 录回放日可临时设1)
+            analysis:
+                enable: true
+                interval_sec: 60
+                outputDir: generated
+                qstream_sec: 0
+            signals:
+                strict: true   # enabled信号创建失败时显式关alpha(fail-explicit)
+                alpha:
+                    -   type: VegaFlow
+                        enable: false
+                        params:
+                            weight: 0.35
+                    -   type: FrontFutSkew
+                        enable: false
+                        params:
+                            weight: 0.25
+                    -   type: DeltaFlow
+                        enable: false
+                        params:
+                            weight: 0.20
+                    -   type: AtmSig
+                        enable: false
+                        params:
+                            weight: 0.15
+                    -   type: RollEma
+                        enable: false
+                        params:
+                            weight: 0.05
+                risk:
+                    -   type: Toxicity
+                        enable: true
+                        params:
+                            max_adverse_fills: 3
+                            panic_adverse_fills: 6
+                            window_sec: 60
+                            recovery_sec: 300
+                            widen_factor: 2.0
+                    -   type: PnlLimit
+                        enable: true
+                        params:
+                            max_daily_loss: 100000
+            # v3-P3: scanner grey rollout (existing StrikeSpreadScanner/
+            # EdgeScannerBase; execution via ComboOrders + CTG throttle).
+            scanners:
+                -   type: StrikeSpreadScanner
+                    enable: true
+                    name: strike_spread
+                    min_edge: 0.5
+                    delta_min: 0.1
+                    delta_max: 0.9
+                    max_spread: 10.0
+                    min_size: 1
+            scannerThrottle:
+                cooldownSec: 5
+                refireGrowth: 0.25
+                maxActiveCombos: 1
+                comboTimeoutMs: 130
+            # 盘中停止调度
+            marketFreshTimeoutMs: 8000   # 2026-12-08: 夜盘tick节奏2.29s均值,24%间隔>3s——3000ms阈值误报1887次stale/晚
+            sessionSchedule:
+                enabled: true
+                stopLeadSeconds: 30
+                resumeLagSeconds: 0
+
+        trader: simnow
+
+# 环境配置
+env:
+    name: hft
+    fees: ./common/fees.json
+    product:
+        session: FN0100
+
+parsers: tdparsers.yaml
+traders: tdtraders.yaml
+bspolicy: actpolicy.yaml

@@ -882,8 +882,8 @@ T10 Post-release 依赖 T9
 - T0.1 ✅ worktree 原生 ext4，`git status src/WtFutuCore` 0 改动。
 - T0.2 ✅ 基线门禁全绿（ctest 20/20 → 现 24/24；前端三项；协议同步）。
 - T0.3 ✅ fixture + dupkeys + validator before(35)/after(8) 证据固化；完整 config.yaml 根级段在 T9.4 发布窗口用 `t94-prod-config-cleanup-spec.md` §3 的 grep 清单核对。
-- T0.4 ⏸ 服务器例行操作（备份 config/.so、进程版本、启动日志）。
-- T0.5 ⏸ 服务器例行操作（冻结旧 `.new`）。
+- T0.4 ✅ 2026-12-12 服务器已备份：`config.yaml.bak-20261212-remediation`(md5 `9b1c4f67...`)、`libWtOptionCore.so.bak-20261212-remediation`(md5 `efa447da...`)，运行 PID 1396754 记录。
+- T0.5 ✅ 12-11 旧 Step4 `.new`(`0620f160...`) 已隔离至 `hft/quarantine/libWtOptionCore.so.new.FROZEN-20261212-step4`。
 - T0.6 ✅ gamma/predictor/Scanner 参数/futures QuoteMode 生产配置验证默认关。
 
 ### Phase 1（11/11 完成）
@@ -957,8 +957,8 @@ T10 Post-release 依赖 T9
 - T9.1 ✅ 27 commit 全部单主题 Conventional Commits。
 - T9.2 ✅ 原生 ext4 Release；`libWtOptionCore.so.new` 已生成，最新 md5 `24a2791eecd7e9057d7f51bd9a378b74`（第 2 轮复核修正后重产，以执行日志为准）。
 - T9.3 ✅ 本地门禁全绿（ctest 24/24、ABI 121=121、tsc/vitest/vite/协议/dupkeys/golden 校验）；golden replay ⏸ 待回放数据。
-- T9.4 ✅（准备）`t94-prod-config-cleanup-spec.md`：dead key 精确清单 + 保留确认 + 验证步骤 + 窗口纪律。
-- T9.5 ✅（本地部分）发布包 + md5 已产出（`release_20261211/`）；服务器侧备份/传输随窗口执行。
+- T9.4 ✅ **已在生产服务器落盘**（2026-12-12 00:12）：按 spec 清理 + 补全（`pricer.type`、`config_strict:false`、`analysis`、`signals.strict`），另修复根白名单漏登 `analysis` 的 D2 问题（`b653755a`）。服务器 dupkeys + 新版 validator 实测 **0/0/0/0**；运行进程与运行 `.so` 未动。证据 `analysis/evidence/prod_config_cleaned_20261212.yaml`。
+- T9.5 ✅ 发布包 + md5 `4a05956a...` 已产出，并作为 `hft/libWtOptionCore.so.new` 落盘服务器（`wt_restart_option.sh` 不引用 `.new`，未激活）。
 - T9.6 ⏸ 窗口执行（重启脚本+md5 核对）。
 - T9.7 ⏸ 窗口执行（上线后立即验收清单照章执行）。
 - T9.8 ⏸ 窗口执行（回滚脚本+触发条件照章）。
@@ -1043,4 +1043,6 @@ T10 Post-release 依赖 T9
 - 7 个单主题 commit 已全部合入 `master`：
   `a0c67d9c`（D5 清理+teenie 注释）→ `9321e245`（riskFilter 分侧）→ `16e6e120`（OQM 键集/right_flag）→ `a09214aa`（Scanner params 撤回）→ `6e5ba7da`（停机成交告警/UI）→ `6a84042f`（真实 vol_change_bps）→ `5a848895`（OptionGrid 曲线刷新）。
 - 验证（原生 ext4）：build_rc=0；**ctest 24/24**；ABI 闭包 121=121；协议同步 ts-only=0；`tsc -b` rc=0；**vitest 17/17**；vite build OK。
-- 最新发布包 md5：`972f03ab97b7d1a4985dcd32819d78f8`（`release_20261211/libWtOptionCore.so.new`）。
+- 追加修复：`b653755a` 补登 root 白名单漏掉的 `analysis` 段（11-20 遗留，非 12-11 重构引入；补骨架可达性回归测试）。
+- 最新发布包 md5：`4a05956a10dfea4c96ad4502a14596d5`（已落盘服务器 `hft/libWtOptionCore.so.new`）。
+- **生效条件**：服务器 crontab 仅周一至五 08:40/20:40 重启；配置与新 `.so.new` 均已就位，待重启窗口将 `.new` 晋升为 `.so` 后重启生效（详见执行日志）。

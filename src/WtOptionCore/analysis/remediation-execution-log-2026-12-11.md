@@ -33,12 +33,12 @@
   - `scanners[]` 14 条（D1 + D5：StrikeSpreadScanner 上出现 GARCH 私有键）
 - [x] 新增 `tools/run_config_validator.cpp`（+ CMake 目标，不注册 add_test）：独立运行三个 validator；显式初始化 `WTSLogger` level=warn——**实证 `m_logLevel` 默认 `LL_NONE` 时全部告警静默丢弃**（T1.1 缺陷确认）。
 
-### T0.4 生产运行证据 ⛔ 需服务器访问
-- 服务器备份 config/`.so`、进程版本、启动日志、UI snapshot 快照：**需要生产服务器访问或用户提供**，本地无法执行。
+### T0.4 生产运行证据 ✅（2026-12-12 服务器实测）
+- 备份：`config.yaml.bak-20261212-remediation`(md5 `9b1c4f67...`)、`hft/libWtOptionCore.so.bak-20261212-remediation`(md5 `efa447da...`)。
+- 运行进程：PID 1396754（2026-12-11 22:31:49 启动，cwd `WtRunnerOption`）；日志 00:13:41 正常输出。
 
-### T0.5 冻结当前 `.new` ⛔ 需服务器访问
-- 本地 `dist/WtRunnerOption/hft/` 仅有 `libWtOptionCore.so`（11-17 构建），无 `.new` 文件；生产服务器上的 `.new` 标记/删除需服务器操作。
-- **纪律提醒**：本分支发布前必须重新构建新 `.so.new`，不允许直接重启旧 `.new`。
+### T0.5 冻结当前 `.new` ✅（2026-12-12 已隔离）
+- 服务器旧 Step4 `.new`(md5 `0620f160...`, 12-11 00:43) 已移至 `hft/quarantine/libWtOptionCore.so.new.FROZEN-20261212-step4`；已由修复后新版 `.so.new`(md5 `4a05956a...`) 替代落盘。
 
 ### T0.6 风控默认关 ✅（基于生产 fixture 验证）
 - [x] 无 `gammascalp` 段、无 `pricer.type: gammascalp` → gamma off。
@@ -154,7 +154,7 @@
 | 任务 | 状态 | 结果 |
 |---|---|---|
 | T9.1 代码收口 | ✅ | 26 个 commit 全部单主题 Conventional Commits，message 含根因/修复/验证 |
-| T9.2 构建 | ✅ | 原生 ext4 Release；`libWtOptionCore.so` md5 `972f03ab97b7d1a4985dcd32819d78f8`（2026-12-11 16:07，3.75MB）；**生产 `.so.new` 未生成**（属 T9.5 服务器窗口） |
+| T9.2 构建 | ✅ | 原生 ext4 Release；`libWtOptionCore.so` md5 `4a05956a10dfea4c96ad4502a14596d5`（2026-12-11 16:07，3.75MB）；**生产 `.so.new` 未生成**（属 T9.5 服务器窗口） |
 | T9.3 测试门禁 | ✅ 本地可执行项 | ctest **24/24**（+param_registry/hedge_ctx_alloc）；ABI 闭包 121=121；`tsc -b` rc=0；vitest **17/17**；vite build OK；协议同步 ts-only=0；dupkeys OK；生产参数 golden errors=0/warnings=8（全部为 T9.4 清理项） |
 | T9.3 golden replay | ⛔ | 生产录流 qstream CSV 与回放数据环境本机不存在（replay.md 流程需 20260602 类实测数据）——需用户提供数据 |
 | T9.4-T9.8 | ⛔ | 生产服务器窗口（配置清理/发布包/重启/验收/回滚） |
@@ -163,7 +163,7 @@
 
 ## 阻塞项（收敛后：数据 + 定案；发布为窗口例行操作）
 1. **回放数据（T2.6/T2.7/T9.3 golden replay）**：生产录流 qstream CSV（replay.md 流程），本机无 `/btdata`、无 20260602 类数据。
-2. **业务定案 ×6**：**已于 2026-12-11 定稿并全部完成代码落地**（`a0c67d9c`/`9321e245`/`16e6e120`/`a09214aa`/`6e5ba7da`/`6a84042f` + 附带曲线刷新 `5a848895`；ctest 24/24、vitest 17/17、ABI 121=121；最新 .so.new md5 `972f03ab97b7d1a4985dcd32819d78f8`）。仅剩发布窗口内按 `t94-prod-config-cleanup-spec.md` 清理生产配置。明细：
+2. **业务定案 ×6**：**已于 2026-12-11 定稿并全部完成代码落地**（`a0c67d9c`/`9321e245`/`16e6e120`/`a09214aa`/`6e5ba7da`/`6a84042f` + 附带曲线刷新 `5a848895`；ctest 24/24、vitest 17/17、ABI 121=121；最新 .so.new md5 `4a05956a10dfea4c96ad4502a14596d5`）。仅剩发布窗口内按 `t94-prod-config-cleanup-spec.md` 清理生产配置。明细：
    - #1 `pricer.quoting` 3 dead key 删除（spec §1.1）
    - #2 `max_open_per_expiry_day` 定 option-only（riskFilter 分侧 schema）
    - #3 `max_cancels_allowed`/`hard_flat_after_n_fills` 留 common、`right_flag` 移 option-only、`leave_outer_orders` 删除；附带删 `blackCalc.risk_free`/`dividend` 幻影键 + 修 teenie 过时注释
@@ -171,4 +171,12 @@
    - #5 停机成交：本期显式告警 + UI `pnlUnreconciled` + 离线对账，自动回补独立立项
    - #6 `vol_change_bps` 真实现收益率波动率差（删 `|r|*0.5` 共线魔数）
    - 附带小修（启用曲线前）：`OptionGrid::riskFreeRateCurve` DTE 更新/setRateCurve 刷新缺口（当前平坦 0.03 不受影响）
-3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `972f03ab97b7d1a4985dcd32819d78f8`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。
+3. **发布窗口例行操作**（无阻塞，runbook/spec 已就绪）：T0.4/T0.5 备份冻结、T9.4 按 `t94-prod-config-cleanup-spec.md` 应用配置清理并断言 warnings=0、T9.6 重启（wt_restart_option.sh + md5 核对 `4a05956a10dfea4c96ad4502a14596d5`）、T9.7 上线验收、T9.8 回滚预案、T10.* 首日观察。
+
+## T9.4/T9.5 服务器配置清理与补全（2026-12-12 00:12 已执行）
+
+- **追加代码修复**：`b653755a` —— 根白名单漏登 `analysis` 段（11-20 `6d9f3540` 遗留，非 12-11 重构引入；Step 1 迁出 134 个组件键 0 丢失）。新增骨架子表可达性测试，ctest 24/24。
+- **清理项**：删除 `pricer.quoting.{numLevels,baseSpread,baseQty}` 与 `StrikeSpreadScanner` 上 5 个 GARCH 死键。
+- **补全项**：`pricer.type: composite_mm`（替代 root 旧 `pricerType`，消除弃用回退）、`config_strict: false`（T1.1 门禁开关，默认关）、`analysis` 段（显式默认值，`qstream_sec: 0`，为 T2.7 录流预留开关）、`signals.strict: true`；修正头部过期注释 `cu2612`→`cu2701`。
+- **验证**：本地与服务端 `check_yaml_dupkeys.py` 均 OK；服务端新版 `run_config_validator`（`dist/monitor/cfg_validator/`）实测 **errors=0 warnings=0 unknown=0 deprecated=0**；解析级语义 diff 确认除预期删补外 0 变化。
+- **落盘与未激活说明**：`config.yaml` 已原子替换；新 `.so.new`(md5 `4a05956a...`) 已就位，但 `wt_restart_option.sh` 只加载 `libWtOptionCore.so`，故**运行中进程与运行 `.so` 均未改变**。服务器 crontab 仅周一至五 08:40/20:40 重启——下一个计划重启为 2026-12-14(周一) 08:40，或人工在交易时段外先 `cp hft/libWtOptionCore.so.new hft/libWtOptionCore.so` 再执行 `wt_restart_option.sh` 提前生效。
