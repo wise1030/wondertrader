@@ -154,6 +154,7 @@ export interface RiskView {
     knownSurvivor: number;     // broker survivors reconciled to the journal
     unknownLive: number;       // broker orders with NO journal record
     pnlUnreconciled?: number;  // T5.5: checkpoint PnL suspect contracts (position mismatch/sweep)
+    downtimeSuspect?: number;  // Ch.19 #5: subset with unverified downtime fills after restart
   };
   // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
   guardNotOk?: number;

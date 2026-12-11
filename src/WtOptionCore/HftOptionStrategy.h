@@ -632,6 +632,10 @@ private:
     // (position mismatch corrected / never-confirmed sweep). UI-visible via
     // risk.pnlUnreconciled count — a suspect daily-loss input is never silent.
     std::set<std::string> _pnlUnreconciled;
+    // Ch.19 #5 (finalized): subset flagged at same-day restart because the
+    // process was down with an open position or live journal orders —
+    // downtime fills are unverified against broker history.
+    std::set<std::string> _pnlDowntimeSuspect;
     // D1 layer-2 (2026-12-07): checkpoint states stashed at session begin.
     // OTDs are created lazily on first ticks, so most trackers do not exist
     // when restorePnlCheckpoint runs — the first-tick init path applies the
@@ -845,6 +849,9 @@ private:
     // daily-loss limit loses pre-restart losses otherwise).
     void checkpointPnlState();
     void restorePnlCheckpoint();
+    // Ch.19 #5: flag contracts whose downtime fills are unverified.
+    void markDowntimeIfSuspect(const std::string& code,
+                               const wt_option::PnlTracker::Checkpoint& cp);
     void checkpointGarchState();
     void restoreGarchCheckpoint();
 

@@ -2174,6 +2174,19 @@ void HftOptionStrategy::setupAsyncCallbacks()
                         }
                     }
                     _pnlRestoredPos.clear();
+                    // Ch.19 #5 (finalized): annotate daily-loss-limit input
+                    // credibility once broker truth has settled. PnlLimitSignal
+                    // consumes portfolio PnL; unreconciled contracts make that
+                    // input DEGRADED until manually verified / next session.
+                    if (!_pnlUnreconciled.empty()) {
+                        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                            "Daily-loss-limit input credibility: DEGRADED — "
+                            "{} unreconciled contract(s) (position mismatch/sweep: {}, "
+                            "downtime fills unverified: {})",
+                            _pnlUnreconciled.size(),
+                            _pnlUnreconciled.size() - _pnlDowntimeSuspect.size(),
+                            _pnlDowntimeSuspect.size());
+                    }
                     setState(wt_option::TradingStateType::Normal,
                              "recovery_first_underlying_tick");
                     WTSLogger::log_by_cat("om_recovery", LL_INFO,
@@ -3677,12 +3690,40 @@ void HftOptionStrategy::checkpointPnlState()
     // (write now creates generated/ itself; a false return is logged)
 }
 
+void HftOptionStrategy::markDowntimeIfSuspect(const std::string& code,
+                                               const wt_option::PnlTracker::Checkpoint& cp)
+{
+    // _journalLiveExpected is keyed by localid; check whether any live order
+    // belongs to this contract.
+    const bool hasLiveOrders = std::any_of(
+        _journalLiveExpected.begin(), _journalLiveExpected.end(),
+        [&](const auto& kv) { return kv.second.code == code; });
+    if (!wt_option::PnlCheckpoint::isDowntimeSuspect(cp, hasLiveOrders)) return;
+    _pnlDowntimeSuspect.insert(code);
+    _pnlUnreconciled.insert(code);
+}
+
 void HftOptionStrategy::restorePnlCheckpoint()
 {
     if (_curSessionDate == 0) return;
-    auto states = wt_option::PnlCheckpoint::read(
-        fmt::format("generated/pnl_checkpoint_{}.json", _curSessionDate));
+    const std::string cpPath =
+        fmt::format("generated/pnl_checkpoint_{}.json", _curSessionDate);
+    auto states = wt_option::PnlCheckpoint::read(cpPath);
     if (states.empty()) return;
+    // Ch.19 #5 (finalized): same-day restart — any restored contract with an
+    // open position or live journal orders may have filled while the process
+    // was DOWN. Mark downtime-suspect up front (covers both already-created
+    // and lazily-created trackers) and warn explicitly.
+    for (const auto& [code, cp] : states)
+        markDowntimeIfSuspect(code, cp);
+    if (!_pnlDowntimeSuspect.empty()) {
+        const double ageSec = wt_option::PnlCheckpoint::fileAgeSeconds(cpPath);
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "PnL UNRECONCILED (downtime fills): {} contract(s) restored after restart "
+            "(checkpoint age {:.0f}s) — fills during downtime are UNVERIFIED; "
+            "reconcile against broker trade history",
+            _pnlDowntimeSuspect.size(), ageSec);
+    }
     // D1 layer-2 (2026-12-07): OTDs are created lazily on the first ticks,
     // so at session begin nearly all trackers do not exist yet (production:
     // restored==0 on every restart even after the hook-order fix).  Stash
@@ -3867,6 +3908,7 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         // flags before this session's reset+checkpoint-restore — a prior
         // day's suspect PnL must not linger into a new trading day.
         _pnlUnreconciled.clear();
+        _pnlDowntimeSuspect.clear();   // Ch.19 #5
         // B20b: reset per-instrument PnL ledgers at the session boundary.
         // P1-5: seed the carried position + last known preClose.
         // User rule (2026-12-07): codes whose ticks carry no preClose have
@@ -6441,6 +6483,7 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.reconcileUnknownLive = _unknownLiveCount;
     // T5.5 (remediation): surface suspect checkpoint PnL contracts.
     v.pnlUnreconciled = static_cast<uint32_t>(_pnlUnreconciled.size());
+    v.pnlDowntimeSuspect = static_cast<uint32_t>(_pnlDowntimeSuspect.size());   // Ch.19 #5
     // P1/UI-1: PositionGuard health aggregate (per-contract guards).
     v.guardTotal = static_cast<uint32_t>(_positionGuards.size());
     uint32_t notOk = 0;

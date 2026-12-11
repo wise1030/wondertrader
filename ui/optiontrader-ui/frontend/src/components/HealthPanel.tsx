@@ -77,7 +77,9 @@ export const HealthPanel: React.FC = () => {
                 <Item k="guard notOK/total" v={`${risk?.guardNotOk ?? '-'}/${risk?.guardTotal ?? '-'}`} warn={!!risk && (risk.guardNotOk ?? 0) > 0} />
                 <Item k="reconcile unknownLive" v={fmt(risk?.reconcile?.unknownLive)} warn={!!risk && (risk.reconcile?.unknownLive ?? 0) > 0} />
                 {/* T5.5 (remediation): suspect checkpoint PnL contracts */}
-                <Item k="pnl unreconciled" v={fmt(risk?.reconcile?.pnlUnreconciled)} warn={!!risk && (risk.reconcile?.pnlUnreconciled ?? 0) > 0} />
+                <Item k="pnl unreconciled" v={risk?.reconcile?.pnlUnreconciled != null
+                    ? `${risk.reconcile.pnlUnreconciled}${(risk.reconcile.downtimeSuspect ?? 0) > 0 ? ` (downtime:${risk.reconcile.downtimeSuspect})` : ''}`
+                    : '-'} warn={!!risk && (risk.reconcile?.pnlUnreconciled ?? 0) > 0} />
                 {/* P1/§2.10: alert webhook health (broken external monitor is visible) */}
                 <Item k="alert webhook fails" v={fmt(snapshot?.alertWebhook?.failures)} warn={!!snapshot && (snapshot.alertWebhook?.failures ?? 0) > 0} />
                 {/* §2.10: event-domain gap detection (dropped bridge events) */}

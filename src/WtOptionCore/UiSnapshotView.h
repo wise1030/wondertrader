@@ -236,6 +236,8 @@ struct UiSnapshotView
     /// (position mismatch / never-confirmed sweep). Non-zero = daily-loss
     /// input partially unreconciled against the broker.
     uint32_t pnlUnreconciled = 0;
+    /// Ch.19 #5: subset flagged at same-day restart (downtime fills unverified).
+    uint32_t pnlDowntimeSuspect = 0;
     // P1/UI-1 (§7-2 实况): PositionGuard 健康聚合——guardNotOk = 处于
     // disabled/stale 的合约守卫数(>0 即有合约被守卫停报, 此前只在日志可见,
     // 22:22 fill 竞态短禁停 5s 自愈在 UI 上无任何痕迹)。

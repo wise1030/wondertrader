@@ -148,6 +148,17 @@ int main() {
         ASSERT_TRUE(restored.getPosition() == -3);
     }
 
+    // Ch.19 #5: downtime-suspect predicate (open position OR live orders).
+    std::cout << "=== Ch.19 #5 downtime-suspect predicate ===" << std::endl;
+    {
+        ASSERT_TRUE(PnlCheckpoint::isDowntimeSuspect(mk(10.0, 2, 100.0, 1e4, 5), false));
+        ASSERT_TRUE(PnlCheckpoint::isDowntimeSuspect(mk(10.0, -1, 100.0, 1e4, 5), false));
+        ASSERT_TRUE(PnlCheckpoint::isDowntimeSuspect(mk(0.0, 0, 0.0, 1e4, 3), true));
+        ASSERT_TRUE(!PnlCheckpoint::isDowntimeSuspect(mk(10.0, 0, 0.0, 1e4, 3), false));
+        ASSERT_TRUE(PnlCheckpoint::fileAgeSeconds("/tmp/opencode/no_such_chk_file.json") == -1.0);
+        std::cout << "  PASS" << std::endl;
+    }
+
     std::cout << "All PnL checkpoint tests passed\n";
     return 0;
 }

@@ -27,6 +27,7 @@
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -98,6 +99,25 @@ public:
         // the previous generation — still strictly better than nothing.
         writeFsyncFile(path + ".good", sb.GetString(), sb.GetSize());
         return true;
+    }
+
+    /// Ch.19 #5 (finalized): a same-day restart restores intra-day PnL from
+    /// the checkpoint, but fills that occurred while the process was DOWN are
+    /// absent from it.  Contracts with an open position or live journal
+    /// orders at restart cannot be proven fill-free during the gap — they are
+    /// flagged downtime-suspect for explicit warning / manual verification.
+    static bool isDowntimeSuspect(const PnlTracker::Checkpoint& cp, bool hasLiveOrders) {
+        return cp.position != 0 || hasLiveOrders;
+    }
+
+    /// Age (seconds) of an existing checkpoint file; -1 on stat failure.
+    static double fileAgeSeconds(const std::string& path) {
+        std::error_code ec;
+        const auto ft = std::filesystem::last_write_time(path, ec);
+        if (ec) return -1.0;
+        const auto now = std::filesystem::file_time_type::clock::now();
+        const auto age = std::chrono::duration<double>(now - ft).count();
+        return age >= 0 ? age : 0.0;
     }
 
     static StateMap read(const std::string& path) {
