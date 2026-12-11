@@ -443,3 +443,9 @@ foreach(_t ${_option_core_targets})
             -include ${CMAKE_CURRENT_SOURCE_DIR}/WtOptionCoreAbiCheck.h)
     endif()
 endforeach()
+
+# Tool: standalone ConfigValidator runner (remediation T0.3 evidence capture,
+# T1.10 golden config validation). Not a test — deliberately NOT add_test'd.
+add_executable(run_config_validator tools/run_config_validator.cpp)
+target_link_libraries(run_config_validator PRIVATE WtOptionCore WTSTools WTSUtils)
+target_include_directories(run_config_validator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
