@@ -11,6 +11,12 @@
  * during the downtime, so the checkpointed position matches the broker's;
  * the restored tracker is marked inited so the broker snapshot does not
  * re-initialize and wipe the restored realized PnL / cost basis.
+ *
+ * T5.1 (remediation 2026-12-11): the checkpoint file is written ATOMICALLY —
+ * temp file + fsync + rename — and a known-good backup (path + ".good") is
+ * kept one generation behind.  read() falls back to the backup when the main
+ * file is corrupt, so a crash mid-write no longer loses the day's realized
+ * PnL (previously a torn file meant checkpoint state LOST with no recovery).
  */
 #pragma once
 
@@ -21,10 +27,19 @@
 #include "rapidjson/stringbuffer.h"
 #include "rapidjson/writer.h"
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <string>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace wt_option {
 
@@ -47,15 +62,41 @@ public:
             w.EndObject();
         }
         w.EndObject();
+
         // 2026-12-05 replay review: the generated/ dir does not exist in
         // every runner environment (replay dist) — create it instead of
         // failing silently (the checkpoint was a no-op there).
         std::error_code ec;
         const auto parent = std::filesystem::path(path).parent_path();
         if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-        std::ofstream out(path, std::ios::trunc);
-        if (!out.is_open()) return false;
-        out << sb.GetString();
+
+        // T5.1: temp file + fsync + atomic rename. A crash mid-write leaves
+        // the PREVIOUS checkpoint intact on the main path.
+        const std::string tmp = path + ".tmp";
+        if (!writeFsyncFile(tmp, sb.GetString(), sb.GetSize())) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "PnlCheckpoint: failed to write temp file '{}' — checkpoint not updated",
+                tmp);
+            return false;
+        }
+        std::filesystem::rename(tmp, path, ec);
+#ifdef _WIN32
+        if (ec) {   // Windows rename does not replace existing targets
+            std::error_code ec2;
+            std::filesystem::remove(path, ec2);
+            std::filesystem::rename(tmp, path, ec);
+        }
+#endif
+        if (ec) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "PnlCheckpoint: rename '{}' -> '{}' failed ({}) — checkpoint not updated",
+                tmp, path, ec.message());
+            return false;
+        }
+        // Known-good backup: same serialized content, best-effort. If the
+        // process dies between the rename and this write, the backup holds
+        // the previous generation — still strictly better than nothing.
+        writeFsyncFile(path + ".good", sb.GetString(), sb.GetSize());
         return true;
     }
 
@@ -70,14 +111,45 @@ public:
         if (!in.is_open()) return states;
         std::string text((std::istreambuf_iterator<char>(in)),
                          std::istreambuf_iterator<char>());
-        rapidjson::Document doc;
-        doc.Parse(text.c_str());
-        if (doc.HasParseError() || !doc.IsObject()) {
+        bool parseOk = parseText(text, states);
+        if (parseOk) return states;
+
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "PnlCheckpoint: {} exists but failed to parse (torn write?) — "
+            "trying known-good backup '{}'",
+            path, path + ".good");
+
+        // T5.1: fall back to the known-good backup instead of losing state.
+        std::ifstream in2(path + ".good");
+        if (!in2.is_open()) {
             WTSLogger::log_by_cat("om_recovery", LL_WARN,
-                "PnlCheckpoint: {} exists but failed to parse — checkpoint state LOST (preSettle seeds will zero the day's realized PnL)",
-                path);
+                "PnlCheckpoint: no usable backup '{}' — checkpoint state LOST "
+                "(preSettle seeds will zero the day's realized PnL)",
+                path + ".good");
             return states;
         }
+        std::string text2((std::istreambuf_iterator<char>(in2)),
+                          std::istreambuf_iterator<char>());
+        StateMap good;
+        if (parseText(text2, good)) {
+            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                "PnlCheckpoint: recovered {} contracts from known-good backup "
+                "'{}' (main file corrupt)",
+                good.size(), path + ".good");
+            return good;
+        }
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "PnlCheckpoint: backup '{}' also unusable — checkpoint state LOST "
+            "(preSettle seeds will zero the day's realized PnL)",
+            path + ".good");
+        return states;
+    }
+
+private:
+    static bool parseText(const std::string& text, StateMap& out) {
+        rapidjson::Document doc;
+        doc.Parse(text.c_str());
+        if (doc.HasParseError() || !doc.IsObject()) return false;
         for (auto it = doc.MemberBegin(); it != doc.MemberEnd(); ++it) {
             if (!it->value.IsObject()) continue;
             PnlTracker::Checkpoint cp;
@@ -87,9 +159,39 @@ public:
             if (o.HasMember("costBasis"))   cp.costBasis = o["costBasis"].GetDouble();
             if (o.HasMember("turnover"))    cp.turnover = o["turnover"].GetDouble();
             if (o.HasMember("fillsz"))      cp.fillsz = o["fillsz"].GetUint();
-            states[it->name.GetString()] = cp;
+            out[it->name.GetString()] = cp;
         }
-        return states;
+        return true;
+    }
+
+    /// T5.1: write + flush + fsync so the rename's source is durable.
+    static bool writeFsyncFile(const std::string& path, const char* data, size_t len) {
+#ifdef _WIN32
+        const int fd = ::_open(path.c_str(), _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY, _S_IREAD | _S_IWRITE);
+#else
+        const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+#endif
+        if (fd < 0) return false;
+        size_t off = 0;
+        while (off < len) {
+#ifdef _WIN32
+            const int n = ::_write(fd, data + off, (unsigned)(len - off));
+#else
+            const ssize_t n = ::write(fd, data + off, len - off);
+#endif
+            if (n <= 0) {
+                ::close(fd);
+                return false;
+            }
+            off += static_cast<size_t>(n);
+        }
+#ifdef _WIN32
+        ::_commit(fd);
+#else
+        ::fsync(fd);
+#endif
+        ::close(fd);
+        return true;
     }
 };
 
