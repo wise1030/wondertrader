@@ -29,15 +29,12 @@ ScannerConfig parseScannerConfig(WTSVariant* sCfg, ParseDiagnostics& diag)
     }
 
     const std::string path = "scanners." + (config.name.empty() ? type : config.name);
-    checkUnknownKeys(sCfg, path, schema::scannerCommon(), diag);
-
-    if (!isGarch) {
-        for (const char* gk : {"garch_omega", "garch_alpha", "garch_beta",
-                               "warmup_returns", "annualization_factor"}) {
-            if (sCfg->has(gk))
-                diag.warnUnknown(path, gk);
-        }
-    }
+    // T1.7 D5 (remediation): GARCH knobs are only legal on GarchScanner —
+    // the whitelist is scoped by type instead of accepting them everywhere.
+    if (isGarch)
+        checkUnknownKeys(sCfg, path, schema::scannerCommonPlusGarch(), diag);
+    else
+        checkUnknownKeys(sCfg, path, schema::scannerCommon(), diag);
 
     if (WTSVariant* pNode = sCfg->get("params")) {
         if (pNode->isObject()) {

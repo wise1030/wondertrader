@@ -253,7 +253,7 @@ public:
         if (!cfg) return out;
         wtp::WTSVariant* arr = cfg->get("scanners");
         if (!arr || !arr->isArray()) return out;
-        const auto& common = schema::scannerCommon();
+        const auto& common = schema::scannerCommon();   // T1.7 D5: GARCH keys no longer in common
         static const char* garchKeys[] = {"garch_omega", "garch_alpha", "garch_beta",
                                           "warmup_returns", "annualization_factor"};
         for (uint32_t i = 0; i < arr->size(); ++i) {
@@ -263,13 +263,11 @@ public:
                 item->has("type") && strcmp(item->getCString("type"), "GarchScanner") == 0;
             std::string sect = "scanners[]";
             for (const auto& name : item->memberNames()) {
-                if (common.count(name) > 0) {
-                    // GARCH knobs on a non-GarchScanner: legal per common whitelist,
-                    // but the loader ignores them — warn with the loader's semantics.
-                    bool isGarchKey = false;
-                    for (const char* gk : garchKeys)
-                        if (name == gk) { isGarchKey = true; break; }
-                    if (isGarchKey && !isGarch) {
+                bool isGarchKey = false;
+                for (const char* gk : garchKeys)
+                    if (name == gk) { isGarchKey = true; break; }
+                if (isGarchKey) {
+                    if (!isGarch) {
                         char buf[224];
                         snprintf(buf, sizeof(buf),
                             "GARCH key '%s' on non-GarchScanner scanner '%s' "
@@ -283,6 +281,8 @@ public:
                     }
                     continue;
                 }
+                if (common.count(name) > 0)
+                    continue;
                 char buf[192];
                 snprintf(buf, sizeof(buf),
                     "UNKNOWN key '%s' in scanners[%u] (ignored by loader?)",
