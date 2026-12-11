@@ -176,14 +176,42 @@ inline const KeySet& orderManager() {
     return k;
 }
 
-inline const KeySet& riskFilter() {
+/// Ch.19 #2 (finalized): riskFilters leaf keys shared by option & future.
+inline const KeySet& riskFilterCommon() {
     static const KeySet k = {
         "enabled", "max_order_size", "max_order_size_reject",
         "min_sell_price", "max_position", "max_position_mode",
         "max_cancel_soft", "max_cancel_hard", "max_new_orders_hard_flat",
-        "max_new_orders_reject", "option", "future",
-        "max_open_per_expiry_day"   // T1.4 D2: consumer HftOptionStrategy.cpp (option side)
+        "max_new_orders_reject"
     };
+    return k;
+}
+
+/// Root block: holds the two per-side sub-blocks (plus common keys for
+/// backward compatibility).
+inline const KeySet& riskFilter() {
+    static const KeySet k = []() {
+        KeySet k = riskFilterCommon();
+        k.insert("option");
+        k.insert("future");
+        return k;
+    }();
+    return k;
+}
+
+/// Ch.19 #2: option-only — consumer HftOptionStrategy.cpp (option branch).
+inline const KeySet& riskFilterOption() {
+    static const KeySet k = []() {
+        KeySet k = riskFilterCommon();
+        k.insert("max_open_per_expiry_day");
+        return k;
+    }();
+    return k;
+}
+
+/// Ch.19 #2: future side — no max_open_per_expiry_day (option semantics).
+inline const KeySet& riskFilterFuture() {
+    static const KeySet k = riskFilterCommon();
     return k;
 }
 
@@ -291,7 +319,8 @@ inline const KeySet* forSection(const std::string& path) {
     if (path == "orderManager") return &orderManager();
     if (path == "orderManager.option" || path == "orderManager.future") return &oqmCommon();
     if (path == "orderManager.riskFilters") return &riskFilter();
-    if (path == "orderManager.riskFilters.option" || path == "orderManager.riskFilters.future") return &riskFilter();
+    if (path == "orderManager.riskFilters.option") return &riskFilterOption();   // Ch.19 #2
+    if (path == "orderManager.riskFilters.future") return &riskFilterFuture();   // Ch.19 #2
     if (path == "scannerThrottle") return &scannerThrottle();
     if (path == "ui") return &uiSection();   // T1.4 D2: real consumer, not a dynamic blind spot
     if (path == "signals") return &signalsRoot();

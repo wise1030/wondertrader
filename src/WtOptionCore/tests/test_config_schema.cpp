@@ -310,6 +310,42 @@ static void test_schema_keys_are_consumed()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// Test 6 (Ch.19 #2, finalized): max_open_per_expiry_day is option-only —
+// accepted under riskFilters.option, rejected under riskFilters.future.
+// ============================================================================
+static void test_riskfilter_side_split()
+{
+    std::cout << "=== test_riskfilter_side_split ===" << std::endl;
+    WTSVariant* root = WTSVariant::createObject();
+    WTSVariant* om = WTSVariant::createObject();
+    WTSVariant* rf = WTSVariant::createObject();
+    WTSVariant* opt = WTSVariant::createObject();
+    opt->append("enabled", true);
+    opt->append("max_open_per_expiry_day", 40u);
+    WTSVariant* fut = WTSVariant::createObject();
+    fut->append("enabled", true);
+    fut->append("max_open_per_expiry_day", 40u);   // option-only key on future
+    rf->append("option", opt);
+    rf->append("future", fut);
+    om->append("riskFilters", rf);
+    root->append("orderManager", om);
+
+    auto res = ConfigValidator::validate(root);
+    int hits = 0;
+    for (const auto& is : res.issues) {
+        if (is.key == "max_open_per_expiry_day") {
+            ++hits;
+            ASSERT_TRUE(is.severity == ValidationIssue::WARN);
+            ASSERT_TRUE(is.path == "orderManager.riskFilters.future");
+        }
+    }
+    ASSERT_EQ(hits, 1);   // option accepted, future flagged exactly once
+
+    opt->release(); fut->release(); rf->release(); om->release(); root->release();
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config schema single-authority tests\n";
@@ -318,6 +354,7 @@ int main()
     test_structured_validation_result();
     test_registered_signals_have_params_schema();
     test_schema_keys_are_consumed();
+    test_riskfilter_side_split();
     std::cout << "All config schema tests passed\n";
     return 0;
 }
