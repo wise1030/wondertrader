@@ -449,3 +449,9 @@ endforeach()
 add_executable(run_config_validator tools/run_config_validator.cpp)
 target_link_libraries(run_config_validator PRIVATE WtOptionCore WTSTools WTSUtils)
 target_include_directories(run_config_validator PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# Test: T3.3/T3.4 (remediation) OQM loader safe defaults + golden equivalence
+add_executable(test_oqm_config_loader tests/test_oqm_config_loader.cpp)
+target_link_libraries(test_oqm_config_loader PRIVATE WtOptionCore WTSTools WTSUtils)
+target_include_directories(test_oqm_config_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_oqm_config_loader COMMAND test_oqm_config_loader)

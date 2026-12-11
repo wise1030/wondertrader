@@ -8,7 +8,15 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
                                           ParseDiagnostics& diag)
 {
     OptionQuoteManager::Config cfg;
-    if (!node) return cfg;
+    // T3.3 (remediation): a MISSING node must still receive the loader's safe
+    // defaults (futures: buy_sell + quote API off). Previously a null node
+    // returned a default-constructed Config whose struct defaults are not the
+    // audited futures-safe set.
+    WTSVariant* emptyCfg = nullptr;
+    if (!node) {
+        emptyCfg = WTSVariant::createObject();
+        node = emptyCfg;
+    }
 
     const char* path = isFuture ? "orderManager.future" : "orderManager.option";
     if (const auto* ks = schema::forSection(path))
@@ -30,11 +38,27 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.hard_flat_after_n_fills = node->has("hard_flat_after_n_fills") ? node->getInt32("hard_flat_after_n_fills") : 0;
     cfg.reject_release_sec = node->has("reject_release_sec") ? node->getDouble("reject_release_sec") : 300.0;
 
-    std::string qs = node->has("quote_style")
-        ? node->getCString("quote_style") : (isFuture ? "buy_sell" : "paired");
-    cfg.quote_style = (qs == "buy_sell")
-        ? OptionQuoteManager::Config::QS_BUYSELL
-        : OptionQuoteManager::Config::QS_PAIRED;
+    std::string qs = node->has("quote_style") ? node->getCString("quote_style") : "";
+    if (qs.empty()) {
+        // Missing key: intentional per-side defaults (options paired, futures
+        // buy_sell) — unchanged from the 2026-12-10 safe defaults.
+        cfg.quote_style = isFuture ? OptionQuoteManager::Config::QS_BUYSELL
+                                   : OptionQuoteManager::Config::QS_PAIRED;
+    } else if (qs == "buy_sell") {
+        cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+    } else if (qs == "paired") {
+        cfg.quote_style = OptionQuoteManager::Config::QS_PAIRED;
+    } else {
+        // T3.3 (remediation): an UNRECOGNIZED value must never silently fall
+        // through to paired — a typo'd style on an option would route live
+        // quotes into the combined-quote API with garbage semantics. The
+        // order path is always safe, so fall back to buy_sell and warn.
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "{}.quote_style='{}' is not one of paired/buy_sell — "
+            "falling back to buy_sell (order path)",
+            path, qs);
+        cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+    }
 
     cfg.enable_offset_guard = node->has("enable_offset_guard") ? node->getBoolean("enable_offset_guard") : false;
     cfg.scale_factor = node->has("scale_factor") ? node->getDouble("scale_factor") : 1.0;
@@ -52,6 +76,7 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
             path, cfg.order_delay_ms);
         cfg.order_delay_ms = 0.0;
     }
+    if (emptyCfg) emptyCfg->release();
     return cfg;
 }
 
