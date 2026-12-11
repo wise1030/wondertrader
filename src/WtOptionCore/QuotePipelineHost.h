@@ -368,12 +368,13 @@ public:
     // (each 1-5 lines) completing the on_batch_complete decomposition; the
     // subsystem calls are injected so the host stays type-light.
     // ------------------------------------------------------------------
-    static void publishAttributes(const std::function<void()>& f) { if (f) f(); }
-    static void runPredEvaluatorReport(const std::function<void()>& f) { if (f) f(); }
-    static void resolvePredScannerMid(const std::function<void()>& f) { if (f) f(); }
-    static void runValueWriter(const std::function<void()>& f) { if (f) f(); }
-    static void runTriggerEngine(const std::function<void()>& f) { if (f) f(); }
-    static void drainCtgQuotes(const std::function<void()>& f) { if (f) f(); }
+    // T8.1 (remediation): the six pass-through lambda wrappers
+    // (publishAttributes/runPredEvaluatorReport/resolvePredScannerMid/
+    // runValueWriter/runTriggerEngine/drainCtgQuotes — each was just
+    // `if (f) f()`) were DELETED; the strategy invokes its lambdas directly.
+    // Semantics-carrying members below (freshness gate, position sync, risk
+    // checks, markAndComputePnl, combo timeouts, analysis/qstream recorders)
+    // are retained unchanged.
 
     // ------------------------------------------------------------------
     // Increment 5j: periodic risk checks orchestration, extracted verbatim

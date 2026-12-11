@@ -2610,13 +2610,13 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
 
             // B7: Publish attributes (already collected in fused pass above)
-            // §3.1 step 5l: delegated to QuotePipelineHost.
-            wt_option::QuotePipelineHost::publishAttributes(
-                [this, now]() { if (_attrPub) _attrPub->publish(now); });
+            // T8.1 (remediation): the QuotePipelineHost pass-through wrappers
+            // (publishAttributes etc. were `static void f(g){ if(g) g(); }`)
+            // added a name and zero semantics — invoke the lambdas directly.
+            if (_attrPub) _attrPub->publish(now);
 
             // R-P1: periodic accuracy report
-            wt_option::QuotePipelineHost::runPredEvaluatorReport(
-                [this]() { _predEvaluator.maybeReport(60.0); });
+            _predEvaluator.maybeReport(60.0);
             // §2.7: direction-predictor calibration report (separate metrics).
             if (_signalHost.hasPredictor()) _dirPredEvaluator.maybeReport(60.0);
             // P1 batch-6.0: analysis sidecars (self-throttled to 1 row/min)
@@ -2648,40 +2648,29 @@ void HftOptionStrategy::setupAsyncCallbacks()
             }
 
             // P1 batch-6.4: resolve due scanner predictions against the ATM mid
-            // §3.1 step 5l: delegated to QuotePipelineHost.
-            wt_option::QuotePipelineHost::resolvePredScannerMid([this]() {
-                if (_grid) {
-                    for (const auto& kv : _grid->expiries()) {
-                        const auto atm = _grid->getAtmStrike(kv.first);
-                        if (atm && atm->call()) {
-                            const double mid = atm->call()->getMid();
-                            if (mid > 0) { _predEvaluator.onScannerMid(mid); break; }
-                        }
+            if (_grid) {
+                for (const auto& kv : _grid->expiries()) {
+                    const auto atm = _grid->getAtmStrike(kv.first);
+                    if (atm && atm->call()) {
+                        const double mid = atm->call()->getMid();
+                        if (mid > 0) { _predEvaluator.onScannerMid(mid); break; }
                     }
                 }
-            });
+            }
 
             // B10: Write option values to CSV if configured
-            // §3.1 step 5l: delegated to QuotePipelineHost.
-            wt_option::QuotePipelineHost::runValueWriter([this, now]() {
-                if (_valWriter && _grid && _valWriter->shouldWrite(now))
-                    _valWriter->writeValues(_grid.get(), now);
-            });
+            if (_valWriter && _grid && _valWriter->shouldWrite(now))
+                _valWriter->writeValues(_grid.get(), now);
 
             // B11: Trigger predictor updates
-            // §3.1 step 5l: delegated to QuotePipelineHost.
-            wt_option::QuotePipelineHost::runTriggerEngine([this]() {
-                if (_triggerEngine)
-                    _triggerEngine->onTick(_timeService.nowSeconds(_ctx));
-            });
+            if (_triggerEngine)
+                _triggerEngine->onTick(_timeService.nowSeconds(_ctx));
 
             // Check combo order timeouts and clean up completed
             // §3.1 step 5a: delegated to QuotePipelineHost.
             wt_option::QuotePipelineHost::manageComboTimeouts(_activeCombos);
 
-            // §3.1 step 5l: delegated to QuotePipelineHost.
-            wt_option::QuotePipelineHost::drainCtgQuotes(
-                [this]() { if (_ctg) _ctg->drainPendingQuotes(); });
+            if (_ctg) _ctg->drainPendingQuotes();
         } // quote-generation lane (enabled && marketFresh)
         } // 2026-12-10 C-fix: outer enabled lane (maintenance + generation)
 
