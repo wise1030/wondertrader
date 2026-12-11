@@ -77,6 +77,22 @@
 
 **验收**：`ctest` 20/20 通过（每步提交前均验证）；真实生产 params 校验 0 新增误报、dead key 精确报出、typo 精确报出。
 
+## Phase 2：Gamma / 嵌套 pricer / 热参基线（部分完成）
+
+| 任务 | 状态 | commit | 关键结果 |
+|---|---|---|---|
+| T2.1 恢复 expiry 配置下发 | ✅ | `94d7090b` | buildPricer 增加 enabledExpiries；对每个 ec.enable 的 expiry 调 setExpiryConfig（Step2 回归修复） |
+| T2.2 gamma 自包含子树 | ✅ | `94d7090b` | legacy `gammascalp:` 与新 `pricer:{type:gammascalp}` 双路径；legacy 优先+deprecated WARN；gammaPricerSubtree schema（camelCase 定案）；validator 按 type 特判 |
+| T2.3 gamma schema 测试 | ✅ | `94d7090b` | 4 个新测试：legacy 下发（仅 enabled）/自包含子树/未知键报出/无 expiry fail-safe；`expiryConfig()/expiryConfigCount()` 诊断访问器 |
+| T2.4 动态对冲安全 | ✅ | `94d7090b` | m_expiryConfigs 为空时对冲 fail-safe 禁用+一次性 WARN（原实现用结构体默认参数隐式对冲）；单 expiry 限制与 fill-provider null stub 记入 17.2 A3 残留 |
+| T2.5 嵌套 pricer 唯一权威 | ✅ | `3654236c` | setupPricer 用 canonical loader 覆盖热参基线；root 键=兼容 fallback+deprecated WARN；loader 缺省=行为不变 |
+| T2.6 热参覆盖迁移测试 | ⚠ 部分 | — | codec 层（test_hotparam_store）+ 基线覆盖逻辑已测；SETPARAM 重启回放/PARAMRESET 端到端需策略级 harness，归入 T2.7 replay 窗口验证 |
+| T2.7 回放验证 | ⛔ | — | golden replay 需 replay 数据与运行环境，见阻塞项 |
+
+## Phase 3-10：待执行
+- Phase 3（OQM/OrderGateway/futures 风控）、Phase 4（predictor）、Phase 5（PnL）、Phase 6（UI）、Phase 7（ABI）、Phase 8（可维护性）、Phase 9（发布）、Phase 10（上线监控）尚未开始。
+- 注意：**本分支不在生产部署**——Phase 9 发布/重启/回滚各项均需生产服务器访问，属用户侧操作。
+
 ## 阻塞项（需用户/服务器）
 1. **T0.4/T0.5**：生产服务器访问（备份、冻结 `.new`）。
 2. **T0.3 生产 config.yaml 本体**：当前 fixture 只有 `strategies.hft[0].params`；完整 `config.yaml`（含通道、orderManager 等根级段）尚未拉取，T9.4 前需补齐。
