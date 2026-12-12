@@ -189,6 +189,24 @@ public:
     bool isRetryPending() const { return m_retryPending; }
     double getRetryDelayRemaining() const;
 
+    /// S0-9 (2026-12-12): raw send failure (gateway returned id == 0) is NOT
+    /// an entrust reject — no on_order/on_entrust callback ever arrives, so
+    /// neither the reject-retry latch nor check_markets can see it: the OTD
+    /// mirror already claims the level is live while the tracker is empty,
+    /// and a quiescent batch therefore never re-drives the contract.
+    /// This latch makes the gap visible to the CTG maintenance pass.
+    bool isSendFailPending() const { return m_sendFailPending; }
+    double getSendFailDelayRemaining() const;
+    uint32_t getSendFailCount() const { return m_sendFailCount; }
+
+    /// S0-9: TTL expiry as a standalone maintenance pass (same body the
+    /// updateOrders path runs, minus all diffing).  Driving it from the CTG
+    /// maintenance sweep keeps time_in_force_ms alive on contracts that have
+    /// no pending quote, WITHOUT re-entering the send path — a full
+    /// updateOrders drive would immediately re-send a level the TTL just
+    /// pulled (send → TTL-cancel → send churn).
+    int32_t expireTtl(double now);
+
     // --- Queries ---
     const MultiMarket& getCurrentMarket() const { return m_orderMarketTracker; }
     const MultiMarket& getLastDesired() const { return m_lastDesired; }
@@ -234,6 +252,10 @@ private:
     std::pair<uint32_t, uint32_t> sendQuote(double bidP, uint32_t bidQ,
                                               double askP, uint32_t askQ);
     uint32_t sendSingle(bool isBuy, double price, uint32_t qty);  // A4
+    /// S0-9: send + track in one step; a zero id arms the send-failure latch
+    /// so the level cannot stay unrealized behind the OTD mirror.
+    uint32_t sendTracked(bool isBuy, double price, uint32_t qty);
+    void noteSendFailure();
     bool sendCancelById(uint32_t localid);
     void applyOffsetGuard(uint32_t& qty, bool isBuy);             // A1 guard
 
@@ -347,6 +369,11 @@ private:
     double m_rejectRetryDelayMs = 400;
     double m_lastRejectTime = 0;
     bool m_retryPending = false;
+
+    // S0-9: raw send failure latch (gateway returned id == 0).
+    bool m_sendFailPending = false;
+    double m_lastSendFailTime = 0;
+    uint32_t m_sendFailCount = 0;
 };
 
 using OptionQuoteManagerPtr = std::shared_ptr<OptionQuoteManager>;

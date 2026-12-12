@@ -62,7 +62,8 @@ public:
     bool isDone() const { return m_done; }
     bool hasOpenOrders() const {
         return (m_leg1Sent && !m_leg1Terminal && m_leg1Filled < m_totalSize)
-            || !m_leg2Open.empty();
+            || !m_leg2Open.empty()
+            || !m_unwindOpen.empty();   // S0-4: keep the object until the flatten is terminal
     }
     /// Overridable via scannerThrottle.comboTimeoutMs (audit 2026-11-13 v2 T1-6).
     void setTimeoutSec(double s) { m_timeoutSec = s; }
@@ -95,6 +96,14 @@ private:
     bool m_leg2Terminal = false;
     bool m_failed = false;
     void markFailed(const char* reason);
+
+    /// S0-4 (2026-12-12): flatten filled-but-unhedged residual.  markFailed
+    /// used to stop at cancelAll(), which only pulls UNFILLED orders — a
+    /// partially filled leg1 whose hedge send failed was left naked.
+    void unwindResidual();
+    uint32_t m_leg1Unwound = 0, m_leg2Unwound = 0;
+    std::vector<uint32_t> m_unwindIds;
+    std::unordered_set<uint32_t> m_unwindOpen;
 };
 
 // ============================================================================
@@ -202,6 +211,7 @@ private:
     struct LegExec {
         std::string code; bool isBuy = false; double price = 0; uint32_t qty = 0;
         uint32_t localId = 0; uint32_t filled = 0; bool terminal = false;
+        uint32_t unwound = 0;   // S0-4: qty already flattened by unwindResidual
     };
     std::vector<LegExec> m_execLegs;
     ComboExecContext* m_execCtx = nullptr;
@@ -213,6 +223,11 @@ private:
 public:
     void setTimeoutSec(double s) { m_timeoutSec = s; }
 private:
+    /// S0-4 (2026-12-12): flatten legs that filled after the combo failed
+    /// (a cancel is not instantaneous — the leg can trade before the ack).
+    void unwindResidual();
+    std::vector<uint32_t> m_unwindIds;
+    std::unordered_set<uint32_t> m_unwindOpen;
 };
 
 using SimulComboOrderPtr = std::shared_ptr<SimulComboOrder>;

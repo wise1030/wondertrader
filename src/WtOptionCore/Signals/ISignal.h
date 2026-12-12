@@ -31,6 +31,14 @@ public:
     virtual bool isEnabled() const { return m_enabled; }
     virtual void setEnabled(bool b) { m_enabled = b; }
 
+    /// N1 (2026-12-12, signal-coupling-review §8.2.2): warmup readiness for
+    /// the health state machine.  true = the signal has enough samples/span
+    /// to produce a meaningful output.  Risk signals have no warmup phase
+    /// (default true).  The health gate promotes WarmingUp -> Ok ONLY when
+    /// this is true, so "still warming up" stays distinguishable from
+    /// "healthy" instead of every healthy signal being pinned at warmup.
+    virtual bool isWarmedUp() const { return true; }
+
     virtual void onTradeTick(const std::string& code, double price, double size,
                              const OptionData* od) { (void)code; (void)price; (void)size; (void)od; }
     /// Context-aware overload (alpha-dimension-design-revision-20261204.md).

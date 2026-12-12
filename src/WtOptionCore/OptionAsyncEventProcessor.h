@@ -98,6 +98,18 @@ public:
     void stop();
     void setCallbacks(const AsyncCallbacks& cbs) { _cbs = cbs; }
 
+    /// Backtest-only deterministic mode (signal-coupling-review §8.2.7).
+    /// When enabled, start() spawns NO worker thread and every enqueue drains
+    /// synchronously on the PRODUCER thread, so an event is handled at exactly
+    /// the simulation time it was produced.  The async worker instead handles
+    /// events at whatever sim time the thread happens to wake up at, which is
+    /// the structural source of replay non-determinism (order timestamps,
+    /// fill sets, and therefore every A/B comparison).
+    /// MUST stay off in production: it removes the MD/trader decoupling that
+    /// keeps the tick callback thread non-blocking.
+    void setInlineMode(bool b) { _inline = b; }
+    bool inlineMode() const { return _inline; }
+
     // MD thread producers (single-producer SPSC)
     void enqueue_tick(const char* stdCode, WTSTickData* newTick);
     void enqueue_timer(uint32_t curDate, uint32_t curTime);
@@ -204,6 +216,10 @@ public:
     // The CV predicate reads this counter instead of touching the vector.
     std::atomic<size_t> _trader_count{0};
 
+    // Inline (backtest) mode — no worker thread, synchronous drain.
+    bool _inline = false;
+    bool _inline_draining = false;
+
     // Worker thread
     std::thread _worker;
     std::atomic<bool> _worker_running;
@@ -224,6 +240,12 @@ public:
     /// Shared batch dispatch (callbacks + dedup).  Used by worker_loop and by
     /// the shutdown drain so both paths behave identically.
     void dispatchEvents(std::vector<AsyncEvent>& events);
+
+    /// Inline-mode drain: same batch composition and dispatch order as
+    /// worker_loop (trader FIFO -> overflow -> MD ring), executed on the
+    /// calling thread.  Re-entrant enqueues (a callback that enqueues) are
+    /// picked up by the outer loop instead of recursing.
+    void drainInline();
 
     // Helper: check if any queue has events
     bool has_events() const;

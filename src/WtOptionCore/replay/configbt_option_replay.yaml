@@ -53,6 +53,10 @@ hft:
             # expiry key must match grid's YYYYMM code (202607 for cu2607).
             expiries:
                 - expiry: 202607
+                  # 2026-12-07 强校验：每个 expiry 必须显式给出定价标的，
+                  # 缺失即 fail-fast（拒绝静默回落到全局 underlying）。
+                  underlyingCode: SHFE.cu.2607
+                  hedgeCode: SHFE.cu.2607
                   enable: true
                   delta_min: 0.05
                   delta_max: 0.95
@@ -70,10 +74,13 @@ hft:
                 flatten_lead_seconds: 60
                 flatten_aggr_ticks: 2
             pricer:
+                # 2026-12-12：numLevels/baseSpread/baseQty 为死键（0 消费者）已删；
+                # sticky_base/improve_retreat_ratio 显式化——此前 quoting 块存在但缺
+                # 这两个键，loader 取缺失键得 0.0（WTSVariant.hpp:321-328），
+                # pricer 实际以 sticky=0 运行。
                 quoting:
-                    numLevels: 1
-                    baseSpread: 2.0
-                    baseQty: 1
+                    sticky_base: 0.5
+                    improve_retreat_ratio: 3.0
                 blackCalc:
                     volCurve:
                         type: gvv
@@ -81,11 +88,14 @@ hft:
                             period: 10
                             point_count: 15
 
-            orderManager:
-                option:
-                    maxQuoteSize: 5
-                    maxPendingQuotes: 10
-                    maxPosPerStrike: 20
-                future:
-                    maxQuoteSize: 10
-                    maxPendingQuotes: 5
+            # 2026-12-12：orderManager 段原有 5 个键（maxQuoteSize/maxPendingQuotes/
+            # maxPosPerStrike）全部无消费者（parseOqmConfig 只认 max_side_orders/
+            # max_position/...），已删除，但**段头必须保留**：
+            #   1) ConfigValidator 把 orderManager 列为必需段（ConfigValidator.h:144），
+            #      整段缺失会报 CONFIG-STRUCTURE ERROR；
+            #   2) HftOptionStrategy.cpp:280-290 在段缺失时根本不调用 parseOqmConfig，
+            #      期货侧退回结构体默认（paired / quote_api=true / max_pos=50），
+            #      与删除前（buy_sell / quote_api=false / max_pos=10）不同。
+            # 空段 + 缺 option/future 子块时 parseOqmConfig(nullptr) 给出审计过的安全
+            # 默认（OqmConfigLoader.cpp:10-20 T3.3），与删除前完全一致。
+            orderManager: {}

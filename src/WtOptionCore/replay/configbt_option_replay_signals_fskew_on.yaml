@@ -1,0 +1,161 @@
+replayer:
+    basefiles:
+        commodity: replay_common/commodities.json
+        contract: replay_common/contracts.json
+        holiday: replay_common/holidays.json
+        hot: replay_common/hots.json
+        session: replay_common/sessions.json
+    fees: replay_common/fees.json
+    stime: 202606020900
+    etime: 202606051500
+    mode: bin
+    path: ../WtBtFutu/storage/
+    tick: true
+
+env:
+    mocker: hft
+    slippage: 0
+
+hft:
+    module: hft/libWtOptionCore.so
+    use_newpx: false
+    # 回放专用：关闭随机撤单注入（error_rate=100 时 mocker 每 tick 以 1% 概率
+    # 随机撤单，产生数千条 cancel-ack-stuck / PnL-SWEEP 噪声，掩盖真实风险事件）。
+    error_rate: 0
+    match_this_tick: false
+    strategy:
+        id: opt_mm_cu
+        name: OptionMM
+        params:
+            exchange: SHFE
+            futuresProduct: cu
+            optionProduct: cu_o
+            underlyingCode: SHFE.cu.2607
+            riskFreeRate: 0.03
+            maxTPS: 50
+            marketFreshTimeoutMs: 3000
+
+            # P1: vega limit sized for the 56-contract chain (measured peak
+            # ~32.5k with default 2-tick quotes; the old 10000 blocked
+            # quoting ~100%% of the time).
+            riskLimits:
+                maxVega: 40000
+
+            pricerType: composite_mm
+
+            wgt_vegaflow: 0.35
+            wgt_frontfut_skew: 0.25
+            wgt_deltaflow: 0.20
+            wgt_atmsig: 0.15
+            wgt_rollema: 0.05
+            sticky_base: 0.5
+            improve_retreat_ratio: 3.0
+
+            # NOTE: must be a YAML array (loader iterates expiries->isArray()).
+            # expiry key must match grid's YYYYMM code (202607 for cu2607).
+            expiries:
+                - expiry: 202607
+                  # 2026-12-07 强校验：每个 expiry 必须显式给出定价标的，
+                  # 缺失即 fail-fast（拒绝静默回落到全局 underlying）。
+                  underlyingCode: SHFE.cu.2607
+                  hedgeCode: SHFE.cu.2607
+                  enable: true
+                  delta_min: 0.05
+                  delta_max: 0.95
+
+            # 三层风险控制：主控=pricer持仓风险调节报单；delta_hedge宽阈值=
+            # 极端兜底；收盘停报价后对配置的section end做delta flatten（期权腿保留）
+            delta_hedge:
+                enable: true
+                threshold_delta: 200      # 组合|delta|(吨)超200才触发盘中兜底
+                target_delta: 0
+                max_order_size: 5
+                cooldown_sec: 3
+                delta_per_lot: 5          # SHFE cu 乘数
+                # 收盘时刻由框架 session 配置派生（中位间隔规则），策略层只配提前量
+                flatten_lead_seconds: 60
+                flatten_aggr_ticks: 2
+            # 2026-12-12 新增：镜像 dist/WtRunnerOption/config.yaml 的信号配置，
+            # 使回放真正走到 AlphaMode::Signals（新信号作用域缓存 + 健康门）。
+            # 既有 configbt_option_replay*.yaml 无 signals.alpha 段 -> auto 解析为
+            # legacy，两组 golden 只覆盖 legacy 硬编码 alpha，不覆盖信号路径。
+            # 注意：此处不写 alpha.mode，与生产一致（靠 signals.alpha 段自动解析）。
+            #
+            # 回放专用：关闭实盘成交价偏离安全网。回测撮合 use_newpx=false 时按
+            # 对手价成交（HftMocker.cpp:760-763），成交价必然偏离我方 issuePx，
+            # FillPriceChecker（阈值 0.5%）在开盘几分钟内即 auto-panic，且
+            # TradingStateArbiter 拒绝 Panic 降级 -> 整个 session 不再报价
+            # （20260602 有 484 单，0603-0605 orders=0）。关闭后回放才覆盖报价链。
+            panic:
+                enable_fill_price_checker: false
+            signals:
+                alpha:
+                    -   type: VegaFlow
+                        enable: true
+                        params:
+                            weight: 0.35
+                    -   type: FrontFutSkew
+                        # A/B：故意保持打开，用于验证 pricer.alpha.caps 兜底确实生效
+                        # （生产已关闭；此处只为证明 cap 能把 18~106 点的位移夹住）。
+                        enable: true
+                        params:
+                            weight: 0.25
+                    -   type: DeltaFlow
+                        enable: true
+                        params:
+                            weight: 0.20
+                    -   type: AtmSig
+                        # 2026-12-12 关闭（无 predictor 段 -> forecast 槽恒空 -> 恒 0）
+                        enable: false
+                        params:
+                            weight: 0.15
+                    -   type: RollEma
+                        enable: true
+                        params:
+                            weight: 0.05
+                risk:
+                    -   type: Toxicity
+                        enable: true
+                        params:
+                            max_adverse_fills: 3
+                            panic_adverse_fills: 6
+                            window_sec: 60
+                            recovery_sec: 300
+                            widen_factor: 2.0
+                    -   type: PnlLimit
+                        enable: true
+                        params:
+                            max_daily_loss: 100000
+            pricer:
+                # 2026-12-12：与生产一致（必须写在 pricer: 子树下）。
+                alpha:
+                    mode: signals
+                    caps:
+                        vega_max_price: 3.0
+                        delta_max_price: 3.0
+                        total_max_price: 5.0
+                # 2026-12-12：numLevels/baseSpread/baseQty 为死键（0 消费者）已删；
+                # sticky_base/improve_retreat_ratio 显式化——此前 quoting 块存在但缺
+                # 这两个键，loader 取缺失键得 0.0（WTSVariant.hpp:321-328），
+                # pricer 实际以 sticky=0 运行。
+                quoting:
+                    sticky_base: 0.5
+                    improve_retreat_ratio: 3.0
+                blackCalc:
+                    volCurve:
+                        type: gvv
+                        fitter:
+                            period: 10
+                            point_count: 15
+
+            # 2026-12-12：orderManager 段原有 5 个键（maxQuoteSize/maxPendingQuotes/
+            # maxPosPerStrike）全部无消费者（parseOqmConfig 只认 max_side_orders/
+            # max_position/...），已删除，但**段头必须保留**：
+            #   1) ConfigValidator 把 orderManager 列为必需段（ConfigValidator.h:144），
+            #      整段缺失会报 CONFIG-STRUCTURE ERROR；
+            #   2) HftOptionStrategy.cpp:280-290 在段缺失时根本不调用 parseOqmConfig，
+            #      期货侧退回结构体默认（paired / quote_api=true / max_pos=50），
+            #      与删除前（buy_sell / quote_api=false / max_pos=10）不同。
+            # 空段 + 缺 option/future 子块时 parseOqmConfig(nullptr) 给出审计过的安全
+            # 默认（OqmConfigLoader.cpp:10-20 T3.3），与删除前完全一致。
+            orderManager: {}

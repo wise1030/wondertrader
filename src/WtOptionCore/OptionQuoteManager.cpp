@@ -98,6 +98,17 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
         m_retryPending = false;
     }
 
+    // S0-9 (2026-12-12): a raw send failure (gateway returned id == 0) never
+    // produces an on_order / on_entrust callback, so neither the reject latch
+    // above nor check_markets can see it — the OTD mirror claims the level is
+    // live while the tracker is empty.  Same 400ms pacing, separate latch; the
+    // CTG maintenance pass re-drives the contract once the backoff expires.
+    if (m_sendFailPending) {
+        if (m_getTime && getSendFailDelayRemaining() > 0)
+            return 0;
+        m_sendFailPending = false;
+    }
+
     // Enhancement: Avoid-trade with per-side comparison (incremental)
     const PriceSize& curBid = m_orderMarketTracker.getBestBid();
     const PriceSize& curAsk = m_orderMarketTracker.getBestAsk();
@@ -113,42 +124,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     // otherwise time_in_force_ms is silently disabled whenever the book is
     // unchanged (a TTL cancel does not change any price, so it is not a
     // trade and must not be skipped by the avoid-trade short-circuit).
-    int32_t ttlTxns = 0;
-    if (m_cfg.time_in_force_ms > 0 && m_getTime) {
-        double nowTtl = m_getTime();
-        double ttl = m_cfg.time_in_force_ms / 1000.0;
-        for (int i = 0; i < 2; ++i) {
-            auto& orders = i == 0 ? m_bidOrders : m_askOrders;
-            for (auto& o : orders) {
-                if (o.active && !o.cancelPending && (nowTtl - o.issueTime) > ttl) {
-                    // L2 (live-pressure-test-review 12-01): the TTL expiry was
-                    // the one cancel path that never consulted canCancel() —
-                    // the requote paths gate (cancelSide :369), this loop did
-                    // not, so ATM strikes kept cycling "send → TTL-cancel"
-                    // straight through the daily gate (C/P .92000 hit 609/590
-                    // vs the 470 hard gate on 12-01 afternoon, on a fresh
-                    // post-restart budget). Gate here like every other path:
-                    // the order simply rests one more cycle — the same
-                    // freshness-for-compliance tradeoff the gated requote
-                    // path already makes. Warn once per session so the freeze
-                    // is visible in the log.
-                    if (!canCancel()) {
-                        if (!m_ttlGateLogged) {
-                            m_ttlGateLogged = true;
-                            WTSLogger::log_by_cat("om_quote", LL_WARN,
-                                "OQM: {} TTL cancel blocked by canCancel gate "
-                                "(numCancel={} >= trueMax={}) — order left resting",
-                                m_code, m_numCancel, getTrueMaxCancels());
-                        }
-                        continue;
-                    }
-                    sendCancelById(o.localid);
-                    o.cancelPending = true;
-                    ++ttlTxns;
-                }
-            }
-        }
-    }
+    int32_t ttlTxns = expireTtl(now);
 
     if (m_cfg.avoid_trade && bidSame && askSame) return ttlTxns;
 
@@ -373,6 +349,45 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
 }
 
 // ============================================================================
+// S0-9 maintenance helpers (TTL expiry as a standalone pass)
+// ============================================================================
+
+int32_t OptionQuoteManager::expireTtl(double now)
+{
+    if (m_cfg.time_in_force_ms <= 0 || !m_getTime) return 0;
+
+    int32_t ttlTxns = 0;
+    const double ttl = m_cfg.time_in_force_ms / 1000.0;
+    for (int i = 0; i < 2; ++i) {
+        auto& orders = i == 0 ? m_bidOrders : m_askOrders;
+        for (auto& o : orders) {
+            if (o.active && !o.cancelPending && (now - o.issueTime) > ttl) {
+                // L2 (live-pressure-test-review 12-01): the TTL expiry was the
+                // one cancel path that never consulted canCancel() — the
+                // requote paths gate (cancelSide), this loop did not, so ATM
+                // strikes kept cycling "send -> TTL-cancel" straight through
+                // the daily gate. Gate here like every other path: the order
+                // simply rests one more cycle. Warn once per session.
+                if (!canCancel()) {
+                    if (!m_ttlGateLogged) {
+                        m_ttlGateLogged = true;
+                        WTSLogger::log_by_cat("om_quote", LL_WARN,
+                            "OQM: {} TTL cancel blocked by canCancel gate "
+                            "(numCancel={} >= trueMax={}) — order left resting",
+                            m_code, m_numCancel, getTrueMaxCancels());
+                    }
+                    continue;
+                }
+                sendCancelById(o.localid);
+                o.cancelPending = true;
+                ++ttlTxns;
+            }
+        }
+    }
+    return ttlTxns;
+}
+
+// ============================================================================
 // updateSide - incremental per-side update (diff desired vs current)
 // ============================================================================
 
@@ -500,9 +515,8 @@ int32_t OptionQuoteManager::updateSide(bool isBuy, const PriceSize& desired)
             if (!nativeSamePriceReplace && m_cfg.max_side_orders > 0
                 && activeSideCount(isBuy) >= m_cfg.max_side_orders)
                 return txns;   // wait for acks; retry next cycle
-            uint32_t id = sendSingle(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
+            const uint32_t id = sendTracked(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
             if (id != 0) {
-                trackOrder(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()), id);
                 ++txns;
             }
         }
@@ -513,9 +527,8 @@ int32_t OptionQuoteManager::updateSide(bool isBuy, const PriceSize& desired)
             // size (auto-replaces) — B21: track the NEW localid
             // This branch is already a native same-price replacement; it
             // cannot create an additional live layer, so no side-count gate.
-            uint32_t id = sendSingle(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
+            const uint32_t id = sendTracked(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
             if (id != 0) {
-                trackOrder(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()), id);
                 ++txns;
             }
         } else if (canCancel()) {
@@ -531,9 +544,8 @@ int32_t OptionQuoteManager::updateSide(bool isBuy, const PriceSize& desired)
             }
             if (m_cfg.max_side_orders > 0 && activeSideCount(isBuy) >= m_cfg.max_side_orders)
                 return txns;   // wait for the cancel acks before resending
-            uint32_t id = sendSingle(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
+            const uint32_t id = sendTracked(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
             if (id != 0) {
-                trackOrder(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()), id);
                 ++txns;
             }
         }
@@ -836,6 +848,40 @@ double OptionQuoteManager::getRetryDelayRemaining() const {
     return delay - elapsed;
 }
 
+double OptionQuoteManager::getSendFailDelayRemaining() const {
+    if (!m_sendFailPending || m_lastSendFailTime <= 0 || !m_getTime) return 0;
+    const double elapsed = m_getTime() - m_lastSendFailTime;
+    const double delay = m_rejectRetryDelayMs / 1000.0;
+    if (elapsed >= delay) return 0;
+    return delay - elapsed;
+}
+
+void OptionQuoteManager::noteSendFailure() {
+    const double now = m_getTime ? m_getTime() : 0.0;
+    ++m_sendFailCount;
+    if (!m_sendFailPending) {
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
+            "OQM: {} new-order send FAILED (id=0) — level unrealized while the "
+            "OTD mirror claims it is live; retry pending (count={})",
+            m_code, m_sendFailCount);
+    }
+    m_sendFailPending = true;
+    m_lastSendFailTime = now;
+}
+
+uint32_t OptionQuoteManager::sendTracked(bool isBuy, double price, uint32_t qty) {
+    const uint32_t id = sendSingle(isBuy, price, qty);
+    if (id != 0) {
+        trackOrder(isBuy, price, qty, id);
+        m_sendFailPending = false;
+    } else if (qty > 0 && price > 0) {
+        // qty == 0 / price <= 0 is a local short-circuit in sendSingle, not a
+        // gateway failure — do not arm the retry latch for it.
+        noteSendFailure();
+    }
+    return id;
+}
+
 // ============================================================================
 // resetCounters - B07: session lifecycle must clear lifetime counters,
 // otherwise MaxCancel/MaxNewOrders/hard_flat thresholds permanently lock
@@ -853,6 +899,8 @@ void OptionQuoteManager::resetCounters() {
     m_rejectOnlyLogged = false;
     m_rejectRetryCount = 0;
     m_retryPending = false;
+    m_sendFailPending = false;
+    m_sendFailCount = 0;
     m_ttlGateLogged = false;   // L2: re-arm the one-shot TTL gate warn per session
     m_cancelSoftLogged = false;
     m_stopCancelGateLogged = false;
@@ -872,6 +920,7 @@ void OptionQuoteManager::resetGuards() {
     m_rejectOnlyLogged = false;
     m_rejectRetryCount = 0;
     m_retryPending = false;
+    m_sendFailPending = false;
     m_cancelStuck = false;
     m_cancelSoftLogged = false;
     WTSLogger::log_by_cat("om_quote", LL_INFO,

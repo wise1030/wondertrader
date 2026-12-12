@@ -1136,6 +1136,13 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         }
     }
 
+    // Backtest-only deterministic AEP mode (signal-coupling-review §8.2.7):
+    // `aepInline: true` drains events synchronously on the producer thread so
+    // a replay is reproducible.  Never set this in production — it removes
+    // the decoupling that keeps the MD callback thread non-blocking.
+    if (cfgPtr_ && cfgPtr_->has("aepInline") && cfgPtr_->getBoolean("aepInline"))
+        _async->setInlineMode(true);
+
     // B11: Initialize predictor infrastructure
     _predictor = std::make_shared<wt_option::SignalsPredictor>();
     _triggerEngine = std::make_shared<wt_option::TriggerEngine>();
@@ -4297,7 +4304,8 @@ void HftOptionStrategy::setupScanners()
             auto combo = std::make_shared<wt_option::SimulComboOrder>(
                 event.reason, std::move(legs), &_comboCtx);
             combo->setTimeoutSec(_comboTimeoutSec);
-            if (combo->sendOrders() == wt_option::ComboOrder::SendResult::Success) {
+            const auto sendRes = combo->sendOrders();
+            if (sendRes == wt_option::ComboOrder::SendResult::Success) {
                 _activeCombos.push_back(combo);
                 WTSLogger::log_by_cat("om_signal", LL_INFO,
                     "Scanner simultaneous combo sent: {} legs={} edge={:.4f}",
@@ -4310,6 +4318,19 @@ void HftOptionStrategy::setupScanners()
                     if (mid > 0 && theo > 0)
                         _predEvaluator.onScannerSignal(theo - mid, mid, 30.0);
                 }
+            } else if (sendRes == wt_option::ComboOrder::SendResult::PartialSend) {
+                // S0-4 (2026-12-12): some legs DID reach the venue and are
+                // being cancelled.  Keep the object so their fills/terminals
+                // are still routed — manageComboTimeouts retains it until
+                // every leg/unwind id is terminal.  Dropping it here is what
+                // left live orders with no owner.
+                _activeCombos.push_back(combo);
+                WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                    "Scanner combo PARTIAL SEND: {} — sent legs cancelled, residual unwound; tracking until terminal",
+                    event.reason);
+            } else {
+                WTSLogger::log_by_cat("om_signal", LL_WARN,
+                    "Scanner combo send FAILED: {} — nothing sent", event.reason);
             }
             return;
         }
@@ -4331,8 +4352,19 @@ void HftOptionStrategy::setupScanners()
                          buyMain ? od->getAsk() : od->getBid(),
                          buyMain ? sibling->getBid() : sibling->getAsk());
         combo->setTimeoutSec(_comboTimeoutSec);
-        if (combo->sendOrders() == wt_option::ComboOrder::SendResult::Success)
+        const auto spreadRes = combo->sendOrders();
+        if (spreadRes == wt_option::ComboOrder::SendResult::Success) {
             _activeCombos.push_back(combo);
+        } else if (spreadRes == wt_option::ComboOrder::SendResult::PartialSend) {
+            // S0-4: same retention rule as the simultaneous path.
+            _activeCombos.push_back(combo);
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "Scanner spread PARTIAL SEND: {} — tracking until terminal",
+                event.reason);
+        } else {
+            WTSLogger::log_by_cat("om_signal", LL_WARN,
+                "Scanner spread send FAILED: {} — nothing sent", event.reason);
+        }
     });
 }
 

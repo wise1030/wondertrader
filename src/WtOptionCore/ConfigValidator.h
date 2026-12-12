@@ -94,7 +94,8 @@ public:
                     "panic","positionGuard","alpha","predictor",
                     "analysis",   // T9.4 补全发现: schema() 子表有 analysis、策略实读,
                                   // 但 root 白名单漏登记（D2 根键遗漏）
-                    "config_strict" } },   // T1.1: strict/fail-fast switch (default off)
+                    "config_strict",   // T1.1: strict/fail-fast switch (default off)
+                    "aepInline" } },   // backtest-only deterministic AEP drain (never in production)
             // P0-4: explicit alpha architecture (alpha.mode/caps) + P3 predictor —
             // without these the validator flagged its own new config as UNKNOWN.
             { "panic", { "enable_fill_price_checker" } },

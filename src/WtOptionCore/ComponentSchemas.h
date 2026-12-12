@@ -39,7 +39,7 @@ inline const KeySet& pricer() {
         "risk_shift_distort_delta", "risk_shift_max_delta",
         "risk_shift_distort_vega", "risk_shift_max_vega",
         "risk_shift_distort_vega_vol", "risk_shift_max_vega_vol",
-        "risk_shrink_start", "enable_teenie_pricing", "min_market_depth_qty",
+        "risk_shrink_start", "risk_widen_max", "enable_teenie_pricing", "min_market_depth_qty",
         "garch_weight", "use_cross_expiry_corr",
         // T1.6 D4 (remediation): trade_shock_ticks removed from the config
         // schema — it is a HOT-ONLY key (effective via SETPARAM / hot_params.json),

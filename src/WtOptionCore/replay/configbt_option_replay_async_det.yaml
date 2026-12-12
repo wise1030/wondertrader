@@ -1,0 +1,108 @@
+replayer:
+    basefiles:
+        commodity: replay_common/commodities.json
+        contract: replay_common/contracts.json
+        holiday: replay_common/holidays.json
+        hot: replay_common/hots.json
+        session: replay_common/sessions.json
+    fees: replay_common/fees.json
+    stime: 202606020900
+    # 2026-12-12 内联模式验证：只跑 20260602 一天（inline 每 tick 一次批处理，
+    # 全 4 天窗口会非常慢）。
+    etime: 202606021500
+    mode: bin
+    path: ../WtBtFutu/storage/
+    tick: true
+
+env:
+    mocker: hft
+    slippage: 0
+
+hft:
+    module: hft/libWtOptionCore.so
+    use_newpx: false
+    # 2026-12-12：确定性验证必须关掉随机拒单（error_rate=100 时每次运行都会
+    # 随机注入拒单，run2 实测 804 条 rejects），否则无法判断内联模式是否有效。
+    error_rate: 0
+    match_this_tick: false
+    strategy:
+        id: opt_mm_cu
+        name: OptionMM
+        params:
+            exchange: SHFE
+            futuresProduct: cu
+            optionProduct: cu_o
+            underlyingCode: SHFE.cu.2607
+            riskFreeRate: 0.03
+            maxTPS: 50
+            marketFreshTimeoutMs: 3000
+
+            # P1: vega limit sized for the 56-contract chain (measured peak
+            # ~32.5k with default 2-tick quotes; the old 10000 blocked
+            # quoting ~100%% of the time).
+            riskLimits:
+                maxVega: 40000
+
+            pricerType: composite_mm
+
+            # 2026-12-12 对照组：与 _inline.yaml 完全相同，但**不开**内联模式，
+            # 用于隔离「内联模式到底买到了什么」。
+
+            wgt_vegaflow: 0.35
+            wgt_frontfut_skew: 0.25
+            wgt_deltaflow: 0.20
+            wgt_atmsig: 0.15
+            wgt_rollema: 0.05
+            sticky_base: 0.5
+            improve_retreat_ratio: 3.0
+
+            # NOTE: must be a YAML array (loader iterates expiries->isArray()).
+            # expiry key must match grid's YYYYMM code (202607 for cu2607).
+            expiries:
+                - expiry: 202607
+                  # 2026-12-07 强校验：每个 expiry 必须显式给出定价标的，
+                  # 缺失即 fail-fast（拒绝静默回落到全局 underlying）。
+                  underlyingCode: SHFE.cu.2607
+                  hedgeCode: SHFE.cu.2607
+                  enable: true
+                  delta_min: 0.05
+                  delta_max: 0.95
+
+            # 三层风险控制：主控=pricer持仓风险调节报单；delta_hedge宽阈值=
+            # 极端兜底；收盘停报价后对配置的section end做delta flatten（期权腿保留）
+            delta_hedge:
+                enable: true
+                threshold_delta: 200      # 组合|delta|(吨)超200才触发盘中兜底
+                target_delta: 0
+                max_order_size: 5
+                cooldown_sec: 3
+                delta_per_lot: 5          # SHFE cu 乘数
+                # 收盘时刻由框架 session 配置派生（中位间隔规则），策略层只配提前量
+                flatten_lead_seconds: 60
+                flatten_aggr_ticks: 2
+            pricer:
+                # 2026-12-12：numLevels/baseSpread/baseQty 为死键（0 消费者）已删；
+                # sticky_base/improve_retreat_ratio 显式化——此前 quoting 块存在但缺
+                # 这两个键，loader 取缺失键得 0.0（WTSVariant.hpp:321-328），
+                # pricer 实际以 sticky=0 运行。
+                quoting:
+                    sticky_base: 0.5
+                    improve_retreat_ratio: 3.0
+                blackCalc:
+                    volCurve:
+                        type: gvv
+                        fitter:
+                            period: 10
+                            point_count: 15
+
+            # 2026-12-12：orderManager 段原有 5 个键（maxQuoteSize/maxPendingQuotes/
+            # maxPosPerStrike）全部无消费者（parseOqmConfig 只认 max_side_orders/
+            # max_position/...），已删除，但**段头必须保留**：
+            #   1) ConfigValidator 把 orderManager 列为必需段（ConfigValidator.h:144），
+            #      整段缺失会报 CONFIG-STRUCTURE ERROR；
+            #   2) HftOptionStrategy.cpp:280-290 在段缺失时根本不调用 parseOqmConfig，
+            #      期货侧退回结构体默认（paired / quote_api=true / max_pos=50），
+            #      与删除前（buy_sell / quote_api=false / max_pos=10）不同。
+            # 空段 + 缺 option/future 子块时 parseOqmConfig(nullptr) 给出审计过的安全
+            # 默认（OqmConfigLoader.cpp:10-20 T3.3），与删除前完全一致。
+            orderManager: {}

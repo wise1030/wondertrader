@@ -100,6 +100,14 @@ void SpreadComboOrder::hedge(uint32_t qty)
 
 bool SpreadComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 {
+    // S0-4: a flatten order filling is not a leg fill — route it and stop.
+    if (m_unwindOpen.count(localid) != 0) {
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
+            "SpreadComboOrder {} residual unwind fill id={} qty={}",
+            m_name, localid, fillQty);
+        return true;
+    }
+
     bool matched = false;
     if (m_leg1Sent && localid == m_leg1LocalId) {
         matched = true;
@@ -119,6 +127,11 @@ bool SpreadComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
         m_leg2Filled += fillQty;
     }
 
+    // S0-4: a fill that lands AFTER the failure (hedge finally trades, or the
+    // cancel ack was slower than the market) changes the net exposure — re-run
+    // the flatten.  Idempotent: only the not-yet-unwound part is sent.
+    if (matched && m_failed) unwindResidual();
+
     if (matched && !m_failed && checkDone(false)) {
         m_done = true;
         m_active = false;
@@ -130,6 +143,9 @@ bool SpreadComboOrder::onLegTerminal(uint32_t localid, bool canceled, uint32_t l
 {
     (void)leftQty;   // retained for API symmetry / future partial-fill policy
     if (!canceled) return false;
+
+    // S0-4: a flatten order going terminal must not be read as a leg.
+    if (m_unwindOpen.erase(localid) != 0) return true;
 
     bool is_leg1 = (m_leg1Sent && localid == m_leg1LocalId);
     bool is_leg2 = (std::find(m_leg2Ids.begin(), m_leg2Ids.end(), localid) != m_leg2Ids.end());
@@ -235,7 +251,45 @@ void SpreadComboOrder::cancelAll()
                 m_execCtx->cancelOrder(id);
         }
     }
+    // S0-4: every caller is an abandon path (markFailed / timeout /
+    // checkDone(timeout)).  Cancelling pulls only the UNFILLED remainder, so
+    // the filled-and-unhedged part must be flattened here.
+    unwindResidual();
     m_active = false;
+}
+
+void SpreadComboOrder::unwindResidual()
+{
+    if (!m_execCtx || !m_execCtx->sendOrder) return;
+
+    // Net exposure per leg: what filled on one leg beyond the other.  Only
+    // the part not already unwound is sent, so repeated calls (late fills)
+    // cannot double-flatten.
+    auto flatten = [&](const std::string& code, bool legIsBuy, double price,
+                       uint32_t filled, uint32_t otherFilled, uint32_t& unwound) {
+        if (filled <= otherFilled + unwound) return;
+        const uint32_t qty = filled - otherFilled - unwound;
+        // 1 tick in the aggressive direction, same as hedge(): a flatten that
+        // cannot trade is not a flatten.
+        double px = price;
+        if (m_tickSize > 0) px += (!legIsBuy ? 1 : -1) * m_tickSize;
+        const uint32_t id = m_execCtx->sendOrder(code, !legIsBuy, px, qty);
+        if (id != 0) {
+            trackLegOrder(id, code, !legIsBuy, px, qty);
+            m_unwindIds.push_back(id);
+            m_unwindOpen.insert(id);
+            unwound += qty;
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "SpreadComboOrder {} residual unwind: {} {} {}@{} id={}",
+                m_name, code, !legIsBuy ? "BUY" : "SELL", qty, px, id);
+        } else {
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                "SpreadComboOrder {} residual unwind FAILED {}; manual flatten required",
+                m_name, code);
+        }
+    };
+    flatten(m_leg1Code, m_leg1IsBuy, m_leg1Price, m_leg1Filled, m_leg2Filled, m_leg1Unwound);
+    flatten(m_leg2Code, m_leg2IsBuy, m_leg2Price, m_leg2Filled, m_leg1Filled, m_leg2Unwound);
 }
 
 // ============================================================================
@@ -563,21 +617,43 @@ ComboOrder::SendResult SimulComboOrder::sendOrders()
     if (!m_execCtx || !m_execCtx->sendOrder || m_execLegs.empty())
         return SendResult::Failed;
 
-    bool anySent = false;
+    // S0-4 (2026-12-12): stop at the FIRST failure.  The old loop kept
+    // sending the remaining legs and left the already-sent ones live with no
+    // owner, while the caller only ever compared against Success.  A partial
+    // butterfly is an outright directional position: stop, pull what did go
+    // out, flatten anything that already traded, and report PartialSend so
+    // the caller keeps routing those ids until they are terminal.
+    size_t sentCount = 0;
+    bool anyFailed = false;
+    std::string failedCode;
     for (auto& leg : m_execLegs) {
-        uint32_t id = m_execCtx->sendOrder(leg.code, leg.isBuy, leg.price, leg.qty);
+        const uint32_t id = m_execCtx->sendOrder(leg.code, leg.isBuy, leg.price, leg.qty);
         if (id != 0) {
             trackLegOrder(id, leg.code, leg.isBuy, leg.price, leg.qty);
             leg.localId = id;
-            anySent = true;
+            ++sentCount;
         } else {
-            m_failed = true;
+            anyFailed = true;
+            failedCode = leg.code;
+            break;
         }
     }
-    m_active = anySent && !m_failed;
-    m_done = !m_active;
     m_sendTime = m_execCtx->getTime ? m_execCtx->getTime() : 0;
-    return m_active ? SendResult::Success : (anySent ? SendResult::PartialSend : SendResult::Failed);
+
+    if (anyFailed) {
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
+            "SimulComboOrder {} leg send FAILED: {} — stopped after {} sent leg(s); cancelling them",
+            m_name, failedCode, sentCount);
+        m_failed = true;
+        cancelAll();     // pulls the sent legs; unwinds anything already filled
+        m_active = false;
+        m_done = true;
+        return sentCount > 0 ? SendResult::PartialSend : SendResult::Failed;
+    }
+
+    m_active = true;
+    m_done = false;
+    return SendResult::Success;
 }
 
 void SimulComboOrder::onFill(const OptionOrder& order, const FillEvent& fill)
@@ -599,10 +675,19 @@ bool SimulComboOrder::checkDone(bool timeout)
 
 bool SimulComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 {
+    if (m_unwindOpen.count(localid) != 0) {
+        WTSLogger::log_by_cat("om_quote", LL_INFO,
+            "SimulComboOrder {} residual unwind fill id={} qty={}",
+            m_name, localid, fillQty);
+        return true;
+    }
     for (auto& leg : m_execLegs) {
         if (leg.localId == localid) {
             leg.filled += fillQty;
-            checkDone(false);
+            // S0-4: a leg can trade between the cancel request and its ack —
+            // after a failure every such fill must be flattened.
+            if (m_failed) unwindResidual();
+            else checkDone(false);
             return true;
         }
     }
@@ -612,6 +697,7 @@ bool SimulComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 bool SimulComboOrder::onLegTerminal(uint32_t localid, bool canceled, uint32_t leftQty)
 {
     (void)leftQty;
+    if (m_unwindOpen.erase(localid) != 0) return true;   // S0-4: flatten terminal
     for (auto& leg : m_execLegs) {
         if (leg.localId == localid) {
             leg.terminal = true;
@@ -650,7 +736,34 @@ void SimulComboOrder::cancelAll()
                 m_execCtx->cancelOrder(leg.localId);
         }
     }
+    // S0-4: unwind orders are deliberately NOT cancelled — cancelling a
+    // flatten re-exposes the residual.  They stay tracked until terminal.
+    unwindResidual();
     m_active = false;
+}
+
+void SimulComboOrder::unwindResidual()
+{
+    if (!m_execCtx || !m_execCtx->sendOrder) return;
+    for (auto& leg : m_execLegs) {
+        if (leg.filled <= leg.unwound) continue;
+        const uint32_t qty = leg.filled - leg.unwound;
+        const uint32_t id = m_execCtx->sendOrder(leg.code, !leg.isBuy, leg.price, qty);
+        if (id != 0) {
+            trackLegOrder(id, leg.code, !leg.isBuy, leg.price, qty);
+            m_unwindIds.push_back(id);
+            m_unwindOpen.insert(id);
+            leg.unwound += qty;
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "SimulComboOrder {} residual unwind: {} {} {}@{} id={}",
+                m_name, leg.code, !leg.isBuy ? "BUY" : "SELL", qty, leg.price, id);
+        } else {
+            // unwound is NOT advanced, so a later fill/terminal retries.
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                "SimulComboOrder {} residual unwind FAILED {}; manual flatten required",
+                m_name, leg.code);
+        }
+    }
 }
 
 bool SimulComboOrder::hasOpenOrders() const
@@ -658,7 +771,7 @@ bool SimulComboOrder::hasOpenOrders() const
     for (const auto& leg : m_execLegs) {
         if (!leg.terminal && leg.filled < leg.qty) return true;
     }
-    return false;
+    return !m_unwindOpen.empty();   // S0-4: retain until the flatten is terminal
 }
 
 } // namespace wt_option

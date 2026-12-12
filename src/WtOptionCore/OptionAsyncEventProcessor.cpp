@@ -157,6 +157,13 @@ OptionAsyncEventProcessor::~OptionAsyncEventProcessor()
 void OptionAsyncEventProcessor::start()
 {
     _worker_running = true;
+    if (_inline) {
+        WTSLogger::log_by_cat("om_recovery", LL_WARN,
+            "OptionAsyncEventProcessor started in INLINE mode — no worker "
+            "thread, events drain synchronously on the producer thread "
+            "(BACKTEST ONLY; production must keep the async worker)");
+        return;
+    }
     _worker = std::thread(&OptionAsyncEventProcessor::worker_loop, this);
     WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "OptionAsyncEventProcessor started (double-queue: md_spsc + trader_mutex)");
@@ -213,6 +220,7 @@ void OptionAsyncEventProcessor::enqueue_tick(const char* stdCode, WTSTickData* n
     }
     _total_events.fetch_add(1, std::memory_order_relaxed);
     _worker_cv.notify_one();
+    if (_inline) drainInline();
 }
 
 void OptionAsyncEventProcessor::enqueue_timer(uint32_t curDate, uint32_t curTime)
@@ -324,6 +332,7 @@ bool OptionAsyncEventProcessor::enqueue_trader_event(AsyncEvent&& ev)
     if (!push_trader(std::move(ev))) return false;
     _total_events.fetch_add(1, std::memory_order_relaxed);
     _worker_cv.notify_one();
+    if (_inline) drainInline();
     return true;
 }
 
@@ -485,6 +494,44 @@ void OptionAsyncEventProcessor::worker_loop()
             }
         }
     }
+}
+
+//=============================================================================
+// Inline drain (backtest-only).  Same batch composition + dispatch order as
+// worker_loop, executed synchronously on the producer thread so the event is
+// handled at exactly the simulation time it was produced.
+//=============================================================================
+void OptionAsyncEventProcessor::drainInline()
+{
+    if (_inline_draining) return;   // re-entrant enqueue: the outer loop takes it
+    _inline_draining = true;
+
+    std::vector<AsyncEvent> events;
+    events.reserve(64);
+    for (;;) {
+        events.clear();
+
+        {
+            std::lock_guard<std::mutex> lock(_trader_mtx);
+            events.swap(_trader_queue);
+            _trader_count.store(0, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lock(_md_overflow_mtx);
+            for (auto& ev : _md_overflow) events.push_back(std::move(ev));
+            _md_overflow.clear();
+        }
+        while (_md_queue.consume_one([&events](AsyncEvent& ev) {
+            events.push_back(std::move(ev));
+        })) {}
+
+        if (events.empty()) break;
+        dispatchEvents(events);
+        // A callback may have enqueued more events (e.g. an order callback
+        // that triggers a hedge); loop until the queues are empty so the
+        // drain point stays deterministic.
+    }
+    _inline_draining = false;
 }
 
 //=============================================================================

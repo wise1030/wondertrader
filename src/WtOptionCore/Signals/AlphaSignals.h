@@ -48,6 +48,14 @@ public:
     void onTradeTick(const std::string& code, double price, double size,
                      const OptionData* od, const SignalContext& ctx) override;
     double getVegaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
+    /// state and must not be folded in here).
+    bool isWarmedUp() const override {
+        if (!m_ema.isOK()) return false;
+        if (m_minSamples > 0 && m_ema.getCount() < m_minSamples) return false;
+        if (m_warmupSec > 0 && m_ema.getSpanSec() < m_warmupSec) return false;
+        return true;
+    }
 
     /// Output unit: implied-vol points (bounded by max_vol_shift).
     double lastVolShift() const { return m_lastVolShift; }
@@ -88,6 +96,14 @@ public:
     void onTradeTick(const std::string& code, double price, double size,
                      const OptionData* od, const SignalContext& ctx) override;
     double getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
+    /// state and must not be folded in here).
+    bool isWarmedUp() const override {
+        if (!m_ema.isOK()) return false;
+        if (m_minSamples > 0 && m_ema.getCount() < m_minSamples) return false;
+        if (m_warmupSec > 0 && m_ema.getSpanSec() < m_warmupSec) return false;
+        return true;
+    }
 
     /// Diagnostic: bounded pressure in bps (for AlphaDiag).
     double lastPressureBps() const { return m_lastPressureBps; }
@@ -140,6 +156,14 @@ public:
     void setWeight(double w) override { m_weight = w; }
     void onBatchStart(SignalContext& ctx) override;
     double getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
+    /// state and must not be folded in here).
+    bool isWarmedUp() const override {
+        if (!m_ema.isOK()) return false;
+        if (m_minSamples > 0 && m_ema.getCount() < m_minSamples) return false;
+        if (m_warmupSec > 0 && m_ema.getSpanSec() < m_warmupSec) return false;
+        return true;
+    }
 
 private:
     std::string m_name;
@@ -164,6 +188,14 @@ public:
     void setWeight(double w) override { m_weight = w; }
     void onBatchStart(SignalContext& ctx) override;
     double getVegaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
+    /// state and must not be folded in here).
+    bool isWarmedUp() const override {
+        if (!m_ema.isOK()) return false;
+        if (m_minSamples > 0 && m_ema.getCount() < m_minSamples) return false;
+        if (m_warmupSec > 0 && m_ema.getSpanSec() < m_warmupSec) return false;
+        return true;
+    }
 
 private:
     std::string m_name;
@@ -189,6 +221,14 @@ public:
     void setWeight(double w) override { m_weight = w; }
     void onBatchStart(SignalContext& ctx) override;
     double getVegaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
+    /// state and must not be folded in here).
+    bool isWarmedUp() const override {
+        if (!m_ema.isOK()) return false;
+        if (m_minSamples > 0 && m_ema.getCount() < m_minSamples) return false;
+        if (m_warmupSec > 0 && m_ema.getSpanSec() < m_warmupSec) return false;
+        return true;
+    }
 
 private:
     std::string m_name;

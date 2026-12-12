@@ -686,7 +686,11 @@ void ControllableTradingGrid::applyBatchValidation() {
 // Called from worker thread after refresh() has collected pending quotes.
 // ============================================================================
 void ControllableTradingGrid::drainPendingQuotes() {
-    if (m_pendingQuotes.empty()) return;
+    // S0-9 (2026-12-12): NO early return on an empty pending queue.  A
+    // quiescent batch (desired == OTD mirror, so check_markets stages nothing)
+    // used to skip BOTH the reject-retry closure and the OQM TTL /
+    // cancel-ack watchdog — precisely the batches where a resting order needs
+    // them.  The maintenance pass at the bottom now runs in every batch.
 
     // TPS limit - panic mode gets enhanced TPS for faster risk reduction
     int32_t txnLimit = m_maxTransactionsPerSec;
@@ -732,25 +736,38 @@ void ControllableTradingGrid::drainPendingQuotes() {
 
     m_pendingQuotes.clear();
 
-    // A3: reject-retry closure (quantbox DefaultOrderManager::retryUpdateOrders).
-    // After the 400ms backoff, re-drive affected contracts directly — bypasses
-    // check_markets, which cannot see "order was rejected" as a change.
+    // ------------------------------------------------------------------
+    // S0-9 maintenance pass — runs in EVERY batch (quiescent or not).
+    //   1. TTL expiry + cancel-ack watchdog: pure cancel maintenance, driven
+    //      through the OQM seams directly.  A full updateOrders() drive is
+    //      deliberately NOT used here: after a TTL cancel the tracker is empty
+    //      while the desired market is unchanged, so a diffing pass would
+    //      immediately re-send the level the TTL just pulled (send -> TTL ->
+    //      send churn).
+    //   2. Retry drive (A3 reject retry + the new raw-send-failure latch):
+    //      re-drives contracts whose level is unrealized behind the OTD mirror.
+    //      check_markets cannot see either condition as a change.
+    // ------------------------------------------------------------------
+    const double now = m_ctx ? m_ctx->getTime() : 0.0;
+    auto maintain = [&](InstrumentTradingDataBase* itd) {
+        if (!itd) return;
+        auto qm = itd->getQuoteManager();
+        if (!qm) return;
+        qm->scanCancelTimeouts(now);
+        m_txCount += qm->expireTtl(now);
+
+        const bool retryDue = qm->isRetryPending() && qm->getRetryDelayRemaining() <= 0;
+        const bool sendFailDue = qm->isSendFailPending() && qm->getSendFailDelayRemaining() <= 0;
+        if (retryDue || sendFailDue)
+            m_txCount += itd->updateOrders(false);
+    };
     for (const auto& od : m_grid->getAllOptions()) {
         if (!od) continue;
-        auto otd = od->getTradingData();
-        if (!otd || !otd->getQuoteManager()) continue;
-        const auto& qm = otd->getQuoteManager();
-        if (qm->isRetryPending() && qm->getRetryDelayRemaining() <= 0)
-            otd->updateOrders(false);
+        maintain(od->getTradingData().get());
     }
     if (m_otg) {
-        for (auto& pair : m_otg->getAllUnderlyingTradingData()) {
-            auto utd = pair.second;
-            if (!utd || !utd->getQuoteManager()) continue;
-            const auto& qm = utd->getQuoteManager();
-            if (qm->isRetryPending() && qm->getRetryDelayRemaining() <= 0)
-                utd->updateOrders(false);
-        }
+        for (auto& pair : m_otg->getAllUnderlyingTradingData())
+            maintain(pair.second.get());
     }
 
     // B16: Log drop count and retain dropped quotes for next cycle retry.
