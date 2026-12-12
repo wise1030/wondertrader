@@ -213,7 +213,7 @@ Worker 线程 (唯一状态写者)
 | ExpirationSimulator | ExpirationSimulator.* | 到期 PnL 模拟 |
 | OptionValueWriter | OptionValueWriter.* | 定时 CSV 记录理论价/Greeks |
 | AttributePublisher | AttributePublisher.* | 结构化属性发布 |
-| PredictionEvaluator / Predictor | PredictionEvaluator.h / Predictor.h | 价格预测闭环（IPredictor + TriggerEngine，hitRate/MAE 评估） |
+| SignalHost / DirectionPredictor / PredictionEvaluator | SignalHost.h / Signals/DirectionPredictor.h / PredictionEvaluator.h | 配置驱动信号装配与方向预测闭环（hitRate/MAE 评估、信号健康门） |
 | StrikeFinders | StrikeFinders.cpp + CffexIOStrikeFinder.h / DceMOStrikeFinder.h / IStrikeFinder.h | 各交易所行权价/合约查找 |
 
 ---

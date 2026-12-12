@@ -48,6 +48,9 @@ public:
     void onTradeTick(const std::string& code, double price, double size,
                      const OptionData* od, const SignalContext& ctx) override;
     double getVegaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    SignalScope outputScope() const override { return SignalScope::Global; }
+    double staleSec() const override { return m_staleSec; }
+    double lastInputTime() const override { return m_ema.getLastTv(); }
     /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
     /// state and must not be folded in here).
     bool isWarmedUp() const override {
@@ -96,6 +99,9 @@ public:
     void onTradeTick(const std::string& code, double price, double size,
                      const OptionData* od, const SignalContext& ctx) override;
     double getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    SignalScope outputScope() const override { return SignalScope::Global; }
+    double staleSec() const override { return m_staleSec; }
+    double lastInputTime() const override { return m_ema.getLastTv(); }
     /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
     /// state and must not be folded in here).
     bool isWarmedUp() const override {
@@ -138,6 +144,7 @@ public:
     double getWeight() const override { return m_weight; }
     void setWeight(double w) override { m_weight = w; }
     double getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    SignalScope outputScope() const override { return SignalScope::Global; }
 
 private:
     std::string m_name;
@@ -156,6 +163,9 @@ public:
     void setWeight(double w) override { m_weight = w; }
     void onBatchStart(SignalContext& ctx) override;
     double getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    SignalScope outputScope() const override { return SignalScope::Global; }
+    double staleSec() const override { return m_staleSec; }
+    double lastInputTime() const override { return m_ema.getLastTv(); }
     /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
     /// state and must not be folded in here).
     bool isWarmedUp() const override {
@@ -188,6 +198,9 @@ public:
     void setWeight(double w) override { m_weight = w; }
     void onBatchStart(SignalContext& ctx) override;
     double getVegaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    SignalScope outputScope() const override { return SignalScope::PerExpiry; }
+    double staleSec() const override { return m_staleSec; }
+    double lastInputTime() const override { return m_ema.getLastTv(); }
     /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
     /// state and must not be folded in here).
     bool isWarmedUp() const override {
@@ -221,6 +234,9 @@ public:
     void setWeight(double w) override { m_weight = w; }
     void onBatchStart(SignalContext& ctx) override;
     double getVegaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    SignalScope outputScope() const override { return SignalScope::PerExpiry; }
+    double staleSec() const override { return m_staleSec; }
+    double lastInputTime() const override { return m_ema.getLastTv(); }
     /// N1: warmup readiness (samples + covered span; staleness is a SEPARATE
     /// state and must not be folded in here).
     bool isWarmedUp() const override {
@@ -252,6 +268,7 @@ public:
     double getWeight() const override { return m_weight; }
     void setWeight(double w) override { m_weight = w; }
     double getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const override;
+    SignalScope outputScope() const override { return SignalScope::PerExpiry; }
 private:
     std::string m_name;
     double m_weight = 0.0;

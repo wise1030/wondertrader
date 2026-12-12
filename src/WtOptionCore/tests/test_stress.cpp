@@ -29,9 +29,19 @@ int main()
     // Gamma adds 0.5*gamma*dS^2: dS=400, gamma=2 -> 160,000; +40,000 = 200,000.
     ASSERT_NEAR(StressAnalyzer::evaluate(up, 4000.0, 100.0, 2.0, 0.0, 0.0), 200000.0, 1e-6);
 
-    // Vega +5 vol with vega=1000 -> +50; theta -10/day * 1 -> -10; total 40.
+    // P0 (2026-12-12): vega is PnL per 1 vol point, vol_shock is absolute vol.
+    // vega=1000/point, vol_shock=0.05 (+5 points) -> +5000; theta -10/day * 1
+    // -> -10; total 4990.  The old expectation (40) baked in the 100x
+    // understatement that left the maxStressLoss panic line unreachable.
     StressScenario vol{"vol", 0.0, 0.05, 1.0};
-    ASSERT_NEAR(StressAnalyzer::evaluate(vol, 4000.0, 0.0, 0.0, 1000.0, -10.0), 40.0, 1e-6);
+    ASSERT_NEAR(StressAnalyzer::evaluate(vol, 4000.0, 0.0, 0.0, 1000.0, -10.0), 4990.0, 1e-6);
+
+    // Pure vol shock must now dominate a small spot move: vega=1000/point with
+    // +5 points is +5000, i.e. the vol leg is no longer negligible.
+    ASSERT_NEAR(StressAnalyzer::evaluate(vol, 4000.0, 0.0, 0.0, 1000.0, 0.0), 5000.0, 1e-6);
+    // A -5 point shock is symmetric.
+    StressScenario volDown{"volDown", 0.0, -0.05, 0.0};
+    ASSERT_NEAR(StressAnalyzer::evaluate(volDown, 4000.0, 0.0, 0.0, 1000.0, 0.0), -5000.0, 1e-6);
 
     // Worst: long delta 100, spot -20% -> -80,000 (crash adds vega/theta but
     // spot dominates for this book).

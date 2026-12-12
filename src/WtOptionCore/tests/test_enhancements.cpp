@@ -2913,6 +2913,25 @@ void test_time_service_midnight_rollover() {
         const double c5after = svc5.nowSeconds(&c5);
         ASSERT_TRUE(c5after < c5before);
         ASSERT_TRUE(std::fabs(c5after - 77400.0) < 1e-9);
+
+        // P0 (2026-12-12): day-session-only product (CFFEX index options, no
+        // night session).  15:00 -> next-day 09:30 is a backwards jump whose
+        // BOTH ends sit below 20:00, so the old (last > 20:00 && raw < 20:00)
+        // rule never classified it as a rollover: nowSeconds() went backwards
+        // and every EMAFilter (secs<0 -> drop) froze for the whole trading day
+        // while flow signals kept emitting stale warmup-passed values.
+        OptionTimeService svc6;
+        MockCtx c6{1500, 0};                      // 15:00:00
+        const double c6before = svc6.nowSeconds(&c6);
+        ASSERT_TRUE(std::fabs(c6before - 54000.0) < 1e-9);
+        c6.hhmm = 930; c6.ssms = 0;               // 09:30 of the NEW day
+        const double c6after = svc6.nowSeconds(&c6);
+        ASSERT_TRUE(c6after > c6before);
+        ASSERT_TRUE(std::fabs(c6after - (86400.0 + 34200.0)) < 1e-9);
+
+        // ...and the clock must keep advancing within that new day.
+        c6.hhmm = 1000; c6.ssms = 0;
+        ASSERT_TRUE(svc6.nowSeconds(&c6) > c6after);
     }
 
     std::cout << "  PASS" << std::endl;

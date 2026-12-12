@@ -400,10 +400,26 @@ void ControllableTradingGrid::refresh() {
             // 2026-12-10 (purge mode): same treatment as disabled — desired
             // cleared for EVERY UTD so the per-batch maintenance refresh
             // keeps staging cancels while the feed is stale.
-            if ((!m_ctx->enabled && !panicClear) || purge) {
+            // P0 (2026-12-12): FUTQMODE off must CANCEL, not merely skip.
+            // `continue` skipped check_markets entirely, so the live futures
+            // quotes stayed on the exchange while the operator believed that
+            // leg was off — unmonitored naked delta.  The option leg already
+            // cancels on QM_OFF (ourMarket cleared -> UT_CANCEL); this makes
+            // the futures leg consistent.  Note this is deliberately NOT
+            // gated on panicClear: panic keeps hedge legs live by design
+            // (B12), but an explicit operator FUTQMODE off on a specific
+            // underlying must still be honoured.
+            // Clearing desired lets check_markets stage UT_CANCEL against the
+            // remaining current market; drainPendingQuotes then calls
+            // utd->updateOrders(cancel_only=true), and OptionQuoteManager
+            // runs its cancel_only branch BEFORE the `!m_active` early return
+            // (OptionQuoteManager.cpp:34-55 vs :89), so an inactive OQM still
+            // cancels.  InstrumentTradingDataBase::updateOrders clears
+            // m_currentMarket on a cancel_only pass, so the next batch sees
+            // both sides empty -> UT_NONE (no churn).
+            if ((!m_ctx->enabled && !panicClear) || purge || !utd->isActive()) {
                 utd->multiMarket().clear();
             } else {
-                if (!utd->isActive()) continue;
                 MultiMarket& our_mkt = utd->multiMarket();
                 our_mkt = utd->ourMarket();
             }

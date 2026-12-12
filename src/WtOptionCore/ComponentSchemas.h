@@ -135,14 +135,14 @@ inline const KeySet& gammaScalp() {
 /// deliberately NOT accepted.
 inline const KeySet& gammaPricerSubtree() {
     static const KeySet k = []() {
-        KeySet k = gammaScalp();
+        KeySet ks = gammaScalp();
         for (const char* s : {"type", "mode", "trace_level",
              "fast_use_gamma_correction", "fast_full_reprice_forward_step",
              "blackCalc", "slow_compute_interval",
              "slow_compute_underlying_driven", "slow_compute_move_threshold",
              "trade_shock_interval", "panic_blackout_interval", "batch_validate"})
-            k.insert(s);
-        return k;
+            ks.insert(s);
+        return ks;
     }();
     return k;
 }
@@ -194,10 +194,10 @@ inline const KeySet& riskFilterCommon() {
 /// backward compatibility).
 inline const KeySet& riskFilter() {
     static const KeySet k = []() {
-        KeySet k = riskFilterCommon();
-        k.insert("option");
-        k.insert("future");
-        return k;
+        KeySet ks = riskFilterCommon();
+        ks.insert("option");
+        ks.insert("future");
+        return ks;
     }();
     return k;
 }
@@ -205,9 +205,9 @@ inline const KeySet& riskFilter() {
 /// Ch.19 #2: option-only — consumer HftOptionStrategy.cpp (option branch).
 inline const KeySet& riskFilterOption() {
     static const KeySet k = []() {
-        KeySet k = riskFilterCommon();
-        k.insert("max_open_per_expiry_day");
-        return k;
+        KeySet ks = riskFilterCommon();
+        ks.insert("max_open_per_expiry_day");
+        return ks;
     }();
     return k;
 }

@@ -1136,39 +1136,14 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
         }
     }
 
+    setupAsyncCallbacks();
+
     // Backtest-only deterministic AEP mode (signal-coupling-review §8.2.7):
     // `aepInline: true` drains events synchronously on the producer thread so
     // a replay is reproducible.  Never set this in production — it removes
     // the decoupling that keeps the MD callback thread non-blocking.
     if (cfgPtr_ && cfgPtr_->has("aepInline") && cfgPtr_->getBoolean("aepInline"))
         _async->setInlineMode(true);
-
-    // B11: Initialize predictor infrastructure
-    _predictor = std::make_shared<wt_option::SignalsPredictor>();
-    _triggerEngine = std::make_shared<wt_option::TriggerEngine>();
-    // Trigger predictor update every 1 second
-    _triggerEngine->addTrigger(1.0, [this]() {
-        if (_predictor && _grid) {
-            wt_option::PredictionState state;
-            state.forward = _grid->getUnderlyingPrice();
-            auto frontEd = _grid->getFrontMonthExpiryData();
-            if (frontEd) {
-                state.atmVol = 0;
-                state.timestamp = static_cast<uint64_t>(
-                    _timeService.nowSeconds(_ctx) * 1000);
-                state.confidence = frontEd->isValuesReady() ? 1.0 : 0.0;
-            }
-            _predictor->update(state);
-            // R-P1: score predictions against realized forward
-            const double fwdNow = state.forward > 0 ? state.forward
-                                : (_grid ? _grid->getUnderlyingPrice() : 0.0);
-            if (fwdNow > 0) {
-                _predEvaluator.onPrediction(state.forward, 30.0 /*30s horizon*/);
-                _predEvaluator.onRealized(fwdNow);
-            }
-        }
-    });
-    setupAsyncCallbacks();
 
     _async->start();
 
@@ -1547,7 +1522,11 @@ void HftOptionStrategy::setupPricer()
     // Inject SessionInfo for QuoteStatistics (session-based time tracking)
     if (_sessionInfo)
         _quoteStats.setSessionInfo(_sessionInfo);
-        _quoteStats.setPersistDir("generated");   // P1 batch-3.3
+    // P1 batch-3.3 — DELIBERATELY UNCONDITIONAL.  The original indentation put
+    // this one level too deep, so it read as if the `if` guarded it while the
+    // compiler executed it either way (-Wmisleading-indentation).  The persist
+    // dir must be set even when no SessionInfo is available.
+    _quoteStats.setPersistDir("generated");
 
     // 2026-11-27: ensure the OQM counter dump directory exists — production
     // ran for days with it missing and every session-end dump failed silently.
@@ -2694,10 +2673,6 @@ void HftOptionStrategy::setupAsyncCallbacks()
             if (_valWriter && _grid && _valWriter->shouldWrite(now))
                 _valWriter->writeValues(_grid.get(), now);
 
-            // B11: Trigger predictor updates
-            if (_triggerEngine)
-                _triggerEngine->onTick(_timeService.nowSeconds(_ctx));
-
             // Check combo order timeouts and clean up completed
             // §3.1 step 5a: delegated to QuotePipelineHost.
             wt_option::QuotePipelineHost::manageComboTimeouts(_activeCombos);
@@ -2908,23 +2883,25 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // B04 fix: route fills to active combo orders (was an empty loop —
         // leg2/hedge leg was never sent, leaving naked directional exposure)
         if (!_activeCombos.empty()) {
-            uint32_t fq = static_cast<uint32_t>(vol);
+            // P2 (2026-12-12): renamed from `fq` — it shadowed the same-named
+            // fill quantity declared at the top of this callback.
+            uint32_t comboFq = static_cast<uint32_t>(vol);
             uint64_t tsMs = static_cast<uint64_t>(
                 (_ctx ? _timeService.nowSeconds(_ctx) : 0.0) * 1000);
             for (auto& combo : _activeCombos) {
                 auto spread = std::dynamic_pointer_cast<wt_option::SpreadComboOrder>(combo);
-                if (spread && spread->onLegFill(localid, fq)) {
-                    spread->legOrderFilled(localid, price, fq, tsMs);   // P1-d/W5 audit record
+                if (spread && spread->onLegFill(localid, comboFq)) {
+                    spread->legOrderFilled(localid, price, comboFq, tsMs);   // P1-d/W5 audit record
                     continue;
                 }
                 auto syn = std::dynamic_pointer_cast<wt_option::SynComboOrder>(combo);
-                if (syn && syn->onLegFill(localid, fq)) {
-                    syn->legOrderFilled(localid, price, fq, tsMs);
+                if (syn && syn->onLegFill(localid, comboFq)) {
+                    syn->legOrderFilled(localid, price, comboFq, tsMs);
                     continue;
                 }
                 auto sim = std::dynamic_pointer_cast<wt_option::SimulComboOrder>(combo);
-                if (sim && sim->onLegFill(localid, fq)) {
-                    sim->legOrderFilled(localid, price, fq, tsMs);
+                if (sim && sim->onLegFill(localid, comboFq)) {
+                    sim->legOrderFilled(localid, price, comboFq, tsMs);
                     continue;
                 }
             }
@@ -4215,13 +4192,6 @@ void HftOptionStrategy::setupPredictor()
                                        : "not_configured / disabled");
     }
 }
-
-void HftOptionStrategy::publishDirectionForecast(double nowSec)
-{
-    // §3.1 step 4: delegated to the SignalHost component.
-    _signalHost.publishForecast(nowSec, _grid.get());
-}
-
 
 // ============================================================================
 // setupScanners - A6: Create scanners from config and wire to CTG
@@ -6400,21 +6370,23 @@ void HftOptionStrategy::applyHotParams()
 
     // 5. B8: Manual order via hot-param string
     if (_hot.manual_order && _hot.manual_order[0] != '\0') {
-        std::string cmd(_hot.manual_order);
+        // P2 (2026-12-12): renamed from `cmd` — it shadowed the int32_t hot
+        // command code declared earlier in this function.
+        std::string manualCmd(_hot.manual_order);
         // Parse: "B,code,price,qty" / "S,code,price,qty" / "C,code"
         std::vector<std::string> tokens;
         size_t start = 0, end;
-        while ((end = cmd.find(',', start)) != std::string::npos) {
-            tokens.push_back(cmd.substr(start, end - start));
+        while ((end = manualCmd.find(',', start)) != std::string::npos) {
+            tokens.push_back(manualCmd.substr(start, end - start));
             start = end + 1;
         }
-        tokens.push_back(cmd.substr(start));
+        tokens.push_back(manualCmd.substr(start));
 
         // R9: structured dispatch via the command bus (ORDER/CANCEL/STOP/...)
         std::string err;
-        if (!_cmdBus.dispatch(cmd, err)) {
+        if (!_cmdBus.dispatch(manualCmd, err)) {
             WTSLogger::log_by_cat("om_cmd", LL_WARN,
-                "CommandBus rejected '{}': {}", cmd, err);
+                "CommandBus rejected '{}': {}", manualCmd, err);
         }
         // Clear the command (reset shared memory string)
         // sync_param returns const char* pointing to shared memory; we can't
@@ -6450,10 +6422,12 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     v.pricerType = _pricerType;
     if (_pricerBundle.mmDriver) {
         for (const auto& s : _pricerBundle.mmDriver->getAlphaSignals()) {
-            if (s) v.signals.push_back({"alpha", s->getName(), s->getWeight()});
+            if (s) v.signals.push_back({"alpha", s->getName(), s->getWeight(),
+                                        s->isOK(), wt_option::signalHealthName(s->health())});
         }
         for (const auto& s : _pricerBundle.mmDriver->getRiskSignals()) {
-            if (s) v.signals.push_back({"risk", s->getName(), 0.0});
+            if (s) v.signals.push_back({"risk", s->getName(), 0.0,
+                                        s->isOK(), wt_option::signalHealthName(s->health())});
         }
     }
     if (auto pred = _signalHost.dirPredictor()) {
@@ -6570,10 +6544,13 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     }
 
     // Health
-    // P1 batch-6.4: prediction accuracy into the UI
-    v.predResolved = _predEvaluator.resolvedCount();
-    v.predHitRate = _predEvaluator.hitRate();
-    v.predMae = _predEvaluator.meanAbsError();
+    // Direction-model accuracy into the UI (the legacy naive 1s EMA predictor
+    // that used to feed pred.* was removed in the 2026-12-12 signal audit;
+    // pred.* now reflects the real SignalHost DirectionPredictor, matching
+    // dirPred*).
+    v.predResolved = _dirPredEvaluator.resolvedCount();
+    v.predHitRate = _dirPredEvaluator.hitRate();
+    v.predMae = _dirPredEvaluator.meanAbsError();
     v.scanResolved = _predEvaluator.scanResolvedCount();
     // §2.7: direction-predictor calibration metrics
     v.dirPredResolved = _dirPredEvaluator.resolvedCount();

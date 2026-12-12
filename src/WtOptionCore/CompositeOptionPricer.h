@@ -152,6 +152,14 @@ public:
     double alpha_cap_delta_price = 0.0;
     double alpha_cap_total_price = 0.0;
 
+    // N4 (2026-12-12, signal-coupling-review §8.2.5): hard upper bound on the
+    // risk-signal widen factor that multiplies our_cost.  Without it a single
+    // signal can push the half-spread without bound: +inf used to reach
+    // QuoteInputGuard (quote cleared + contract deactivated), and NaN was
+    // silently swallowed by std::max — i.e. the protection just disappeared.
+    // <=0 falls back to the 5.0 default.
+    double risk_widen_max = 5.0;
+
     // P1 (2026-11-18): per-expiry net-delta quote skew. ddAdj =
     // -coef * expiryNetDelta(incl. exclusive hedge legs) * sign(contractDelta)
     // folded into the alpha application (:915-916). X>0 lifts bid+ask (more
@@ -377,7 +385,32 @@ public:
     /// Symmetric clamp helper (sign-preserving; cap<=0 -> pass-through).
     static double clampChannel(double x, double cap);
     /// Audit/test hook: run the alpha pass alone without the quote pipeline.
-    void computeAlphaOnly(OptionData* option) { alpha_adjustment(option); }
+    void computeAlphaOnly(OptionData* option) {
+        updateSignalContext();
+        refreshAlphaSignalCache();
+        alpha_adjustment(option);
+    }
+
+    /// N3 (2026-12-12): per-signal contribution statistics, aggregated over
+    /// ALL contracts and flushed on the STRATEGY EVENT clock (m_time).
+    /// The per-code AlphaDiag line is throttled on the wall clock
+    /// (m_marketNowMs): a compressed backtest runs 4 sim days in ~80s of wall
+    /// time, so it yields a single all-zero sample per code and cannot be used
+    /// to attribute or calibrate signals.  These counters are event-time
+    /// driven and survive that compression.
+    struct AlphaSigStat {
+        uint64_t evals = 0;
+        uint64_t nonzero = 0;
+        double sumAbsV = 0.0, maxAbsV = 0.0;    // vega channel (vol points)
+        double sumAbsD = 0.0, maxAbsD = 0.0;    // delta channel (underlying px)
+        double sumAbsPx = 0.0, maxAbsPx = 0.0;  // price contribution after greeks
+    };
+    const std::map<std::string, AlphaSigStat>& alphaSignalStats() const { return m_alphaSigStats; }
+    /// Flush interval on the event clock (seconds; <=0 disables flushing).
+    void setAlphaStatsIntervalSec(double v) { m_alphaStatsIntervalSec = v; }
+    /// N2-A: enable/disable the load-time scope canary.  Tests disable it to
+    /// keep exact per-batch evaluation counts; production leaves it on.
+    void setScopeCanaryEnabled(bool b) { m_scopeCanaryEnabled = b; }
 
     /// Audit 11-23: quoting-parameter hot setters (SETPARAM whitelist;
     /// quantbox GUI parity — these were config-init-only until now).  All
@@ -450,6 +483,42 @@ private:
     void alpha_adjustment(OptionData* option);
     void risk_adjustment(OptionData* option);
     double risk_adjustment_future(const ExpiryData* ed);
+
+    // Batch-level alpha signal cache + health gate (signal audit 2026-12-12).
+    // Global signals are evaluated once per batch; PerExpiry signals once per
+    // expiry — eliminating the O(contracts × signals) virtual-call / sqrt
+    // repetition in the SLOW strike loop.
+    struct AlphaEvalSlot {
+        IAlphaSignal::Ptr sig;
+        SignalScope scope = SignalScope::PerOption;
+        double weight = 0.0;
+        double vegaAdj = 0.0;
+        double deltaAdj = 0.0;
+        bool active = false;
+    };
+    void rebuildAlphaSlots();
+    void updateSignalContext();
+    void refreshAlphaSignalCache();
+    void flushAlphaSigStats();
+    bool evalSignalChecked(IAlphaSignal& sig, const OptionData* od,
+                           double& vOut, double& dOut);
+    /// N2-A (2026-12-12, §8.2.3): differential scope canary — a Global-declared
+    /// signal must return identical output for any two contracts, a PerExpiry
+    /// signal for any two contracts of the SAME expiry.  A violation is
+    /// demoted to PerOption (correctness preserved, only the cache is lost).
+    /// Probes use REAL contracts, never nullptr, so the canary itself cannot
+    /// crash on the very contract violation it is looking for.
+    void runScopeCanary();
+    /// N3' (2026-12-12, §8.2.4): fault accounting de-duplicated per batch — a
+    /// signal is counted at most once per refresh cycle, so a PerOption signal
+    /// evaluated on N contracts cannot trip the breaker inside one batch
+    /// while a Global signal needs 3 batches.
+    bool noteSignalFaultOnce(std::map<std::string, bool>& noted, ISignal& sig) const;
+    /// N4 (2026-12-12, §8.2.5): validate + clamp a risk-signal widen factor.
+    /// Non-finite -> fault + conservative widen at the cap (never fail open).
+    /// const: the per-code path (getRiskWidenFactorByCode) is a const query,
+    /// so the health bookkeeping must not require a non-const pricer.
+    double sanitizeRiskWiden(IRiskSignal& sig, double f) const;
 
     void onFill(const OrderStubPtr& order, double fill_px, uint32_t fill_qty);
 
@@ -546,7 +615,7 @@ public:
     }
 
     // Signal management
-    void setAlphaSignals(std::vector<IAlphaSignal::Ptr> sigs) override { m_alphaSignals = std::move(sigs); }
+    void setAlphaSignals(std::vector<IAlphaSignal::Ptr> sigs) override;
     void setRiskSignals(std::vector<IRiskSignal::Ptr> sigs) override { m_riskSignals = std::move(sigs); }
     const std::vector<IAlphaSignal::Ptr>& getAlphaSignals() const override { return m_alphaSignals; }
     const std::vector<IRiskSignal::Ptr>& getRiskSignals() const override { return m_riskSignals; }
@@ -734,7 +803,17 @@ private:
     std::vector<IAlphaSignal::Ptr> m_alphaSignals;
     std::vector<IRiskSignal::Ptr>  m_riskSignals;
     SignalContext m_signalCtx;
+    std::vector<AlphaEvalSlot> m_alphaEvalSlots;
+    std::unordered_map<uint32_t, std::vector<std::pair<double, double>>> m_expiryAlphaCache;
+    bool m_alphaCacheValid = false;
+    std::map<std::string, AlphaSigStat> m_alphaSigStats;
+    double m_alphaStatsIntervalSec = 300.0;
+    double m_alphaStatsLastFlushSec = -1e9;
     double m_riskWidenFactor = 1.0;
+    std::map<std::string, bool> m_alphaFaultNoted;   // N3' per-batch dedup
+    mutable std::map<std::string, bool> m_riskFaultNoted;  // N4 per-batch dedup
+    bool m_scopeCanaryPending = false;               // N2-A: run once per load
+    bool m_scopeCanaryEnabled = true;
 };
 using CompositeOptionPricerPtr = std::shared_ptr<CompositeOptionPricer>;
 

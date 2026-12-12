@@ -39,7 +39,6 @@
 #include "AttributePublisher.h"
 #include "ExpirationSimulator.h"
 #include "OptionValueWriter.h"
-#include "Predictor.h"
 #include "ComboOrders.h"
 #include "RiskFilterChain.h"
 #include "PositionOffsetMgr.h"
@@ -408,10 +407,6 @@ private:
     double _ovwPeriod = 5.0;
     bool _ovwEnabled = false;
 
-    // B11: Predictor infrastructure
-    wt_option::IPredictorPtr _predictor;
-    wt_option::TriggerEnginePtr _triggerEngine;
-
     // Enhancement modules (borrowed from quantbox)
     wt_option::RiskLimitsEx _riskLimitsEx;                          // Extended risk limits
     wt_option::FillPriceCheckerPtr _fillPriceChecker;                // Fill price deviation monitor
@@ -770,9 +765,6 @@ private:
     void setupAsyncCallbacks();
     void setupSignals();
     void setupPredictor();
-    /// P3: compute the current DirectionForecast and push it into the grid
-    /// forecast slot (+ rate-limited state log). Worker thread only.
-    void publishDirectionForecast(double nowSec);
     void setupScanners();
     void wireStrikeFinders();                        // R3
     bool withinPriceLimits(const std::string& code, double price);  // R1

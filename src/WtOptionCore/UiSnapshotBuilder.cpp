@@ -357,6 +357,8 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
         if (s.kind == "alpha") {
             w.key("weight"); w.Double(s.weight);
         }
+        w.key("ok"); w.Bool(s.ok);
+        w.key("state"); w.String(s.state.c_str());
         w.EndObject();
     }
     w.EndArray();

@@ -18,7 +18,7 @@ namespace wt_option {
 struct StressScenario {
     std::string name;
     double spot_shock_pct = 0.0;   // -0.10 = spot -10%
-    double vol_shock = 0.0;        // absolute vol points, 0.05 = +5 vol
+    double vol_shock = 0.0;        // ABSOLUTE vol, 0.05 = +5 vol points
     double days_forward = 0.0;     // theta days applied
 };
 
@@ -37,7 +37,10 @@ public:
     const std::vector<StressScenario>& scenarios() const { return m_scenarios; }
 
     /// Evaluate one scenario. Greeks are portfolio-level and already include
-    /// contract multipliers. `vega` is PnL per 1.00 vol; `theta` is PnL/day.
+    /// contract multipliers. `vega` is PnL per 1 vol point (0.01 absolute vol)
+    /// — the unit OptionPricer2 stores (bc.vega(T)/100); `theta` is PnL/day.
+    /// P0 (2026-12-12): the doc previously claimed "PnL per 1.00 vol", which
+    /// did not match any caller and hid a 100x understatement of the vol leg.
     static double evaluate(const StressScenario& s, double spot,
                            double delta, double gamma, double vega, double theta);
 

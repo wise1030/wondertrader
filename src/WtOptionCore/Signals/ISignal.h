@@ -23,13 +23,77 @@ struct SignalContext {
     OptionGrid* grid = nullptr;
 };
 
+/// Output dependency scope for alpha signals (batch-cache key).
+///   Global    — output depends only on SignalContext (never reads `od`).
+///   PerExpiry — output reads only `od->getExpiry()` / `od->getExpiryData()`
+///               (e.g. maturity scaling or per-expiry forward-spread EMA),
+///               never strike/right/book/greeks of the contract.
+///   PerOption — output may depend on the individual contract (safe default).
+enum class SignalScope : uint8_t {
+    PerOption = 0,
+    PerExpiry = 1,
+    Global    = 2,
+};
+
+/// Runtime health of a signal (quantbox ISignal::isOK / checkSignalsOK analog).
+///   WarmingUp — not enough samples/span yet (normal after start).
+///   Ok        — warmed up and fresh.
+///   Stale     — no fresh input within stale_sec (output already gated to 0).
+///   Fault     — repeated non-finite evaluations; excluded from alpha.
+enum class SignalHealth : uint8_t {
+    WarmingUp = 0,
+    Ok        = 1,
+    Stale     = 2,
+    Fault     = 3,
+};
+
+inline const char* signalHealthName(SignalHealth h) {
+    switch (h) {
+        case SignalHealth::WarmingUp: return "warmup";
+        case SignalHealth::Ok:        return "ok";
+        case SignalHealth::Stale:     return "stale";
+        case SignalHealth::Fault:     return "fault";
+    }
+    return "unknown";
+}
+
 class ISignal {
 public:
+    static constexpr int32_t kMaxConsecutiveFaults = 3;
+
     virtual ~ISignal() = default;
     virtual const std::string& getName() const = 0;
     virtual bool init(wtp::WTSVariant* cfg) = 0;
     virtual bool isEnabled() const { return m_enabled; }
     virtual void setEnabled(bool b) { m_enabled = b; }
+
+    // Health gate (single-writer: AEP worker thread only).
+    virtual bool isOK() const { return m_health != SignalHealth::Fault; }
+    SignalHealth health() const { return m_health; }
+    int32_t consecutiveFaults() const { return m_consecutiveFaults; }
+    double lastValidTime() const { return m_lastValidTime; }
+    void setHealth(SignalHealth h) { m_health = h; }
+    void resetHealth() {
+        m_health = SignalHealth::WarmingUp;
+        m_consecutiveFaults = 0;
+        m_lastValidTime = -1.0;
+    }
+    void noteSignalValid(double nowSec) {
+        m_consecutiveFaults = 0;
+        if (nowSec > 0) m_lastValidTime = nowSec;
+        if (m_health == SignalHealth::Fault) m_health = SignalHealth::Ok;
+    }
+    /// Returns true on the transition into Fault (so callers log once).
+    bool noteSignalFault() {
+        if (m_consecutiveFaults < kMaxConsecutiveFaults)
+            ++m_consecutiveFaults;
+        if (m_consecutiveFaults >= kMaxConsecutiveFaults) {
+            const bool entered = m_health != SignalHealth::Fault;
+            m_health = SignalHealth::Fault;
+            return entered;
+        }
+        return false;
+    }
 
     /// N1 (2026-12-12, signal-coupling-review §8.2.2): warmup readiness for
     /// the health state machine.  true = the signal has enough samples/span
@@ -64,6 +128,9 @@ public:
 protected:
     bool m_enabled = true;
     double m_signalTime = 0;
+    SignalHealth m_health = SignalHealth::WarmingUp;
+    int32_t m_consecutiveFaults = 0;
+    double m_lastValidTime = -1.0;
 };
 
 class IAlphaSignal : public ISignal {
@@ -73,6 +140,13 @@ public:
     virtual void setWeight(double w) = 0;
     virtual double getVegaAdjust(const OptionData* od, const SignalContext& ctx) const { (void)od; (void)ctx; return 0; }
     virtual double getDeltaAdjust(const OptionData* od, const SignalContext& ctx) const { (void)od; (void)ctx; return 0; }
+
+    /// Batch-cache scope (default PerOption = evaluated per contract).
+    virtual SignalScope outputScope() const { return SignalScope::PerOption; }
+    /// Freshness budget in seconds (0 = no stale check).
+    virtual double staleSec() const { return 0.0; }
+    /// Last market-data ingestion timestamp (-1 = unknown / not tracked).
+    virtual double lastInputTime() const { return -1.0; }
 };
 
 enum class RiskAction { None, Widen, StopQuoting, Panic };

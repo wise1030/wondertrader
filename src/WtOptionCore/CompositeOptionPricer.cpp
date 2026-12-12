@@ -683,13 +683,10 @@ bool CompositeOptionPricer::initValuesCompute(OptionGrid* grid) {
     }
 
     // Feed signal context
-    m_signalCtx.time = getTime();
-    m_signalCtx.underlyingPrice = m_frontfut;
-    m_signalCtx.frontForward = m_frontfwd;
-    m_signalCtx.frontAtmVol = m_frontatmv;
-    m_signalCtx.grid = m_grid;
+    updateSignalContext();
     for (auto& sig : m_alphaSignals)
-        sig->onBatchStart(m_signalCtx);
+        if (sig) sig->onBatchStart(m_signalCtx);
+    refreshAlphaSignalCache();
 
     // Check risk signals
     checkRiskSignals();
@@ -1485,8 +1482,16 @@ void CompositeOptionPricer::computeOurMarketsFuture(ExpiryData* ed) {
     MultiMarket& mkt = utd->ourMarket();
     if (erc.enable && bid > 0 && ask > 0) {
         int32_t fut_pos = utd->getPosition();
-        int32_t bid_size = std::min(erc.max_pos_fut, std::max(0, erc.max_pos_fut - fut_pos));
-        int32_t ask_size = std::min(erc.max_pos_fut, std::max(0, erc.max_pos_fut + fut_pos));
+        // P0 (2026-12-12): the futures leg ignored max_qsize entirely — it only
+        // bounded by the POSITION limit, so a single futures quote could be as
+        // large as the whole position allowance.  With the shipped sample
+        // config (max_pos_fut=10 / max_qsize=5) that is twice the intended
+        // per-order cap.  The option leg already caps this way
+        // (__computeQuoteSize, see the max_qsize std::min above).  max_qsize is
+        // never 0 here: ExpiryRiskConfig::init defaults it to 1 and
+        // setMaxPosQty writes the configured value.
+        int32_t bid_size = std::min(erc.max_qsize, std::max(0, erc.max_pos_fut - fut_pos));
+        int32_t ask_size = std::min(erc.max_qsize, std::max(0, erc.max_pos_fut + fut_pos));
         // v3 soft-limit size shrink (delta dimension only — futures delta
         // sign is +1 per lot, vega n/a): the worsening side shrinks to zero
         // at |pgn_d| = 1.0, keeping the reducing side full.
@@ -1500,8 +1505,6 @@ void CompositeOptionPricer::computeOurMarketsFuture(ExpiryData* ed) {
                 ask_size = static_cast<int32_t>(ask_size
                     * quote_risk::clampd(1.0 - (-pgnFut - shrinkStart) / std::max(1e-9, 1.0 - shrinkStart), 0.0, 1.0));
         }
-        if (bid_size > 0)
-        int32_t ask_size = std::min(erc.max_pos_fut, std::max(0, erc.max_pos_fut + fut_pos));
         if (bid_size > 0)
             mkt.setBest(BID, PriceSize(bid, bid_size));
         else
@@ -1797,6 +1800,283 @@ void CompositeOptionPricer::updateRiskShiftsVega(OptionGrid* grid) {
 }
 
 // ============================================================================
+// Batch alpha signal cache + health gate (signal audit 2026-12-12)
+// ============================================================================
+void CompositeOptionPricer::rebuildAlphaSlots() {
+    m_alphaEvalSlots.clear();
+    m_alphaEvalSlots.reserve(m_alphaSignals.size());
+    for (const auto& sig : m_alphaSignals) {
+        AlphaEvalSlot slot;
+        slot.sig = sig;
+        slot.scope = sig ? sig->outputScope() : SignalScope::PerOption;
+        m_alphaEvalSlots.push_back(std::move(slot));
+    }
+    m_expiryAlphaCache.clear();
+    m_alphaCacheValid = false;
+    m_alphaFaultNoted.clear();
+    m_scopeCanaryPending = true;   // N2-A: re-probe on the next refresh
+}
+
+void CompositeOptionPricer::setAlphaSignals(std::vector<IAlphaSignal::Ptr> sigs) {
+    m_alphaSignals = std::move(sigs);
+    rebuildAlphaSlots();
+}
+
+void CompositeOptionPricer::updateSignalContext() {
+    m_signalCtx.time = getTime();
+    m_signalCtx.underlyingPrice = m_frontfut;
+    m_signalCtx.frontForward = m_frontfwd;
+    m_signalCtx.frontAtmVol = m_frontatmv;
+    m_signalCtx.grid = m_grid;
+}
+
+bool CompositeOptionPricer::evalSignalChecked(IAlphaSignal& sig, const OptionData* od,
+                                              double& vOut, double& dOut) {
+    vOut = 0.0;
+    dOut = 0.0;
+    if (!sig.isEnabled())
+        return false;
+
+    // Half-open probe: even a Faulted signal is evaluated so a transient
+    // fault (e.g. one bad forward tick) can self-heal on the next valid
+    // result.  Non-finite outputs are ALWAYS zeroed below before use.
+    vOut = sig.getVegaAdjust(od, m_signalCtx);
+    dOut = sig.getDeltaAdjust(od, m_signalCtx);
+    if (!std::isfinite(vOut) || !std::isfinite(dOut)) {
+        vOut = 0.0;
+        dOut = 0.0;
+        if (noteSignalFaultOnce(m_alphaFaultNoted, sig)) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "Alpha signal {} FAULT after {} consecutive non-finite evaluations — excluded from alpha",
+                sig.getName(), sig.consecutiveFaults());
+        }
+        return false;
+    }
+
+    const bool wasFault = (sig.health() == SignalHealth::Fault);
+    sig.noteSignalValid(m_signalCtx.time);
+
+    // Freshness observability (quantbox isOK / checkSignalsOK analog): an EMA
+    // signal whose input feed stopped is already gated to 0 by alphaEmaReady;
+    // mark it Stale so AlphaDiag / HealthPanel show WHY it is quiet.
+    const double lastIn = sig.lastInputTime();
+    const double staleSec = sig.staleSec();
+    bool isStale = false;
+    if (staleSec > 0.0 && lastIn > 0.0 && m_signalCtx.time > 0.0) {
+        double dt = m_signalCtx.time - lastIn;
+        if (dt < -43200.0) dt += 86400.0;   // midnight rollover
+        isStale = dt > staleSec;
+    }
+    if (isStale) {
+        sig.setHealth(SignalHealth::Stale);
+    } else if (sig.health() == SignalHealth::Stale || wasFault) {
+        sig.setHealth(SignalHealth::Ok);
+    } else if (sig.health() == SignalHealth::WarmingUp && sig.isWarmedUp()) {
+        // N1 (2026-12-12, §8.2.2): a healthy signal used to stay pinned at
+        // WarmingUp forever, because noteSignalValid() only promotes Fault.
+        // Promote it once the signal itself reports warmup readiness — the
+        // signal's own warmup gate keeps zeroing its output meanwhile, so
+        // this changes observability only, never the alpha value.
+        sig.setHealth(SignalHealth::Ok);
+    }
+    if (wasFault) {
+        WTSLogger::log_by_cat("om_signal", LL_WARN,
+            "Alpha signal {} recovered — re-enabled in alpha", sig.getName());
+    }
+    return true;
+}
+
+// ============================================================================
+// N3' (2026-12-12): fault accounting de-duplicated per batch.
+// Global signals are evaluated once per batch, PerOption signals once per
+// CONTRACT — with a shared kMaxConsecutiveFaults the two scopes tripped the
+// breaker at wildly different rates (a PerOption signal could fault inside a
+// single batch).  At most one fault per signal per refresh cycle is counted.
+// ============================================================================
+bool CompositeOptionPricer::noteSignalFaultOnce(std::map<std::string, bool>& noted,
+                                                ISignal& sig) const {
+    const std::string& name = sig.getName();
+    auto it = noted.find(name);
+    if (it != noted.end() && it->second)
+        return false;            // already counted in this batch
+    noted[name] = true;
+    return sig.noteSignalFault();
+}
+
+// ============================================================================
+// N2-A (2026-12-12): differential scope canary.
+// A signal that DECLARES Global must return the same output for any two
+// contracts; one that declares PerExpiry must return the same output for any
+// two contracts of the SAME expiry.  The production Global path passes
+// nullptr (see refreshAlphaSignalCache), so an undeclared dependency on `od`
+// would be a null dereference or a silently wrong cached value.
+// The probe deliberately uses REAL contracts — never nullptr — so the canary
+// cannot itself crash on the violation it is looking for.  Raw getters are
+// used (not evalSignalChecked) so probing never touches health or stats.
+// ============================================================================
+void CompositeOptionPricer::runScopeCanary() {
+    m_scopeCanaryPending = false;
+    if (!m_scopeCanaryEnabled || !m_grid) return;
+
+    std::vector<const OptionData*> all;
+    for (const auto& od : m_grid->getAllOptions()) {
+        if (od && m_active_expiries.count(od->getExpiry()))
+            all.push_back(od.get());
+    }
+    if (all.size() < 2) return;   // not enough contracts to compare
+
+    std::unordered_map<uint32_t, std::vector<const OptionData*>> byExp;
+    for (const OptionData* od : all) byExp[od->getExpiry()].push_back(od);
+    const std::vector<const OptionData*>* expPool = nullptr;
+
+    // Probe budget: the first contract is compared against up to kMaxProbes
+    // others.  Comparing only ONE pair is not enough — two neighbouring
+    // contracts can easily produce identical output while a later one
+    // differs, and the violation would then slip through to the nullptr path.
+    constexpr size_t kMaxProbes = 8;
+
+    for (auto& slot : m_alphaEvalSlots) {
+        // NOTE: slot.active is only assigned by the loop in
+        // refreshAlphaSignalCache, which runs AFTER this canary — read
+        // isEnabled() directly or every slot would be skipped.
+        if (!slot.sig || !slot.sig->isEnabled()) continue;
+        if (slot.scope == SignalScope::PerOption) continue;
+
+        const std::vector<const OptionData*>* pool = nullptr;
+        if (slot.scope == SignalScope::Global) {
+            pool = &all;
+        } else {
+            for (const auto& kv : byExp) {
+                if (kv.second.size() >= 2) { expPool = &kv.second; break; }
+            }
+            pool = expPool;
+        }
+        if (!pool || pool->size() < 2) continue;
+
+        const OptionData* a = (*pool)[0];
+        const double v1 = slot.sig->getVegaAdjust(a, m_signalCtx);
+        const double d1 = slot.sig->getDeltaAdjust(a, m_signalCtx);
+        if (!std::isfinite(v1) || !std::isfinite(d1))
+            continue;   // non-finite output belongs to the fault path
+
+        const size_t n = std::min(pool->size(), kMaxProbes);
+        for (size_t i = 1; i < n; ++i) {
+            const OptionData* b = (*pool)[i];
+            if (!b || b == a) continue;
+            const double v2 = slot.sig->getVegaAdjust(b, m_signalCtx);
+            const double d2 = slot.sig->getDeltaAdjust(b, m_signalCtx);
+            if (!std::isfinite(v2) || !std::isfinite(d2)) continue;
+            if (v1 == v2 && d1 == d2) continue;
+
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "Scope contract VIOLATED by alpha signal {} (declared {}): "
+                "probe {} v={} d={} vs probe {} v={} d={} — demoted to "
+                "PerOption (correctness preserved, batch cache lost)",
+                slot.sig->getName(),
+                slot.scope == SignalScope::Global ? "Global" : "PerExpiry",
+                a->getCode(), v1, d1, b->getCode(), v2, d2);
+            slot.scope = SignalScope::PerOption;
+            break;
+        }
+    }
+}
+
+// ============================================================================
+// N4 (2026-12-12): risk-signal widen-factor validation.
+// Before this, checkRiskSignals / getRiskWidenFactorByCode fed the raw factor
+// into std::max: NaN was silently swallowed (std::max(a,NaN) returns a) so the
+// widening protection just disappeared, and +inf propagated into our_cost and
+// tripped QuoteInputGuard (quote cleared + contract deactivated).  Both were
+// invisible: no fault, health stuck at warmup.
+// ============================================================================
+double CompositeOptionPricer::sanitizeRiskWiden(IRiskSignal& sig, double f) const {
+    const double cap = m_config.risk_widen_max > 0 ? m_config.risk_widen_max : 5.0;
+    if (!std::isfinite(f)) {
+        if (noteSignalFaultOnce(m_riskFaultNoted, sig)) {
+            WTSLogger::log_by_cat("om_signal", LL_ERROR,
+                "Risk signal {} returned a non-finite widen factor — FAULT; "
+                "widening conservatively to the {} cap instead of failing open",
+                sig.getName(), cap);
+        }
+        return cap;
+    }
+    sig.noteSignalValid(m_signalCtx.time);
+    if (sig.health() == SignalHealth::WarmingUp && sig.isWarmedUp())
+        sig.setHealth(SignalHealth::Ok);   // N1: risk signals have no warmup
+    if (f < 1.0) return 1.0;               // a widen factor can never narrow
+    return std::min(f, cap);
+}
+
+void CompositeOptionPricer::refreshAlphaSignalCache() {
+    if (m_alphaEvalSlots.size() != m_alphaSignals.size())
+        rebuildAlphaSlots();
+    m_alphaFaultNoted.clear();          // N3': one fault per signal per batch
+    if (m_scopeCanaryPending) runScopeCanary();   // N2-A: before any nullptr probe
+
+    for (auto& slot : m_alphaEvalSlots) {
+        slot.vegaAdj = 0.0;
+        slot.deltaAdj = 0.0;
+        slot.weight = 0.0;
+        slot.active = false;
+        if (!slot.sig) continue;
+        slot.weight = slot.sig->getWeight();
+        slot.active = slot.sig->isEnabled();
+        if (!slot.active || slot.scope != SignalScope::Global) continue;
+        evalSignalChecked(*slot.sig, nullptr, slot.vegaAdj, slot.deltaAdj);
+    }
+
+    m_expiryAlphaCache.clear();
+    const bool needExpiry = std::any_of(m_alphaEvalSlots.begin(), m_alphaEvalSlots.end(),
+        [](const AlphaEvalSlot& s) { return s.scope == SignalScope::PerExpiry; });
+    if (needExpiry && m_grid) {
+        // One representative contract per expiry suffices: PerExpiry signals
+        // only read getExpiry()/getExpiryData(), never strike/right/book.
+        std::unordered_map<uint32_t, const OptionData*> repByExp;
+        for (const auto& od : m_grid->getAllOptions()) {
+            if (od && m_active_expiries.count(od->getExpiry()))
+                repByExp.emplace(od->getExpiry(), od.get());
+        }
+        for (const auto& [exp, rep] : repByExp) {
+            auto& vec = m_expiryAlphaCache[exp];
+            vec.assign(m_alphaEvalSlots.size(), {0.0, 0.0});
+            for (size_t i = 0; i < m_alphaEvalSlots.size(); ++i) {
+                auto& slot = m_alphaEvalSlots[i];
+                if (!slot.active || slot.scope != SignalScope::PerExpiry) continue;
+                double v = 0.0, d = 0.0;
+                if (evalSignalChecked(*slot.sig, rep, v, d))
+                    vec[i] = {v, d};
+            }
+        }
+    }
+    m_alphaCacheValid = true;
+}
+
+// ============================================================================
+// flushAlphaSigStats — N3 (2026-12-12): emit + reset the aggregated
+// per-signal attribution.  One line per flush, all signals on it, so a
+// 4-day replay produces a bounded number of samples (flush interval is on
+// the strategy event clock, not the wall clock).
+// ============================================================================
+void CompositeOptionPricer::flushAlphaSigStats() {
+    if (m_alphaSigStats.empty()) return;
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os << std::setprecision(6);
+    for (const auto& kv : m_alphaSigStats) {
+        const AlphaSigStat& s = kv.second;
+        const double n = static_cast<double>(s.evals);
+        os << " | " << kv.first
+           << "(n=" << s.evals << ",nz=" << s.nonzero
+           << ",|v|avg=" << (n > 0 ? s.sumAbsV / n : 0.0) << ",|v|max=" << s.maxAbsV
+           << ",|d|avg=" << (n > 0 ? s.sumAbsD / n : 0.0) << ",|d|max=" << s.maxAbsD
+           << ",|px|avg=" << (n > 0 ? s.sumAbsPx / n : 0.0) << ",|px|max=" << s.maxAbsPx
+           << ")";
+    }
+    WTSLogger::log_by_cat("om_fit", LL_INFO, "AlphaStats t={:.1f}{}", getTime(), os.str());
+    m_alphaSigStats.clear();
+}
+
+// ============================================================================
 // alpha_adjustment — explicit-mode alpha (see Signals/AlphaMode.h):
 //   off     : hard zero, nothing evaluated;
 //   signals : plugin signals only, per-channel caps, NO legacy fallback;
@@ -1829,22 +2109,56 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
             *diag << std::setprecision(4);
         }
 
+        if (!m_alphaCacheValid)
+            refreshAlphaSignalCache();
+        const auto expIt = m_expiryAlphaCache.find(option->getExpiry());
+
         double vega_total = 0, delta_total = 0;
-        for (const auto& sig : m_alphaSignals) {
-            if (!sig->isEnabled()) continue;
-            const double w = sig->getWeight();
-            const double vegaAdjust = sig->getVegaAdjust(option, m_signalCtx);
-            const double deltaAdjust = sig->getDeltaAdjust(option, m_signalCtx);
+        for (size_t i = 0; i < m_alphaEvalSlots.size(); ++i) {
+            const auto& slot = m_alphaEvalSlots[i];
+            const auto& sig = slot.sig;
+            if (!sig) continue;
+            const double w = slot.weight;
+            double vegaAdjust = 0.0, deltaAdjust = 0.0;
+            if (slot.scope == SignalScope::Global) {
+                if (!slot.active) continue;
+                vegaAdjust = slot.vegaAdj;
+                deltaAdjust = slot.deltaAdj;
+            } else if (slot.scope == SignalScope::PerExpiry) {
+                if (!slot.active) continue;
+                if (expIt != m_expiryAlphaCache.end() && i < expIt->second.size()) {
+                    vegaAdjust = expIt->second[i].first;
+                    deltaAdjust = expIt->second[i].second;
+                } else if (!evalSignalChecked(*sig, option, vegaAdjust, deltaAdjust)) {
+                    continue;   // expiry discovered mid-cycle + signal faulted
+                }
+            } else {
+                if (!slot.active) continue;
+                if (!evalSignalChecked(*sig, option, vegaAdjust, deltaAdjust))
+                    continue;
+            }
             const double weightedVega = vegaAdjust * w;
             const double weightedDelta = deltaAdjust * w;
             vega_total  += weightedVega;
             delta_total += weightedDelta;
+            // Attribution is in PRICE units after the leg greek, so the
+            // contributions sum to alpha.total and heterogeneous signal
+            // weights are not mistaken for normalized percentages.
+            const double priceContribution = vega * weightedVega
+                + delta * weightedDelta;
+            {
+                // N3: event-time attribution counters (see AlphaSigStat).
+                AlphaSigStat& st = m_alphaSigStats[sig->getName()];
+                const double av = std::fabs(vegaAdjust);
+                const double ad = std::fabs(deltaAdjust);
+                const double ap = std::fabs(priceContribution);
+                st.evals += 1;
+                if (av > 0.0 || ad > 0.0) st.nonzero += 1;
+                st.sumAbsV += av;  if (av > st.maxAbsV) st.maxAbsV = av;
+                st.sumAbsD += ad;  if (ad > st.maxAbsD) st.maxAbsD = ad;
+                st.sumAbsPx += ap; if (ap > st.maxAbsPx) st.maxAbsPx = ap;
+            }
             if (diagDue) {
-                // Attribution is in PRICE units after the leg greek, so the
-                // contributions sum to alpha.total and heterogeneous signal
-                // weights are not mistaken for normalized percentages.
-                const double priceContribution = vega * weightedVega
-                    + delta * weightedDelta;
                 *diag << " | " << sig->getName()
                       << "(w=" << w << ",v=" << vegaAdjust
                       << ",d=" << deltaAdjust << ",px=" << priceContribution << ")";
@@ -1881,6 +2195,10 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
                 if (capT) details += "total ";
                 details += ")";
             }
+            for (const auto& slot : m_alphaEvalSlots) {
+                if (slot.sig && !slot.sig->isOK())
+                    details += " | excluded(" + slot.sig->getName() + ":fault)";
+            }
             // WTSLogger has a fixed 2048-byte buffer and unbounded
             // fmt::format_to. Cap the variable-length signal list and use
             // compact scientific totals so even extreme legal values cannot
@@ -1893,6 +2211,15 @@ void CompositeOptionPricer::alpha_adjustment(OptionData* option) {
             WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "AlphaDiag {} mode=signals alpha={:.6g} (vega_px={:.6g} delta_px={:.6g}){}",
                 code, black_values.alpha().total, alpha_vega_px, alpha_delta_px, details);
+        }
+
+        // N3: flush the aggregated per-signal attribution on the event clock.
+        const double nowSec = getTime();
+        if (m_alphaStatsIntervalSec > 0.0 && nowSec > 0.0
+            && (nowSec < m_alphaStatsLastFlushSec
+                || nowSec - m_alphaStatsLastFlushSec >= m_alphaStatsIntervalSec)) {
+            m_alphaStatsLastFlushSec = nowSec;
+            flushAlphaSigStats();
         }
         return;
     }
@@ -2215,16 +2542,24 @@ void CompositeOptionPricer::continueComputeValues_SLOW() {
 // ============================================================================
 void CompositeOptionPricer::checkRiskSignals() {
     m_riskWidenFactor = 1.0;
+    m_riskFaultNoted.clear();   // N4: one fault per signal per batch
     for (const auto& sig : m_riskSignals) {
-        if (!sig->isEnabled()) continue;
+        if (!sig || !sig->isEnabled()) continue;
         sig->onBatchEnd();
         RiskAction act = sig->getAction();
         if (act == RiskAction::Panic) {
+            sanitizeRiskWiden(*sig, 1.0);   // N1: still an evaluation
             setPanic();
             return;
         }
         if (act == RiskAction::Widen) {
-            m_riskWidenFactor = std::max(m_riskWidenFactor, sig->getWidenFactor());
+            m_riskWidenFactor = std::max(m_riskWidenFactor,
+                sanitizeRiskWiden(*sig, sig->getWidenFactor()));
+        } else {
+            // N1: a risk signal that reports no action is still evaluated —
+            // otherwise its health stays at warmup forever and the UI cannot
+            // tell "quiet" from "never ran".
+            sanitizeRiskWiden(*sig, 1.0);
         }
     }
 }
@@ -2232,8 +2567,10 @@ void CompositeOptionPricer::checkRiskSignals() {
 double CompositeOptionPricer::getRiskWidenFactorByCode(const std::string& code) const {
     double f = m_riskWidenFactor;
     for (const auto& sig : m_riskSignals) {
-        if (!sig->isEnabled()) continue;
-        f = std::max(f, sig->getWidenFactorByCode(code));
+        if (!sig || !sig->isEnabled()) continue;
+        // N4: validated + clamped; NaN can no longer be swallowed by
+        // std::max and +inf can no longer reach our_cost / QuoteInputGuard.
+        f = std::max(f, sanitizeRiskWiden(*sig, sig->getWidenFactorByCode(code)));
     }
     return f;
 }

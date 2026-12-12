@@ -176,6 +176,11 @@ public:
     /// against the realized underlying price.
     void setPredictionEvaluator(PredictionEvaluator* pe) { m_predEval = pe; }
 
+    /// Evaluator sampling interval (seconds; default 0.2s = 5 samples/s).
+    /// Only throttles PredictionEvaluator recording — the grid forecast slot
+    /// is still refreshed on every underlying tick.  <=0 samples every tick.
+    void setEvalSampleIntervalSec(double v) { m_evalSampleIntervalSec = v; }
+
     /// Feed the predictor with the GLOBAL underlying price (tick path).
     void onUnderlyingTick(double nowSec, double price) {
         if (m_dirPredictor && price > 0)
@@ -194,7 +199,12 @@ public:
 
         // §2.7: score the forecast (predictedForward = und * (1 + bps*1e-4))
         // against the realized underlying for the calibration report.
-        if (m_predEval) {
+        // Throttled (default 200ms): a 30s-horizon forecast does not need a
+        // new evaluator sample on every tick of a fast underlying feed.
+        if (m_predEval && (m_evalSampleIntervalSec <= 0.0
+                           || nowSec < m_lastEvalSampleSec
+                           || nowSec - m_lastEvalSampleSec >= m_evalSampleIntervalSec)) {
+            m_lastEvalSampleSec = nowSec;
             const double und = grid->getUnderlyingPrice();
             if (und > 0) {
                 const double predictedForward = und * (1.0 + fc.expected_move_bps * 1e-4);
@@ -218,6 +228,8 @@ private:
     /// instance is dropped so the strategy/UI can surface it).
     std::string m_dirPredLoadError;
     double m_dirPredictorLastLogSec = -1e9;
+    double m_evalSampleIntervalSec = 0.2;
+    double m_lastEvalSampleSec = -1e9;
     PredictionEvaluator* m_predEval = nullptr;   // §2.7 (not owned)
 };
 

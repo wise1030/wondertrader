@@ -156,8 +156,8 @@ void LinearComboDirectionPredictor::onUnderlyingTick(double nowSec, double price
             const int needFast = std::min<int>(m_minSamples, fac.fastRetCap);
             const int needSlow = std::max(needFast + 1,
                                           std::min<int>(m_minSamples, fac.slowRetCap));
-            if (!windowStd(fac.retWin, needFast, sdFast) ||
-                !windowStd(fac.retWin, needSlow, sdSlow))
+            if (!windowStd(fac, needFast, sdFast) ||
+                !windowStd(fac, needSlow, sdSlow))
                 continue;   // not enough 1s returns yet — no fabricated feature
             feat = (sdFast - sdSlow) * 1e4;   // per-1s log-return std diff, bps
         }
@@ -177,6 +177,15 @@ void LinearComboDirectionPredictor::onUnderlyingTick(double nowSec, double price
 void LinearComboDirectionPredictor::updateReturnVol(Factor& fac, double nowSec, double price)
 {
     if (!std::isfinite(nowSec) || !(price > 0)) return;
+    const size_t cap = static_cast<size_t>(std::max(1, fac.slowRetCap));
+    if (fac.retBuf.size() != cap) {
+        fac.retBuf.assign(cap, 0.0);
+        fac.retPrefix.assign(cap + 1, 0.0L);
+        fac.retPrefixSq.assign(cap + 1, 0.0L);
+        fac.retHead = 0;
+        fac.retCount = 0;
+    }
+
     const uint64_t bucket = static_cast<uint64_t>(std::floor(nowSec));
     const double lp = std::log(price);
     if (fac.retBucket == 0) {
@@ -189,30 +198,49 @@ void LinearComboDirectionPredictor::updateReturnVol(Factor& fac, double nowSec, 
         return;
     }
     const double dt = static_cast<double>(bucket - fac.retBucket);
-    if (dt > static_cast<double>(fac.slowRetCap))
-        fac.retWin.clear();   // stale history — restart window
+    if (dt > static_cast<double>(fac.slowRetCap)) {
+        fac.retCount = 0;    // stale history — restart window
+        fac.retHead = 0;
+    }
     const double r = (lp - fac.retLogPx) / std::sqrt(dt);
-    fac.retWin.push_back(r);
-    while (static_cast<int>(fac.retWin.size()) > fac.slowRetCap)
-        fac.retWin.pop_front();
+    fac.retBuf[fac.retHead] = r;
+    fac.retHead = (fac.retHead + 1) % cap;
+    if (fac.retCount < static_cast<int>(cap))
+        ++fac.retCount;
+
+    // Rebuild chronological prefix sums once per 1s bucket push (amortized
+    // once/second/factor) so every tick's fast+slow std queries are O(1).
+    const size_t oldest = (fac.retCount == static_cast<int>(cap)) ? fac.retHead : 0;
+    long double sum = 0.0L, sumSq = 0.0L;
+    fac.retPrefix[0] = 0.0L;
+    fac.retPrefixSq[0] = 0.0L;
+    for (int i = 0; i < fac.retCount; ++i) {
+        const long double v = static_cast<long double>(fac.retBuf[(oldest + i) % cap]);
+        sum += v;
+        sumSq += v * v;
+        fac.retPrefix[i + 1] = sum;
+        fac.retPrefixSq[i + 1] = sumSq;
+    }
     fac.retBucket = bucket;
     fac.retLogPx = lp;
 }
 
-bool LinearComboDirectionPredictor::windowStd(const std::deque<double>& w, int n, double& sd)
+bool LinearComboDirectionPredictor::windowStd(const Factor& fac, int n, double& sd)
 {
-    if (n < 2 || static_cast<int>(w.size()) < n) return false;
-    const size_t base = w.size() - static_cast<size_t>(n);
-    double sum = 0.0;
-    for (size_t i = base; i < w.size(); ++i) sum += w[i];
-    const double mean = sum / n;
-    double acc = 0.0;
-    for (size_t i = base; i < w.size(); ++i) {
-        const double d = w[i] - mean;
-        acc += d * d;
-    }
-    sd = std::sqrt(acc / static_cast<double>(n - 1));
-    return std::isfinite(sd);
+    if (n < 2 || fac.retCount < n) return false;
+    // Most recent n samples correspond to prefix range [retCount - n, retCount).
+    const size_t hi = static_cast<size_t>(fac.retCount);
+    const size_t lo = hi - static_cast<size_t>(n);
+    const long double sum = fac.retPrefix[hi] - fac.retPrefix[lo];
+    const long double sumSq = fac.retPrefixSq[hi] - fac.retPrefixSq[lo];
+    const long double mean = sum / n;
+    long double var = (sumSq - static_cast<long double>(n) * mean * mean)
+                    / static_cast<long double>(n - 1);
+    if (var < 0.0L) var = 0.0L;   // cancellation floor for near-constant series
+    const double out = static_cast<double>(std::sqrt(var));
+    if (!std::isfinite(out)) return false;
+    sd = out;
+    return true;
 }
 
 DirectionForecast LinearComboDirectionPredictor::forecast(double nowSec) const

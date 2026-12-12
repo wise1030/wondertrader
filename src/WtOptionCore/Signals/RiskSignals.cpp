@@ -32,25 +32,38 @@ void ToxicitySignal::onFill(const std::string& code, bool isBuy, double qty, dou
     rec.price = price;
     hist.push_back(rec);
 
-    // Check if previous fills were adverse: if we bought and price dropped, or sold and price rose
-    for (auto& prev : hist) {
-        if (prev.resolved) continue;
-        if (prev.isBuy) {
-            if (price < prev.price - 1e-9) {
-                prev.adverse = true;
+    // P0 (2026-12-12): resolve only the records that PRECEDE the new one.
+    // This loop used to walk the whole deque INCLUDING the record just pushed,
+    // so the new record was compared against its own price — both inequality
+    // branches are false for equal prices — and was immediately marked
+    // resolved with adverse=false.  The counting loop below then broke on that
+    // same newest record, pinning m_consecutiveAdverse at 0 forever, so
+    // getActionByCode / getWidenFactorByCode / the Panic escalation could never
+    // fire while the production config had this signal enabled.
+    if (hist.size() > 1) {
+        for (auto it = hist.begin(); it != hist.end() - 1; ++it) {
+            if (it->resolved) continue;
+            if (it->isBuy) {
+                if (price < it->price - 1e-9) it->adverse = true;
+            } else {
+                if (price > it->price + 1e-9) it->adverse = true;
             }
-            prev.resolved = true;
-        } else {
-            if (price > prev.price + 1e-9) {
-                prev.adverse = true;
-            }
-            prev.resolved = true;
+            it->resolved = true;
         }
     }
 
-    // Count consecutive adverse fills
+    // Count consecutive adverse fills, newest first.  P0 (2026-12-12): records
+    // that are still unresolved (the newest one, which has no following print
+    // yet) must be SKIPPED, not treated as a streak breaker.  Breaking on them
+    // is the second, independent half of the bug — with only the resolve loop
+    // fixed the count would still be pinned at 0.
+    //
+    // Consequence for callers: N prints can resolve at most N-1 records, so
+    // reaching max_adverse_fills (default 3) needs 4 prints, and
+    // panic_adverse_fills (default 6) needs 7.
     int32_t adverseCount = 0;
     for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+        if (!it->resolved) continue;
         if (it->adverse) adverseCount++;
         else break;
     }

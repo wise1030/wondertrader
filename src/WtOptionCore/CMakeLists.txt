@@ -249,7 +249,6 @@ set(OPTION_CORE_HEADERS
     OptionOrder.h
     OptionValueWriter.h
     OrderJournal.h
-    Predictor.h
     RiskSourceRegistry.h
     Scanners/ScannerConfigLoader.h
     Signals/TradingIntensity.h
@@ -286,7 +285,15 @@ message(STATUS "WtOptionCore ABI hash: ${WT_OPTIONCORE_ABI_HASH}")
 #    documentation (callbacks, vol-curve operator() args). Zero-value churn
 #    at that scale; the real classes (unused/dead variables etc.) are fixed
 #    to zero instead.
-target_compile_options(WtOptionCore PRIVATE -Wall -Wextra -Wno-unused-parameter)
+target_compile_options(WtOptionCore PRIVATE -Wall -Wextra -Wno-unused-parameter
+    -Wshadow -Wmisleading-indentation)
+
+# P2 (2026-12-12): surface the two defect classes this module has actually
+# shipped — an `if` guarding a declaration that the following statement is not
+# part of (CompositeOptionPricer.cpp:1503-1504, since removed) and shadowed
+# locals.  Deliberately NO -Werror: on the drvfs tree an incremental build can
+# already be mixed-layout, and a hard warning gate would block builds over
+# diagnostics that need triage rather than a bisect.
 
 # PERF: Aggressive optimization for HFT low-latency
 # -O3: maximum optimization level
@@ -429,6 +436,14 @@ add_executable(test_live_pressure_fixes tests/test_live_pressure_fixes.cpp)
 target_link_libraries(test_live_pressure_fixes PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
 target_include_directories(test_live_pressure_fixes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_live_pressure_fixes COMMAND test_live_pressure_fixes)
+
+# Test: 2026-12-12 ToxicitySignal per-contract adverse detection regression
+# (the resolve loop compared a record against itself and the counting loop
+#  broke on the newest unresolved record, pinning m_consecutiveAdverse at 0).
+add_executable(test_risk_signals tests/test_risk_signals.cpp)
+target_link_libraries(test_risk_signals PRIVATE WtOptionCore WTSTools WTSUtils)
+target_include_directories(test_risk_signals PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_risk_signals COMMAND test_risk_signals)
 
 # Test: C1 hot-param dimensional sanity guardrail (header-only, hot-params-alignment-plan §C)
 add_executable(test_hotparam_sanity tests/test_hotparam_sanity.cpp)

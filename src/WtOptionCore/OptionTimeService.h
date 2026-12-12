@@ -7,10 +7,14 @@
  * decay, panic blackout, hedge cooldown), so a night session crossing 00:00
  * can freeze timers or make their deltas negative.
  *
- * This service keeps a per-instance day offset and detects only the normal
- * late-night → early-morning transition.  It deliberately does not try to be
- * a global clock: HftOptionStrategy owns one instance on the worker path and
- * resets it at session boundaries.
+ * This service keeps a per-instance day offset and treats a backwards step of
+ * the seconds-of-day clock as a day rollover, except for a regression that
+ * stays inside the night window (> 20:00 on both ends), which is an in-session
+ * glitch rather than midnight (P0, 2026-12-12 — the earlier narrow rule only
+ * fired on > 20:00 -> < 20:00 and so froze every EMA for a full day on
+ * day-session-only products).  It deliberately does not try to be a global
+ * clock: HftOptionStrategy owns one instance on the worker path and resets it
+ * at session boundaries.
  */
 #pragma once
 
@@ -37,20 +41,28 @@ public:
         if (!ctx) return m_dayOffsetSec;
         const double raw = ctxTimeSeconds(ctx);
 
-        // P0-1b (framework-alignment-upgrade-plan-20261204.md §3.4): WIDE
-        // rollover window.  The old narrow rule (last > 23:00 && raw < 01:00)
-        // missed the case where NO sample arrives between 00:00 and 01:00
-        // (thin night session, or a product whose night session ends before
-        // midnight, e.g. rb 23:00): the next sample is 09:00 of the NEW day,
-        // the raw clock looks like a huge BACKWARDS jump, and every EMAFilter
-        // (secs<0 -> drop) freezes for the entire day while flow signals keep
-        // emitting their stale warmup-passed values.  New rule: a sample after
-        // 20:00 followed by a sample before 20:00 is a rollover — within any
-        // legal day (09-15) / night (21-01) session the seconds-of-day clock
-        // never moves from >20:00 to <20:00 without crossing midnight.
-        // Arbitrary in-session regressions (e.g. 23:59 -> 21:30) stay above
-        // 20:00 on the raw side and do NOT advance the day.
-        if (m_haveRaw && m_lastRawSecOfDay > 20.0 * 3600.0 && raw < 20.0 * 3600.0)
+        // P0 (2026-12-12): a backwards step of the seconds-of-day clock is a
+        // day rollover, EXCEPT when BOTH samples sit in the night window
+        // (> 20:00) — that is an in-session regression inside a night session
+        // and must not advance the day (behaviour preserved from the previous
+        // rule and pinned by test_enhancements test_time_service_midnight_rollover).
+        //
+        // The old rule fired only on (last > 20:00 && raw < 20:00), so a
+        // day-session-only product (CFFEX index options, no night session)
+        // going 15:00 -> next-day 09:30 — a backwards jump with BOTH ends
+        // below 20:00 — was never classified as a rollover.  nowSeconds() then
+        // went backwards and every EMAFilter (secs<0 -> drop) stayed frozen for
+        // the whole trading day while flow signals kept emitting stale
+        // warmup-passed values.
+        //
+        // A 1s tolerance absorbs engine-clock millisecond jitter: an ordinary
+        // 09:00 -> 08:59:59.9 sample must stay in-day.
+        const double kRolloverToleranceSec = 1.0;
+        const double kNightWindowSec = 20.0 * 3600.0;
+        const bool backwards = raw + kRolloverToleranceSec < m_lastRawSecOfDay;
+        const bool nightWindowRegression =
+            m_lastRawSecOfDay > kNightWindowSec && raw > kNightWindowSec;
+        if (m_haveRaw && backwards && !nightWindowRegression)
             m_dayOffsetSec += 24.0 * 3600.0;
 
         m_lastRawSecOfDay = raw;

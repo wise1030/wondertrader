@@ -523,6 +523,164 @@ static void test_vol_change_bps_real_volatility()
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// 2026-12-12 signal audit: O(1) prefix-sum windowStd matches the two-pass
+// reference over the most recent n 1s log returns.
+// ============================================================================
+static void test_vol_change_bps_window_reference()
+{
+    std::cout << "=== test_vol_change_bps_window_reference ===" << std::endl;
+    WTSVariant* cfg = WTSVariant::createObject();
+    cfg->append("warmup_sec", 0.0);
+    cfg->append("min_samples", 6);
+    cfg->append("min_confidence", 0.0);
+    cfg->append("min_signal_bps", 0.0);
+    cfg->append("output_ema_sec", 0.001);   // converges to raw in one 1s step
+    cfg->append("max_abs_bps", 1000.0);
+    WTSVariant* factors = WTSVariant::createArray();
+    WTSVariant* f = WTSVariant::createObject();
+    f->append("type", "vol_change_bps");
+    f->append("fast_sec", 4.0);     // fastRetCap=4, slowRetCap=16
+    f->append("scale_bps", 100.0);
+    f->append("clip_abs", 100.0);
+    f->append("weight", 1.0);
+    factors->append(f);
+    cfg->append("factors", factors);
+
+    auto pred = DirectionPredictor::create("linear_combo");
+    ASSERT_TRUE(pred && pred->init(cfg));
+
+    // Non-uniform tick path across 40s (> slowRetCap=16, exercising ring
+    // wraparound).  Reference returns follow the exact 1s-bucket rule:
+    // last price in each bucket is kept; bucket close emits log(p / prevClose).
+    double p = 100.0;
+    const double steps[] = {0.0004, -0.0011, 0.0009, 0.0002, -0.0020, 0.0015,
+                            0.0007, -0.0003, 0.0012, -0.0018, 0.0005, 0.0009};
+    std::vector<std::pair<double, double>> ticks;
+    double t = 5000.0;
+    ticks.emplace_back(t, p);
+    for (int i = 0; i < 40; ++i) {
+        t += 1.0;
+        p *= std::exp(steps[i % 12]);
+        ticks.emplace_back(t - 0.4, p * 1.0007);   // same-bucket earlier print
+        ticks.emplace_back(t, p);                  // bucket-opening print
+    }
+    std::vector<double> rets;
+    uint64_t lastBucket = 0;
+    double lastCloseLog = 0.0;
+    for (const auto& [ts, px] : ticks) {
+        pred->onUnderlyingTick(ts, px);
+        const uint64_t b = static_cast<uint64_t>(std::floor(ts));
+        if (lastBucket == 0) {
+            lastBucket = b;
+            lastCloseLog = std::log(px);
+        } else if (b > lastBucket) {
+            rets.push_back(std::log(px) - lastCloseLog);
+            lastBucket = b;
+            lastCloseLog = std::log(px);
+        } else {
+            lastCloseLog = std::log(px);
+        }
+    }
+    // `rets` holds one entry per completed bucket (the final bucket has not
+    // closed yet); drop the oldest entries if >16 just like the ring buffer.
+    if (rets.size() > 16) rets.erase(rets.begin(), rets.end() - 16);
+    const auto fc = pred->forecast(t);
+    ASSERT_TRUE(fc.ready);
+
+    auto sampleStd = [](const std::vector<double>& r, size_t n) {
+        const size_t base = r.size() - n;
+        double sum = 0.0;
+        for (size_t i = base; i < r.size(); ++i) sum += r[i];
+        const double mean = sum / n;
+        double acc = 0.0;
+        for (size_t i = base; i < r.size(); ++i) {
+            const double d = r[i] - mean;
+            acc += d * d;
+        }
+        return std::sqrt(acc / (n - 1));
+    };
+    const double sdFast = sampleStd(rets, 4);
+    const double sdSlow = sampleStd(rets, 6);
+    const double expectedBps = (sdFast - sdSlow) * 1e4 / 100.0;
+    ASSERT_NEAR(fc.expected_move_bps, expectedBps);
+
+    f->release(); factors->release(); cfg->release();
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// 2026-12-12 signal audit: publishForecast throttles evaluator sampling while
+// keeping the grid forecast slot refreshed on every tick.
+// ============================================================================
+static void test_publish_forecast_eval_throttle()
+{
+    std::cout << "=== test_publish_forecast_eval_throttle ===" << std::endl;
+    WTSVariant* root = WTSVariant::createObject();
+    WTSVariant* pred = WTSVariant::createObject();
+    WTSVariant* ud = WTSVariant::createObject();
+    ud->append("enable", true);
+    ud->append("type", "ema_slope");
+    WTSVariant* params = WTSVariant::createObject();
+    params->append("fast_sec", 2.0);
+    params->append("warmup_sec", 0.0);
+    params->append("min_samples", 2);
+    params->append("min_confidence", 0.0);
+    params->append("min_signal_bps", 0.0);
+    params->append("horizon_sec", 1.0);
+    ud->append("params", params);
+    pred->append("underlying_direction", ud);
+    root->append("predictor", pred);
+
+    OptionGrid grid("cu", "SHFE.cu.2607", nullptr, nullptr);
+    OptionGrid::TickDataRef fut;
+    fut.price = 71000; fut.bid = 70990; fut.ask = 71010;
+    grid.onTick("SHFE.cu.2607", fut);
+
+    PredictionEvaluator eval;
+    double clockSec = 100.0;
+    eval.setGetTimeFn([&]() { return clockSec; });
+
+    // Default 200ms throttle: 6 ticks 50ms apart -> only t=100.00 and t=100.20
+    // recorded (2 samples instead of 6).
+    {
+        SignalHost host;
+        host.setupPredictor(root);
+        host.setPredictionEvaluator(&eval);
+        for (int i = 0; i < 6; ++i) {
+            const double t = 100.0 + 0.05 * i;
+            host.onUnderlyingTick(t, 71000.0 + i * 10.0);
+            host.publishForecast(t, &grid);
+        }
+        ASSERT_TRUE(grid.getAtmSigForecast(100.25) != 0.0);   // slot still fresh
+        clockSec = 102.0;
+        eval.onRealized(71100.0);
+        ASSERT_EQ(eval.resolvedCount(), 2u);
+    }
+
+    // Throttle disabled (<=0): every tick records.
+    {
+        PredictionEvaluator evalAll;
+        clockSec = 200.0;
+        evalAll.setGetTimeFn([&]() { return clockSec; });
+        SignalHost host;
+        host.setupPredictor(root);
+        host.setPredictionEvaluator(&evalAll);
+        host.setEvalSampleIntervalSec(0.0);
+        for (int i = 0; i < 6; ++i) {
+            const double t = 200.0 + 0.05 * i;
+            host.onUnderlyingTick(t, 71000.0 + i * 10.0);
+            host.publishForecast(t, &grid);
+        }
+        clockSec = 202.0;
+        evalAll.onRealized(71100.0);
+        ASSERT_EQ(evalAll.resolvedCount(), 6u);
+    }
+
+    params->release(); ud->release(); pred->release(); root->release();
+    std::cout << "  PASS" << std::endl;
+}
+
 int main()
 {
     std::cout << "WtOptionCore config-driven signal/predictor tests\n";
@@ -535,6 +693,8 @@ int main()
     test_linear_model_strict_validation();
     test_linear_model_equals_linear_combo();
     test_vol_change_bps_real_volatility();
+    test_vol_change_bps_window_reference();
+    test_publish_forecast_eval_throttle();
     std::cout << "All signal/predictor config tests passed\n";
     return 0;
 }

@@ -662,4 +662,6 @@ golden: EXACT MATCH
 | 平仓价策略 | 固定 1 tick 激进价，未做「平仓单未成交怎么办」的二次兜底（仅在后续成交/终态事件里增量重试） |
 | 生产配置 | 未改（TTL / 组合单超时等仍按现值） |
 | 回放 golden | 仅 structural 层一致（§10.4） |
-| 提交范围 | 按用户决定**只提交我的 hunk**：工作区里另有两条未提交改动流（P0/P1 修复流：CTG FUTQMODE、OQM `-Wshadow`、StressAnalyzer、OptionTimeService、RiskSignals、`test_risk_signals`；信号专项流：ISignal/AlphaSignals 作用域与健康层、CompositeOptionPricer 作用域缓存、SignalHost、方向预测器、UI），全部留在工作区。**`CompositeOptionPricer.{h,cpp}`（N1–N4 主体）与依赖它的 `PricerConfigLoader.cpp`、`tests/test_alpha_architecture.cpp` 一并排除** —— 我的 N1/N3' 改在对方未提交函数（`evalSignalChecked`、`refreshAlphaSignalCache`）内部，无法按 hunk 干净剥离。**因此该提交不能独立编译**（依赖工作区未提交的作用域/健康层），这一点是分离的代价，已与用户确认。 |
+| 提交范围 | 按用户决定先**只提交我的 hunk**（提交 `ad433b36`），并把当时工作区里另外两条未提交改动流留在工作区（P0/P1 修复流：CTG FUTQMODE、OQM `-Wshadow`、StressAnalyzer、OptionTimeService、RiskSignals、`test_risk_signals`；信号专项流：ISignal/AlphaSignals 作用域与健康层、CompositeOptionPricer 作用域缓存、SignalHost、方向预测器、UI 快照字段）。`CompositeOptionPricer.{h,cpp}`（N1–N4 主体）与依赖它的 `PricerConfigLoader.cpp`、`tests/test_alpha_architecture.cpp` 在该提交中**排除** —— 我的 N1/N3' 改在对方未提交函数（`evalSignalChecked`、`refreshAlphaSignalCache`）内部，无法按 hunk 干净剥离。 |
+| 「该提交不能独立编译」 | ⚠ **原判断经实测证伪，已更正**：`ad433b36` 在独立 worktree（`~/wt_commit_src` + `~/build/wt_commit_chk`）全量构建 **0 error**，`test_ctg_retry_closure` / `test_combo_residual` 均通过。排除 pricer 三文件后剩下的改动本身自洽。 |
+| 两条并行改动流 | 经逐文件复核判定合理，已在**随后的第二个提交**中一并入库（仅 `src/WtOptionCore`；`src/WtFutuCore`、`src/CMakeLists.txt`、`ui/optiontrader-ui` 与其它未跟踪目录仍留在工作区）。⚠ 其中两项是生产行为变更：跨日判定语义、压力损失 vol 腿 ×100（`maxStressLoss` 阈值需重新标定）。 |

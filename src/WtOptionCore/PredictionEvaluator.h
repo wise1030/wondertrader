@@ -3,11 +3,11 @@
  * \brief Prediction accuracy tracking — absorbed from quantbox stratlib
  *        (PredictionEvaluator / PeriodicPredictionReport), compact form.
  *
- * Closes the Predictor loop: the strategy already feeds SignalsPredictor via
- * TriggerEngine, but nobody scored the predictions. This evaluator records
- * (predicted forward, horizon) pairs and scores them against the realized
- * forward when the horizon expires, exposing hit-rate / MAE and emitting a
- * periodic report through WTSLogger.
+ * Closes the prediction loop: SignalHost feeds DirectionPredictor forecasts
+ * (and scanners feed convergence calls) into this evaluator, which scores
+ * (predicted forward, horizon) pairs against the realized forward when the
+ * horizon expires, exposing hit-rate / MAE and emitting a periodic report
+ * through WTSLogger.
  *
  * Single-threaded: lives on the async worker (called from on_batch_complete).
  */

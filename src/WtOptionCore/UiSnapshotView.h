@@ -191,7 +191,13 @@ struct UiSnapshotView
     // Step 4 (2026-12-11): active component observability (pricer / signals /
     // direction predictor diagnostics — read-only, no runtime gating).
     std::string pricerType = "composite_mm";
-    struct SignalInfo { std::string kind; std::string name; double weight = 0.0; };
+    struct SignalInfo {
+        std::string kind;
+        std::string name;
+        double weight = 0.0;
+        bool ok = true;             // false when health == Fault
+        std::string state = "ok";   // warmup | ok | stale | fault
+    };
     std::vector<SignalInfo> signals;
     bool hasPredictor = false;
     std::string predictorType;

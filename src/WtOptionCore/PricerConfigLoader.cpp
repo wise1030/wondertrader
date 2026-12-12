@@ -237,6 +237,9 @@ CompositePricerParseResult parseCompositePricerConfig(
     copCfg.risk_shift_distort_vega_vol = pCfg->has("risk_shift_distort_vega_vol") ? pCfg->getDouble("risk_shift_distort_vega_vol") : 0.0;
     copCfg.risk_shift_max_vega_vol     = pCfg->has("risk_shift_max_vega_vol") ? pCfg->getDouble("risk_shift_max_vega_vol") : 0.0;
     copCfg.risk_shrink_start = pCfg->has("risk_shrink_start") ? pCfg->getDouble("risk_shrink_start") : 1.0;
+    // N4 (2026-12-12): hard upper bound on the risk-signal widen factor that
+    // multiplies our_cost (0/absent = the 5.0 default in the config struct).
+    copCfg.risk_widen_max = pCfg->has("risk_widen_max") ? pCfg->getDouble("risk_widen_max") : 5.0;
     copCfg.enable_teenie_pricing = pCfg->has("enable_teenie_pricing") ? pCfg->getBoolean("enable_teenie_pricing") : false;
     copCfg.min_market_depth_qty = pCfg->has("min_market_depth_qty") ? pCfg->getDouble("min_market_depth_qty") : 0.0;
 

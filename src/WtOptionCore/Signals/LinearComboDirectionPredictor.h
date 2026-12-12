@@ -35,7 +35,6 @@
 
 #include "DirectionPredictor.h"
 #include <cstdint>
-#include <deque>
 #include <string>
 #include <vector>
 
@@ -68,8 +67,14 @@ private:
         EMAFilter fast;
         EMAFilter slow;
         double lastSec = 0.0;
-        // Ch.19 #6: 1s-bucket log-return window for vol_change_bps.
-        std::deque<double> retWin;
+        // Ch.19 #6: 1s-bucket log-return ring (capacity = slowRetCap) with
+        // chronological prefix sums.  Prefix sums are rebuilt once per 1s
+        // bucket push so fast/slow windowStd queries are O(1) per tick.
+        std::vector<double> retBuf;
+        std::vector<long double> retPrefix;
+        std::vector<long double> retPrefixSq;
+        size_t retHead = 0;
+        int retCount = 0;
         uint64_t retBucket = 0;
         double retLogPx = 0.0;
         int fastRetCap = 5;
@@ -77,7 +82,7 @@ private:
     };
 
     static void updateReturnVol(Factor& fac, double nowSec, double price);
-    static bool windowStd(const std::deque<double>& w, int n, double& sd);
+    static bool windowStd(const Factor& fac, int n, double& sd);
 
     std::vector<Factor> m_factors;
     EMAFilter m_predEma;

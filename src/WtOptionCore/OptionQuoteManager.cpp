@@ -65,7 +65,10 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
 
     // Enhancement: Min intra-update period - rate limit updateOrders calls
     if (!cancel_only && m_cfg.min_intra_update_period_ms > 0 && m_getTime) {
-        double now = m_getTime();
+        // P2 (2026-12-12): the outer `now` was already read from the same
+        // m_getTime() a few lines above, and this guard requires m_getTime to
+        // be set — so the local re-declaration was both a -Wshadow hit and
+        // redundant.
         double elapsedMs = (now - m_lastUpdateTime) * 1000.0;
         if (m_lastUpdateTime > 0 && elapsedMs < m_cfg.min_intra_update_period_ms) {
             return 0;
