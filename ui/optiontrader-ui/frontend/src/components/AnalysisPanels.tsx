@@ -256,7 +256,7 @@ export const PredChips: React.FC = () => {
   return (
     <span className="flex items-center gap-1 flex-wrap">
       {p.resolved > 0 && <>
-        {chip('fwd30s hit', p.hitRate != null ? p.hitRate.toFixed(0) + '%' : '-', 'bg-blue-50 text-blue-700 border-blue-200')}
+        {chip('dirPred hit', p.hitRate != null ? p.hitRate.toFixed(0) + '%' : '-', 'bg-blue-50 text-blue-700 border-blue-200')}
         {chip('mae', p.mae != null ? p.mae.toFixed(2) : '-', 'bg-gray-50 text-gray-600 border-gray-200')}
         <span className="text-[10px] text-gray-400">n={p.resolved}</span>
       </>}

@@ -24,6 +24,27 @@ export function dirPredText(pred: {
     return `${pred.dirPredResolved} / ${hit} / ${fmt(pred.dirPredMae, 2)}`;
 }
 
+// 2026-12-12 signal audit: surface signal health (stale / fault) instead of
+// silently showing a quiet signal as if it were working. Legacy snapshots
+// without `ok`/`state` are treated as healthy.
+export function signalSummaryText(
+    sigs: { kind: 'alpha' | 'risk'; name: string; weight?: number; ok?: boolean; state?: string }[],
+    kind: 'alpha' | 'risk',
+): { text: string; warn: boolean } {
+    const list = sigs.filter(s => s.kind === kind);
+    if (list.length === 0) return { text: '-', warn: false };
+    let warn = false;
+    const parts = list.map(s => {
+        const degraded = s.ok === false || (s.state != null && s.state !== 'ok' && s.state !== 'warmup');
+        if (degraded) warn = true;
+        const suffix = degraded ? `(${s.state ?? 'not-ok'})` : '';
+        return kind === 'alpha'
+            ? `${s.name}:${fmt(s.weight, 2)}${suffix}`
+            : `${s.name}${suffix}`;
+    });
+    return { text: parts.join(' '), warn };
+}
+
 export const HealthPanel: React.FC = () => {
     const { snapshot, snapshotArrivalMs, connectionStatus, eventGapCount } = useData();
     const nowMs = useNowMs(1000);
@@ -34,8 +55,8 @@ export const HealthPanel: React.FC = () => {
     const age = liveAgeMs(snapshot?.snapshotAgeMs, snapshotArrivalMs, nowMs);
     const st = snapshot?.state;
     const sigs = st?.signals ?? [];
-    const alphaTxt = sigs.filter(s => s.kind === 'alpha').map(s => `${s.name}:${fmt(s.weight, 2)}`).join(' ') || '-';
-    const riskTxt = sigs.filter(s => s.kind === 'risk').map(s => s.name).join(' ') || '-';
+    const alphaSig = signalSummaryText(sigs, 'alpha');
+    const riskSig = signalSummaryText(sigs, 'risk');
     const pr = st?.predictor;
 
     const Item: React.FC<{ k: string; v: React.ReactNode; warn?: boolean }> = ({ k, v, warn }) => (
@@ -50,8 +71,8 @@ export const HealthPanel: React.FC = () => {
             {/* Step 4: active pricer / signals / predictor observability */}
             <div>
                 <Item k="pricer" v={st?.pricerType ?? '-'} />
-                <Item k="alpha signals" v={alphaTxt} />
-                <Item k="risk signals" v={riskTxt} />
+                <Item k="alpha signals" v={alphaSig.text} warn={alphaSig.warn} />
+                <Item k="risk signals" v={riskSig.text} warn={riskSig.warn} />
                 <Item k="predictor" v={predictorLabel(pr)} warn={predictorWarn(pr)} />
                 <Item k="pred bps / conf / noise" v={pr ? `${fmt(pr.expectedBps, 2)} / ${fmt(pr.confidence, 2)} / ${fmt(pr.noiseBps, 2)}` : '-'} />
                 <Item k="dirPred resolved/hit/mae" v={dirPredText(snapshot?.pred)} />

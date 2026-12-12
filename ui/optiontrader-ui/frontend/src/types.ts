@@ -104,7 +104,14 @@ export interface StateView {
   tdate: number;
   // Step 4 (2026-12-11): active component observability
   pricerType?: string;
-  signals?: { kind: 'alpha' | 'risk'; name: string; weight?: number }[];
+  signals?: {
+    kind: 'alpha' | 'risk';
+    name: string;
+    weight?: number;
+    // 2026-12-12 signal audit: health gate (absent on old .so → treated as ok).
+    ok?: boolean;
+    state?: 'warmup' | 'ok' | 'stale' | 'fault';
+  }[];
   predictor?: {
     type: string;
     // T4.2 (remediation): explicit state — "off" | "load_error" | "warmup" | "ready".

@@ -56,6 +56,32 @@ def _next_cmd_seq() -> int:
     global _cmd_seq
     _cmd_seq += 1
     return _cmd_seq
+
+
+def _rewrite_cmd_seq(raw: str) -> str:
+    """Re-stamp a browser command with a middleware-allocated cmdSeq.
+
+    P3 (2026-12-12): the comment above claimed a "single monotonic cmdSeq
+    domain", but only the middleware side was unified — the frontend still
+    sends `Date.now() % 100000` from 14 call sites.  _broadcast pops
+    _pending_acks for EVERY ack frame regardless of origin, so a browser ack
+    whose cmdSeq happened to equal an in-flight REST /api/param seq woke that
+    waiter with another command's ok/err.  Drawing browser commands from the
+    same monotonic counter makes the two sets disjoint by construction.
+
+    The frontend does not correlate acks by cmdSeq (the dataReducer ACK
+    branch only logs it), so the original value does not need to be restored.
+    Frames without a cmdSeq, or that do not parse, are forwarded unchanged —
+    they cannot collide.
+    """
+    try:
+        frame = json.loads(raw)
+    except (ValueError, TypeError):
+        return raw
+    if not isinstance(frame, dict) or "cmdSeq" not in frame:
+        return raw
+    frame["cmdSeq"] = _next_cmd_seq()
+    return json.dumps(frame)
 # Audit 11-22: the UI footer's "bridge" lamp used to be fed by a conn_state
 # frame that was NEVER produced (only browser->middleware diagnostics were
 # logged), so it showed a permanent red "unknown".  Track and broadcast the
@@ -269,7 +295,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 logger.info(f"BrowserConn {websocket.client}: {data.strip()[:120]}")
                 continue
             if upstream:
-                await upstream.send(data)
+                await upstream.send(_rewrite_cmd_seq(data))
     except WebSocketDisconnect:
         logger.info("WS client disconnected")
     except Exception as e:

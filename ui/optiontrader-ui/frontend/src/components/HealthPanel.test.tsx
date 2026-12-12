@@ -10,7 +10,7 @@
  *  "关键组件渲染测试或类型测试").
  */
 import { describe, it, expect, vi } from 'vitest';
-import { predictorLabel, predictorWarn, dirPredText } from './HealthPanel';
+import { predictorLabel, predictorWarn, dirPredText, signalSummaryText } from './HealthPanel';
 
 // HealthPanel.tsx pulls the real DataContext (which constructs a WebSocket
 // service at module load and needs `window`) — mock it away; the pure
@@ -74,5 +74,33 @@ describe('dirPredText (T6.1: dirPredMae finally visible)', () => {
     it('missing dirPred block (old .so) renders dash without crash', () => {
         expect(dirPredText(undefined)).toBe('-');
         expect(dirPredText({})).toBe('-');
+    });
+});
+
+describe('signalSummaryText (2026-12-12 signal health gate)', () => {
+    it('renders healthy alpha/risk signals without warning', () => {
+        const sigs = [
+            { kind: 'alpha' as const, name: 'VegaFlow', weight: 0.35, ok: true, state: 'ok' },
+            { kind: 'risk' as const, name: 'Toxicity', ok: true, state: 'ok' },
+        ];
+        expect(signalSummaryText(sigs, 'alpha')).toEqual({ text: 'VegaFlow:0.35', warn: false });
+        expect(signalSummaryText(sigs, 'risk')).toEqual({ text: 'Toxicity', warn: false });
+    });
+
+    it('marks stale and fault signals with state suffix and warns', () => {
+        const sigs = [
+            { kind: 'alpha' as const, name: 'VegaFlow', weight: 0.35, ok: true, state: 'stale' },
+            { kind: 'alpha' as const, name: 'AtmSig', weight: 0.15, ok: false, state: 'fault' },
+        ];
+        expect(signalSummaryText(sigs, 'alpha')).toEqual({
+            text: 'VegaFlow:0.35(stale) AtmSig:0.15(fault)',
+            warn: true,
+        });
+    });
+
+    it('legacy snapshots without health fields stay quiet; empty renders dash', () => {
+        expect(signalSummaryText([{ kind: 'alpha', name: 'RollEma', weight: 0.05 }], 'alpha'))
+            .toEqual({ text: 'RollEma:0.05', warn: false });
+        expect(signalSummaryText([], 'risk')).toEqual({ text: '-', warn: false });
     });
 });
