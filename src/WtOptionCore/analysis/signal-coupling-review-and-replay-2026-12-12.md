@@ -665,3 +665,51 @@ golden: EXACT MATCH
 | 提交范围 | 按用户决定先**只提交我的 hunk**（提交 `ad433b36`），并把当时工作区里另外两条未提交改动流留在工作区（P0/P1 修复流：CTG FUTQMODE、OQM `-Wshadow`、StressAnalyzer、OptionTimeService、RiskSignals、`test_risk_signals`；信号专项流：ISignal/AlphaSignals 作用域与健康层、CompositeOptionPricer 作用域缓存、SignalHost、方向预测器、UI 快照字段）。`CompositeOptionPricer.{h,cpp}`（N1–N4 主体）与依赖它的 `PricerConfigLoader.cpp`、`tests/test_alpha_architecture.cpp` 在该提交中**排除** —— 我的 N1/N3' 改在对方未提交函数（`evalSignalChecked`、`refreshAlphaSignalCache`）内部，无法按 hunk 干净剥离。 |
 | 「该提交不能独立编译」 | ⚠ **原判断经实测证伪，已更正**：`ad433b36` 在独立 worktree（`~/wt_commit_src` + `~/build/wt_commit_chk`）全量构建 **0 error**，`test_ctg_retry_closure` / `test_combo_residual` 均通过。排除 pricer 三文件后剩下的改动本身自洽。 |
 | 两条并行改动流 | 经逐文件复核判定合理，已在**随后的第二个提交**中一并入库（仅 `src/WtOptionCore`；`src/WtFutuCore`、`src/CMakeLists.txt`、`ui/optiontrader-ui` 与其它未跟踪目录仍留在工作区）。⚠ 其中两项是生产行为变更：跨日判定语义、压力损失 vol 腿 ×100（`maxStressLoss` 阈值需重新标定）。 |
+
+---
+
+## 11. 第五轮：按优先序实施交付收口与 S0-4 / S0-9 / aepInline 加固（2026-12-13）
+
+> 输入：四份报告与 `ad433b36` / `a048b230` 交叉复核结论，用户指示「按照建议顺序实施」。生产服务器未重启、未部署。
+
+### 11.1 交付完整性（建议 1）
+
+- **UI 与中间件入库**：`ui/optiontrader-ui/frontend/src/{types.ts,components/HealthPanel.tsx,components/HealthPanel.test.tsx,components/AnalysisPanels.tsx}` 与 `ui/optiontrader-ui/middleware/main.py`（S0-11 `_rewrite_cmd_seq`）随本轮提交入库，消除「C++ 快照已发 `ok/state`、前端类型与渲染却在工作区」的断层。
+- **生产配置受控模板**：新增 `src/WtOptionCore/config/option_strategy_prod_cu.yaml`，镜像 `dist/WtRunnerOption/config.yaml` 并剔除 `StrikeSpreadScanner` 上 5 个无消费者的 GARCH 死键；提取 `params:` 子树经 `run_config_validator` 实测：**`errors=0 warnings=0 unknown=0 deprecated=0`**。
+
+### 11.2 S0-4 残腿平仓加固（建议 2a）
+
+| 缺陷（12-12 提交引入/残留） | 修复 |
+|---|---|
+| `SpreadComboOrder::unwindResidual` 用 `filled - otherFilled - unwound` 跨腿轧差：本腿已发平仓后对腿迟到成交会漏平（裸腿） | 改为**单腿带符号净持仓**（普通成交与平仓成交同口径入账）− **该腿在途平仓量**，逐腿独立平仓 |
+| 平仓单按发单量记账，被拒/取消后不释放、不重试 | `m_unwindRecs` 跟踪每单 `qty/filled/sentSec`；终态（含 `on_entrust` 拒单接入）按未成交量释放在途额并立即补发 |
+| Spread 用历史信号价 ±1 tick、Simul 用原价 0 滑点，行情跳动后不成交并长期占满 `_activeCombos` | 新增 `ComboExecContext::getUnwindPrice`（策略侧读期权/期货最新对手价 ±1 tick，无盘口回退参考价 ±1 tick）；`LegInput` 增加可选 `tickSize`；`checkUnwindTimeout()`（默认 2s，接入 `manageComboTimeouts`）撤单重定价，上限 `kMaxUnwindReprices=5`，超限 `LL_ERROR` 停止 |
+| 无灰度回退开关 | 新增 `scannerThrottle.comboUnwindOnFail`（默认 true；false 退回仅 `LL_ERROR` 告警） |
+
+### 11.3 S0-9 发送失败闩加固（建议 2b）
+
+| 缺陷（12-12 提交引入） | 修复 |
+|---|---|
+| 任何 `id==0` 均置闩，通道断开/`_forbiddenBackoff` 下每 400ms 无限重试刷 WARN | 新增 `OptionQuoteManager::SendBlockedFn`（经 `OptionTradingGrid` 注入策略本地门禁：通道未就绪/断开、`_forbiddenBackoff` 冷却中），本地确定性拦截不置闩 |
+| 无重试上限与退避升级；退避期阻塞正常改价；到期无条件清闩 | 按批去重计失败轮次（双边同败计 1 轮），指数退避 `base × 2^min(streak-1,4)`；超过 `send_fail_max_retries`（默认 5）置 `m_sendFailExhausted`，**同时阻断维护通道与主循环 `UT_NEW`**（仅放行撤单），直到目标价量相对 `m_lastFailedDesired` 变化或 `resetCounters/resetGuards`；`updateOrders` 不再因退避 `return 0` |
+| 无灰度回退开关 | 新增 `orderManager.{option,future}.enable_send_fail_retry` / `send_fail_max_retries` / `send_fail_retry_delay_ms`（已登记 `ComponentSchemas.h`） |
+
+### 11.4 `aepInline` 硬门禁与内联线程安全（建议 3）
+
+- **环境硬校验**：`OptionAsyncEventProcessor::isBacktestContext(ctx)` 通过多态 RTTI 名称识别 `HftMocker`（Itanium `"9HftMocker"` / MSVC `".?AVHftMocker@@"`；不采用 `sync_param`，因实盘未开 `share_domain` 时同样返回 `nullptr`；不改 `Includes/IHftStraCtx.h` ABI、不链接 `WtBtCore`）。非回测上下文设 `aepInline: true` 打 `LL_ERROR` 并保持异步 worker。
+- **线程安全**：`drainInline()` 采用 `thread_local t_inInlineDrain`（同线程同步回调重入立即返回，避免非递归锁自死锁）+ `_inline_mtx`（跨线程串行化，保护 SPSC `_md_queue` 与策略单写者状态）。
+
+### 11.5 分批上线方案（建议 5，待用户决策执行）
+
+| 批次 | 内容 | 配置开关（`option_strategy_prod_cu.yaml`） | 验收重点 |
+|---|---|---|---|
+| **Batch A：止血与门禁** | 4 个 P0（vega ×100、跨日时钟、FUTQMODE 撤单、期货 `max_qsize`）、Toxicity 修复、`-Wshadow` 清理、S0-11 cmdSeq、`aepInline` 门禁 | `pricer.quoting.sticky_base: 0.0`、`improve_retreat_ratio: 0.0`；`orderManager.*.enable_send_fail_retry: false`；`scannerThrottle.comboUnwindOnFail: false`；`FrontFutSkew/AtmSig: false` + `alpha.caps` | 启动无 unknown key；`FUTQMODE off` 撤单；日盘时钟单调；压力日志 vol 腿量纲正确；若启用 `maxStressLoss` 需按 ×100 后口径重新标定阈值 |
+| **Batch B：执行与报价优化**（A 稳定后） | S0-9 静止批次 TTL + 受限重试、S0-4 残腿自动平仓、sticky 0.5/3.0 | `pricer.quoting.sticky_base: 0.5`、`improve_retreat_ratio: 3.0`；`orderManager.*.enable_send_fail_retry: true`（`send_fail_max_retries: 5`）；`scannerThrottle.comboUnwindOnFail: true` | 静止批次 TTL 撤单量与 400ms 退避日志；组合单失败平仓成交与 2s 重定价；报价粘性恢复后的价差/成交率/义务达成率 |
+
+### 11.6 验证记录（Linux 原生 ext4）
+
+- `cmake --build ~/build/wt_sig_rel -j18`：`BUILD_EXIT=0`，改动文件 0 告警；`ctest -j4`：**27/27 通过**。
+- 新增定向用例：`test_combo_residual`（跨腿迟到成交双腿归零、拒单/超时重定价与 5 次上限、Simul 1-tick 滑点）；`test_ctg_retry_closure`（本地拦截不置闩、重试上限暂停与变价重置）；`test_async_event_processor`（RTTI 门禁、双线程 400 笔内联事件无丢失）。
+- 回放：`configbt_option_replay.yaml` 与 `configbt_option_replay_scan_norand.yaml` 对 `default.golden` / `scan_norand.golden` **EXACT MATCH**，HARD=0；`configbt_option_replay_signals.yaml` HARD=0；`configbt_option_replay_inline.yaml` 双跑成交集一致性校验。
+- 前端与协议：`npm run check`（`tsc -b` + vitest 20/20 + `check_protocol_sync.py` 0 漂移）；`scripts/check_abi_headers.py` 120/120。
+- **未做**：未部署生产、未重启服务器；`src/WtFutuCore/*` 与 `src/CMakeLists.txt` 他人未提交改动保持原样。

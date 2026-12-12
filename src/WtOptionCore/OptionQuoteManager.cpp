@@ -101,17 +101,6 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
         m_retryPending = false;
     }
 
-    // S0-9 (2026-12-12): a raw send failure (gateway returned id == 0) never
-    // produces an on_order / on_entrust callback, so neither the reject latch
-    // above nor check_markets can see it — the OTD mirror claims the level is
-    // live while the tracker is empty.  Same 400ms pacing, separate latch; the
-    // CTG maintenance pass re-drives the contract once the backoff expires.
-    if (m_sendFailPending) {
-        if (m_getTime && getSendFailDelayRemaining() > 0)
-            return 0;
-        m_sendFailPending = false;
-    }
-
     // Enhancement: Avoid-trade with per-side comparison (incremental)
     const PriceSize& curBid = m_orderMarketTracker.getBestBid();
     const PriceSize& curAsk = m_orderMarketTracker.getBestAsk();
@@ -122,6 +111,40 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
                    (curBid.empty() || (curBid.px() == newBid.px() && curBid.sz() == newBid.sz()));
     bool askSame = (curAsk.empty() == newAsk.empty()) &&
                    (curAsk.empty() || (curAsk.px() == newAsk.px() && curAsk.sz() == newAsk.sz()));
+
+    // S0-9 (hardened 2026-12-13): a raw send-fail latch must NEVER block a
+    // normal requote/cancel pass for 400ms (unlike entrust-reject backoff).
+    // The CTG maintenance pass already gates retry drives on
+    // getSendFailDelayRemaining() <= 0.  A changed desired price/qty is a
+    // fresh quoting intent and earns a fresh retry budget.
+    m_currentDesiredSnapshot = desired;
+    m_sendFailNotedThisUpdate = false;
+    auto sameLevel = [](const PriceSize& a, const PriceSize& b) {
+        return a.empty() == b.empty()
+            && (a.empty() || (a.px() == b.px() && a.sz() == b.sz()));
+    };
+    // Compare against the desired snapshot at the LAST FAILURE, not against
+    // the live tracker (which stays empty while sends fail and would reset
+    // the streak on every retry).
+    const bool sameAsFailed =
+        sameLevel(desired.getBestBid(), m_lastFailedDesired.getBestBid())
+        && sameLevel(desired.getBestAsk(), m_lastFailedDesired.getBestAsk());
+    if (m_sendFailStreak > 0 && !sameAsFailed) {
+        m_sendFailStreak = 0;
+        m_sendFailExhausted = false;
+    }
+    if (m_sendFailExhausted && sameAsFailed) {
+        // Budget exhausted for this exact desired quote: check_markets still
+        // stages UT_NEW when the initial send produced txns==0 (no OTD mirror),
+        // so the main drain loop would otherwise re-pierce the gateway every
+        // batch.  Allow cancels of stale live orders, suppress new sends until
+        // the desired price/qty actually changes.
+        cancelSide(true);
+        cancelSide(false);
+        return 0;
+    }
+    if (m_sendFailPending && (!m_getTime || getSendFailDelayRemaining() <= 0))
+        m_sendFailPending = false;
 
     // P1-2: TTL expiry must run BEFORE the avoid_trade early return —
     // otherwise time_in_force_ms is silently disabled whenever the book is
@@ -854,7 +877,9 @@ double OptionQuoteManager::getRetryDelayRemaining() const {
 double OptionQuoteManager::getSendFailDelayRemaining() const {
     if (!m_sendFailPending || m_lastSendFailTime <= 0 || !m_getTime) return 0;
     const double elapsed = m_getTime() - m_lastSendFailTime;
-    const double delay = m_rejectRetryDelayMs / 1000.0;
+    const double baseMs = m_cfg.send_fail_retry_delay_ms > 0 ? m_cfg.send_fail_retry_delay_ms : 400.0;
+    const uint32_t shift = (m_sendFailStreak > 0) ? std::min(m_sendFailStreak - 1, 4u) : 0u;
+    const double delay = (baseMs / 1000.0) * static_cast<double>(1u << shift);
     if (elapsed >= delay) return 0;
     return delay - elapsed;
 }
@@ -862,14 +887,41 @@ double OptionQuoteManager::getSendFailDelayRemaining() const {
 void OptionQuoteManager::noteSendFailure() {
     const double now = m_getTime ? m_getTime() : 0.0;
     ++m_sendFailCount;
+    if (!m_cfg.enable_send_fail_retry || m_cfg.send_fail_max_retries == 0)
+        return;
+    // Deterministic local blocks (channel down / forbidden backoff / price
+    // limit) are already logged at the gateway — arming a 400ms retry loop
+    // here would only spam WARN logs without ever reaching the wire.
+    if (m_sendBlockedFn && m_sendBlockedFn(m_code))
+        return;
+
+    // Count ONE failed round per updateOrders pass even when both bid and ask
+    // legs fail (consistent with N3' per-batch fault dedup).
+    if (!m_sendFailNotedThisUpdate) {
+        m_sendFailNotedThisUpdate = true;
+        ++m_sendFailStreak;
+        if (m_sendFailStreak > m_cfg.send_fail_max_retries) {
+            m_sendFailPending = false;
+            if (!m_sendFailExhausted) {
+                m_sendFailExhausted = true;
+                WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                    "OQM: {} send-fail retries exhausted (max={}) — auto retry paused until desired price/qty changes",
+                    m_code, m_cfg.send_fail_max_retries);
+            }
+            return;
+        }
+    } else if (m_sendFailExhausted) {
+        return;
+    }
     if (!m_sendFailPending) {
         WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM: {} new-order send FAILED (id=0) — level unrealized while the "
-            "OTD mirror claims it is live; retry pending (count={})",
-            m_code, m_sendFailCount);
+            "OTD mirror claims it is live; retry pending (count={}, streak={}/{})",
+            m_code, m_sendFailCount, m_sendFailStreak, m_cfg.send_fail_max_retries);
     }
     m_sendFailPending = true;
     m_lastSendFailTime = now;
+    m_lastFailedDesired = m_currentDesiredSnapshot;
 }
 
 uint32_t OptionQuoteManager::sendTracked(bool isBuy, double price, uint32_t qty) {
@@ -877,6 +929,8 @@ uint32_t OptionQuoteManager::sendTracked(bool isBuy, double price, uint32_t qty)
     if (id != 0) {
         trackOrder(isBuy, price, qty, id);
         m_sendFailPending = false;
+        m_sendFailStreak = 0;
+        m_sendFailExhausted = false;
     } else if (qty > 0 && price > 0) {
         // qty == 0 / price <= 0 is a local short-circuit in sendSingle, not a
         // gateway failure — do not arm the retry latch for it.
@@ -904,6 +958,8 @@ void OptionQuoteManager::resetCounters() {
     m_retryPending = false;
     m_sendFailPending = false;
     m_sendFailCount = 0;
+    m_sendFailStreak = 0;
+    m_sendFailExhausted = false;
     m_ttlGateLogged = false;   // L2: re-arm the one-shot TTL gate warn per session
     m_cancelSoftLogged = false;
     m_stopCancelGateLogged = false;
@@ -924,6 +980,8 @@ void OptionQuoteManager::resetGuards() {
     m_rejectRetryCount = 0;
     m_retryPending = false;
     m_sendFailPending = false;
+    m_sendFailStreak = 0;
+    m_sendFailExhausted = false;
     m_cancelStuck = false;
     m_cancelSoftLogged = false;
     WTSLogger::log_by_cat("om_quote", LL_INFO,

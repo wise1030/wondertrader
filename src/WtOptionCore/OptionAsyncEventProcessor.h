@@ -29,7 +29,7 @@
 
 #include "WTSMarcos.h"
 
-namespace wtp { class WTSTickData; }
+namespace wtp { class WTSTickData; class IHftStraCtx; }
 using wtp::WTSTickData;
 
 namespace wt_option {
@@ -109,6 +109,14 @@ public:
     /// keeps the tick callback thread non-blocking.
     void setInlineMode(bool b) { _inline = b; }
     bool inlineMode() const { return _inline; }
+
+    /// 2026-12-13 hard guard: true ONLY for the backtest mocker context
+    /// (HftMocker in WtBtCore).  Detected via polymorphic RTTI name so no
+    /// WtBtCore link dependency or framework IHftStraCtx ABI change is needed
+    /// (unlike sync_param, which also returns nullptr in live deployments
+    /// without share_domain).  Live contexts (wtp::HftStraContext /
+    /// UftStraContext) return false.
+    static bool isBacktestContext(const wtp::IHftStraCtx* ctx);
 
     // MD thread producers (single-producer SPSC)
     void enqueue_tick(const char* stdCode, WTSTickData* newTick);
@@ -218,7 +226,7 @@ public:
 
     // Inline (backtest) mode — no worker thread, synchronous drain.
     bool _inline = false;
-    bool _inline_draining = false;
+    std::mutex _inline_mtx;   // serializes multi-producer callers; protects SPSC ring
 
     // Worker thread
     std::thread _worker;

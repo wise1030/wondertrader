@@ -89,9 +89,18 @@ public:
 
         // B3: right flag for OptionsShortLimitFilter (0=Put, 1=Call, 2=N/A)
         uint8_t right_flag = 2;
+
+        // --- S0-9 raw send-failure retry (hardened 2026-12-13) ---
+        bool enable_send_fail_retry = true;    // batch-release switch
+        uint32_t send_fail_max_retries = 5;    // 0 = disable raw-send-fail retry
+        double send_fail_retry_delay_ms = 400.0;   // base backoff (exponential, cap 16x)
     };
 
     using GetTimeFn = std::function<double()>;
+    /// Returns true when an id==0 result came from a deterministic LOCAL gate
+    /// (channel down / forbidden backoff / price limit) rather than a
+    /// transient gateway failure — such blocks must not arm a 400ms retry loop.
+    using SendBlockedFn = std::function<bool(const std::string&)>;
 
     OptionQuoteManager(const std::string& code, const Config& cfg);
     ~OptionQuoteManager() = default;
@@ -198,6 +207,7 @@ public:
     bool isSendFailPending() const { return m_sendFailPending; }
     double getSendFailDelayRemaining() const;
     uint32_t getSendFailCount() const { return m_sendFailCount; }
+    void setSendBlockedFn(SendBlockedFn fn) { m_sendBlockedFn = std::move(fn); }
 
     /// S0-9: TTL expiry as a standalone maintenance pass (same body the
     /// updateOrders path runs, minus all diffing).  Driving it from the CTG
@@ -374,6 +384,12 @@ private:
     bool m_sendFailPending = false;
     double m_lastSendFailTime = 0;
     uint32_t m_sendFailCount = 0;
+    uint32_t m_sendFailStreak = 0;
+    bool m_sendFailExhausted = false;
+    MultiMarket m_currentDesiredSnapshot;   // desired at updateOrders entry
+    MultiMarket m_lastFailedDesired;        // desired when the last send failed
+    bool m_sendFailNotedThisUpdate = false; // per-update streak dedup (2 legs = 1 round)
+    SendBlockedFn m_sendBlockedFn;
 };
 
 using OptionQuoteManagerPtr = std::shared_ptr<OptionQuoteManager>;

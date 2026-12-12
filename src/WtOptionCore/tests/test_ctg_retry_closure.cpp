@@ -57,9 +57,10 @@ struct Fixture {
     uint32_t cancels = 0;
     bool failSubmits = false;          // simulate "new order send failed" (id == 0)
     bool deliverCancelAck = true;      // production delivers cancel acks back to the OQM
+    bool localBlocked = false;         // deterministic local gate (channel/backoff)
     std::unordered_map<uint32_t, std::pair<bool, double>> idInfo;   // id -> (isBuy, qty)
 
-    explicit Fixture(double timeInForceMs) {
+    explicit Fixture(double timeInForceMs, uint32_t maxSendFailRetries = 5) {
         grid = std::make_shared<OptionGrid>("TEST", "TEST.UNDER", nullptr, nullptr);
         risk = std::make_shared<OptionRisk>(grid);
         otg  = std::make_shared<OptionTradingGrid>(grid);
@@ -70,8 +71,10 @@ struct Fixture {
         cfg.enable_quote_api = false;                       // single-order path
         cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
         cfg.time_in_force_ms = timeInForceMs;
+        cfg.send_fail_max_retries = maxSendFailRetries;
         otg->setFutureOQMConfig(cfg);
         otg->setTimeFn([this]() { return now; });
+        otg->setSendBlockedFn([this](const std::string&) { return localBlocked; });
 
         OrderGateway::Handlers handlers;
         handlers.submitQuote = [&](const std::string&, double, uint32_t, double, uint32_t) {
@@ -195,11 +198,79 @@ void test_quiescent_batch_runs_ttl() {
     std::cout << "  PASS (quiescent batch expires TTL without re-sending)" << std::endl;
 }
 
+// ---------------------------------------------------------------------------
+// ③ 2026-12-13 S0-9 hardening: deterministic local blocks never arm the
+//    400ms retry latch; transient failures stop at send_fail_max_retries and
+//    regain budget only when the desired market changes.
+// ---------------------------------------------------------------------------
+void test_send_fail_local_block_and_retry_cap() {
+    std::cout << "=== test_send_fail_local_block_and_retry_cap ===" << std::endl;
+
+    // (a) Local deterministic block AFTER a successful cancel: old orders are
+    //     cancelled (txns>0 -> OTD mirror updated to 100/102), new sends are
+    //     locally blocked (id==0).  Quiescent maintenance must NOT arm the
+    //     send-fail latch or re-drive the blocked level.
+    {
+        Fixture f(0.0);
+        ControllableTradingGrid ctg(f.grid, f.ctx);
+        ctg.setOTG(f.otg.get());
+        f.setDesired(99.0, 101.0);
+        ctg.refresh();
+        ctg.drainPendingQuotes();
+        ASSERT_EQ(f.submits, 2u);
+
+        f.localBlocked = true;
+        f.failSubmits = true;
+        f.setDesired(100.0, 102.0);
+        ctg.refresh();
+        ctg.drainPendingQuotes();
+        ASSERT_TRUE(!f.qm->isSendFailPending());
+        const uint32_t n0 = f.submits;
+
+        f.now += 5.0;
+        ctg.refresh();
+        ctg.drainPendingQuotes();
+        ASSERT_EQ(f.submits, n0);   // maintenance pass did NOT re-drive
+    }
+
+    // (b) Transient failure with max_retries=2: initial try + 2 retries -> stop.
+    {
+        Fixture f(0.0, 2);
+        ControllableTradingGrid ctg(f.grid, f.ctx);
+        ctg.setOTG(f.otg.get());
+        f.failSubmits = true;
+        f.setDesired(99.0, 101.0);
+        ctg.refresh();
+        ctg.drainPendingQuotes();          // initial fail -> streak 1
+        ASSERT_TRUE(f.qm->isSendFailPending());
+
+        f.now += 1.0;
+        ctg.refresh(); ctg.drainPendingQuotes();   // retry 1 -> streak 2
+        ASSERT_TRUE(f.qm->isSendFailPending());
+
+        f.now += 2.0;
+        ctg.refresh(); ctg.drainPendingQuotes();   // retry 2 -> streak 3 > 2 -> stop
+        ASSERT_TRUE(!f.qm->isSendFailPending());
+        const uint32_t stopped = f.submits;
+
+        f.now += 10.0;
+        ctg.refresh(); ctg.drainPendingQuotes();
+        ASSERT_EQ(f.submits, stopped);     // paused until desired changes
+
+        f.setDesired(100.0, 102.0);        // fresh quote -> fresh budget
+        ctg.refresh(); ctg.drainPendingQuotes();
+        ASSERT_TRUE(f.submits > stopped);
+    }
+
+    std::cout << "  PASS (local block skipped; retry capped and reset on new quote)" << std::endl;
+}
+
 } // namespace
 
 int main() {
     test_quiescent_batch_resends_after_send_failure();
     test_quiescent_batch_runs_ttl();
+    test_send_fail_local_block_and_retry_cap();
     std::cout << "ALL ctg-retry-closure tests PASSED" << std::endl;
     return 0;
 }

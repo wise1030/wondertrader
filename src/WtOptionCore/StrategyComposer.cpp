@@ -121,6 +121,8 @@ StrategyComposer::ScannerBuildResult StrategyComposer::buildScanners(
         res.throttle.maxActiveCombos = tCfg->has("maxActiveCombos") ? tCfg->getInt32("maxActiveCombos") : 3;
         res.throttle.comboTimeoutSec = tCfg->has("comboTimeoutMs")
             ? tCfg->getDouble("comboTimeoutMs") / 1000.0 : 0.130;
+        res.throttle.comboUnwindOnFail = tCfg->has("comboUnwindOnFail")
+            ? tCfg->getBoolean("comboUnwindOnFail") : true;
     }
 
     WTSVariant* scannersCfg = cfgRoot->get("scanners");

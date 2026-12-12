@@ -61,6 +61,7 @@ public:
         double refireGrowth = 0.25;
         int32_t maxActiveCombos = 3;
         double comboTimeoutSec = 0.130;
+        bool comboUnwindOnFail = true;    // false = alert-only (pre-S0-4 behavior)
     };
 
     struct ScannerBuildResult {

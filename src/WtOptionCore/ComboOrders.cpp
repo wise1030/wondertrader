@@ -98,13 +98,43 @@ void SpreadComboOrder::hedge(uint32_t qty)
     }
 }
 
+void SpreadComboOrder::applyNetFill(int leg, bool isBuy, uint32_t qty)
+{
+    const int64_t delta = isBuy ? static_cast<int64_t>(qty) : -static_cast<int64_t>(qty);
+    if (leg == 1) m_leg1NetPos += delta;
+    else          m_leg2NetPos += delta;
+}
+
+double SpreadComboOrder::unwindPrice(int leg) const
+{
+    const std::string& code = (leg == 1) ? m_leg1Code : m_leg2Code;
+    const bool legIsBuy = (leg == 1) ? m_leg1IsBuy : m_leg2IsBuy;
+    const bool closeBuy = !legIsBuy;
+    const double fallback = (leg == 1) ? m_leg1Price : m_leg2Price;
+    if (m_execCtx && m_execCtx->getUnwindPrice) {
+        const double live = m_execCtx->getUnwindPrice(code, closeBuy, fallback);
+        if (live > 0) return live;
+    }
+    // Fallback: 1 tick in the closing direction off the reference price.
+    return (m_tickSize > 0) ? fallback + (closeBuy ? 1.0 : -1.0) * m_tickSize : fallback;
+}
+
 bool SpreadComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 {
-    // S0-4: a flatten order filling is not a leg fill — route it and stop.
-    if (m_unwindOpen.count(localid) != 0) {
+    // S0-4 (hardened 2026-12-13): a flatten fill reduces THAT leg's own net
+    // position and releases its in-flight flatten qty (never netted against
+    // the sibling leg's cumulative fills).
+    auto uwIt = m_unwindRecs.find(localid);
+    if (uwIt != m_unwindRecs.end()) {
+        UnwindRec& rec = uwIt->second;
+        rec.filled += fillQty;
+        uint32_t& inflight = (rec.leg == 1) ? m_leg1UnwindInFlight : m_leg2UnwindInFlight;
+        inflight -= std::min(inflight, fillQty);
+        applyNetFill(rec.leg, rec.isBuy, fillQty);
         WTSLogger::log_by_cat("om_quote", LL_INFO,
-            "SpreadComboOrder {} residual unwind fill id={} qty={}",
-            m_name, localid, fillQty);
+            "SpreadComboOrder {} residual unwind fill id={} qty={} leg{} net={}",
+            m_name, localid, fillQty, rec.leg,
+            rec.leg == 1 ? m_leg1NetPos : m_leg2NetPos);
         return true;
     }
 
@@ -112,6 +142,7 @@ bool SpreadComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
     if (m_leg1Sent && localid == m_leg1LocalId) {
         matched = true;
         m_leg1Filled += fillQty;  // B27: accumulate partial fills
+        applyNetFill(1, m_leg1IsBuy, fillQty);
         if (!m_failed) {
             uint32_t need = (m_leg1Filled > m_leg2Committed)
                 ? (m_leg1Filled - m_leg2Committed) : 0;
@@ -125,6 +156,7 @@ bool SpreadComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
     } else if (std::find(m_leg2Ids.begin(), m_leg2Ids.end(), localid) != m_leg2Ids.end()) {
         matched = true;
         m_leg2Filled += fillQty;
+        applyNetFill(2, m_leg2IsBuy, fillQty);
     }
 
     // S0-4: a fill that lands AFTER the failure (hedge finally trades, or the
@@ -141,11 +173,24 @@ bool SpreadComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 
 bool SpreadComboOrder::onLegTerminal(uint32_t localid, bool canceled, uint32_t leftQty)
 {
-    (void)leftQty;   // retained for API symmetry / future partial-fill policy
+    // S0-4 (hardened 2026-12-13): release the unfilled portion of a terminal
+    // (canceled / rejected / timed-out) flatten so the residual can be
+    // re-issued at a fresh price (bounded by kMaxUnwindReprices).
+    auto uwIt = m_unwindRecs.find(localid);
+    if (uwIt != m_unwindRecs.end()) {
+        const UnwindRec rec = uwIt->second;
+        if (!canceled && rec.filled < rec.qty) return true;   // partial update, still open
+        const uint32_t remaining = (rec.qty > rec.filled) ? (rec.qty - rec.filled) : 0;
+        const uint32_t released = (leftQty > 0) ? std::min(remaining, leftQty) : remaining;
+        uint32_t& inflight = (rec.leg == 1) ? m_leg1UnwindInFlight : m_leg2UnwindInFlight;
+        inflight -= std::min(inflight, released);
+        m_unwindRecs.erase(uwIt);
+        m_unwindOpen.erase(localid);
+        if (m_failed && released > 0)
+            unwindResidual();
+        return true;
+    }
     if (!canceled) return false;
-
-    // S0-4: a flatten order going terminal must not be read as a leg.
-    if (m_unwindOpen.erase(localid) != 0) return true;
 
     bool is_leg1 = (m_leg1Sent && localid == m_leg1LocalId);
     bool is_leg2 = (std::find(m_leg2Ids.begin(), m_leg2Ids.end(), localid) != m_leg2Ids.end());
@@ -260,36 +305,72 @@ void SpreadComboOrder::cancelAll()
 
 void SpreadComboOrder::unwindResidual()
 {
+    if (!m_unwindEnabled) {
+        if ((m_leg1NetPos != 0 || m_leg2NetPos != 0) && !m_unwindExhaustedLogged) {
+            m_unwindExhaustedLogged = true;
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                "SpreadComboOrder {} FAILED with unwind disabled — naked residual leg1={} leg2={}, manual flatten required",
+                m_name, m_leg1NetPos, m_leg2NetPos);
+        }
+        return;
+    }
     if (!m_execCtx || !m_execCtx->sendOrder) return;
 
-    // Net exposure per leg: what filled on one leg beyond the other.  Only
-    // the part not already unwound is sent, so repeated calls (late fills)
-    // cannot double-flatten.
-    auto flatten = [&](const std::string& code, bool legIsBuy, double price,
-                       uint32_t filled, uint32_t otherFilled, uint32_t& unwound) {
-        if (filled <= otherFilled + unwound) return;
-        const uint32_t qty = filled - otherFilled - unwound;
-        // 1 tick in the aggressive direction, same as hedge(): a flatten that
-        // cannot trade is not a flatten.
-        double px = price;
-        if (m_tickSize > 0) px += (!legIsBuy ? 1 : -1) * m_tickSize;
-        const uint32_t id = m_execCtx->sendOrder(code, !legIsBuy, px, qty);
+    auto flattenLeg = [&](int leg, const std::string& code, int64_t netPos, uint32_t& inflight) {
+        if (netPos == 0) return;
+        const uint64_t absPos = static_cast<uint64_t>(netPos > 0 ? netPos : -netPos);
+        if (absPos <= inflight) return;
+        if (m_unwindReprices >= kMaxUnwindReprices) {
+            if (!m_unwindExhaustedLogged) {
+                m_unwindExhaustedLogged = true;
+                WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                    "SpreadComboOrder {} unwind reprice budget ({}) exhausted on {} (net={}) — manual flatten required",
+                    m_name, kMaxUnwindReprices, code, netPos);
+            }
+            return;
+        }
+        const uint32_t qty = static_cast<uint32_t>(absPos - inflight);
+        const bool closeBuy = (netPos < 0);
+        const double px = unwindPrice(leg);
+        const uint32_t id = m_execCtx->sendOrder(code, closeBuy, px, qty);
         if (id != 0) {
-            trackLegOrder(id, code, !legIsBuy, px, qty);
+            const double nowSec = m_execCtx->getTime ? m_execCtx->getTime() : 0.0;
+            trackLegOrder(id, code, closeBuy, px, qty);
             m_unwindIds.push_back(id);
             m_unwindOpen.insert(id);
-            unwound += qty;
+            m_unwindRecs[id] = UnwindRec{leg, closeBuy, qty, 0, nowSec};
+            inflight += qty;
+            ++m_unwindReprices;
             WTSLogger::log_by_cat("om_quote", LL_WARN,
-                "SpreadComboOrder {} residual unwind: {} {} {}@{} id={}",
-                m_name, code, !legIsBuy ? "BUY" : "SELL", qty, px, id);
+                "SpreadComboOrder {} residual unwind: {} {} {}@{} id={} (leg{} net={})",
+                m_name, code, closeBuy ? "BUY" : "SELL", qty, px, id, leg, netPos);
         } else {
             WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "SpreadComboOrder {} residual unwind FAILED {}; manual flatten required",
                 m_name, code);
         }
     };
-    flatten(m_leg1Code, m_leg1IsBuy, m_leg1Price, m_leg1Filled, m_leg2Filled, m_leg1Unwound);
-    flatten(m_leg2Code, m_leg2IsBuy, m_leg2Price, m_leg2Filled, m_leg1Filled, m_leg2Unwound);
+    flattenLeg(1, m_leg1Code, m_leg1NetPos, m_leg1UnwindInFlight);
+    flattenLeg(2, m_leg2Code, m_leg2NetPos, m_leg2UnwindInFlight);
+}
+
+bool SpreadComboOrder::checkUnwindTimeout()
+{
+    if (!m_failed || m_unwindRecs.empty() || !m_execCtx || !m_execCtx->getTime
+        || !m_execCtx->cancelOrder || m_unwindReprices >= kMaxUnwindReprices)
+        return false;
+    const double now = m_execCtx->getTime();
+    bool any = false;
+    for (const auto& [id, rec] : m_unwindRecs) {
+        if (now - rec.sentSec > m_unwindTimeoutSec) {
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "SpreadComboOrder {} unwind id={} unfilled after {:.1f}s — re-pricing",
+                m_name, id, now - rec.sentSec);
+            m_execCtx->cancelOrder(id);
+            any = true;
+        }
+    }
+    return any;
 }
 
 // ============================================================================
@@ -609,7 +690,7 @@ SimulComboOrder::SimulComboOrder(const std::string& name, std::vector<LegInput> 
     : ComboOrder(name), m_execCtx(ctx)
 {
     m_execLegs.reserve(legs.size());
-    for (auto& l : legs) m_execLegs.push_back({l.code, l.isBuy, l.price, l.qty, 0, 0, false});
+    for (auto& l : legs) m_execLegs.push_back({l.code, l.isBuy, l.price, l.qty, l.tickSize, 0, 0, false});
 }
 
 ComboOrder::SendResult SimulComboOrder::sendOrders()
@@ -675,15 +756,22 @@ bool SimulComboOrder::checkDone(bool timeout)
 
 bool SimulComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 {
-    if (m_unwindOpen.count(localid) != 0) {
+    auto uwIt = m_unwindRecs.find(localid);
+    if (uwIt != m_unwindRecs.end()) {
+        UnwindRec& rec = uwIt->second;
+        rec.filled += fillQty;
+        auto& leg = m_execLegs[rec.legIdx];
+        leg.unwindInFlight -= std::min(leg.unwindInFlight, fillQty);
+        leg.netPos += rec.isBuy ? static_cast<int64_t>(fillQty) : -static_cast<int64_t>(fillQty);
         WTSLogger::log_by_cat("om_quote", LL_INFO,
-            "SimulComboOrder {} residual unwind fill id={} qty={}",
-            m_name, localid, fillQty);
+            "SimulComboOrder {} residual unwind fill id={} qty={} {} net={}",
+            m_name, localid, fillQty, leg.code, leg.netPos);
         return true;
     }
     for (auto& leg : m_execLegs) {
         if (leg.localId == localid) {
             leg.filled += fillQty;
+            leg.netPos += leg.isBuy ? static_cast<int64_t>(fillQty) : -static_cast<int64_t>(fillQty);
             // S0-4: a leg can trade between the cancel request and its ack —
             // after a failure every such fill must be flattened.
             if (m_failed) unwindResidual();
@@ -696,8 +784,20 @@ bool SimulComboOrder::onLegFill(uint32_t localid, uint32_t fillQty)
 
 bool SimulComboOrder::onLegTerminal(uint32_t localid, bool canceled, uint32_t leftQty)
 {
-    (void)leftQty;
-    if (m_unwindOpen.erase(localid) != 0) return true;   // S0-4: flatten terminal
+    auto uwIt = m_unwindRecs.find(localid);
+    if (uwIt != m_unwindRecs.end()) {
+        const UnwindRec rec = uwIt->second;
+        if (!canceled && rec.filled < rec.qty) return true;   // partial update, still open
+        auto& leg = m_execLegs[rec.legIdx];
+        const uint32_t remaining = (rec.qty > rec.filled) ? (rec.qty - rec.filled) : 0;
+        const uint32_t released = (leftQty > 0) ? std::min(remaining, leftQty) : remaining;
+        leg.unwindInFlight -= std::min(leg.unwindInFlight, released);
+        m_unwindRecs.erase(uwIt);
+        m_unwindOpen.erase(localid);
+        if (m_failed && released > 0)
+            unwindResidual();
+        return true;
+    }
     for (auto& leg : m_execLegs) {
         if (leg.localId == localid) {
             leg.terminal = true;
@@ -742,28 +842,88 @@ void SimulComboOrder::cancelAll()
     m_active = false;
 }
 
+double SimulComboOrder::unwindPrice(const LegExec& leg) const
+{
+    const bool closeBuy = !leg.isBuy;
+    if (m_execCtx && m_execCtx->getUnwindPrice) {
+        const double live = m_execCtx->getUnwindPrice(leg.code, closeBuy, leg.price);
+        if (live > 0) return live;
+    }
+    // 2026-12-13: same 1-tick closing aggression as Spread (12-12 used raw
+    // leg.price with zero improvement, which rarely filled after a move).
+    const double ts = (leg.tickSize > 0) ? leg.tickSize : 0.0;
+    return leg.price + (closeBuy ? 1.0 : -1.0) * ts;
+}
+
 void SimulComboOrder::unwindResidual()
 {
+    if (!m_unwindEnabled) {
+        if (!m_unwindExhaustedLogged) {
+            for (const auto& leg : m_execLegs) {
+                if (leg.netPos == 0) continue;
+                m_unwindExhaustedLogged = true;
+                WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                    "SimulComboOrder {} FAILED with unwind disabled — naked residual {} net={}, manual flatten required",
+                    m_name, leg.code, leg.netPos);
+            }
+        }
+        return;
+    }
     if (!m_execCtx || !m_execCtx->sendOrder) return;
-    for (auto& leg : m_execLegs) {
-        if (leg.filled <= leg.unwound) continue;
-        const uint32_t qty = leg.filled - leg.unwound;
-        const uint32_t id = m_execCtx->sendOrder(leg.code, !leg.isBuy, leg.price, qty);
+    for (size_t i = 0; i < m_execLegs.size(); ++i) {
+        auto& leg = m_execLegs[i];
+        if (leg.netPos == 0) continue;
+        const uint64_t absPos = static_cast<uint64_t>(leg.netPos > 0 ? leg.netPos : -leg.netPos);
+        if (absPos <= leg.unwindInFlight) continue;
+        if (m_unwindReprices >= kMaxUnwindReprices) {
+            if (!m_unwindExhaustedLogged) {
+                m_unwindExhaustedLogged = true;
+                WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                    "SimulComboOrder {} unwind reprice budget ({}) exhausted on {} (net={}) — manual flatten required",
+                    m_name, kMaxUnwindReprices, leg.code, leg.netPos);
+            }
+            continue;
+        }
+        const uint32_t qty = static_cast<uint32_t>(absPos - leg.unwindInFlight);
+        const bool closeBuy = (leg.netPos < 0);
+        const double px = unwindPrice(leg);
+        const uint32_t id = m_execCtx->sendOrder(leg.code, closeBuy, px, qty);
         if (id != 0) {
-            trackLegOrder(id, leg.code, !leg.isBuy, leg.price, qty);
+            const double nowSec = m_execCtx->getTime ? m_execCtx->getTime() : 0.0;
+            trackLegOrder(id, leg.code, closeBuy, px, qty);
             m_unwindIds.push_back(id);
             m_unwindOpen.insert(id);
-            leg.unwound += qty;
+            m_unwindRecs[id] = UnwindRec{i, closeBuy, qty, 0, nowSec};
+            leg.unwindInFlight += qty;
+            ++m_unwindReprices;
             WTSLogger::log_by_cat("om_quote", LL_WARN,
-                "SimulComboOrder {} residual unwind: {} {} {}@{} id={}",
-                m_name, leg.code, !leg.isBuy ? "BUY" : "SELL", qty, leg.price, id);
+                "SimulComboOrder {} residual unwind: {} {} {}@{} id={} (net={})",
+                m_name, leg.code, closeBuy ? "BUY" : "SELL", qty, px, id, leg.netPos);
         } else {
-            // unwound is NOT advanced, so a later fill/terminal retries.
             WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "SimulComboOrder {} residual unwind FAILED {}; manual flatten required",
                 m_name, leg.code);
         }
     }
+}
+
+bool SimulComboOrder::checkUnwindTimeout()
+{
+    if (!m_failed || m_unwindRecs.empty() || !m_execCtx || !m_execCtx->getTime
+        || !m_execCtx->cancelOrder || m_unwindReprices >= kMaxUnwindReprices)
+        return false;
+    const double now = m_execCtx->getTime();
+    bool any = false;
+    for (const auto& [id, rec] : m_unwindRecs) {
+        if (now - rec.sentSec > m_unwindTimeoutSec) {
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "SimulComboOrder {} unwind id={} unfilled after {:.1f}s — re-pricing",
+                m_name, id, now - rec.sentSec);
+            m_execCtx->cancelOrder(id);
+            any = true;
+        }
+    }
+    return any;
 }
 
 bool SimulComboOrder::hasOpenOrders() const

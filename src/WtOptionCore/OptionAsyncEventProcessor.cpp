@@ -10,10 +10,19 @@
 #include "WTSLogger.h"
 #include "WTSDataDef.hpp"
 #include "WTSContractInfo.hpp"
+#include "IHftStraCtx.h"
 #include <cstring>
 #include <chrono>
+#include <typeinfo>
 
 namespace wt_option {
+
+namespace {
+// Same-thread re-entry flag for inline drains: a synchronous adapter callback
+// inside dispatchEvents must return immediately and let the outer loop pick up
+// the newly queued event (a non-recursive mutex alone would self-deadlock).
+thread_local bool t_inInlineDrain = false;
+} // namespace
 
 //=============================================================================
 // AsyncEvent factory methods
@@ -501,10 +510,24 @@ void OptionAsyncEventProcessor::worker_loop()
 // worker_loop, executed synchronously on the producer thread so the event is
 // handled at exactly the simulation time it was produced.
 //=============================================================================
+bool OptionAsyncEventProcessor::isBacktestContext(const wtp::IHftStraCtx* ctx)
+{
+    if (!ctx) return false;
+    // Itanium ABI (GCC/Clang): "9HftMocker"; MSVC: ".?AVHftMocker@@".
+    // Live contexts live in namespace wtp (HftStraContext / UftStraContext).
+    return std::string(typeid(*ctx).name()).find("HftMocker") != std::string::npos;
+}
+
 void OptionAsyncEventProcessor::drainInline()
 {
-    if (_inline_draining) return;   // re-entrant enqueue: the outer loop takes it
-    _inline_draining = true;
+    // 2026-12-13: serialize multi-producer callers (MD thread vs trader/timer
+    // thread) while keeping same-thread re-entry lock-free via thread_local.
+    if (t_inInlineDrain) return;   // re-entrant enqueue: the outer loop takes it
+    std::lock_guard<std::mutex> inlineLock(_inline_mtx);
+    t_inInlineDrain = true;
+    struct DrainGuard {
+        ~DrainGuard() { t_inInlineDrain = false; }
+    } drainGuard;
 
     std::vector<AsyncEvent> events;
     events.reserve(64);
@@ -531,7 +554,6 @@ void OptionAsyncEventProcessor::drainInline()
         // that triggers a hedge); loop until the queues are empty so the
         // drain point stays deterministic.
     }
-    _inline_draining = false;
 }
 
 //=============================================================================

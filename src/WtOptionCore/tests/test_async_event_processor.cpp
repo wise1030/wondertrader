@@ -1,5 +1,6 @@
 // Phase-0 regressions for OptionAsyncEventProcessor event integrity.
 #include "../OptionAsyncEventProcessor.h"
+#include "IHftStraCtx.h"
 
 #include <atomic>
 #include <algorithm>
@@ -286,6 +287,88 @@ void test_shutdown_drains_trader_queue() {
     std::cout << "  PASS" << std::endl;
 }
 
+// ---------------------------------------------------------------------------
+// 2026-12-13: aepInline backtest-context RTTI guard + multi-producer safety.
+// ---------------------------------------------------------------------------
+namespace {
+using namespace wtp;
+class StubHftCtx : public wtp::IHftStraCtx {
+public:
+    StubHftCtx() : IHftStraCtx("stub") {}
+    uint32_t id() override { return 1; }
+    void on_init() override {}
+    void on_tick(const char*, WTSTickData*) override {}
+    void on_order_queue(const char*, WTSOrdQueData*) override {}
+    void on_order_detail(const char*, WTSOrdDtlData*) override {}
+    void on_transaction(const char*, WTSTransData*) override {}
+    bool stra_cancel(uint32_t) override { return false; }
+    OrderIDs stra_cancel(const char*, bool, double) override { return {}; }
+    OrderIDs stra_buy(const char*, double, double, const char*, int, bool) override { return {}; }
+    OrderIDs stra_sell(const char*, double, double, const char*, int, bool) override { return {}; }
+    WTSCommodityInfo* stra_get_comminfo(const char*) override { return nullptr; }
+    WTSKlineSlice* stra_get_bars(const char*, const char*, uint32_t) override { return nullptr; }
+    WTSTickSlice* stra_get_ticks(const char*, uint32_t) override { return nullptr; }
+    WTSOrdDtlSlice* stra_get_order_detail(const char*, uint32_t) override { return nullptr; }
+    WTSOrdQueSlice* stra_get_order_queue(const char*, uint32_t) override { return nullptr; }
+    WTSTransSlice* stra_get_transaction(const char*, uint32_t) override { return nullptr; }
+    WTSTickData* stra_get_last_tick(const char*) override { return nullptr; }
+    std::string stra_get_rawcode(const char*) override { return {}; }
+    double stra_get_position(const char*, bool, int) override { return 0; }
+    double stra_get_position_avgpx(const char*) override { return 0; }
+    double stra_get_position_profit(const char*) override { return 0; }
+    double stra_get_price(const char*) override { return 0; }
+    double stra_get_undone(const char*) override { return 0; }
+    uint32_t stra_get_date() override { return 20261213; }
+    uint32_t stra_get_time() override { return 0; }
+    uint32_t stra_get_secs() override { return 0; }
+    void stra_sub_ticks(const char*) override {}
+    void stra_sub_order_queues(const char*) override {}
+    void stra_sub_order_details(const char*) override {}
+    void stra_sub_transactions(const char*) override {}
+    void stra_log_info(const char*) override {}
+    void stra_log_debug(const char*) override {}
+    void stra_log_error(const char*) override {}
+};
+} // namespace
+
+namespace wtp { class LiveStubCtx : public StubHftCtx {}; }
+class BacktestHftMockerStub : public StubHftCtx {};
+
+void test_inline_context_guard_and_multi_producer() {
+    std::cout << "=== test_inline_context_guard_and_multi_producer ===" << std::endl;
+    wtp::LiveStubCtx live;
+    BacktestHftMockerStub bt;
+    ASSERT_TRUE(!OptionAsyncEventProcessor::isBacktestContext(nullptr));
+    ASSERT_TRUE(!OptionAsyncEventProcessor::isBacktestContext(&live));
+    ASSERT_TRUE(OptionAsyncEventProcessor::isBacktestContext(&bt));
+
+    // Two producer threads driving inline mode concurrently: the internal
+    // mutex must serialize drains so no event is lost or double-processed.
+    OptionAsyncEventProcessor proc;
+    proc.setInlineMode(true);
+    std::atomic<uint32_t> trades{0};
+    std::atomic<uint32_t> ticks{0};
+    AsyncCallbacks cbs;
+    cbs.on_trade = [&](const std::string&, uint32_t, bool, double, double) { trades.fetch_add(1); };
+    cbs.on_tick = [&](const std::string&, const TickData&) { ticks.fetch_add(1); };
+    proc.setCallbacks(cbs);
+    proc.start();   // inline: no worker thread spawned
+
+    auto producer = [&](uint32_t base) {
+        for (uint32_t i = 0; i < 200; ++i) {
+            proc.enqueue_trade(base + i, "SHFE.cu2607", true, 1.0, 70000.0);
+            proc.enqueue_timer(20261213, 93000000 + i);
+        }
+    };
+    std::thread t1(producer, 1000);
+    std::thread t2(producer, 2000);
+    t1.join();
+    t2.join();
+    proc.stop();
+    ASSERT_EQ(trades.load(), 400u);
+    std::cout << "  PASS" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "WtOptionCore Async Event Processor Tests" << std::endl;
@@ -297,6 +380,7 @@ int main() {
     test_control_event_wakes_quiet_worker();
     test_control_events_survive_full_queue();
     test_shutdown_drains_trader_queue();
+    test_inline_context_guard_and_multi_producer();
 
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

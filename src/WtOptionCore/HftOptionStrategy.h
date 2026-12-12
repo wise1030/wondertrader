@@ -465,6 +465,7 @@ private:
     /// it leaves ~one event to fill. Configurable via
     /// scannerThrottle.comboTimeoutMs (audit 2026-11-13 v2 T1-6).
     double _comboTimeoutSec = 0.130;
+    bool _comboUnwindOnFail = true;    // scannerThrottle.comboUnwindOnFail
 
     // P2: quoting-duty metric — enabled sim-seconds vs the session's
     // tick-active window (first→last timer payload time).  ALL references

@@ -934,6 +934,8 @@ grep 事实无误：`computeOurMarkets` / `computeImpliedValues` / `__getBestSyn
 
 ### 12.3 未执行项与原因
 
+> **状态更新（2026-12-13）**：本节为 20:10–20:35 时点的记录。此后 `FrontFutSkew` 与 `AtmSig` 已在生产配置关闭并加 `pricer.alpha.caps`（见 `signal-coupling-review-and-replay-2026-12-12.md` §8.1.1）；**S0-4 与 S0-9 已在 `ad433b36` 落地，并于 2026-12-13 完成二次加固**（§13）；**S0-11 前端/中间件改动随本轮一并入库**（§13）。
+
 - **S0-12（FrontFutSkew 遗留量纲）未改**。报告的处置是「先重新推导并回放标定；在此之前二选一：`enable: false` 或降权重」。两者都是**生产配置变更**，属运维决策，且 `FrontFutSkew` 当前 `enable: true / weight 0.25`（`dist/WtRunnerOption/config.yaml:245-247`）。代码层直接改量纲而无标定会引入新的定价错误。**待用户决策。**
 - **S0-4（组合单残腿）、S0-5（配置静默失效）、S0-9（重试缺口与静止批次 TTL）未做**。三者都会改变下单/风控行为，报告的验收要求回放级证据（`GOLDEN=1` 结构基线 + 成交级回归），而 §9.4 已论证 golden 对成交不可证伪；缺门禁的情况下改这些属于无保护变更。
 - **C2（核心端到端直测）、A1（事件管线）、B1–B6、上帝类拆分、源项目能力移植**未做：均属 §9.3 的阶段化工作，需要先有评估能力与门禁。
@@ -951,5 +953,28 @@ cd ~/build/rel/WtOptionCore && ctest --output-on-failure -j4
 ```
 
 改动涉及公共头 `OptionTimeService.h` / `StressAnalyzer.h`，按 AGENTS.md 要求做了全量重编，并同步重建全部 `test_*` 二进制后再跑回归（避免 `.so` 与旧测试二进制 ABI 不同步导致的假阴性）。
+
+---
+
+## 13. 第五轮：按优先序实施交付收口与新提交风险加固（2026-12-13）
+
+针对四份报告交叉复核发现的“前端/中间件漏提交、S0-4 平仓净额漏洞、S0-9 无限重试闩、`aepInline` 缺硬门禁、报告口径不一”五项问题，按建议顺序完成实施：
+
+1. **交付完整性**：`ui/optiontrader-ui`（`types.ts`、`HealthPanel.tsx`、`HealthPanel.test.tsx`、`AnalysisPanels.tsx`、`middleware/main.py`）入库；新增受版本控制的生产配置模板 `config/option_strategy_prod_cu.yaml`（`run_config_validator` 校验 `errors=0 warnings=0 unknown=0`），显式声明代码配套要求与 Batch A / Batch B 灰度开关。
+2. **S0-4 加固（`ComboOrders.{h,cpp}`、`QuotePipelineHost.h`、`HftOptionStrategy.cpp`）**：
+   - 废除 `filled - otherFilled - unwound` 跨腿累计成交轧差，改为**单腿带符号净持仓（含平仓成交）+ 在途平仓量**记账，修复“本腿平仓后对腿迟到成交导致裸腿”的漏洞；
+   - 平仓单被拒/取消时按未成交量释放在途额并立即补发；新增 `checkUnwindTimeout()`（默认 2s，最多 5 次重定价，超限告警停止）；
+   - 新增 `ComboExecContext::getUnwindPrice`（实盘取对手价 ±1 tick），Simul 补齐 1-tick 激进滑点；`on_entrust` 拒单接入组合单终态机；
+   - 新增 `scannerThrottle.comboUnwindOnFail` 灰度开关（默认 true）。
+3. **S0-9 加固（`OptionQuoteManager.{h,cpp}`、`OptionTradingGrid.{h,cpp}`、`OqmConfigLoader.cpp`、`ComponentSchemas.h`）**：
+   - 新增 `SendBlockedFn`（通道断开 / `_forbiddenBackoff` 等本地确定性拦截不触发重试闩）；
+   - 重试按批去重计数（双边同败计 1 轮）、指数退避（400ms 起、上限 16×）、`send_fail_max_retries`（默认 5）耗尽后同时阻断维护通道与主循环 `UT_NEW` 重发，直至目标价量变化或 session 重置；
+   - 退避期不再阻塞正常改价/撤单；新增 `enable_send_fail_retry` 灰度开关。
+4. **`aepInline` 硬门禁与线程安全（`OptionAsyncEventProcessor.{h,cpp}`、`HftOptionStrategy.cpp`）**：
+   - 新增 `isBacktestContext()`（多态 RTTI 识别 `HftMocker`，不依赖在未开 `share_domain` 时同样返回空的 `sync_param`，不改框架 ABI）；非回测上下文配置 `aepInline: true` 直接 `LL_ERROR` 拒绝；
+   - `drainInline()` 改为 `thread_local` 同线程重入保护 + `_inline_mtx` 跨线程串行化，既防多生产者竞争 SPSC 环，又避免同步回调下非递归锁自死锁。
+5. **报告口径收敛**：修正专项复核 §7.3-14 残留的“sticky 移到取整之后”；更正信号专项报告 §7（golden 仅覆盖 legacy + structural）与 §8.2（生产 alpha 实为全启用）两处失实表述。
+
+**验证基线（Linux 原生 ext4，`~/wt_sig_src` + `~/build/wt_sig_rel`）**：全量 Release 构建 0 错误、改动文件 0 告警；CTest **27/27 通过**（新增跨腿迟到成交、平仓拒单/超时重定价上限、Simul tick 滑点、本地拦截/重试上限、RTTI 门禁与多生产者内联排空用例）；`configbt_option_replay.yaml` 与 `_scan_norand.yaml` golden 结构集逐字匹配、HARD=0；前端 `tsc -b` + vitest 20/20 + 协议同步 0 漂移；ABI 头文件 120/120。分批上线操作方案见 `signal-coupling-review-and-replay-2026-12-12.md` §11.5（生产部署由用户拍板，未擅自重启）。
 
 

@@ -1,0 +1,298 @@
+# =============================================================================
+# WtOptionCore 受控生产配置模板（SHFE cu / cu_o）
+#
+# 版本管理说明（2026-12-13）：
+#   - dist/ 被 .gitignore 忽略，本文件是 dist/WtRunnerOption/config.yaml 的
+#     受版本控制镜像。部署/换月时以本文件为基线，核对 underlyingCode 与
+#     expiries[] 后同步到 dist/WtRunnerOption/config.yaml。
+#   - 配套代码基线：a048b230 + 2026-12-13 加固（S0-4/S0-9 加固、aepInline 门禁）。
+#     旧版 .so 遇到 enable_send_fail_retry / send_fail_max_retries /
+#     send_fail_retry_delay_ms / comboUnwindOnFail 会报 unknown key 并忽略。
+#   - 禁止在生产配置 aepInline: true（2026-12-13 起代码按 HftMocker RTTI 硬拒绝）。
+#
+# 分批灰度开关（避免多组报价/执行行为一次性叠加）：
+#   Batch A（P0 止血 + 门禁，保持旧报价/执行行为）：
+#     pricer.quoting.sticky_base: 0.0
+#     pricer.quoting.improve_retreat_ratio: 0.0
+#     orderManager.option.enable_send_fail_retry: false
+#     scannerThrottle.comboUnwindOnFail: false
+#   Batch B（执行与报价优化，默认模板值）：
+#     pricer.quoting.sticky_base: 0.5
+#     pricer.quoting.improve_retreat_ratio: 3.0
+#     orderManager.option.enable_send_fail_retry: true
+#     scannerThrottle.comboUnwindOnFail: true
+# =============================================================================
+
+basefiles:
+    commodity: ./common/commodities.json
+    contract: ./common/contracts.json
+    holiday: ./common/holidays.json
+    hot: ./common/hots.json
+    session: ./common/sessions.json
+
+data:
+    store:
+        path: ./storage/
+
+strategies:
+    hft:
+    -   active: true
+        id: option_mm_ag
+        name: OptionStraFact.OptionMM
+        params:
+            exchange: "SHFE"
+            futuresProduct: "cu"
+            underlyingCode: "SHFE.cu.2612"
+            underlyingType: "future"
+            riskFreeRate: 0.03
+            maxTPS: 30
+            pricerType: "composite_mm"
+            use_parallel: false
+            minComputeInterval: 0.02
+
+            positionGuard:
+                tolerance: 5
+                alertCooldownSec: 10
+                disableOnBreach: true
+                staleFreezeSec: 0
+                clampLimit: 0
+                undoWindowSec: 0
+
+            wgt_vegaflow: 0.35
+            wgt_frontfut_skew: 0.25
+            wgt_deltaflow: 0.20
+            wgt_atmsig: 0.15
+            wgt_rollema: 0.05
+            sticky_base: 0.5
+            improve_retreat_ratio: 3.0
+
+            ui:
+                enabled: true
+                bind: 127.0.0.1
+                port: 8710
+                snapshot_interval: 1.0
+                heartbeat: 1.0
+                readonly: false
+
+            # 12-07 强校验：每个 expiry 必须显式给出 underlyingCode/hedgeCode。
+            expiries:
+                -   expiry: 202612
+                    enable: false
+                    underlyingCode: "SHFE.cu.2612"
+                    hedgeCode: "SHFE.cu.2612"
+                    delta_min: 0.05
+                    delta_max: 0.95
+                    sprd_fwd: 10.0
+                    sprd_atmvol: 0.1
+                    sprd_corr: 0.0
+                    max_pos_fut: 2
+                    max_pos_stk: 20
+                    max_pos_opt: 20
+                    max_qsize: 2
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202701
+                    enable: true
+                    underlyingCode: "SHFE.cu.2701"
+                    hedgeCode: "SHFE.cu.2701"
+                    delta_min: 0.10
+                    delta_max: 0.90
+                    sprd_fwd: 10.0
+                    sprd_atmvol: 0.15
+                    sprd_corr: 0.0
+                    max_pos_fut: 2
+                    max_pos_stk: 10
+                    max_pos_opt: 10
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202702
+                    enable: false
+                    hedgeCode: "SHFE.cu.2702"
+                    sprd_fwd: 10.0
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202703
+                    enable: false
+                    hedgeCode: "SHFE.cu.2703"
+                    sprd_fwd: 10.0
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+                -   expiry: 202704
+                    enable: false
+                    hedgeCode: "SHFE.cu.2704"
+                    sprd_fwd: 10.0
+                    max_qsize: 1
+                    min_quote_qty: 1
+                    enable_auto_close: false
+                    close_pos_thresh: 0
+
+            delta_hedge:
+                enable: true
+                threshold_delta: 30
+                max_order_size: 10
+                cooldown_sec: 1
+                delta_per_lot: 5
+                flatten_lead_seconds: 60
+                flatten_aggr_ticks: 2
+                bail_pgn: 0.8
+                bail_threshold_delta: 250
+                panic_fail_streak_sec: 999999
+                panic_fail_rate: 0.8
+
+            pricer:
+                slow_compute_interval: 60
+                risk_prem_opt: 1000
+                risk_prem_vega: 10000
+                wgt_exp_ddelta: 0.05
+                enable_teenie_pricing: true
+                risk_shift_distort_delta: 3
+                risk_shift_max_delta: 10
+                risk_shift_distort_vega_vol: 0
+                risk_shift_max_vega_vol: 0
+                risk_shrink_start: 1.0
+                # 风控 widen 上限（N4，默认 5.0；NaN/Inf 保守夹到该上限）
+                risk_widen_max: 5.0
+                # alpha 段必须位于 pricer: 子树下（PricerConfigLoader 读取该子树）
+                alpha:
+                    mode: signals
+                    caps:
+                        vega_max_price: 3.0
+                        delta_max_price: 3.0
+                        total_max_price: 5.0
+                # Batch A 复现旧行为请改为 0.0 / 0.0；Batch B 为 0.5 / 3.0。
+                # 注意：quoting 块存在但缺这两个键时 loader 会取 0.0（非根级兜底）。
+                quoting:
+                    sticky_base: 0.5
+                    improve_retreat_ratio: 3.0
+                blackCalc:
+                    volCurve:
+                        type: gvv
+                        beta: 1
+                        startup_confirm_versions: 2
+                        max_age: 900
+                        fitter:
+                            start_time: 0
+                            end_time: 86400
+                            period: 60
+                            decay_window: 300
+                            threshold: 0
+                            fit_all_expiries: false
+                            atm_reanchor_period: 300
+                            atm_reanchor_max_step: 0.05
+                            good_points_thresh:
+                                - days: 0
+                                  thresh: 8
+                trade_shock_interval: 60
+                panic_blackout_interval: 300
+
+            # 必需段（ConfigValidator 强制）；只写 OqmConfigLoader 实际消费的键。
+            orderManager:
+                option:
+                    enable_quote_api: false
+                    quote_style: buy_sell
+                    avoid_trade: true
+                    check_potential_position: false
+                    reject_max_new_orders: 3
+                    wait_for_cancels: false
+                    cancel_max_retries: 1
+                    cancel_ack_timeout_ms: 5000
+                    max_cancels_allowed: 500
+                    cancel_buffer: 30
+                    cancel_soft_max: 400
+                    # S0-9 加固：原始发送失败重试（Batch A 设 enable_send_fail_retry: false）
+                    enable_send_fail_retry: true
+                    send_fail_max_retries: 5
+                    send_fail_retry_delay_ms: 400
+                future:
+                    enable_quote_api: true
+                    check_potential_position: true
+                    avoid_trade: false
+                    reject_max_new_orders: 3
+                    wait_for_cancels: true
+                    enable_send_fail_retry: true
+                    send_fail_max_retries: 5
+                    send_fail_retry_delay_ms: 400
+
+            panic:
+                enable_fill_price_checker: true
+
+            signals:
+                alpha:
+                    -   type: VegaFlow
+                        enable: true
+                        params:
+                            weight: 0.35
+                    -   type: FrontFutSkew
+                        # S0-12：量纲未修复前保持关闭（回放归因独占 98.3% alpha 位移）
+                        enable: false
+                        params:
+                            weight: 0.25
+                    -   type: DeltaFlow
+                        enable: true
+                        params:
+                            weight: 0.20
+                    -   type: AtmSig
+                        # 无 predictor.underlying_direction 段时恒为 0，保持关闭
+                        enable: false
+                        params:
+                            weight: 0.15
+                    -   type: RollEma
+                        enable: true
+                        params:
+                            weight: 0.05
+                risk:
+                    -   type: Toxicity
+                        enable: true
+                        params:
+                            max_adverse_fills: 3
+                            panic_adverse_fills: 6
+                            window_sec: 60
+                            recovery_sec: 300
+                            widen_factor: 2.0
+                    -   type: PnlLimit
+                        enable: true
+                        params:
+                            max_daily_loss: 100000
+
+            scanners:
+                -   type: StrikeSpreadScanner
+                    enable: true
+                    name: strike_spread
+                    min_edge: 0.5
+                    delta_min: 0.1
+                    delta_max: 0.9
+                    max_spread: 10.0
+                    min_size: 1
+                    # 注：garch_* / warmup_returns / annualization_factor 仅 GarchScanner
+                    # 消费，StrikeSpreadScanner（EdgeScannerBase 系）不消费，已省略。
+            scannerThrottle:
+                cooldownSec: 5
+                refireGrowth: 0.25
+                maxActiveCombos: 1
+                comboTimeoutMs: 130
+                # S0-4 加固：失败组合单残腿自动平仓（Batch A 设 false 退回仅告警）
+                comboUnwindOnFail: true
+
+            sessionSchedule:
+                enabled: true
+                stopLeadSeconds: 30
+                resumeLagSeconds: 0
+
+        trader: simnow
+
+env:
+    name: hft
+    fees: ./common/fees.json
+    product:
+        session: FN0100
+
+parsers: tdparsers.yaml
+traders: tdtraders.yaml
+bspolicy: actpolicy.yaml

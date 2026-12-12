@@ -169,7 +169,9 @@ inline const KeySet& oqmCommon() {
         // Ch.19 #3: max_cancels_allowed / hard_flat_after_n_fills stay common
         // (futures risk brakes; hard_flat=0 disables).
         "max_cancels_allowed", "hard_flat_after_n_fills",
-        "hard_flat_after_n_new_orders"   // T1.4 D2: real consumer OqmConfigLoader.cpp
+        "hard_flat_after_n_new_orders",   // T1.4 D2: real consumer OqmConfigLoader.cpp
+        // 2026-12-13 S0-9 hardening: raw send-fail retry switch / cap / base backoff
+        "enable_send_fail_retry", "send_fail_max_retries", "send_fail_retry_delay_ms"
     };
     return k;
 }
@@ -219,7 +221,8 @@ inline const KeySet& riskFilterFuture() {
 }
 
 inline const KeySet& scannerThrottle() {
-    static const KeySet k = {"cooldownSec", "refireGrowth", "maxActiveCombos", "comboTimeoutMs"};
+    static const KeySet k = {"cooldownSec", "refireGrowth", "maxActiveCombos", "comboTimeoutMs",
+                             "comboUnwindOnFail"};
     return k;
 }
 

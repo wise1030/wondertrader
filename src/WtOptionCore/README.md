@@ -318,7 +318,8 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 
 ## 配置参考
 
-完整配置以 `config/option_strategy_full.json` 为准（启动时 `ConfigValidator` 校验，未知键 WARN）。
+生产部署以受控模板 `config/option_strategy_prod_cu.yaml` 为准（2026-12-13 起与 `dist/WtRunnerOption/config.yaml` 对齐，含 Batch A / Batch B 灰度开关与代码配套说明；`run_config_validator` 校验 0 错误 0 未知键）。
+全键参考见 `config/option_strategy_full.json`（启动时 `ConfigValidator` 校验，未知键 WARN）。
 ⚠️ `config/option_strategy_advanced.json` 是**迁移期旧 schema 样例**（2026-11-13 审计确认整体过时，会逐键 WARN），仅作历史参考，新配置不要照抄。
 
 ### 顶层键
@@ -753,7 +754,7 @@ src/WtOptionCore/
 │
 ├── Scanners/                           # 9 类扫描器
 ├── Signals/                            # Alpha + Risk 信号 + 工厂
-├── config/                             # option_strategy_full.json（advanced.json 为旧 schema 样例，勿照抄）
+├── config/                             # option_strategy_prod_cu.yaml（受控生产模板）/ option_strategy_full.json（advanced.json 勿照抄）
 ├── replay/                             # 端到端回测工具链（取数/basefiles/配置/golden 基线）
 ├── tests/                              # 8 个自研断言宏测试（无 GoogleTest 框架；7 注册 CTest + 1 手工 benchmark）
 └── analysis/                           # 诊断报告与分阶段修复记录（18 份，含 project-audit-2026-11-13 v2）

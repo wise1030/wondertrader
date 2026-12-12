@@ -68,6 +68,12 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.reject_max_new_orders = node->has("reject_max_new_orders") ? node->getInt32("reject_max_new_orders") : -1;
     cfg.hard_flat_after_n_new_orders = node->has("hard_flat_after_n_new_orders") ? node->getInt32("hard_flat_after_n_new_orders") : 0;
     cfg.enable_ioc = node->has("enable_ioc") ? node->getBoolean("enable_ioc") : false;
+    cfg.enable_send_fail_retry = node->has("enable_send_fail_retry")
+        ? node->getBoolean("enable_send_fail_retry") : true;
+    cfg.send_fail_max_retries = node->has("send_fail_max_retries")
+        ? node->getUInt32("send_fail_max_retries") : 5;
+    cfg.send_fail_retry_delay_ms = node->has("send_fail_retry_delay_ms")
+        ? node->getDouble("send_fail_retry_delay_ms") : 400.0;
     cfg.order_delay_ms = node->has("order_delay_ms") ? node->getDouble("order_delay_ms") : 0.0;
     if (cfg.order_delay_ms > 0) {
         WTSLogger::log_by_cat("om_recovery", LL_WARN,

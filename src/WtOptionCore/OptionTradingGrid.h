@@ -93,6 +93,10 @@ public:
 
     /// A2: pre-trade limit checker applied to every OQM at creation time
     void setPreTradeCheckFn(OptionQuoteManager::PreTradeCheckFn fn) { m_preTradeFn = std::move(fn); }
+    /// 2026-12-13 S0-9: deterministic local-block probe (channel down /
+    /// forbidden backoff) so raw send failures on local gates don't arm a
+    /// pointless 400ms retry loop.
+    void setSendBlockedFn(OptionQuoteManager::SendBlockedFn fn) { m_sendBlockedFn = std::move(fn); }
 
     /// R-P0: dynamic OQM wiring.  Contracts are discovered after setupCTG(), so
     /// filter/guard/offset dependencies must be injected here and consumed at
@@ -180,6 +184,7 @@ private:
     wt_option::QuoteStatistics* m_quoteStats = nullptr;  // non-owning
     PositionSourceFn m_positionSource;                    // B11
     OptionQuoteManager::PreTradeCheckFn m_preTradeFn;     // A2
+    OptionQuoteManager::SendBlockedFn m_sendBlockedFn;    // S0-9 local-block probe
     RiskFilterChainPtr m_optionFilterChain;               // R-P0 dynamic wiring
     RiskFilterChainPtr m_futureFilterChain;               // R-P0 dynamic wiring
     std::function<PositionGuardPtr(const std::string&)> m_positionGuardLookup;

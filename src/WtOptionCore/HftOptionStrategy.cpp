@@ -1140,10 +1140,18 @@ void HftOptionStrategy::on_init(IHftStraCtx* ctx)
 
     // Backtest-only deterministic AEP mode (signal-coupling-review §8.2.7):
     // `aepInline: true` drains events synchronously on the producer thread so
-    // a replay is reproducible.  Never set this in production — it removes
-    // the decoupling that keeps the MD callback thread non-blocking.
-    if (cfgPtr_ && cfgPtr_->has("aepInline") && cfgPtr_->getBoolean("aepInline"))
-        _async->setInlineMode(true);
+    // a replay is reproducible.  2026-12-13 HARD GUARD: refuse inline mode on
+    // any non-HftMocker context — in live trading it would execute pricing and
+    // order placement synchronously on the framework MD/trader callback threads.
+    if (cfgPtr_ && cfgPtr_->has("aepInline") && cfgPtr_->getBoolean("aepInline")) {
+        if (wt_option::OptionAsyncEventProcessor::isBacktestContext(_ctx)) {
+            _async->setInlineMode(true);
+        } else {
+            WTSLogger::log_by_cat("om_recovery", LL_ERROR,
+                "aepInline=true REJECTED: non-backtest context ({}) — async worker required",
+                _ctx ? typeid(*_ctx).name() : "null");
+        }
+    }
 
     _async->start();
 
@@ -1515,6 +1523,16 @@ void HftOptionStrategy::setupPricer()
             }
             return true;
         });
+
+    // S0-9 (2026-12-13): deterministic local gates that return id==0 without
+    // touching the wire — OQM must not arm its 400ms send-fail retry for these.
+    _otg->setSendBlockedFn([this](const std::string& code) -> bool {
+        if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire))
+            return true;
+        auto it = _forbiddenBackoff.find(code);
+        return it != _forbiddenBackoff.end()
+            && _timeService.nowSeconds(_ctx) < it->second;
+    });
 
     // B5: FIFO PnL matching mode for newly created trackers
     _otg->setFifoPnlMode(_fifoPnlMode);
@@ -3145,9 +3163,21 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 noteReducingReject();
         }
 
-        // P1-d/W5: rejected combo legs go terminal in the audit records too.
-        for (auto& combo : _activeCombos)
+        // P1-d/W5: rejected combo legs go terminal in the audit records AND
+        // in the combo state machines (2026-12-13 S0-4: an insert-rejected
+        // flatten order must release its in-flight qty so the residual is
+        // re-priced; an insert-rejected leg2 must fail the spread at once
+        // instead of waiting for the 130ms timeout).
+        for (auto& combo : _activeCombos) {
+            uint32_t rejLeft = 0;
+            if (auto ord = combo->getLegOrder(localid))
+                rejLeft = ord->getRemainingQty();
+            if (auto spread = std::dynamic_pointer_cast<wt_option::SpreadComboOrder>(combo))
+                spread->onLegTerminal(localid, true, rejLeft);
+            else if (auto sim = std::dynamic_pointer_cast<wt_option::SimulComboOrder>(combo))
+                sim->onLegTerminal(localid, true, rejLeft);
             combo->legOrderTerminal(localid, true);
+        }
         // Clear the phantom order in whichever OQM owns it (option or future).
         bool cleared = false;
         wt_option::OptionQuoteManager* rejectOwner = nullptr;
@@ -4214,6 +4244,29 @@ void HftOptionStrategy::setupScanners()
     _comboCtx.getTime = [this]() -> double {
         return _timeService.nowSeconds(_ctx);
     };
+    // 2026-12-13 S0-4 hardening: price residual-flatten orders off the LIVE
+    // opposite touch (buy -> ask + 1 tick, sell -> bid - 1 tick) instead of
+    // the stale combo-setup price.  Returns 0 when no book is available so
+    // the combo falls back to reference +/- 1 tick.
+    _comboCtx.getUnwindPrice = [this](const std::string& code, bool isBuy, double fallbackPx) -> double {
+        double bid = 0.0, ask = 0.0, tick = 0.0;
+        if (_grid) {
+            auto od = _grid->get(code);
+            if (od) {
+                bid = od->getBid(); ask = od->getAsk(); tick = od->getTickSize();
+            }
+        }
+        if (bid <= 0 && ask <= 0 && _otg) {
+            auto utd = _otg->getUnderlyingTradingData(code);
+            if (utd) {
+                bid = utd->getBid(); ask = utd->getAsk();
+                tick = utd->getTickSize();
+            }
+        }
+        if (isBuy && ask > 0) return ask + (tick > 0 ? tick : 0.0);
+        if (!isBuy && bid > 0) return std::max(tick > 0 ? tick : 0.0, bid - (tick > 0 ? tick : 0.0));
+        return fallbackPx > 0 ? fallbackPx + (isBuy ? 1.0 : -1.0) * (tick > 0 ? tick : 0.0) : 0.0;
+    };
 
     // Phase C (2026-12-10): throttle parsing + scanner instantiation via
     // StrategyComposer + per-instance ComponentCatalog; strategy only wires
@@ -4224,6 +4277,7 @@ void HftOptionStrategy::setupScanners()
     _scanThrottleGrowth   = scRes.throttle.refireGrowth;
     _scanMaxActiveCombos  = scRes.throttle.maxActiveCombos;
     _comboTimeoutSec      = scRes.throttle.comboTimeoutSec;
+    _comboUnwindOnFail    = scRes.throttle.comboUnwindOnFail;
     _ctg->setScannerThrottle(_scanThrottleCooldown, _scanThrottleGrowth);
     WTSLogger::log_by_cat("om_signal", LL_INFO,
         "Scanner throttle: cooldown={}s refireGrowth={} maxActiveCombos={} comboTimeout={}ms",
@@ -4269,11 +4323,13 @@ void HftOptionStrategy::setupScanners()
                 if (theo <= 0 || mid <= 0) return;
                 const bool buyLeg = theo > mid;   // underpriced -> buy
                 legs.push_back({legOd->getCode(), buyLeg,
-                                buyLeg ? legOd->getAsk() : legOd->getBid(), 1});
+                                buyLeg ? legOd->getAsk() : legOd->getBid(), 1,
+                                legOd->getTickSize()});
             }
             auto combo = std::make_shared<wt_option::SimulComboOrder>(
                 event.reason, std::move(legs), &_comboCtx);
             combo->setTimeoutSec(_comboTimeoutSec);
+            combo->setUnwindEnabled(_comboUnwindOnFail);
             const auto sendRes = combo->sendOrders();
             if (sendRes == wt_option::ComboOrder::SendResult::Success) {
                 _activeCombos.push_back(combo);
@@ -4322,6 +4378,7 @@ void HftOptionStrategy::setupScanners()
                          buyMain ? od->getAsk() : od->getBid(),
                          buyMain ? sibling->getBid() : sibling->getAsk());
         combo->setTimeoutSec(_comboTimeoutSec);
+        combo->setUnwindEnabled(_comboUnwindOnFail);
         const auto spreadRes = combo->sendOrders();
         if (spreadRes == wt_option::ComboOrder::SendResult::Success) {
             _activeCombos.push_back(combo);

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace wt_option {
@@ -21,6 +22,10 @@ struct ComboExecContext {
     std::function<bool(uint32_t localid)> cancelOrder;
     // Get current time in seconds (for timeout)
     std::function<double()> getTime;
+    // Optional (2026-12-13 S0-4 hardening): live aggressive price for a
+    // residual-flatten order (isBuy = closing order direction).  Returning
+    // <=0 falls back to the leg's reference price +/- 1 tick.
+    std::function<double(const std::string& code, bool isBuy, double fallbackPx)> getUnwindPrice;
 };
 
 // ============================================================================
@@ -68,6 +73,13 @@ public:
     /// Overridable via scannerThrottle.comboTimeoutMs (audit 2026-11-13 v2 T1-6).
     void setTimeoutSec(double s) { m_timeoutSec = s; }
 
+    /// 2026-12-13 S0-4 hardening: cancel a stale resting flatten order so its
+    /// terminal callback re-prices the remaining net leg position (bounded by
+    /// kMaxUnwindReprices).  Called from QuotePipelineHost::manageComboTimeouts.
+    bool checkUnwindTimeout();
+    void setUnwindTimeoutSec(double s) { m_unwindTimeoutSec = s; }
+    void setUnwindEnabled(bool b) { m_unwindEnabled = b; }
+
 private:
     void sendLeg2();
     void hedge(uint32_t qty);  // B27: top-up hedge for incremental leg1 fills
@@ -97,13 +109,31 @@ private:
     bool m_failed = false;
     void markFailed(const char* reason);
 
-    /// S0-4 (2026-12-12): flatten filled-but-unhedged residual.  markFailed
-    /// used to stop at cancelAll(), which only pulls UNFILLED orders — a
-    /// partially filled leg1 whose hedge send failed was left naked.
+    /// S0-4 (2026-12-12, hardened 2026-12-13): flatten each leg's OWN net
+    /// position (signed fills incl. flatten fills).  The 12-12 cross-leg
+    /// formula `filled - otherFilled - unwound` double-counted the hedge when
+    /// a flatten filled on leg1 and leg2 traded late before its cancel ack.
+    struct UnwindRec {
+        int leg = 0;            // 1 = leg1, 2 = leg2
+        bool isBuy = false;     // closing order direction
+        uint32_t qty = 0;
+        uint32_t filled = 0;
+        double sentSec = 0.0;
+    };
     void unwindResidual();
-    uint32_t m_leg1Unwound = 0, m_leg2Unwound = 0;
+    void applyNetFill(int leg, bool isBuy, uint32_t qty);
+    double unwindPrice(int leg) const;
+    static constexpr int kMaxUnwindReprices = 5;
+
+    int64_t m_leg1NetPos = 0, m_leg2NetPos = 0;
+    uint32_t m_leg1UnwindInFlight = 0, m_leg2UnwindInFlight = 0;
+    std::unordered_map<uint32_t, UnwindRec> m_unwindRecs;
     std::vector<uint32_t> m_unwindIds;
     std::unordered_set<uint32_t> m_unwindOpen;
+    double m_unwindTimeoutSec = 2.0;
+    int m_unwindReprices = 0;
+    bool m_unwindExhaustedLogged = false;
+    bool m_unwindEnabled = true;
 };
 
 // ============================================================================
@@ -189,7 +219,10 @@ private:
 // ============================================================================
 class SimulComboOrder : public ComboOrder {
 public:
-    struct LegInput { std::string code; bool isBuy; double price; uint32_t qty; };
+    struct LegInput {
+        std::string code; bool isBuy; double price; uint32_t qty;
+        double tickSize = 0.0;   // optional (2026-12-13): used for unwind aggression
+    };
     SimulComboOrder(const std::string& name, std::vector<LegInput> legs,
                     ComboExecContext* ctx);
 
@@ -201,6 +234,9 @@ public:
     bool onLegTerminal(uint32_t localid, bool canceled, uint32_t leftQty);
     void cancelAll();
     bool checkTimeout();
+    bool checkUnwindTimeout();
+    void setUnwindTimeoutSec(double s) { m_unwindTimeoutSec = s; }
+    void setUnwindEnabled(bool b) { m_unwindEnabled = b; }
 
     bool isActive() const { return m_active; }
     bool isDone() const { return m_done; }
@@ -210,8 +246,17 @@ public:
 private:
     struct LegExec {
         std::string code; bool isBuy = false; double price = 0; uint32_t qty = 0;
+        double tickSize = 0.0;
         uint32_t localId = 0; uint32_t filled = 0; bool terminal = false;
-        uint32_t unwound = 0;   // S0-4: qty already flattened by unwindResidual
+        uint32_t unwindInFlight = 0;   // S0-4: open flatten qty for this leg
+        int64_t netPos = 0;            // signed fills (buy + / sell -)
+    };
+    struct UnwindRec {
+        size_t legIdx = 0;
+        bool isBuy = false;
+        uint32_t qty = 0;
+        uint32_t filled = 0;
+        double sentSec = 0.0;
     };
     std::vector<LegExec> m_execLegs;
     ComboExecContext* m_execCtx = nullptr;
@@ -223,11 +268,18 @@ private:
 public:
     void setTimeoutSec(double s) { m_timeoutSec = s; }
 private:
-    /// S0-4 (2026-12-12): flatten legs that filled after the combo failed
-    /// (a cancel is not instantaneous — the leg can trade before the ack).
+    /// S0-4 (2026-12-12, hardened 2026-12-13): flatten each leg's own net
+    /// position at a live aggressive price (fallback reference ± 1 tick).
     void unwindResidual();
+    double unwindPrice(const LegExec& leg) const;
+    static constexpr int kMaxUnwindReprices = 5;
     std::vector<uint32_t> m_unwindIds;
     std::unordered_set<uint32_t> m_unwindOpen;
+    std::unordered_map<uint32_t, UnwindRec> m_unwindRecs;
+    double m_unwindTimeoutSec = 2.0;
+    int m_unwindReprices = 0;
+    bool m_unwindExhaustedLogged = false;
+    bool m_unwindEnabled = true;
 };
 
 using SimulComboOrderPtr = std::shared_ptr<SimulComboOrder>;

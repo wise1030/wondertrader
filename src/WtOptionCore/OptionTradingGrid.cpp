@@ -114,6 +114,7 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
     auto om = std::make_shared<OptionQuoteManager>(code, omCfg);
     if (m_quoteStats) om->setQuoteStatistics(m_quoteStats);
     if (m_preTradeFn) om->setPreTradeCheckFn(m_preTradeFn);   // A2
+    if (m_sendBlockedFn) om->setSendBlockedFn(m_sendBlockedFn);   // S0-9
     if (m_optionFilterChain) om->setRiskFilterChain(m_optionFilterChain);
     if (m_positionGuardLookup) {
         auto guard = m_positionGuardLookup(code);
@@ -447,6 +448,7 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
     auto futOm = std::make_shared<OptionQuoteManager>(hedgeCode, futOmCfg);
     if (m_quoteStats) futOm->setQuoteStatistics(m_quoteStats);
     if (m_preTradeFn) futOm->setPreTradeCheckFn(m_preTradeFn);   // A2
+    if (m_sendBlockedFn) futOm->setSendBlockedFn(m_sendBlockedFn);   // S0-9
     if (m_futureFilterChain) futOm->setRiskFilterChain(m_futureFilterChain);
     if (m_positionGuardLookup) {
         auto guard = m_positionGuardLookup(hedgeCode);

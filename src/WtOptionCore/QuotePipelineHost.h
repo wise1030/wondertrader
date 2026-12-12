@@ -67,6 +67,12 @@ public:
                 sim->cancelReason = "own timeout";
                 sim->cancelAll();
             }
+            // 2026-12-13 S0-4 hardening: a failed combo whose flatten order
+            // is resting unfilled gets a bounded cancel + re-price cycle.
+            if (spread && !spread->isActive() && spread->hasOpenOrders())
+                spread->checkUnwindTimeout();
+            if (sim && !sim->isActive() && sim->hasOpenOrders())
+                sim->checkUnwindTimeout();
             // Keep active combos AND recently failed/timed-out combos
             // until every leg/top-up/unwind id reaches terminal state.
             bool active = (spread && (spread->isActive() || spread->hasOpenOrders()))

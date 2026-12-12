@@ -5,6 +5,7 @@
 - **对照源项目**：`/mnt/d/gf_pc/WonderTrader/quantbox`（`quantbox/signals`、`quantbox/strategy/stratlib/prediction`、`optiontrader`、`quantbox/strategy/optioncore`）
 - **基线状态**：仓库 HEAD `7adc0076` + 工作区已有未提交的 P0/P1 修复（`StressAnalyzer`、`OptionTimeService`、`RiskSignals` 等，保持原样未覆盖）；本次仅叠加信号专项改动，未提交 commit，未触碰 `src/WtFutuCore` 未提交修改。
 - **证据纪律**：全部结论来自源代码与实测命令输出，未采信历史分析文档。
+- **后续复核更正（2026-12-12 夜 / 2026-12-13）**：本文 §7「golden 逐字匹配证实报价数值零变化」与 §8.2「生产 5 个 alpha 均 `enable: false`」两处表述**已被后续源码/配置复核证伪**（详见 `signal-coupling-review-and-replay-2026-12-12.md` §3 D1/D2 与本文对应段落的就地更正）；`WarmingUp` 死状态、作用域金丝雀、风控 widen 校验等耦合加固（N1–N4）及 S0-4/S0-9 加固见该报告 §9–§11。
 
 ---
 
@@ -244,7 +245,7 @@ cd ui/optiontrader-ui/frontend && npm run check
 
 | 项目 | 影响 |
 |---|---|
-| 报价数值 | **零变化**：缓存仅消除重复计算，不改变求值顺序中的权重加权与 cap 公式；两组 golden 逐字匹配证实 |
+| 报价数值 | 缓存仅消除重复计算，不改变权重加权与 cap 公式。**证据限定（2026-12-12 夜更正）**：当时两组 golden 回放 YAML 无 `signals.alpha` 段，走的是 `Legacy` 分支且 golden 仅含 structural 层（不含成交集），因此**不能**作为新信号路径数值零变化的实证；信号路径归因后由 `configbt_option_replay_signals*.yaml` 覆盖（见 `signal-coupling-review-and-replay-2026-12-12.md` §7–§8） |
 | 自定义/外部 Alpha 信号 | 默认 `PerOption`，保持逐合约求值语义，无需修改即可安全运行 |
 | 风控与故障语义 | 新增 NaN/Inf 拦截（原先会污染 `shiftRaw` 触发 `QuoteInputGuard` 清报价），连续 3 次异常才摘除且可自愈，不误杀单次抖动 |
 | UI 协议 | 仅新增可选字段 `signals[].ok/state`；旧前端/旧 `.so` 混合使用均不崩溃，`check_protocol_sync.py` 通过 |
@@ -257,7 +258,8 @@ cd ui/optiontrader-ui/frontend && npm run check
 1. **回放 YAML 失修（存量问题，建议单独修复）**：
    - `src/WtOptionCore/replay/configbt_option_replay*.yaml` 均停留在 2026-11-10，未跟上 **2026-12-07** 新增的“每个 expiry 必须显式配置 `underlyingCode`”强校验。
    - 直接运行仓库内 `run_option_replay.sh` 会因 `expiries missing underlyingCode: 202607` 拒绝启动。本次仅在隔离目录临时补齐 `underlyingCode/hedgeCode` 完成验证；建议后续统一补齐回放 YAML 并刷新相关说明。
-2. **生产 Alpha 现状**：
-   - `analysis/evidence/prod_config_cleaned_20261212.yaml:262-282` 中 5 个 alpha 信号当前均为 `enable: false`。后续灰度启用 `FrontFutSkew` / `FrontAtmvFlow` 前，应先处理其遗留量纲与期限缩放不一致问题（`FrontFutSkew` 将标的 bps 送入 vega 通道，且两者保留 `/sqrt(mat_adjusted)` 而 `VegaFlow` 明确禁止期限缩放）。
+2. **生产 Alpha 现状（2026-12-12 夜更正）**：
+   - 原文误引 `analysis/evidence/` 历史快照称“5 个 alpha 均 `enable: false`”；实际当时线上 `dist/WtRunnerOption/config.yaml` 中 5 个 alpha **全部 `enable: true`**，其中 `FrontFutSkew`（weight 0.25）量纲错误且长期饱和、独占 98.3% alpha 价格位移，`AtmSig` 因无 `predictor` 段恒为 0。
+   - 处置：生产配置已关闭 `FrontFutSkew` 与 `AtmSig`，并在 `pricer.alpha.caps` 增加 `3.0 / 3.0 / 5.0` 价格兜底 cap；`FrontFutSkew` / `FrontAtmvFlow` 须先重新推导量纲与期限缩放约定（对齐 `VegaFlow` 禁止 `/sqrt(mat_adjusted)` 的约定）并标定后方可重新启用。
 3. **重型模型接入**：
    - 若后续引入 ONNX/LSTM 等推理耗时 >10µs 的模型，按 §4.2 复用 `SingleFlightTaskRunner` 做快照式异步推理，禁止在 AEP worker 上直接执行阻塞推理。
