@@ -710,6 +710,6 @@ golden: EXACT MATCH
 
 - `cmake --build ~/build/wt_sig_rel -j18`：`BUILD_EXIT=0`，改动文件 0 告警；`ctest -j4`：**27/27 通过**。
 - 新增定向用例：`test_combo_residual`（跨腿迟到成交双腿归零、拒单/超时重定价与 5 次上限、Simul 1-tick 滑点）；`test_ctg_retry_closure`（本地拦截不置闩、重试上限暂停与变价重置）；`test_async_event_processor`（RTTI 门禁、双线程 400 笔内联事件无丢失）。
-- 回放：`configbt_option_replay.yaml` 与 `configbt_option_replay_scan_norand.yaml` 对 `default.golden` / `scan_norand.golden` **EXACT MATCH**，HARD=0；`configbt_option_replay_signals.yaml` HARD=0；`configbt_option_replay_inline.yaml` 双跑成交集一致性校验。
+- 回放：`configbt_option_replay.yaml` 与 `configbt_option_replay_scan_norand.yaml` 对 `default.golden` / `scan_norand.golden` **EXACT MATCH**，HARD=0；`configbt_option_replay_signals.yaml` HARD=0；`configbt_option_replay_inline.yaml` 双跑 `trades.csv` **逐字节一致**（md5 均为 `5005ddb35b278d8736069f9f0ad1ea6d`，与 §9.5 加固前基线完全相同，证明 RTTI 门禁在 stripped `WtBtRunner.fresh` 上正常放行且本轮加固未改变回放成交集）。
 - 前端与协议：`npm run check`（`tsc -b` + vitest 20/20 + `check_protocol_sync.py` 0 漂移）；`scripts/check_abi_headers.py` 120/120。
 - **未做**：未部署生产、未重启服务器；`src/WtFutuCore/*` 与 `src/CMakeLists.txt` 他人未提交改动保持原样。
