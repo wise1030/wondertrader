@@ -713,3 +713,21 @@ golden: EXACT MATCH
 - 回放：`configbt_option_replay.yaml` 与 `configbt_option_replay_scan_norand.yaml` 对 `default.golden` / `scan_norand.golden` **EXACT MATCH**，HARD=0；`configbt_option_replay_signals.yaml` HARD=0；`configbt_option_replay_inline.yaml` 双跑 `trades.csv` **逐字节一致**（md5 均为 `5005ddb35b278d8736069f9f0ad1ea6d`，与 §9.5 加固前基线完全相同，证明 RTTI 门禁在 stripped `WtBtRunner.fresh` 上正常放行且本轮加固未改变回放成交集）。
 - 前端与协议：`npm run check`（`tsc -b` + vitest 20/20 + `check_protocol_sync.py` 0 漂移）；`scripts/check_abi_headers.py` 120/120。
 - **未做**：未部署生产、未重启服务器；`src/WtFutuCore/*` 与 `src/CMakeLists.txt` 他人未提交改动保持原样。
+
+### 11.7 生产一次性全量上线与验收记录（2026-12-13 01:43 CST，用户指令「一次性部署上线」）
+
+- **发布版本**：HEAD `43ae9587`（含 `fe2cae88` + `8ad96d81` + inline 证据补录），由 `git archive HEAD src` 在 Linux 原生 ext4（`~/wt_rel_src` + `~/build/wt_rel_43ae9587`）全量重编；CTest **27/27**，ABI **120/120**；前端 `npm run build`（`tsc -b && vite build`）通过。
+- **配置处理（零覆盖运维调优）**：拉取服务器现行 `dist/WtRunnerOption/config.yaml`（md5 `b91c441c…`），仅追加 8 个与代码默认值一致的新键（`pricer.risk_widen_max: 5.0`、`orderManager.{option,future}.{enable_send_fail_retry,send_fail_max_retries,send_fail_retry_delay_ms}`、`scannerThrottle.comboUnwindOnFail: true`）；语义级 diff 断言**仅新增 8 键、既有键值 0 变化**（完整保留远端 `alpha.caps = 5/50/60`、全部 5 个 alpha `enable: false`、`marketFreshTimeoutMs: 8000` 及 `hot_params.json` 分月热参）。新配置 md5 `a0385bd5a83c5d04a481ca985cbb9820`。
+- **备份与预检**：服务器已备份 `.so` / `config.yaml` / `middleware/main.py` / `frontend/dist`（后缀 `.bak-20261213-pre-8ad96d81` / `-fe2cae88`）；`.so.new` 上传后 md5 核对为 **`062fdbfebeeb45ba91aa09fa7a40d077`**，`check_yaml_dupkeys.py` OK，服务端新版 `run_config_validator` **`errors=0 warnings=0 unknown=0 deprecated=0`**，`ldd -r` 无缺失库。
+- **晋升与重启**：原子替换 `hft/libWtOptionCore.so` 与 `config.yaml`；执行官方 `dist/monitor/wt_restart_option.sh`（01:43:22 停旧进程 1780143，01:43:31 起新进程 **PID 1853918**）；`start_ui.sh stop/start` 重启 UI 中间件（**PID 1854093**）。`WtRunnerFutu`（`WtUftRunner` **PID 1365511**）全程未触碰。
+- **启动验收实测**（`Logs/Strategy/om_*_2026-12-13.log`）：
+  - `ConfigDiagnostics summary (schema walk): errors=0 warnings=0 unknown=0 deprecated=0` ✅
+  - `ConfigDiagnostics summary (OQM): unknown=0 deprecated=0` ✅
+  - `Alpha mode: signals (caps price vega=5 delta=50 total=60)`（远端原值保留）✅
+  - `Risk signal loaded: Toxicity / PnlLimit` ✅（5 个 alpha 按远端现值保持关闭）
+  - `sticky_base=0.5 improve_retreat=3 shock_ticks=1` + 分月热参（`delta_min/max:202701`、`sprd_fut:202701` 等）正常回放 ✅
+  - `session begin: 20261214`，`PnL checkpoint loaded: 490 states` ✅
+  - `UiBridge: listening on 127.0.0.1:8710` + 中间件 `:8002` LISTEN（HTTP 403 为 token 鉴权预期响应）✅
+  - 启动至今 **0 PANIC / 0 ERROR** ✅
+- **回滚预案**：如需回滚，恢复 `hft/libWtOptionCore.so.bak-20261213-pre-8ad96d81` → `hft/libWtOptionCore.so` 与 `config.yaml.bak-20261213-pre-8ad96d81` → `config.yaml`，再执行 `wt_restart_option.sh` 即可（中间件与前端对应 `.bak-20261213-pre-fe2cae88`）。
+- **周一开盘观察项**：SimNow 通道就绪与持仓快照突发交叉校验、静止批次 TTL/重试日志（`send-fail` 退避与上限）、组合单残腿平仓与 2s 重定价、报价粘性恢复后的价差与义务达成率；若后续启用 `maxStressLoss` 需按 vega ×100 后口径标定。
