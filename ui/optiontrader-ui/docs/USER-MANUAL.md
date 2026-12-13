@@ -1,7 +1,7 @@
 # WtOption 监控 UI 操作功能手册
 
-> 适用版本：P1–P3 全量交付（2026-11-17）。设计文档见
-> `src/WtOptionCore/analysis/ui-migration-design-2026-11-16.md`。
+> 适用版本：P1–P3 全量交付 + 2026-12-13 信号健康卡与 cmdSeq 统一重写。设计文档见
+> `src/WtOptionCore/analysis/ui-migration-design-2026-11-16.md`；运维发布见 `docs/OPTION_OPS_MANUAL.md`。
 
 ---
 
@@ -78,19 +78,19 @@ ssh -N -o ServerAliveInterval=30 -L 8002:127.0.0.1:8002 ubuntu@129.211.5.54
 - PnL：当前浮动 / 已实现 / 成交额；红绿着色。
 - `LIMITS BREACHED` 红色脉冲徽标 = 风控限位熔断（Greeks/日内亏损/保证金）。
 
-### 3.3 健康卡（三列）
+### 3.3 健康卡（四列，2026-12-13 更新）
 
-| 字段 | 含义 / 告警阈值 |
-|---|---|
-| conn | 浏览器↔middleware 连接状态 |
-| snapshot age | 同上；>3000ms 标红 |
-| batch p50/p95/p99 µs | AEP worker 批处理延迟 |
-| aep events / queue drops | 事件总量 / 丢数（>0 标红） |
-| md overflow / trader depth | AEP 队列瞬时深度 |
-| ui event drops / coalesced | UI 事件 FIFO 溢出 / 快照合并（偶发可忽略，持续>10 关注） |
-| TPS | 当前 / 上限 |
-| orders/fills/cxl/rej | 当日会话报单生命周期计数 |
-| fillRatio / cancelRatio | 成交率 / 撤单率（全局口径） |
+| 列 | 字段 | 含义 / 告警阈值 |
+|---|---|---|
+| 组件与信号 | pricer / predictor | 当前定价器类型；方向预测器状态（`ready` / `warmup` / `load_error` 标红） |
+| 组件与信号 | alpha signals / risk signals | 已加载信号及权重；**`stale`（输入超时）或 `fault`（连续 3 批非有限输出被摘除）会追加状态后缀并整行标红** |
+| 组件与信号 | pred bps / conf / noise、dirPred resolved/hit/mae | 方向预测输出与校准指标（命中数 / 命中率 / MAE） |
+| 连接与性能 | conn、snapshot age | 浏览器↔middleware 连接；快照龄期 >3000ms 标红 |
+| 连接与性能 | batch p50/p95/p99 µs、aep events | AEP worker 批处理延迟与事件总量 |
+| 连接与性能 | queue drops、md overflow / trader depth | 丢数（>0 标红）与队列瞬时深度 |
+| 连接与性能 | ui event drops / coalesced | UI 事件 FIFO 溢出 / 快照合并（持续 >10 关注） |
+| 交易与风控 | TPS、orders/fills/cxl/rej、fillRatio / cancelRatio | 事务限流与报单生命周期计数 |
+| 交易与风控 | risk severity、guard notOK/total、reconcile unknownLive、pnl unreconciled | 风控严重度（≥1 标红）、持仓护栏禁用数、无日志在途单、重启未对账 PnL 合约数 |
 
 ### 3.4 到期选择器 / 到期摘要 / 对冲腿
 
@@ -200,23 +200,28 @@ ack / 错误 / 快照 / fills / 拒绝 等事件倒序滚动显示（保留 200 
 
 ## 8. 命令协议参考（运维/调试）
 
-浏览器→middleware 为 JSON；middleware→桥（127.0.0.1:8710）透明转发；
-桥内翻译成 CommandBus 线格式由 worker 执行，ack 带回 `cmdSeq`。
+浏览器→middleware 为 JSON；middleware 将浏览器命令的 `cmdSeq` **统一重写为中间件单调递增序号**（2026-12-13 S0-11：与 REST `/api/param` 共用同一序号域，防止浏览器 `Date.now()%100000` 与在途 REST 请求撞号误唤醒；前端 ACK 仅记日志不依赖原序号关联），再转发到桥（127.0.0.1:8710）；桥内翻译成 CommandBus 线格式由 worker 执行，ack 带回 `cmdSeq`。
 
 | JSON | 线格式 | 说明 |
 |---|---|---|
 | `{"cmd":"refresh"}` | 内置 | 强制快照+fills |
 | `{"cmd":"stop"}` / `"resume"` / `"panic"` | `STOP` / `RESUME` / `PANIC` | 状态机 |
-| `{"cmd":"qmode","mode":"on\|off\|close"}` | `QMODE,<mode>` | 全网格 |
-| `{"cmd":"qmode_code","code":...,"mode":...}` | `QMODES,<code>,<mode>` | 单码 |
+| `{"cmd":"qmode","mode":"on\|off\|close\|auto"}` | `QMODE,<mode>` | 全网格报价模式 |
+| `{"cmd":"qmode_code","code":...,"mode":...}` | `QMODES,<code>,<mode>` | 单合约报价模式 |
+| `{"cmd":"expiry_enable","expiry":YYYYMM,"enable":bool}` | `EXPIRYENABLE,<exp>,<on\|off>` | 单到期月启停 |
+| `{"cmd":"qmode_expiry","expiry":YYYYMM,"mode":...}` | `QMODEE,<exp>,<mode>` | 单到期月报价模式 |
+| `{"cmd":"fut_qmode","code":"...或ALL","mode":"on\|off"}` | `FUTQMODE,<code\|ALL>,<mode>` | 期货对冲腿开关（`off` 同步撤单） |
 | `{"cmd":"order","code":...,"side":"B\|S","price":...,"qty":...}` | `ORDER,<B\|S>,<code>,<px>,<qty>` | 手动下单（全套风控门） |
 | `{"cmd":"cancel","code":...}` | `CANCEL,<code>` | 按合约撤 |
 | `{"cmd":"cancel_order","id":<localid>}` | `CANCELO,<localid>` | 按单撤（双击撤单） |
 | `{"cmd":"cancel_all"}` | `CANCELALL` | 全撤活单 |
-| `{"cmd":"set_param","key":...,"value":...}` | `SETPARAM,<key>,<value>` | 6 键白名单 |
+| `{"cmd":"set_param","key":...,"value":...}` | `SETPARAM,<key>,<value>` | 热参白名单 + 范围/收窄校验（支持 `key:YYYYMM` 分月参数） |
+| `{"cmd":"reset_param","key":...}` | `PARAMRESET,<key>` | 删除单个热参覆盖 |
 
-下行帧：`hello / snapshot / order / trade / reject / fills / ack`（均带 `seq`
-或 `cmdSeq`；前端按快照 seq 水位丢弃过期事件）。
+REST 入口：`POST /api/param`（body `{"key":"...","value":...}`，需 token cookie），由中间件分配 `cmdSeq` 并等待策略 ack（2.5s 超时）。
+
+下行帧：`hello / snapshot / order / trade / reject / fills / ack / alert / conn_state`（均带 `seq`
+或 `cmdSeq`；前端按快照 seq 水位丢弃过期事件）。Analysis 页 `PredChips` 中方向预测命中率标签为 `dirPred hit`（来自真实 `DirectionPredictor` 评估）。
 
 调试：服务器上 `nc 127.0.0.1 8710` 可直接发 `REFRESH` 或线格式命令。
 

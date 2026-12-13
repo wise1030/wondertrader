@@ -12,7 +12,11 @@ WtOptionCore 是 WonderTrader 量化交易平台下的**期权做市引擎**，�
 | 郑州商品期权 | CZCE | C/P 双品种自动发现（如 SRC+SRP） | 对应期货 |
 | 股指期权 | CFFEX IO/MO/HO | 现货指数（不可交易） | 股指期货（分月对冲） |
 
-> **当前状态（2026-11-13）**：功能完备，经 64 提交持续治理后债务可控、全程可追溯（`analysis/` 18 份报告）。近期主线：**timer/会话调度可靠性**（11-12，timer 走 trader 队列永不丢弃 + 电平触发）→ **回放时钟正确性 + golden 结构基线 + `-Wall` 零告警**（11-13，全面审计 v2 及其实施，见 `analysis/project-audit-2026-11-13.md`）。已知结构性债务：`HftOptionStrategy` 待按 SessionScheduler → VolFitDriver → ExecutorAdapters 分块抽取（T2，golden 门禁已备）、CTG ranking 无直测（T2-C）。
+> **当前状态（2026-12-13）**：已在生产环境（`129.211.5.54` `WtRunnerOption`）全量上线运行。
+> 近期主线：**配置组合治理与单一 schema 权威**（`ComponentSchemas.h` + `ConfigValidator`，启动 0 unknown）→ **报价风控与义务合规**（shift ±halfSpread 钳制、三道交叉撤单、市场就绪 `isPriced` 门、自有标的 fail-closed）→ **源码级全面审计与止血加固**（4 个 P0：压力 vega ×100、纯日盘跨日时钟、`FUTQMODE off` 撤单、期货单笔 `max_qsize`；S0-4 组合单残腿自动平仓；S0-9 静止批次 TTL 与受限发送失败重试；信号作用域批缓存 + 健康门 N1–N4）。
+> **验证基线**：Linux 原生 ext4 Release 构建，CTest **27/27**，`default` / `scan_norand` golden 结构基线逐字匹配，`aepInline` 回测双跑成交集逐字节一致，前端 `tsc -b` + vitest 20/20 + 协议同步 0 漂移。
+> **配套文档**：策略配置详解见 [`docs/OPTION_CONFIG_GUIDE.md`](../../docs/OPTION_CONFIG_GUIDE.md)；生产发布/回滚/巡检/排障见 [`docs/OPTION_OPS_MANUAL.md`](../../docs/OPTION_OPS_MANUAL.md)；UI 操作见 [`ui/optiontrader-ui/docs/USER-MANUAL.md`](../../ui/optiontrader-ui/docs/USER-MANUAL.md)。
+> **已知结构性债务**：`HftOptionStrategy`（6,798 行 .cpp / 898 行 .h）仍待按 `SessionScheduler → VolFitDriver → ExecutionAdapter` 继续拆分；事件管线为批级单 `try`（异常会跳过同批剩余事件与 `on_batch_complete`）；ABI 哈希仍在 configure 期冻结；CTG 排序/TPS 本体与完整报价链路仍缺端到端直测（`test_ctg_ranking.cpp` 文件头声明与实际用例不符）。
 
 ---
 
@@ -22,11 +26,12 @@ WtOptionCore 是 WonderTrader 量化交易平台下的**期权做市引擎**，�
 2. [核心模块](#核心模块)
 3. [IV 定价链路（平价远期 → Black76 → GVV）](#iv-定价链路)
 4. [线程模型与状态归属](#线程模型与状态归属)
-5. [配置参考](#配置参考)
+5. [配置参考](#配置参考)（完整键表见 [`docs/OPTION_CONFIG_GUIDE.md`](../../docs/OPTION_CONFIG_GUIDE.md)）
 6. [回测与 Replay 验证](#回测与-replay-验证)
 7. [构建与测试](#构建与测试)
 8. [文件清单](#文件清单)
 9. [迁移历史](#迁移历史)
+10. [生产部署与运维](#生产部署与运维)（详见 [`docs/OPTION_OPS_MANUAL.md`](../../docs/OPTION_OPS_MANUAL.md)）
 
 ---
 
@@ -77,7 +82,7 @@ Worker 线程 (唯一状态写者)
 | `OptionTradingGrid` (OTD/UTD) | 每 option/underlying 的 OQM（订单、持仓、QuoteMode） | worker | CTG、strategy |
 | `ControllableTradingGrid` (CTG) | desired quote/执行、scanner 注册、TPS/状态机 | worker | CTG 自身、strategy |
 
-约束：MD/交易回调只入队；`HftOptionStrategy` 作为 Shell 负责装配/生命周期/回调路由与 worker 编排。现状披露（审计 v2）：策略类约 3.8k 行、37 个模块 include、成员百余个，是系统内公认的"上帝协调者"——T2 按 `SessionScheduler → VolFitDriver → ExecutorAdapters` 三块抽取，每块一提交一 golden 门禁（`GOLDEN=1`）。
+约束：MD/交易回调只入队；`HftOptionStrategy` 作为 Shell 负责装配/生命周期/回调路由与 worker 编排。已抽出 `ChannelRecoveryController`（通道/会话编排）、`HedgeController`（delta 对冲）、`SignalHost`（信号与方向预测）、`QuotePipelineHost`（报价管线辅助）、`StrategyComposer` + `ComponentCatalog`（非全局单例装配）、`ParamRegistry` + `HotParamStore`（热参两段式）。策略类目前为 6,798 行 .cpp / 898 行 .h，后续按 `SessionScheduler → VolFitDriver → ExecutionAdapter` 继续拆分（golden + 成交级分布对比双门禁）。
 
 ### 策略 pricer 边界
 
@@ -100,11 +105,11 @@ Worker 线程 (唯一状态写者)
 
 | 组件 | 文件 | 职责 |
 |------|------|------|
-| OptionAsyncEventProcessor | OptionAsyncEventProcessor.h/.cpp | 双队列（MD SPSC + Trader mutex）、优先级桶排序、tick 按合约去重、overflow 有界背压、trader 每批 256/1024 保底配额、control 类事件（Session/Channel/Entrust/Timer/Custom）豁免容量门永不丢弃、shutdown drain、`on_batch_complete` 始终执行、worker 异常兜底、session-end 队列指标（日志 + `outputs_bt/aep_metrics.csv` sidecar） |
-| SingleFlightTaskRunner | SingleFlightTaskRunner.h | 昂贵任务（曲线拟合）单飞执行，过期快照直接丢弃 |
+| OptionAsyncEventProcessor | OptionAsyncEventProcessor.h/.cpp | 双队列（MD SPSC + Trader mutex）、优先级桶排序、tick 按合约去重、overflow 有界背压、trader 每批 256/1024 保底配额、control 类事件（Session/Channel/Entrust/Timer/Custom）豁免容量门永不丢弃、shutdown drain、`on_batch_complete` 始终执行、批级异常兜底、session-end 队列指标（日志 + `outputs_bt/aep_metrics.csv` sidecar）；**回测专用 `aepInline` 内联模式**（`isBacktestContext` RTTI 硬门禁 + `thread_local` 重入保护 + `_inline_mtx` 跨线程串行化，生产误配直接拒绝） |
+| SingleFlightTaskRunner | SingleFlightTaskRunner.h | 昂贵任务（曲线拟合 `AsyncVolFitter`、压力测试 `AsyncStress`）单飞执行，过期快照直接丢弃 |
 | LatencyHistogram | LatencyHistogram.h | tick→quote 延迟直方图，batch 日志输出 p50/p95/p99/p99.9 |
-| OptionTimeService | OptionTimeService.h | 连续时钟（跨午夜回绕检测）、FAST/SLOW 计算调度、timer 100ms 源头合并 |
-| TradingState | TradingState.h | 统一交易状态机（Normal/Recovering/Disabled + panicked），enabled/panicked 唯一写者 |
+| OptionTimeService | OptionTimeService.h | 连续单调事件时钟：晚盘（>20:00）→ 早盘（<20:00）跨午夜推进 24h；**任意显著回退（两端非同在 >20:00 夜盘窗口）亦判跨日**，修复纯日盘品种（CFFEX/ETF）15:00→次日 09:30 时钟倒退导致 EMA 全天冻结的 P0 缺陷；session 边界 `reset()` 保留时间轴 |
+| TradingState / TradingStateArbiter | TradingState.h / TradingStateArbiter.h | 六态交易状态机（`Disabled / Recovering / Normal / SessionStopped / Panic / GetFlat`），单一写者仲裁（拒绝 Panic 非法降级，防多处覆写） |
 
 ### 3. 数据网格（3 级：Expiry → Strike → Call/Put）
 
@@ -133,20 +138,20 @@ Worker 线程 (唯一状态写者)
 
 | 组件 | 文件 | 职责 |
 |------|------|------|
-| ControllableTradingGrid | ControllableTradingGrid.* | 执行调度：refresh → check_markets → 排序（isBest+5/+1、crossing+10、delta、spread、expiry、类型权重）→ TPS 限流（panic 增强）→ dropped-quote 保留重试 |
-| OptionQuoteManager | OptionQuoteManager.* | 单合约订单生命周期：增量价位 diffing、撤单三层节流、STP 自成交保护、late-fill 检测、cancel ack 看门狗（`cancel_ack_timeout_ms`+重试）、wait-for-cancels、谨慎翻面、TPS 实返计数 |
-| OrderGateway | OrderGateway.h | 下单/撤单统一出口（实盘→IHftStraCtx，回测→HftMocker） |
-| OptionTradingGrid | OptionTradingGrid.* | OTD/UTD 容器、QuoteExecutor 桥 |
+| ControllableTradingGrid | ControllableTradingGrid.* | 执行调度：refresh → check_markets → 排序 → TPS 限流（panic 增强）→ dropped-quote 保留重试；`FUTQMODE off` / UTD inactive 清 desired 触发 `UT_CANCEL`；合并后交叉对整对撤销；`BatchQuoteValidator` 整批否决；**每批维护通道**（无空队列早退：`scanCancelTimeouts` + `expireTtl` + 拒单/发送失败重试驱动） |
+| OptionQuoteManager | OptionQuoteManager.* | 单合约订单生命周期：增量价位 diffing、撤单三层节流、STP 自成交保护、late-fill 检测、cancel ack 看门狗、wait-for-cancels、谨慎翻面；独立 `expireTtl()` 纯撤维护（防 send→TTL→send 抖动）；原始发送失败闩（`SendBlockedFn` 本地拦截识别、按批去重、指数退避、上限耗尽暂停至变价） |
+| OrderGateway | OrderGateway.h | 下单/撤单统一出口（实盘→IHftStraCtx，回测→HftMocker）；按 `Paired + quoteCapable` 路由组合报价或普通报单（⚠️ 期权单边 paired 意图仍以单腿 0 量进 `stra_quote`，交易所整对替换语义待实盘确认） |
+| OptionTradingGrid | OptionTradingGrid.* | OTD/UTD 容器、OQM 装配与依赖注入（`PreTradeCheckFn` / `SendBlockedFn` / FilterChain / PositionGuard） |
 | BaseOrder / OptionOrder | BaseOrder.* / OptionOrder.* | 订单状态机、ValuesAtIssue、腿级 PnL |
 | OptionOrderInfo / FutureOrderInfo | 同名文件 | 订单快照 |
-| ComboOrders | ComboOrders.* | 多腿组合单：SpreadCombo（两腿）/ SynCombo（三腿）/ SimulCombo（N 腿同时）；**同时多腿发出**，任一腿撤/拒→撤其余腿并置 FAILED，终态要求 filledQty≥desiredQty 或残量匹配，杜绝裸腿；腿超时 `setTimeoutSec` 可配（`scannerThrottle.comboTimeoutMs`，默认 130ms） |
+| ComboOrders | ComboOrders.* | 多腿组合单：SpreadCombo（顺序两腿）/ SynCombo（三腿）/ SimulCombo（N 腿同时，首腿失败即停）；失败后按**单腿带符号净持仓 − 在途平仓量**自动反向平仓（实时对手价 ±1 tick，被拒/超时 2s 重定价，上限 5 次，跟踪至全部终态）；`scannerThrottle.comboUnwindOnFail` 可退回仅告警 |
 | check_markets | check_markets.* | desired vs current 市场比较（UT_NONE/NEW/MODIFY/CANCEL） |
 
 ### 6. 风控
 
 | 组件 | 文件 | 职责 |
 |------|------|------|
-| OptionRisk | OptionRisk.* | 组合 Greeks 聚合、hedge 仓位维护、风险限额 |
+| OptionRisk | OptionRisk.* | 组合 Greeks 聚合、hedge 仓位维护；⚠️ `getPortfolioDelta()`（按合约代码去重，含 shared/secondary 腿，对冲与限额使用）与 `totalDelta()`（逐 expiry `eg->totalDelta()` 求和，共用主对冲腿会重复计数且不含次腿，pricer 偏移/批次否决使用）双口径并存，待统一（P1-3） |
 | OptionRiskData | OptionRiskData.* | 单合约仓位 Greeks（dirty flag 增量更新） |
 | OptionExpiryGreeks | OptionExpiryGreeks.* | 到期月 Greeks 聚合 |
 | RiskFilterChain | RiskFilterChain.* | 5 个可组合过滤器（MaxOrderSize/MinSellPrice/MaxPosition/MaxCancel/MaxNewOrders），配置驱动、REJECT 短路 |
@@ -155,43 +160,36 @@ Worker 线程 (唯一状态写者)
 | PositionOffsetMgr | PositionOffsetMgr.* | 策略侧可平量跟踪（平今/平昨/开仓拆分）、冻结量管理 |
 | FillPriceChecker | FillPriceChecker.* | 成交价偏离监控（warning/panic 阈值、latch 直至清除） |
 | IssuedOrderRegistry | IssuedOrderRegistry.h | 单一 per-order 登记表：unknown-fill 计数告警/升级、done-before-fill 迟到分类、overfill 检测、成交质量归因数据源 |
-| StressAnalyzer | StressAnalyzer.* | spot/vol/theta 情景压力（周期输出 STRESS worst） |
+| StressAnalyzer / AsyncStress | StressAnalyzer.* / AsyncStress.h | spot/vol/theta 情景压力（60s 单飞异步评估，值快照隔离）；vega 腿已修正 ×100 量纲（组合 vega 为每 1 波动率点，场景 `vol_shock=0.05` 为 +5 点）；`riskLimits.maxStressLoss > 0` 时 worst 越限触发 Panic（默认 0=仅记录日志） |
 
 ### 7. 扫描器（Scanners/，9 类）
 
-统一经 `OptionScanCoordinator` 生命周期管理（`setEnabled → onStart → onOptionUpdate/onUnderlyingUpdate → onStop/onPanic`），分数 > `min_edge` 时 `publishHit` 发 `ScannerHitEvent` 到 CTG 执行；支持 `delta_min/max`、`max_spread`、`min_size`、GARCH `warmup_returns` 等数值参数；`expiryOverrides` **仅支持按 expiry 启停**（`{"expiry":YYYYMM,"enabled":bool}`）。注意：per-expiry **数值限额**（maxPosOpt/maxPosFut/maxOrderSize/minProfit）历史上被解析但从未被执行路径消费（审计 2026-11-13 发现并移除），配置中出现这些键会打 WARN——scanner 组合单的持仓限额与所有订单一样由 `orderManager.riskFilters` / `RiskLimitsEx` 全局执行
+统一经 `OptionScanCoordinator` 生命周期管理（仅在 `od->values(0).isPriced()` 时派发），分数 > `min_edge` 时 `publishHit` 发 `ScannerHitEvent` 到 CTG 执行；`expiryOverrides` **仅支持按 expiry 启停**（`{"expiry":YYYYMM,"enabled":bool}`）。**参数消费现状（源码实证）**：`max_spread` / `min_size` 仅 `MMScanner` 消费；`garch_*` / `warmup_returns` / `annualization_factor` 仅 `GarchScanner` 消费（配在其他 scanner 上会被校验器告警）；`priority` 解析但不消费（按配置数组顺序分发）；per-expiry 数值限额未实现（loader 显式 WARN）。
 
 | Scanner | 说明 |
 |---------|------|
-| MMScanner | 做市机会 |
-| StrikeSpreadScanner | 同行权价 C/P 价差 |
+| MMScanner | 做市机会（FOK 吃单，消费 `max_spread` / `min_size`） |
+| StrikeSpreadScanner | 同行权价 C/P 价差（生产模板默认启用；当前与 Open/Simplex/LowBids 共享 `EdgeScannerBase` `\|theo-mid\|` 过滤） |
 | VolSpreadScanner | 波动率价差（两腿同时执行） |
 | ButterflyScanner | 蝶式（三腿同时执行） |
 | SyntheticFutureScanner | 合成期货 vs 期货 |
-| SimplexScanner | 单纯套利 |
-| OpenScanner | 开盘机会 |
-| LowBidsScanner | 低价买盘异常 |
-| GarchScanner | GARCH 波动率预测信号 |
-
-> **已注册未默认启用**：9 个 Scanner 全部完成工厂注册与加载链接线，shipped 配置默认只启用 MMScanner。
-> 其余（VolSpread/Butterfly/SyntheticFuture/Simplex/Open/LowBids/Garch/StrikeSpread）在
-> `config/option_strategy_full.json` 中给出了 `enable:false` 的现成配置段——改为 `true` 即接线，
-> 无需改代码。其中 Open/Simplex/StrikeSpread/LowBids 四个 scanner 共享 `EdgeScannerBase` 实现
-> （仅 ident 与 hit-reason 不同）。
+| SimplexScanner / OpenScanner / LowBidsScanner | 与 StrikeSpreadScanner 同为 `EdgeScannerBase` 薄别名 |
+| GarchScanner | GARCH 波动率预测信号（唯一消费 GARCH 参数的 scanner） |
 
 ### 8. 信号（Signals/）
 
-- **Alpha 信号**（AlphaSignals.*）：VegaFlow / DeltaFlow / ATM 信号 / ForwardSpread / RollEMA — 驱动报价偏移
-- **Risk 信号**（RiskSignals.*）：ToxicitySignal（逆向成交毒性→自动 widen/panic）、PnlLimitSignal（日内 PnL 限额→auto panic）
-- **SignalFactory**：信号工厂与数值参数接线
+- **Alpha 信号**（`AlphaSignals.*`，共 7 个注册）：
+  - 成交流：`VegaFlow`（输出波动率点，vega 通道）、`DeltaFlow`（输出标的 ΔF，delta 通道）——按成交价相对 theo 签名，带 warmup/stale 门与上限；
+  - 方向/基差/波动率：`AtmSig`（消费 `DirectionPredictor` forecast 槽）、`RollEma`、`FrontFutSkew`、`FrontAtmvFlow`、`ForwardSpread`。
+- **批级作用域缓存与健康门**（`ISignal.h` / `CompositeOptionPricer`）：
+  - `SignalScope`：`Global`（VegaFlow/DeltaFlow/AtmSig/RollEma，每批求值 1 次）、`PerExpiry`（ForwardSpread/FrontFutSkew/FrontAtmvFlow，每到期月 1 次）、`PerOption`（默认兜底）；`runScopeCanary()` 首批用真实合约差分自检，违约自动降级 `PerOption`；
+  - `SignalHealth`：`WarmingUp / Ok / Stale / Fault`；NaN/Inf 连续 3 批进入 `Fault` 并自动摘除权重（半开探测自愈），输入超时标记 `Stale`，经 `AlphaDiag` / UI `HealthPanel` 可观测。
+- **Risk 信号**（`RiskSignals.*`）：`ToxicitySignal`（连续逆向成交→按合约 widen / Panic；自比较与计数首元素 break 缺陷已修复）、`PnlLimitSignal`（日内亏损→Panic）；widen 因子经 `sanitizeRiskWiden` 有限性校验并夹取 `[1.0, pricer.risk_widen_max]`（默认 5.0）。
+- **方向预测器**（`Signals/DirectionPredictor.*`、`LinearComboDirectionPredictor.*`、`LinearModelDirectionPredictor.*`）：`ema_slope` / `linear_combo` / `linear_model`（模型文件 SHA256 审计），只喂全局标的价（防反馈），预测评估采样默认 200ms 节流；旧 `Predictor.h`（朴素 EMA + 定时器）已删除。
+- **信号工厂**（`SignalFactory.*`）：注册表创建，非全局状态。
 
-> **已注册未默认启用**：Alpha 信号共 7 个（VegaFlow/DeltaFlow/AtmSig/RollEma/FrontFutSkew/
-> FrontAtmvFlow/ForwardSpread），默认配置只启用前两个；其余 5 个在 full.json 中有
-> `enable:false` 现成配置段。Risk 信号（Toxicity/PnlLimit）默认启用。
->
-> **可选模式**：`pricerType: "gammascalp"` 激活 GammaScalpOptionPricer（默认 composite_mm）；
-> `pricer.blackCalc.volCurve.fitter.mode: "sync"` 走同步拟合链 PeriodicCurveFitter
-> （默认 async，异步拟合在独立线程）。两者均完整接线，仅默认休眠。
+> **可选模式**：`pricer.type: "gammascalp"`（或根级 `pricerType: "gammascalp"`）激活 `GammaScalpOptionPricer`；
+> `pricer.blackCalc.volCurve.fitter.mode: "sync"` 走同步拟合链 `PeriodicCurveFitter`（默认 `async` 后台单飞）。
 
 ### 9. 协调器与命令
 
@@ -255,7 +253,7 @@ Worker 线程 (唯一状态写者)
 
 ### Forward 防崩保护（P0）
 
-- 平价点不足 5 个 strike → `forwardReady=false`，定价跳过，**不回退标的价格**
+- 有效贡献者（满足条件的 parity 行权价 + 有效期货 mid）少于 `effectiveMinStrikes()`（默认 `min_strikes_for_synthetic=1`，与源项目一致；配 `<0` 时关联 vol-fit `good_points_thresh` 表）→ `forwardReady=false`，定价跳过，**不回退标的价格**；曾有有效 forward 时在 `forwardStaleTimeoutUs` 内保持 sticky
 - `ExpiryData::getMaturity()` 下限 1/252；`updateDaysToExpiration()` bdays=0 且 calendarDays>0 时取 1
 - `computeImpliedValues()` forward/maturity/discount 非正或 NaN 时跳过 IV
 - `refreshExpiryDays()` 每 session begin 刷新全部 expiry 的剩余天数（防近月 maturity 冻结）
@@ -285,7 +283,7 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 - `_traderCtx->enabled` / `panicked` / `_channelReady` / `_initialized` / `_tickCount`：`std::atomic`
 - `OptionGrid` 容器：`std::shared_mutex`
 - 热参数：`on_params_updated` 只置位，命令/TPS/QMode 在 async worker 应用，避免跨线程直写 grid/CTG
-- worker_loop：`try/catch` 包裹，单 batch 异常只跳过该 batch
+- worker_loop / drainInline：批级 `try/catch` 兜底不抛出到框架；⚠️ 当前 `dispatchEvents` 为**单个 try** 包裹整批，任一回调抛异常会跳过该批剩余事件与 `on_batch_complete`（事件已出队，列为 P1 待改为 per-callback try）
 
 ### Worker batch 处理顺序
 
@@ -302,17 +300,18 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 
 ### 关键设计决策
 
-1. **回调只入队** — MD/交易回调绝不在回调线程直写 grid/CTG 状态
+1. **回调只入队** — MD/交易回调绝不在回调线程直写 grid/CTG 状态（唯一例外：`on_channel_lost` 直写 `_channelDown` 原子围栏立即停报；回测专用 `aepInline` 除外，见 #12）
 2. **on_batch_complete 始终执行** — 无 tick 也能处理 trade/position/order 事件
 3. **eager compute 已移除** — 定价统一由 batch 防抖控制（minComputeInterval）
 4. **tradingStopMidDay 无条件 drain** — CANCEL 立即发出，不受 enabled 门控
-5. **dropped-quote 保留重试** — TPS 丢弃的报价不清除，下周期重发
-6. **channel_ready 延迟启用** — 等首个标的 tick 到达才真正激活交易（恢复门）
+5. **dropped-quote 保留重试 + 每批维护通道** — TPS 丢弃的报价不清除，下周期重发；`drainPendingQuotes` 无空队列早退，静止批次仍执行 TTL、撤单看门狗与受限重试
+6. **channel_ready 延迟启用** — 等首个标的 tick 到达才真正激活交易（恢复门）；SWEEP 门控等待清簿后的柜台持仓快照突发静默（2s，30s 兜底）
 7. **session_end 清场** — 显式 cancelAll 并告警非零 gross 持仓；OQM 计数器 session 复位
-8. **多腿组合原子性** — SpreadCombo/SynCombo/SimulCombo 同时发出，残腿自动撤销，终态严格校验
+8. **多腿组合残腿闭环** — Spread 顺序腿 / Simul 同时腿失败即停并自撤，已成交净敞口按单腿净持仓自动反向平仓（实时对手价 ±1 tick，超时重定价有上限），跟踪至全部终态
 9. **timer 永不丢弃** — timer 是 B4 停复/收盘 flatten/对冲守卫的会话心跳，归入 control 类走 trader 队列（行情饱和下观测过整窗丢失 → QuoteDuty 25.8% vs 100%）
 10. **会话调度电平触发** — 每个 timer 事件从绝对时间重推导目标状态（`isInQuotableZone` 纯函数 + 启动对账 priming），迟到只晚动作不漏动作；armed 窗 `(C-lead, C]`、disarm 为精确互补
 11. **BCI 去键化** — 定价装配信息用 thread_local 单实例全量赋值，不做裸指针键缓存（purge 后悬空/地址复用整类风险，成本=一次 hash 查找）
+12. **回测内联模式硬隔离** — `aepInline: true` 仅在 `isBacktestContext`（RTTI 识别 `HftMocker`）时生效，消除异步 worker 唤醒时机导致的回放成交不确定性（双跑 `trades.csv` 逐字节一致）；生产误配直接 `LL_ERROR` 拒绝
 
 ---
 
@@ -360,12 +359,12 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 > ⚠️ **格式强校验**：`expiry` 必须是 6 位 `YYYYMM` 且 ∈ [202001, 209912]（loader 启动报错）。
 > 写成 `2607` 会被拒绝——网格所有容器都以 6 位到期键索引。
 
-**标的（underlyingCode）优先级规则**（P2/G3 修复后）：
+**标的（underlyingCode）优先级与 2026-12-07 强校验规则**：
 
 | 场景 | 定价标的 | 说明 |
 |------|---------|------|
-| `expiries[].underlyingCode` 非空 | 该代码（**专属**） | 全局 `underlyingCode` 的 tick **不会**再路由进该 expiry |
-| `expiries[].underlyingCode` 为空 | 全局 `underlyingCode` | 标准单标的模式 |
+| `underlyingType: "future"`（默认） | **每个 `expiries[].underlyingCode` 必须显式非空** | 缺失即启动 fail-fast 抛 `runtime_error`（防止远月被前月脏价污染）；全局 `underlyingCode` 的 tick **不会**路由进该 expiry |
+| `underlyingType: "index"`（股指期权） | `expiries[].underlyingCode` 可空，回落全局指数代码 | 单一指数喂全部月份属设计内行为 |
 | 对冲标的 | `expiries[].hedgeCode`，空则同定价标的 | 由 `OptionTradingGrid::setHedgeOverride` 在 ExpiryData 创建时生效 |
 
 > **单品种边界**：一个策略实例 = 一个期权品种（`_optionProduct` 单值，所有容器以纯 expiry 键索引）。
@@ -379,7 +378,7 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 - CZCE「一期货对多到期系列」：多个 expiry 可配同一 `underlyingCode`，路由表（期货代码 → expiry 列表）天然支持一对多；
 - global 留空且配了任何 per-expiry `underlyingCode` 时，**不再推导/订阅主连**（旧行为自动订阅 `{exch}.{prod}.main` 且其 tick 覆盖所有 expiry 合成远期的期货腿——已修）；
 - global 的 tick 只喂"回落到 global 的 expiry"（路由表拦截优先），不会碰独占 per-expiry 标的的 expiry（`test_multi_expiry_underlying_isolation` 双场景锁定）；
-- 某 expiry 既无 per-expiry `underlyingCode`、global 又为空 → 启动 ERROR 日志（该到期月无法定价）。
+- `underlyingType: "future"` 下某 expiry 缺 `underlyingCode` → **启动直接抛异常拒绝运行**（2026-12-07 起由 ERROR 日志升级为 fail-fast）。
 
 ```json
 "expiries": [
@@ -418,13 +417,17 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 | fit_all_expiries | false | 是否拟合全部到期月 |
 | good_points_thresh | [{days:0, thresh:3}] | 有效点数阈值（按剩余天数插值，下限 4 点，且须 up/down 双象限齐备） |
 
-### volCurve 曲线选择（P1-b）
+### volCurve 曲线选择（2026-11-26 定稿：纯配置选择，无运行时 fallback）
 
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| type | "gvv" | 主曲线类型："gvv" \| "linear"（K−F 线性 σ，流动性差远月的稳健降级）\| "constant"（钉住 ATM，新挂 expiry 冷启动） |
-| curve2_type | "gvv" | 第二曲线（volcurve_weight 混合用）："gvv" \| "power" \| "linear" \| "constant" |
-| fallback | true | 主曲线拟合失败时 fallback 链 power→linear→constant(1.0)，保证定价不中断（旧曲线仍按版本号优先） |
+| type | "gvv" | 主曲线（curve1）类型：**仅 `"gvv"` \| `"power"`** |
+| curve2_type | "linear" | 第二曲线（`volcurve_weight` 混合用）：**仅 `"linear"`** |
+| volcurve_weight | 0.0 | 主/次曲线混合权重（0=纯 curve2，1=纯 curve1，0<w<1 线性混合；对 0 权重短路防 `0*inf`） |
+| startup_confirm_versions | 2 | 新发布需连续被接受的版本数才解锁报价 |
+| max_age | 900 | 距上次被接受发布超过该秒数停止 theo 报价（0=关闭） |
+
+> ⚠️ `"constant"` 与运行时 fallback 链已废弃删除（`ConstantVolCurve` 文件已移除）；拟合失败或未就绪时通过 `isPriced()=false` 停止报价，绝不静默回退到 1% 假波动率。
 
 ### orderManager.riskFilters.{option,future}
 
@@ -441,27 +444,45 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 
 ### OQM 参数（orderManager.option / orderManager.future）
 
+| 字段 | 默认（option / future） | 说明 |
+|------|------|------|
+| enable_quote_api | true / false | 双边报价 API（false=普通报单；期货恒走普通报单） |
+| quote_style | "paired" / "buy_sell" | 报价风格（未知值告警并回退 `buy_sell`） |
+| avoid_trade | false | tracker 与 desired 双边全等时跳过 |
+| check_potential_position | false / true | 潜在持仓上限检查（配 `max_position`） |
+| max_side_orders / max_position | 1 / 50（期货 10） | 每方向最大订单层数 / 单合约持仓上限 |
+| wait_for_cancels / cancel_max_retries | false / 3 | 撤单未确认不发新单 / 看门狗重发次数 |
+| cancel_ack_timeout_ms / presumed_dead_ttl_sec | 2000 / 10.0 | 撤单 ack 看门狗超时 / swept 单 unknown-live 告警阈值 |
+| time_in_force_ms | 45000 | 挂单存活毫秒（静止批次由 `expireTtl` 独立维护，只撤不重发） |
+| max_cancels_allowed / cancel_buffer / cancel_soft_max | 0 / 0 / 0 | 日撤单硬上限（0=不限）/ 安全余量 / 软告警阈值 |
+| reject_max_new_orders / reject_release_sec | -1 / 300 | 拒单阶梯阈值 / 静默自愈窗口 |
+| **enable_send_fail_retry** | true / true | 原始发送失败（id=0 且无回调）维护通道重试开关（2026-12-13） |
+| **send_fail_max_retries / send_fail_retry_delay_ms** | 5 / 400 | 发送失败重试轮次上限（按批去重、指数退避，耗尽暂停至变价）/ 基准退避毫秒（2026-12-13） |
+| enable_ioc / order_delay_ms | false / 0 | ⚠️ 已解析未实现（`order_delay_ms>0` 启动 WARN 并清零） |
+
+> 完整 OQM 与 `riskFilters` 键表见 [`docs/OPTION_CONFIG_GUIDE.md`](../../docs/OPTION_CONFIG_GUIDE.md)。
+
+### pricer.alpha / pricer.quoting / pricer.risk_widen_max
+
 | 字段 | 默认 | 说明 |
 |------|------|------|
-| enable_quote_api | true | 双边报价 API（false=拆 buy+sell） |
-| avoid_trade | true | desired=current 时跳过 |
-| leave_outer_orders | true | 保留外层订单 |
-| quote_style | - | 报价风格 |
-| enable_offset_guard | - | 偏移守卫 |
-| wait_for_cancels | - | 撤单未确认不发新单 |
-| cancel_ack_timeout_ms / cancel_max_retries | 3000 / - | 撤单 ack 看门狗：超时重发，耗尽 cancelAll 并冻结 |
-| time_in_force_ms | - | 订单存活时间 |
-| max_side_orders | - | 每合约每方向最大订单数 |
-| stp_enabled | true | 自成交保护 |
+| `pricer.alpha.mode` | 自动解析 | `"off" \| "signals" \| "legacy"`；存在 `signals.alpha` 段时解析为 `signals`（全禁用即 alpha=0，**绝不回落 legacy**） |
+| `pricer.alpha.caps.{vega_max_price,delta_max_price,total_max_price}` | 0 / 0 / 0 | 进入报价中心的 alpha 价格兜底上限（元，0=不封顶；只夹价格不夹通道累计值） |
+| `pricer.quoting.{sticky_base,improve_retreat_ratio}` | 缺键时取 **0.0** | ⚠️ `quoting` 块存在但缺键时 `getDouble` 返回 0.0（不粘价），生产必须显式写 `0.5 / 3.0` |
+| `pricer.risk_widen_max` | 5.0 | 风控信号 widen 因子上限；NaN/Inf 保守夹到该上限（N4） |
 
-### 热参数（ShareManager 运行时更新）
+### 热参数与持久化覆盖（UI SETPARAM / ShareManager / hot_params.json）
+
+- **生效优先级**：`generated/hot_params.json` 启动回放 > `config.yaml`；UI `SETPARAM` 写入后立即生效并持久化到 `hot_params.json`（`ParamRegistry` + `HotParamStore` 两段式：回调线程置原子标志，worker `applyHotParams` 应用）。
+- `alpha.mode=signals` 时根级 `wgt_*` 为 legacy 专用，热更新会跳过（权重配在 `signals.alpha[].params.weight`）。
+- `trade_shock_ticks` 为**仅热参**键（不在 YAML schema 中）。
 
 | 参数 | 类型 | 说明 |
 |------|------|------|
-| wgt_vegaflow / wgt_frontfut_skew / wgt_deltaflow / wgt_atmsig / wgt_rollema | double | alpha 信号权重 |
-| sticky_base / improve_retreat_ratio | double | 报价粘性 |
+| wgt_vegaflow / wgt_frontfut_skew / wgt_deltaflow / wgt_atmsig / wgt_rollema | double | legacy alpha 权重（signals 模式跳过） |
+| sticky_base / improve_retreat_ratio / trade_shock_ticks / volcurve_weight | double | 报价粘性 / 改善撤退比 / 成交冲击 tick / GVV 混合权重 |
+| `targ_delta:YYYYMM` / `targ_vega:YYYYMM` / `delta_min:YYYYMM` / `sprd_fwd:YYYYMM` 等 | double | 分月风险目标与报价参数（启动自动回放） |
 | max_tps / command / qmode_override | int32 | TPS / 0=正常 1=停 2=panic 3=恢复 / 报价模式 |
-| manual_order | string | "B,code,price,qty" / "S,…" / "C,code" |
 
 ### 三种业务场景配置示例
 
@@ -469,15 +490,16 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 ```json
 { "exchange": "SHFE", "futuresProduct": "cu",
   "underlyingCode": "SHFE.cu.2607", "underlyingType": "future",
-  "expiries": [{"expiry": 202607, "enable": true}] }
+  "expiries": [{"expiry": 202607, "enable": true,
+                "underlyingCode": "SHFE.cu.2607", "hedgeCode": "SHFE.cu.2607"}] }
 ```
 
 **CZCE 多系列**：
 ```json
-{ "exchange": "CZCE", "futuresProduct": "SR", "underlyingCode": "",
+{ "exchange": "CZCE", "futuresProduct": "SR", "underlyingCode": "CZCE.SR309",
   "expiries": [
-      {"expiry": 202609, "underlyingCode": "CZCE.SR309", "hedgeCode": "CZCE.SR309"},
-      {"expiry": 202701, "underlyingCode": "CZCE.SR701", "hedgeCode": "CZCE.SR701"}] }
+      {"expiry": 202609, "enable": true, "underlyingCode": "CZCE.SR309", "hedgeCode": "CZCE.SR309"},
+      {"expiry": 202701, "enable": true, "underlyingCode": "CZCE.SR701", "hedgeCode": "CZCE.SR701"}] }
 ```
 
 **股指期权（指数定价 + 期货分月对冲）**：
@@ -485,8 +507,8 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 { "exchange": "CFFEX", "futuresProduct": "IF",
   "underlyingCode": "CFFEX.000300", "underlyingType": "index",
   "expiries": [
-      {"expiry": 202607, "hedgeCode": "CFFEX.IF2607"},
-      {"expiry": 202608, "hedgeCode": "CFFEX.IF2608"}] }
+      {"expiry": 202607, "enable": true, "underlyingCode": "CFFEX.000300", "hedgeCode": "CFFEX.IF2607"},
+      {"expiry": 202608, "enable": true, "underlyingCode": "CFFEX.000300", "hedgeCode": "CFFEX.IF2608"}] }
 ```
 
 ### delta 对冲（delta_hedge）
@@ -565,8 +587,9 @@ p50≈40-43µs / p95≈55-130µs（`-O3 -march=x86-64-v3` 库， dropsDelta=0）
 |------|------|
 | `run_option_replay.sh` | 一键回放：取数（缺数据时）→ DSB 校验 → 注入 basefiles → `libWtOptionCore.so` 漂移自动刷新（byte 比较，防 ABI 错位）→ WtBtRunner → **运行时 error 分类门禁** → **golden 结构基线比对（`GOLDEN=1`）** → 延迟指标提取 |
 | `golden_extract.sh` + `golden/` | 结构集合抽取与基线文件（default / scan_norand 各 59 行；`GOLDEN=write` 再基线，独立提交纪律） |
-| `configbt_option_replay.yaml` | 默认回放配置（归因关闭） |
-| `configbt_option_replay_attr.yaml` | 归因开启变体（`YAML=configbt_option_replay_attr.yaml` 选用） |
+| `configbt_option_replay.yaml` / `_attr` / `_scan` / `_scan_norand` / `_ui` | 存量回放配置（均已补齐 12-07 强校验所需的 `expiries[].underlyingCode/hedgeCode` 与显式 sticky） |
+| `configbt_option_replay_signals.yaml` / `_signals_scan` / `_signals_fskew_on` / `_legacy_clean` | `AlphaMode::Signals` 信号链回放（生产镜像 / 开扫描器 / 故意开 FrontFutSkew 验 cap / legacy 对照），含 `AlphaStats` 每信号贡献归因 |
+| `configbt_option_replay_inline.yaml` / `_async_det.yaml` | AEP 内联确定性回放（`aepInline: true` + `error_rate: 0`，单日窗口，双跑 `trades.csv` 逐字节一致）与异步对照 |
 | `fetch_option_ticks.sh` | 服务器侧取数管道（KS/MinIO tar → 服务器环回拉取+转换 → 分块拉回），含外网数据面故障绕行 |
 | `gen_basefiles.py` | 生成 replay basefiles：SHFE 期权挂 `{prod}_o` 独立品种（category=2）+ 标的期货 + 期权链合约条目 |
 | `replay_common/` | 生成的 basefiles（commodities/contracts/fess/sessions/holidays/hots） |
@@ -593,6 +616,14 @@ p50≈40-43µs / p95≈55-130µs（`-O3 -march=x86-64-v3` 库， dropsDelta=0）
   载荷时钟驱动的动作序列。
 
 纪律：基线更新只允许 `GOLDEN=write` 独立提交并注明行为变化原因；抽取归一化规则变更视同基线变更。
+
+**回放已知伪影与适用边界（2026-12-12 实证，详见 `analysis/signal-coupling-review-and-replay-2026-12-12.md` §7）**：
+
+- **golden 仅覆盖结构层**：session 停复、flatten ARM、tick 计数、readiness 汇总、AEP dropsDelta、QuoteDuty 形状；**不能证明报价数值或成交经济性不变**（默认回放 YAML 无 `signals.alpha` 段时走 `Legacy` 分支）。
+- **FillPriceChecker 在回放中易误触发 Panic**：`HftMocker`（`use_newpx: false`）按对手价成交，成交价偏离发单价 >0.5% 即触发 `fill_price_deviation` Panic 且状态机拒绝降级，导致后续交易日 `orders=0`；信号/A-B 回放需设 `panic.enable_fill_price_checker: false`。
+- **异步模式存在结构性不确定性**：同配置重复运行 orders/fills/期末资金差异巨大；`aepInline: true`（须 `error_rate: 0`）可令 `trades.csv` 逐字节复现，但 `QuoteStatistics` 计数仍有小幅漂移（`tick.updateTime` 取墙钟等残余源）。
+- **行情新鲜度门与撤单看门狗伪影**：回放中 `tick.updateTime` 为墙钟 → stale-feed 门恒真；OQM 看门狗用仿真时钟，压缩回放里 `cancel_ack_timeout_ms` 必然先于 ack 到达 → `cancel ack stuck` 属回放伪影。
+- **PnL 不可用于标定 `PnlLimit`**：回测无柜台快照导致 PnL 口径与实盘相差数百万；`AlphaDiag` 已补充按事件时钟刷新的 `AlphaStats`（`setAlphaStatsIntervalSec`，默认 300s）用于每信号贡献归因。
 
 **回放要点**：
 
@@ -652,40 +683,42 @@ p50≈40-43µs / p95≈55-130µs（`-O3 -march=x86-64-v3` 库， dropsDelta=0）
 
 ### 构建
 
+> ⚠️ **drvfs/WSL 纪律**：`/mnt/d` 时间戳不可靠，增量编译可能产出混合布局 `.o`（玄学运行时故障）。发布/排障必须在 **Linux 原生 ext4** 全量构建：
+> ```bash
+> git archive HEAD src | tar -x -C ~/wt_rel_src --strip-components=1
+> cmake ~/wt_rel_src -B ~/build/wt_rel -DCMAKE_BUILD_TYPE=Release
+> cmake --build ~/build/wt_rel -j$(nproc)
+> cd ~/build/wt_rel/WtOptionCore && ctest --output-on-failure -j4
+> ```
+
+发行构建使用 `-O3 -march=x86-64-v3 -flto -fno-math-errno`（避免 `-march=native` 换机 SIGILL）。
+**`-Wall -Wextra -Wshadow -Wmisleading-indentation` 已在库目标启用**（框架头 `-isystem`、`-Wno-unused-parameter`），改动文件须保持零告警。
+前端检查（⚠️ 根 `tsconfig` 为 project-references 壳，裸 `tsc --noEmit` 不检查任何文件）：`cd ui/optiontrader-ui/frontend && npm run check`（`tsc -b` + `vitest run` + `check_protocol_sync.py`）。
+
+### 部署与插件边界
+
+```
+hft/libWtOptionCore.so        ← WtRunner / WtBtRunner 的 strategies.hft[] 加载
+```
+
+- **ABI 门禁**：configure 期对 `OPTION_CORE_HEADERS`（120 个头）计算 SHA256 注入 `.so` 与测试二进制；`scripts/check_abi_headers.py` 守护头文件传递闭包。⚠️ 改头文件后必须**重新 configure + 全量重编 `.so` 与全部 `test_*`**（configure 期冻结为已知待改项 A2）。
+- **符号边界**：`.so` 不链接 `WtCore`；当前存在 2 个硬未定义符号 `WTSCfgLoader::load_from_file / load_from_content`（定义于静态库 `WTSUtils`），靠宿主进程导出兜底（待改项 A3，CI 宜加 `ldd -r` 检查）。
+
+### 单元测试（CTest 27/27）
+
 ```bash
-cd src/build_all && cmake .. && make -j$(nproc) WtOptionCore     # 共享库
-make -j$(nproc) WtBtRunner                                        # 回测 runner
+cd ~/build/wt_rel/WtOptionCore && ctest --output-on-failure -j4
 ```
 
-发行构建使用 `-march=x86-64-v3`（避免 `-march=native` 换机 SIGILL），`-O3 -flto`。
-**`-Wall -Wextra` 已在库目标全量启用、自有代码告警清零**（2026-11-13；框架头 `-isystem`、
-`-Wno-unused-parameter` 的豁免理由见 CMakeLists 注释）——新增代码不允许引入警告。
-
-### 部署
-
-```
-hft/libWtOptionCore.so        ← WtRunner/WtBtRunner 的 strategies.hft[] 加载
-                                （回放脚本按 byte 比较自动从 build 输出刷新，防 ABI 错位）
-```
-
-插件边界：公共头文件只依赖 `Includes/*`；`libWtOptionCore.so` 无 `Wt*` 未定义符号、不 link WtCore。
-
-### 单元测试（CTest 7/7）
-
-```bash
-ctest --test-dir src/build_all/WtOptionCore --output-on-failure
-```
-
-| 测试 | 覆盖 |
+| 分组 | 测试目标（27 个注册 CTest） |
 |------|------|
-| test_ctg_ranking | check_markets/市场模型/EMA/Greeks/update_types（⚠️ 文件头声明的 ranking/TPS 本体无直测——审计 v2 记录的测试债务，T2-C 补） |
-| test_enhancements | 过滤器/持仓/偏离/风控/OQM |
-| test_scanners | 工厂/生命周期/9 类信号/参数/GARCH/协调器 |
-| test_async_event_processor | 双队列/背压/去重/异常兜底 |
-| test_hedge_coordinator | delta 对冲决策/冷却/在途 |
-| test_stress | StressAnalyzer 情景压力 |
-| test_command_handlers | STOP/PANIC/QMODE/ORDER/CANCEL |
-| test_replay_benchmark | 合成延迟基线（手工运行，未注册 CTest） |
+| 配置与装配 | `test_config_schema`、`test_pricer_config_equiv`、`test_oqm_config_loader`、`test_strategy_composer`、`test_expiry_hotpush`、`test_param_registry`、`test_hotparam_store`、`test_hotparam_sanity` |
+| 报价/风控/订单 | `test_enhancements`、`test_live_pressure_fixes`、`test_ctg_ranking`*、`test_ctg_purge`、`test_ctg_retry_closure`、`test_combo_residual`、`test_order_gateway`、`test_order_journal`、`test_risk_signals`、`test_stress`、`test_hedge_coordinator`、`test_hedge_ctx_alloc`、`test_pnl_checkpoint` |
+| 信号与预测 | `test_alpha_architecture`、`test_signal_predictor_config` |
+| 扫描器/事件/UI | `test_scanners`、`test_async_event_processor`、`test_command_handlers`、`test_uibridge` |
+
+\* `test_ctg_ranking` 文件头自称覆盖 CTG 排序/TPS，实际 7 个用例为 `check_markets`/MultiMarket/depth/EMA/Greeks 等，排序与 TPS 本体直测仍待补（C2）。
+另有 2 个仅构建不注册：`test_replay_benchmark`（延迟 harness）、`test_ema_slope_calibration`（数据标定）。
 
 ### 端到端回测
 
@@ -752,12 +785,18 @@ src/WtOptionCore/
 ├── CommandBus.h                        # 指令总线
 ├── ConfigValidator.h                   # 启动配置校验
 │
-├── Scanners/                           # 9 类扫描器
-├── Signals/                            # Alpha + Risk 信号 + 工厂
+├── StrategyComposer.* / ComponentCatalog.h / ComponentSchemas.h  # 装配根、非单例目录、组件 schema 单一权威
+├── ChannelRecoveryController.h / HedgeController.h / SignalHost.h / QuotePipelineHost.h  # 生命周期/对冲/信号/报价管线组件
+├── ParamRegistry.* / HotParamStore.h     # 热参注册表与持久化（两段式应用）
+├── UiBridge.* / UiSnapshotBuilder.* / UiSnapshotView.h  # 回环 JSON Lines UI 桥（worker 构建快照、IO 线程编码）
+├── OrderJournal.h / BatchQuoteValidator.h / TelemetryBus.h  # 订单日志对账 / 整批风控否决 / 遥测水位
+│
+├── Scanners/                           # 9 类扫描器（4 类共享 EdgeScannerBase）
+├── Signals/                            # 7 Alpha + 2 Risk 信号、方向预测器、信号工厂
 ├── config/                             # option_strategy_prod_cu.yaml（受控生产模板）/ option_strategy_full.json（advanced.json 勿照抄）
 ├── replay/                             # 端到端回测工具链（取数/basefiles/配置/golden 基线）
-├── tests/                              # 8 个自研断言宏测试（无 GoogleTest 框架；7 注册 CTest + 1 手工 benchmark）
-└── analysis/                           # 诊断报告与分阶段修复记录（18 份，含 project-audit-2026-11-13 v2）
+├── tests/                              # 29 个自研断言宏测试源文件（27 注册 CTest + 2 手工 harness）
+└── analysis/                           # 源码审计、专项复核、回放归因与上线验收记录
 ```
 
 ---
@@ -788,3 +827,17 @@ src/WtOptionCore/
 | 11-12 | timer/会话调度可靠性 | timer 走 trader 队列（control 类永不丢弃）；B4/flatten 电平触发 + 启动对账；timer 载荷秒级化（修跨午夜非单调） |
 | 11-13 | 全面审计 v2 + T0/T1 | scanner 限额决策门、`.so` 漂移自动刷新、AEP session 指标（+CSV sidecar）、BCI 去键化、**ExpiryData 墙钟 HHMMSS 修复**（日内 T 衰减此前从未生效）、combo 超时配置化 + A/B、`-Wall -Wextra` 零告警 |
 | 11-13 | golden 结构基线（批次 A） | `GOLDEN=1` 行为差异 exit 1；写基线当天抓到两个误判为结构性的分子通道（成交层实时交错泄漏、disarmed 多转移）——后续 T2 重构的门禁 |
+| 12-10 ~ 12-12 | 配置组合治理 + 源码审计止血 | `ComponentSchemas.h` 单一权威；4 个 P0 修复（压力 vega ×100、纯日盘跨日时钟、`FUTQMODE off` 撤单、期货 `max_qsize`）；Toxicity 两处恒假修复；`-Wshadow -Wmisleading-indentation` |
+| 12-12 ~ 12-13 | 信号批缓存/健康门 + 回放加固 | `SignalScope` 批缓存 + `SignalHealth`（N1–N4）；删除遗留 `Predictor.h`；S0-4 单腿净持仓平仓 + S0-9 受限重试加固；`aepInline` RTTI 硬门禁；全量上线生产（见下节） |
+
+---
+
+## 生产部署与运维
+
+生产环境（`ubuntu@129.211.5.54`）的标准发布、回滚、巡检与故障处置流程详见 **[`docs/OPTION_OPS_MANUAL.md`](../../docs/OPTION_OPS_MANUAL.md)**。核心纪律：
+
+1. **构建**：仅用 Linux 原生 ext4 从干净提交全量构建（`git archive HEAD src`），跑通 CTest + ABI 头检查 + 前端 `npm run check`；
+2. **配置**：先拉取线上 `config.yaml` 做语义级 diff（严禁用本地模板直接覆盖线上热调参数），经 `check_yaml_dupkeys.py` 与新版 `run_config_validator` 双检（`errors=0 warnings=0 unknown=0`）；
+3. **发布**：先备份（`.bak-YYYYMMDD-...`）→ 上传 `.so.new` 预检 → 原子 `mv` 晋升 → 官方 `wt_restart_option.sh` 重启 → `start_ui.sh stop/start` 重启中间件；
+4. **验收**：核对进程 PID、`.so` md5、`ConfigDiagnostics summary`（schema walk 与 OQM 均 0 unknown）、`Alpha mode` / `Effective OQM cfg`、8710/8002 端口、无 PANIC/ERROR，且 `WtRunnerFutu`（`WtUftRunner`）不受影响；
+5. **灰度**：报价/执行行为变更可通过 `pricer.quoting.sticky_base`、`orderManager.*.enable_send_fail_retry`、`scannerThrottle.comboUnwindOnFail` 分批启用（见配置指南 Batch A / B 对照表）。
