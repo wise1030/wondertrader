@@ -10,9 +10,11 @@
 ### 1.1 公网直连（推荐，服务器已配置）
 
 ```
-首次（种 cookie）：  http://129.211.5.54:8002/?token=<运维告知的 token>
+首次（种 cookie）：  http://129.211.5.54:8002/?token=ws-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 之后（直接收藏）：  http://129.211.5.54:8002
 ```
+
+> ⚠️ **不要带尖括号 `< >`**：`token=` 后只填 token 字符串本身（如 `ws-aimY...`，以服务器 `middleware.env` 中 `WTOPTION_UI_TOKEN` 为准）。若把占位符的 `<` `>` 一起复制进 URL（变成 `?token=%3Cws-...%3E`），鉴权必然失败并返回 **HTTP 403**。
 
 - token 仅首次需要；cookie 有效期 7 天，过期后再带一次 token 即可。
 - 无 token 直接打开会显示 `unauthorized`（HTTP 403），属正常拦截。

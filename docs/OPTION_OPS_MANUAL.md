@@ -227,7 +227,7 @@ $SSH "set -e
 | `quoting` 粘性消失、价差异常收窄 | `pricer.quoting:` 块存在但漏写 `sticky_base` / `improve_retreat_ratio`（缺键取 0.0） | 显式补齐 `0.5 / 3.0` 并校验重启 |
 | `expiries missing underlyingCode: YYYYMM` | 12-07 强校验：`future` 类型必须逐月显式指定定价标的 | 为该 expiry 补 `underlyingCode` 与 `hedgeCode` |
 | `aepInline=true REJECTED` | 生产误配回测内联开关 | 从生产配置删除 `aepInline`（代码已自动保持异步 worker，无需紧急处理） |
-| 页面 `disconnected` / HTTP 403 | 未种 token cookie / 旧标签页失效 / `:8002` 进程退出 | 按 [`USER-MANUAL.md` §1](../ui/optiontrader-ui/docs/USER-MANUAL.md) 带 `?token=` 重开；检查 `ui_middleware_guard.sh` |
+| 页面 `disconnected` / HTTP 403 | 未种 token cookie / **URL 把占位符尖括号 `< >` 也复制进了 `?token=%3C...%3E`** / 旧标签页失效 / `:8002` 进程退出 | 按 [`USER-MANUAL.md` §1](../ui/optiontrader-ui/docs/USER-MANUAL.md) 带**不带尖括号**的 `?token=ws-...` 重开（对照 `middleware.env` 的 `WTOPTION_UI_TOKEN`）；检查 `ui_middleware_guard.sh` |
 
 ---
 
