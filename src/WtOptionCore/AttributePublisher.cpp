@@ -84,18 +84,23 @@ bool AttributePublisher::publish(double now)
 
     // Portfolio risk summary
     double portDelta = 0, portVega = 0, portGamma = 0;
+    double pfDelta = 0, futDelta = 0;
     if (m_risk) {
         const OptionGreeks& g = *m_risk->getPositionGreeks();
         portDelta = g.delta();
         portVega = g.vega();
         portGamma = g.gamma();
+        pfDelta = m_risk->getPortfolioDelta();
+        futDelta = pfDelta - portDelta;
     }
 
-    // Publish summary via structured log
+    // Publish summary via structured log.  Keep `delta` as the option-leg
+    // delta for backward compatibility, but expose the portfolio/hedge split
+    // explicitly so operators never mistake option-only delta for total delta.
     WTSLogger::log_by_cat("om_quote", LL_INFO,
-        "ATTRS: opt={} fut={} sides={} delta={:.2f} vega={:.2f} gamma={:.6f}",
+        "ATTRS: opt={} fut={} sides={} delta={:.2f} pfDelta={:.2f} futDelta={:.2f} vega={:.2f} gamma={:.6f}",
         m_activeOptions, m_activeFutures, m_activeSides,
-        portDelta, portVega, portGamma);
+        portDelta, pfDelta, futDelta, portVega, portGamma);
 
     // Publish per-option attributes (only if priced and enabled)
     for (const auto& [code, a] : m_optAttrs) {

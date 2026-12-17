@@ -51,7 +51,12 @@ export const ExpiryBoard: React.FC<{
     const t = e.greeks?.theta ?? null;
     const v = e.greeks?.vega ?? null;
     const dMoney = d != null && fwd > 0 ? d * fwd : d;
-    return { e, d, dMoney, g, t, v };
+    // Per-expiry net delta includes the exclusive futures hedge leg; the
+    // board TOTAL row must match the portfolio (option + hedge) view.
+    const legD = e.und?.undDelta ?? 0;
+    const dNet = (d ?? 0) + legD;
+    const dNetMoney = fwd > 0 ? dNet * fwd : dNet;
+    return { e, d, dMoney, dNet, dNetMoney, g, t, v };
   }), [expiries]);
 
   const thr = snapshot?.hedgeDeltaThreshold ?? 0;
@@ -72,7 +77,7 @@ export const ExpiryBoard: React.FC<{
             <th className="border border-gray-200 px-1 text-right">fwd</th>
             <th className="border border-gray-200 px-1 text-right">atmVol</th>
             <th className="border border-gray-200 px-1 text-right" title="ATM market bid-ask spread in vol units — mean of (ask-bid)/vega over delta 0.15-0.5 options (ported from source OptionPricer, live-computed on the slow reprice cadence). Liquidity / market-making edge gauge; 1.0 = big-number marker (no valid samples yet)">sprd</th>
-            <th className="border border-gray-200 px-1 text-right" title="Δ × forward = CNY notional (delta itself is in underlying units)">$Δ</th>
+            <th className="border border-gray-200 px-1 text-right" title="net Δ (option + exclusive hedge leg) × forward = CNY notional; TOTAL = portfolio pfDelta × front forward">$Δ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted gamma (raw, not dollar gamma)">Γ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted theta (CNY/day)">Θ</th>
             <th className="border border-gray-200 px-1 text-right" title="position-weighted vega">ν</th>
@@ -84,7 +89,7 @@ export const ExpiryBoard: React.FC<{
           </tr>
         </thead>
         <tbody>
-          {rows.map(({ e, d, dMoney, g, t, v }, i) => {
+          {rows.map(({ e, d, dMoney, dNet, dNetMoney, g, t, v }, i) => {
             const isSel = e.expiry === selected;
             const und = e.und;
             const gammaActive = g != null && Math.abs(g) > 1e-9;
@@ -94,7 +99,7 @@ export const ExpiryBoard: React.FC<{
             // must use the same quantity, else a fully-hedged month shows
             // red.  undDelta = hedge lots x contract size (underlying units).
             const legD = und?.undDelta ?? 0;
-            const dTot = (d ?? 0) + legD;
+            const dTot = dNet;
             const over = thr > 0 && Math.abs(dTot) > thr;
             const nearExp = e.daysToExpiry >= 0 && e.daysToExpiry <= 2;
             const rowCls = over && gammaActive ? 'bg-red-100'
@@ -118,8 +123,8 @@ export const ExpiryBoard: React.FC<{
                     live in SetParamPanel hot-param management). */}
                 <td className="border border-gray-200 px-1 text-right">{fmt(e.atmVolSprd, 4)}</td>
                 <td className="border border-gray-200 px-1 text-right"
-                    title={`Δ ${fmt(d, 2)} underlying units × fwd ${fmt(e.fwd)} = ${fmt(dMoney)} CNY`}>
-                  {fmt(dMoney)}
+                    title={`Δopt ${fmt(d, 2)} + Δhedge ${fmt(legD, 2)} = Δnet ${fmt(dNet, 2)} underlying units × fwd ${fmt(e.fwd)} = ${fmt(dNetMoney)} CNY (Δopt-only $Δ = ${fmt(dMoney)})`}>
+                  {fmt(dNetMoney)}
                 </td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(g, 3)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(t)}</td>
@@ -187,22 +192,23 @@ export const ExpiryBoard: React.FC<{
             risk summary and must stay pinned at the bottom). */}
         <tfoot className="sticky bottom-0 z-10">
           {rows.length > 1 && (() => {
-            const sD = rows.reduce((a, r) => a + (r.dMoney ?? 0), 0);
             const sDelta = rows.reduce((a, r) => a + (r.d ?? 0), 0);
             const sG = rows.reduce((a, r) => a + (r.g ?? 0), 0);
             const sT = rows.reduce((a, r) => a + (r.t ?? 0), 0);
             const sV = rows.reduce((a, r) => a + (r.v ?? 0), 0);
-            // TOTAL breach uses pfDelta (option + futures-hedge delta — the
-            // exact quantity the hedger compares with the threshold), with
+            // TOTAL breach/display uses pfDelta (option + futures-hedge delta —
+            // the exact quantity the hedger compares with the threshold), with
             // the option-only sum as fallback for pre-round-2 snapshots.
             const pfD = snapshot?.greeks?.pfDelta ?? sDelta;
             const pfG = snapshot?.greeks?.gamma ?? sG;
+            const frontFwd = rows[0]?.e.fwd ?? 0;
+            const pfMoney = frontFwd > 0 ? pfD * frontFwd : pfD;
             const totalOver = thr > 0 && Math.abs(pfD) > thr && Math.abs(pfG) > 1e-9;
             return (
               <tr className={`font-bold ${totalOver ? 'bg-red-100' : 'bg-gray-100'}`}
-                  title={`portfolio Δ ${fmt(pfD, 2)} (option ${fmt(sDelta, 2)} + hedge) vs threshold ${fmt(thr, 1)}`}>
+                  title={`portfolio Δpf ${fmt(pfD, 2)} (Δopt ${fmt(sDelta, 2)} + Δfut ${fmt(pfD - sDelta, 2)}) × front fwd ${fmt(frontFwd)} = ${fmt(pfMoney)} CNY; threshold ${fmt(thr, 1)}`}>
                 <td className="border border-gray-200 px-1" colSpan={6}>TOTAL</td>
-                <td className="border border-gray-200 px-1 text-right">{fmt(sD)}</td>
+                <td className="border border-gray-200 px-1 text-right">{fmt(pfMoney)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sG, 3)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sT)}</td>
                 <td className="border border-gray-200 px-1 text-right">{fmt(sV)}</td>

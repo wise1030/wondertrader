@@ -2084,6 +2084,55 @@ void test_trading_state_flags() {
 }
 
 // ============================================================================
+// 2026-12-17 P0: syncPositions must keep OptionRiskData position in lockstep
+// with the authoritative PositionBook (lazy OTD/RiskData created after the
+// first broker snapshot used to leave Greeks at 0 until the next snapshot).
+// ============================================================================
+void test_position_sync_updates_option_risk() {
+    std::cout << "=== test_position_sync_updates_option_risk ===" << std::endl;
+
+    auto grid = std::make_shared<OptionGrid>("cu", "SHFE.cu.2612", nullptr, nullptr);
+    grid->setExpiryOwnUnderlying(202612, "SHFE.cu.2612");
+    auto od = grid->createOption("SHFE.cu2612.C.100000");
+    ASSERT_TRUE(od != nullptr);
+    auto risk = std::make_shared<OptionRisk>(grid);
+    auto otg = std::make_shared<OptionTradingGrid>(grid);
+    otg->setPositionRisk(risk);
+    auto ed = grid->getExpiryData(202612);
+    ASSERT_TRUE(ed != nullptr);
+    otg->onAddExpiry(ed);
+    otg->onAddOption(od);
+
+    auto otd = otg->getTradingData("SHFE.cu2612.C.100000");
+    ASSERT_TRUE(otd != nullptr);
+    auto rd = otd->getOptionRiskData();
+    ASSERT_TRUE(rd != nullptr);
+    ASSERT_EQ(rd->getPosition(), 0);
+
+    // Simulate a broker snapshot that arrived before the lazy RiskData was
+    // created: syncPositions must copy the book position into RiskData.
+    PositionBook book;
+    book.onBrokerPosition("SHFE.cu2612.C.100000", true, 0, 0, 3, 3);
+    QuotePipelineHost::PositionSyncCtx pc;
+    pc.traderCtxValid = true;
+    pc.positionBook = &book;
+    pc.grid = grid.get();
+    pc.otg = otg.get();
+    pc.risk = risk.get();
+    QuotePipelineHost::syncPositions(pc);
+    ASSERT_EQ(rd->getPosition(), 3);
+    ASSERT_TRUE(std::fabs(od->getPosition() - 3.0) < 1e-9);
+
+    // Subsequent fill / position change must also propagate to RiskData.
+    book.clearAll();
+    book.onBrokerPosition("SHFE.cu2612.C.100000", false, 0, 0, 2, 2);
+    QuotePipelineHost::syncPositions(pc);
+    ASSERT_EQ(rd->getPosition(), -2);
+
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
 // R-P0: dynamically discovered option/future OQMs receive strategy wiring
 // ============================================================================
 void test_dynamic_otg_wiring() {
@@ -4707,6 +4756,7 @@ int main() {
     test_multi_expiry_underlying_isolation();
     test_expiry_intraday_fraction_sim_clock();
     test_session_quotable_zone();
+    test_position_sync_updates_option_risk();
     test_dynamic_otg_wiring();
     test_otg_gateway_senders();
     test_time_service_midnight_rollover();

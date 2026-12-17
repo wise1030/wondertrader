@@ -2470,6 +2470,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             pc.positionBook = &_positionBook;
             pc.grid = _grid.get();
             pc.otg = _otg.get();
+            pc.risk = _risk.get();
             wt_option::QuotePipelineHost::syncPositions(pc);
         }
 

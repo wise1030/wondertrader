@@ -424,6 +424,7 @@ public:
         PositionBook* positionBook = nullptr;
         OptionGrid* grid = nullptr;
         OptionTradingGrid* otg = nullptr;
+        OptionRisk* risk = nullptr;   // 2026-12-17: sync OptionRiskData positions too
     };
 
     /// Sync broker-restored positions to OptionData and the option/future
@@ -441,6 +442,21 @@ public:
                     auto otd = c.otg->getTradingData(code);
                     if (otd && otd->getQuoteManager())
                         otd->getQuoteManager()->setPosition(static_cast<int32_t>(pos));
+                    // 2026-12-17 P0: keep OptionRiskData position in lockstep
+                    // with the authoritative position book.  Previously only
+                    // on_position() set it (and only if RiskData already
+                    // existed); lazy OTD/RiskData creation after the first
+                    // broker snapshot left Greeks at 0 until the next 30s
+                    // snapshot (observed 12-17 10:44 restart and 00:58:04).
+                    if (otd) {
+                        auto rd = otd->getOptionRiskData();
+                        if (!rd && c.risk) rd = c.risk->get(code);
+                        if (rd) {
+                            const int32_t ipos = static_cast<int32_t>(pos);
+                            if (rd->getPosition() != ipos)
+                                rd->setPosition(ipos);
+                        }
+                    }
                 }
             } else if (c.otg) {
                 // Broker snapshots may describe hedge/future instruments that
@@ -448,6 +464,8 @@ public:
                 auto utd = c.otg->getUnderlyingTradingData(code);
                 if (utd && utd->getQuoteManager())
                     utd->getQuoteManager()->setPosition(static_cast<int32_t>(pos));
+                if (utd && c.risk)
+                    c.risk->setHedgePosition(code, static_cast<int32_t>(pos));
             }
         }
     }

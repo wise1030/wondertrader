@@ -11,10 +11,16 @@ export const GreeksPnlBar: React.FC = () => {
     const pnlColor = (v: number | null | undefined) =>
         v == null ? 'text-gray-400' : v > 0 ? 'text-green-600' : v < 0 ? 'text-red-600' : 'text-gray-700';
 
+    const optDelta = g?.delta ?? null;
+    const pfDelta = g?.pfDelta ?? null;
+    const futDelta = optDelta != null && pfDelta != null ? pfDelta - optDelta : null;
+
     return (
         <div className="flex items-center gap-5 px-3 py-1 bg-white border border-gray-200 rounded text-[11px]">
             <span className="font-semibold text-gray-500">Greeks</span>
-            <span>Δ <b>{fmt(g?.delta)}</b></span>
+            <span title="组合 delta = 期权腿 delta + 期货对冲腿 delta (OptionRisk::getPortfolioDelta)">Δ组合 <b>{fmt(pfDelta)}</b></span>
+            <span className="text-gray-500" title="期权腿 delta (仅期权持仓，不含期货对冲)">Δopt <b>{fmt(optDelta)}</b></span>
+            <span className="text-gray-500" title="期货对冲腿 delta (pfDelta - option delta)">Δfut <b>{fmt(futDelta)}</b></span>
             <span>Γ <b>{fmt(g?.gamma, 4)}</b></span>
             <span>ν <b>{fmt(g?.vega)}</b></span>
             <span>νTW <b>{fmt(g?.vegaTW)}</b></span>
