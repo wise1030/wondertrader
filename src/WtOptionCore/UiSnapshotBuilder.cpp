@@ -420,15 +420,21 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     // T5.5 (remediation): suspect checkpoint PnL contracts (UI warn-worthy).
     w.key("pnlUnreconciled"); w.Uint(v.pnlUnreconciled);
     w.key("downtimeSuspect"); w.Uint(v.pnlDowntimeSuspect);   // Ch.19 #5
-    // 2026-12-17 P0: PnL seed-gate observability
+    w.EndObject();
+    // 2026-12-17 P0: PnL seed-gate observability (top-level risk fields —
+    // HealthPanel/types read risk.riskSeedPending etc.)
     w.key("riskSeedPending"); w.Uint(v.riskSeedPending);
     w.key("riskSeedTimedOut"); w.Uint(v.riskSeedTimedOut);
     w.key("pnlDegraded"); w.Bool(v.pnlDegraded);
     w.key("greeksDegraded"); w.Bool(v.greeksDegraded);
-    w.EndObject();
     // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
     w.key("guardNotOk"); w.Uint(v.guardNotOk);
     w.key("guardTotal"); w.Uint(v.guardTotal);
+    // 2026-12-17: OQM cancel-ack stuck observability (freeze is fail-safe)
+    w.key("oqmCancelStuck"); w.Uint(v.oqmCancelStuck);
+    w.key("oqmCancelPending"); w.Uint(v.oqmCancelPending);
+    w.key("oqmStuckMaxSec"); w.Double(v.oqmStuckMaxSec);
+    w.key("oqmStuckCodes"); w.String(v.oqmStuckCodes.c_str());
     w.key("ordersSent"); w.Uint(v.ordersSent);
     {   // P1 batch-4.3 per-source buckets
         w.key("liveByTag"); w.StartArray();

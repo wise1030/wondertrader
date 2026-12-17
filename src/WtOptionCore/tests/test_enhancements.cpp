@@ -978,11 +978,15 @@ void test_oqm_cancel_timeout() {
     now = 2.4;
     oqm.updateOrders(empty, false);          // exhausted -> stuck
     ASSERT_TRUE(oqm.isCancelStuck());
+    ASSERT_TRUE(oqm.getCancelStuckSince() > 0.0);
+    ASSERT_EQ(oqm.cancelPendingCount(), 2u);
 
     // A terminal callback clears the latch and allows quoting again.
     oqm.onOrderStatusChange(700, true, 1, 1, 50.0, true);
     oqm.onOrderStatusChange(701, false, 1, 1, 51.0, true);
     ASSERT_TRUE(!oqm.isCancelStuck());
+    ASSERT_EQ(oqm.getCancelStuckSince(), 0.0);
+    ASSERT_EQ(oqm.cancelPendingCount(), 0u);
 
     std::cout << "  PASS" << std::endl;
 }

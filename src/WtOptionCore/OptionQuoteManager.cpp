@@ -55,7 +55,7 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     }
 
     if (m_cancelStuck) {
-        if (now - m_lastCancelStuckLog > 5.0) {
+        if (now - m_lastCancelStuckLog > 30.0) {
             m_lastCancelStuckLog = now;
             WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "OQM: {} cancel ack stuck (retries exhausted), suppressing new orders", m_code);
@@ -658,7 +658,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
         // A late terminal for a TTL-erased old id only proves that id is dead.
         // Keep frozen if other swept ids are still unknown-live.
         if (m_cancelStuck && presumedDeadCount() == 0)
-            m_cancelStuck = false;
+            clearCancelStuck();
     }
 
     if (found) {
@@ -668,7 +668,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
         // Only unfreeze when every swept/unknown-live id has reached a
         // terminal.  An UnTrd ack for one id must not expose remaining layers.
         if (presumedDeadCount() == 0)
-            m_cancelStuck = false;
+            clearCancelStuck();
         rebuildOrderMarketTracker();
 
         // QuoteStatistics: all stats driven by callbacks (no hot-path overhead)
@@ -749,7 +749,7 @@ bool OptionQuoteManager::onOrderRejected(uint32_t localid)
             [](const OrderState& o) { return !o.active; }), orders.end());
     }
     if (presumedDeadCount() == 0)
-        m_cancelStuck = false;
+        clearCancelStuck();
     rebuildOrderMarketTracker();
 
     if (m_quoteStats)
@@ -989,7 +989,7 @@ void OptionQuoteManager::resetGuards() {
     m_sendFailPending = false;
     m_sendFailStreak = 0;
     m_sendFailExhausted = false;
-    m_cancelStuck = false;
+    clearCancelStuck();
     m_cancelSoftLogged = false;
     WTSLogger::log_by_cat("om_quote", LL_INFO,
         "OQM: {} guards reset (channel ready) — day counters kept (cancels={}, newOrders={})",
@@ -1086,6 +1086,13 @@ void OptionQuoteManager::dumpCountersCsv(const std::string& path) const
         << m_position << '\n';
 }
 
+uint32_t OptionQuoteManager::cancelPendingCount() const {
+    uint32_t n = 0;
+    for (const auto& o : m_bidOrders) if (o.active && o.cancelPending) ++n;
+    for (const auto& o : m_askOrders) if (o.active && o.cancelPending) ++n;
+    return n;
+}
+
 bool OptionQuoteManager::sendCancelById(uint32_t localid) {
     if (!m_cancelOrder) return false;
     const bool sent = m_cancelOrder(localid);
@@ -1145,6 +1152,7 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
                     m_cfg.cancel_max_retries, o.localid);
             } else if (!m_cancelStuck) {
                 m_cancelStuck = true;
+                if (m_cancelStuckSince <= 0) m_cancelStuckSince = now;
                 sweep_needed = true;
             }
         }
@@ -1155,6 +1163,7 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
         // frozen until a terminal callback arrives.
         sendCancelAll();
         m_cancelStuck = true;
+        if (m_cancelStuckSince <= 0) m_cancelStuckSince = now;
         WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "OQM: {} cancel ack lost after {} retries, cancelAll sweep issued; instrument frozen",
             m_code, m_cfg.cancel_max_retries);
@@ -1162,7 +1171,7 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
     // A swept order can still be unknown-live after its cancelPending flag is
     // cleared.  Do not let a quiet cancel watchdog (or an UnTrd ack for one
     // order) unfreeze the contract while other swept ids lack terminals.
-    if (!any_pending && presumedDeadCount() == 0) m_cancelStuck = false;
+    if (!any_pending && presumedDeadCount() == 0) clearCancelStuck();
 }
 
 uint32_t OptionQuoteManager::sendCancelAll() {

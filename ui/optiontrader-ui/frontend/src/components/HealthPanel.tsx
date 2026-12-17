@@ -59,8 +59,8 @@ export const HealthPanel: React.FC = () => {
     const riskSig = signalSummaryText(sigs, 'risk');
     const pr = st?.predictor;
 
-    const Item: React.FC<{ k: string; v: React.ReactNode; warn?: boolean }> = ({ k, v, warn }) => (
-        <div className="flex justify-between gap-2">
+    const Item: React.FC<{ k: string; v: React.ReactNode; warn?: boolean; title?: string }> = ({ k, v, warn, title }) => (
+        <div className="flex justify-between gap-2" title={title}>
             <span className="text-gray-500">{k}</span>
             <span className={warn ? 'text-red-600 font-bold' : 'font-mono'}>{v}</span>
         </div>
@@ -97,6 +97,9 @@ export const HealthPanel: React.FC = () => {
                 <Item k="risk severity" v={fmt(risk?.severity, 2)} warn={!!risk && (risk.severity ?? 0) >= 1} />
                 <Item k="guard notOK/total" v={`${risk?.guardNotOk ?? '-'}/${risk?.guardTotal ?? '-'}`} warn={!!risk && (risk.guardNotOk ?? 0) > 0} />
                 <Item k="pnl seed pending/timedOut" v={`${risk?.riskSeedPending ?? 0}/${risk?.riskSeedTimedOut ?? 0}`} warn={!!risk && ((risk.riskSeedTimedOut ?? 0) > 0 || (risk.riskSeedPending ?? 0) > 0)} />
+                <Item k="oqm stuck/pending" v={`${risk?.oqmCancelStuck ?? 0}/${risk?.oqmCancelPending ?? 0}${(risk?.oqmStuckMaxSec ?? 0) > 0 ? ` (${fmt(risk?.oqmStuckMaxSec)}s)` : ''}`}
+                    warn={!!risk && (risk.oqmCancelStuck ?? 0) > 0}
+                    title={risk?.oqmStuckCodes ? `frozen contracts: ${risk.oqmStuckCodes}` : undefined} />
                 <Item k="reconcile unknownLive" v={fmt(risk?.reconcile?.unknownLive)} warn={!!risk && (risk.reconcile?.unknownLive ?? 0) > 0} />
                 {/* T5.5 (remediation): suspect checkpoint PnL contracts */}
                 <Item k="pnl unreconciled" v={risk?.reconcile?.pnlUnreconciled != null

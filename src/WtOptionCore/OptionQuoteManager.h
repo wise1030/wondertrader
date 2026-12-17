@@ -244,6 +244,10 @@ public:
     /// True when cancel retries exhausted without a terminal callback; new
     /// orders on this instrument are suppressed until the order goes terminal.
     bool isCancelStuck() const { return m_cancelStuck; }
+    /// 2026-12-17: observability for stuck cancel state (freeze is intentional
+    /// fail-safe; operator/UI needs to know which contracts are frozen/how long).
+    double getCancelStuckSince() const { return m_cancelStuckSince; }
+    uint32_t cancelPendingCount() const;
     const std::string& getCode() const { return m_code; }
     int32_t getTrueMaxCancels() const;
 
@@ -267,6 +271,7 @@ private:
     uint32_t sendTracked(bool isBuy, double price, uint32_t qty);
     void noteSendFailure();
     bool sendCancelById(uint32_t localid);
+    void clearCancelStuck() { m_cancelStuck = false; m_cancelStuckSince = 0; }
     void applyOffsetGuard(uint32_t& qty, bool isBuy);             // A1 guard
 
     // --- Cancel helpers ---
@@ -345,6 +350,7 @@ private:
     bool m_rejectOnlyLogged = false;
     bool m_ttlGateLogged = false;    // L2 (live-pressure-test): one-shot warn when the canCancel gate blocks a TTL cancel
     bool m_cancelStuck = false;
+    double m_cancelStuckSince = 0;
     double m_lastCancelStuckLog = 0;
     bool m_cancelSoftLogged = false;       // log once per soft-cap excursion
     bool m_stopCancelGateLogged = false;   // stop/GetFlat bypassed exhausted day gate

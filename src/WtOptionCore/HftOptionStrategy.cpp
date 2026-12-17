@@ -6713,6 +6713,45 @@ void HftOptionStrategy::applyHotParams()
 // Fields the engine cannot source stay at their POD defaults and encode as
 // JSON null (see UiSnapshotBuilder::encode*).
 // ============================================================================
+void HftOptionStrategy::collectOqmStuckStats(double nowSec,
+    uint32_t& stuckContracts, uint32_t& pendingOrders, double& maxStuckSec,
+    std::string& codes) const
+{
+    stuckContracts = 0;
+    pendingOrders = 0;
+    maxStuckSec = 0.0;
+    codes.clear();
+    std::set<const wt_option::OptionQuoteManager*> seen;
+    auto visit = [&](const std::shared_ptr<wt_option::OptionQuoteManager>& qm) {
+        if (!qm) return;
+        const auto* raw = qm.get();
+        if (!seen.insert(raw).second) return;
+        pendingOrders += qm->cancelPendingCount();
+        if (qm->isCancelStuck()) {
+            ++stuckContracts;
+            const double since = qm->getCancelStuckSince();
+            if (since > 0 && nowSec > since)
+                maxStuckSec = std::max(maxStuckSec, nowSec - since);
+            if (codes.size() < 120) {
+                if (!codes.empty()) codes += ",";
+                codes += qm->getCode();
+            }
+        }
+    };
+    if (_grid) {
+        for (const auto& od : _grid->getAllOptions()) {
+            if (!od) continue;
+            auto otd = od->getTradingData();
+            if (otd) visit(otd->getQuoteManager());
+        }
+    }
+    if (_otg) {
+        for (const auto& kv : _otg->getAllUnderlyingTradingData()) {
+            if (kv.second) visit(kv.second->getQuoteManager());
+        }
+    }
+}
+
 void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
 {
     using namespace wt_option;
@@ -6839,6 +6878,19 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     for (const auto& kv : _positionGuards)
         if (kv.second && !kv.second->isOK()) ++notOk;
     v.guardNotOk = notOk;
+    // 2026-12-17: OQM freeze/cancel-stuck observability (freeze is fail-safe;
+    // no automatic query/unfreeze — operator sees stuck contracts in UI).
+    {
+        const double nowStuck = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+        collectOqmStuckStats(nowStuck, v.oqmCancelStuck, v.oqmCancelPending,
+                             v.oqmStuckMaxSec, v.oqmStuckCodes);
+        if (v.oqmCancelStuck > 0 && nowStuck - _lastOqmStuckAlertSec >= 60.0) {
+            _lastOqmStuckAlertSec = nowStuck;
+            pushUiAlert(2, fmt::format(
+                "OQM cancel stuck: {} contract(s) frozen, {} pending cancel(s), max {:.0f}s [{}]",
+                v.oqmCancelStuck, v.oqmCancelPending, v.oqmStuckMaxSec, v.oqmStuckCodes));
+        }
+    }
     const auto ss = _quoteStats.getSessionSummary();
     v.ordersSent = ss.totalOrders;
     v.fills = ss.totalFills;

@@ -257,6 +257,13 @@ struct UiSnapshotView
     // 22:22 fill 竞态短禁停 5s 自愈在 UI 上无任何痕迹)。
     uint32_t guardNotOk = 0;
     uint32_t guardTotal = 0;
+    // 2026-12-17: OQM cancel-ack stuck observability.  Freeze is intentional
+    // fail-safe (no auto query/unfreeze); UI must surface frozen contracts and
+    // pending-cancel count/duration for operator action.
+    uint32_t oqmCancelStuck = 0;
+    uint32_t oqmCancelPending = 0;
+    double oqmStuckMaxSec = 0;
+    std::string oqmStuckCodes;
     int32_t tps = 0, tpsMax = 0;
     // P1 batch-5.1: delta-hedge fire threshold — the hedge panel colours a
     // row red when |$Δ| exceeds it while Γ≠0 (a gamma-active expiry that the

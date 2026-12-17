@@ -172,6 +172,11 @@ export interface RiskView {
   riskSeedTimedOut?: number;
   pnlDegraded?: boolean;
   greeksDegraded?: boolean;
+  // 2026-12-17: OQM cancel-ack stuck observability (freeze is fail-safe; no auto query/unfreeze)
+  oqmCancelStuck?: number;
+  oqmCancelPending?: number;
+  oqmStuckMaxSec?: number;
+  oqmStuckCodes?: string;
   // §1.3: risk-source registry panel (name/severity/line)
   riskSources?: { name: string; severity: number; line: string }[];       // contracts whose guard is disabled/stale
   guardTotal?: number;       // total per-contract guards

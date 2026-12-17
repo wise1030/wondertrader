@@ -578,6 +578,11 @@ private:
     bool _uiForceSnapshot = false;
     bool _uiFillsPending = false;
     void buildUiSnapshot(wt_option::UiSnapshotView& v);
+    /// 2026-12-17: aggregate OQM freeze/cancel-stuck state for UI observability.
+    void collectOqmStuckStats(double nowSec, uint32_t& stuckContracts,
+                              uint32_t& pendingOrders, double& maxStuckSec,
+                              std::string& codes) const;
+    double _lastOqmStuckAlertSec = -1e9;
     void collectUiFills(std::vector<wt_option::UiFillView>& out);
 
     // R10: portfolio delta-hedge executor (default off)
