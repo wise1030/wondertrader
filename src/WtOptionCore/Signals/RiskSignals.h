@@ -5,6 +5,7 @@
 #include <string>
 #include <map>
 #include <deque>
+#include <vector>
 #include <cstdint>
 
 namespace wt_option {
@@ -15,6 +16,8 @@ public:
     const std::string& getName() const override { return m_name; }
     bool init(wtp::WTSVariant* cfg) override;
     void onFill(const std::string& code, bool isBuy, double qty, double price) override;
+    void onMarket(const std::string& code, double mid, double nowSec) override;
+    std::vector<std::string> trackedCodes() const override;
     void onBatchEnd() override;
     RiskAction getAction() const override;
     double getWidenFactor() const override;
@@ -34,6 +37,7 @@ private:
     };
 
     void checkExpiry(double now);
+    void resolveDue();
 
     std::string m_name;
     int32_t m_maxAdverseFills = 3;
@@ -42,10 +46,15 @@ private:
     double m_recoverySec = 300.0;
     int32_t m_maxFillRatePerMin = 10;
     int32_t m_panicAdverseFills = 6;   // escalate to Panic at this adverse count
+    // 2026-12-15: post-fill mid markout window (seconds; 0 = next batch).
+    // Replaces the next-fill-price comparison, which flagged every print in a
+    // one-way market as adverse regardless of quote quality.
+    double m_markoutSec = 1.0;
 
     std::map<std::string, std::deque<FillRecord>> m_fillHistory;
     std::map<std::string, double> m_lastAdverseTime;
     std::map<std::string, int32_t> m_consecutiveAdverse;
+    std::map<std::string, double> m_latestMid;
     double m_globalWidenFactor = 1.0;
     double m_globalActionEndTime = 0;
 };

@@ -2373,9 +2373,13 @@ void CompositeOptionPricer::setPanic() {
     const double now = getTime();
     if (m_tvPanicSignalTriggerTime) {
         const double age = now - m_tvPanicSignalTriggerTime.value();
+        const double prevBlackout = m_panicBlackoutSec;
         m_panicBlackoutSec = quote_risk::escalateBlackout(
             age, m_panicBlackoutSec, config().panic_blackout_interval, 1800.0);
-        if (m_panicBlackoutSec > config().panic_blackout_interval) {
+        if (m_panicBlackoutSec > config().panic_blackout_interval
+            && (m_panicBlackoutSec > prevBlackout
+                || now - m_lastPanicRearmLogSec >= 60.0)) {
+            m_lastPanicRearmLogSec = now;
             WTSLogger::log_by_cat("om_fit", LL_WARN,
                 "CompositeOptionPricer: panic re-armed after {:.0f}s (blackout {:.0f}s "
                 "not expired) — escalating blackout to {:.0f}s",
@@ -2383,6 +2387,7 @@ void CompositeOptionPricer::setPanic() {
         }
     } else {
         m_panicBlackoutSec = config().panic_blackout_interval;
+        m_lastPanicRearmLogSec = now;
     }
     m_tvPanicSignalTriggerTime = getTime();
 }
@@ -2545,6 +2550,16 @@ void CompositeOptionPricer::checkRiskSignals() {
     m_riskFaultNoted.clear();   // N4: one fault per signal per batch
     for (const auto& sig : m_riskSignals) {
         if (!sig || !sig->isEnabled()) continue;
+        // 2026-12-15: feed post-fill mid samples for markout-based risk signals
+        // (Toxicity). Iterate ONLY tracked codes — never the whole option chain.
+        if (m_grid) {
+            for (const auto& code : sig->trackedCodes()) {
+                if (auto od = m_grid->get(code)) {
+                    const double mid = od->getMid();
+                    if (mid > 0.0) sig->onMarket(code, mid, getTime());
+                }
+            }
+        }
         sig->onBatchEnd();
         RiskAction act = sig->getAction();
         if (act == RiskAction::Panic) {

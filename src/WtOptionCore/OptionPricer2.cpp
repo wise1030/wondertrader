@@ -325,7 +325,12 @@ void OptionPricer2::publishFittedCurves(const std::vector<FittedCurveSet>& fitte
         ei->m_prop_atmv = round_to_precision(cur, 0.0001);
 
         ++m_publishCount[f.expiry];
-        m_publishTime[f.expiry] = m_grid ? m_grid->getComputeTime() : 0.0;
+        // 2026-12-16: stamp with the pricer's own per-batch monotonic clock
+        // (synced via CompositeOptionPricer::setTime), NOT m_grid->getComputeTime()
+        // — the grid clock only advances inside runComputeValues(), so a publish
+        // in on_batch_complete used to stamp a stale time and falsely expire on
+        // the very next compute pass (observed now-pubTime=29122s in replay).
+        m_publishTime[f.expiry] = getTime();
 
         // Dynamic readiness (L4): curves ready = required curves available
         // for the CURRENT weight && startup-confirm satisfied.  (Freshness is
@@ -428,31 +433,50 @@ void OptionPricer2::refreshCurvesReady(uint32_t exp)
     if (cnt == 0) return;
 
     bool ready = hasRequiredCurves(exp);
+    const bool reqOk = ready;
+    const char* curveReason = reqOk ? "" : "missing_curve";
 
     // Startup-confirm: an expiry must accumulate N accepted publishes before
     // its first unlock — one poisoned snapshot can never arm quoting alone.
     const int32_t confirm = std::max<int32_t>(1, m_config.volcurve_startup_confirm_versions);
-    if (ready && cnt < static_cast<uint64_t>(confirm))
+    if (ready && cnt < static_cast<uint64_t>(confirm)) {
         ready = false;
+        curveReason = "confirm_pending";
+    }
 
-    // Freshness: an accepted publish older than volcurve_max_age (compute
-    // clock) stops pricing — a stale smile must not quote forever.
+    // Freshness: an accepted publish older than volcurve_max_age (pricer
+    // monotonic clock) stops pricing — a stale smile must not quote forever.
+    const double now = getTime();
+    double pubTime = 0.0;
     if (ready && m_config.volcurve_max_age > 0) {
         auto tIt = m_publishTime.find(exp);
         if (tIt != m_publishTime.end()) {
-            const double now = m_grid->getComputeTime();
-            if (now > tIt->second && now - tIt->second > m_config.volcurve_max_age)
+            pubTime = tIt->second;
+            if (now > pubTime && now - pubTime > m_config.volcurve_max_age) {
                 ready = false;
+                curveReason = "stale";
+            }
         }
+    }
+
+    // 2026-12-16: unified single `fit` gate reason. The strategy session/drought
+    // latch (fitReady) takes precedence; once lifted, surface the curve reason
+    // (missing_curve / confirm_pending / stale), or clear when fully ready.
+    if (!ed->isFitReady()) {
+        if (ed->getFitBlockReason().empty())
+            ed->setFitBlockReason("session_open");
+    } else {
+        ed->setFitBlockReason(ready ? "" : curveReason);
     }
 
     if (ed->isCurvesReady() != ready) {
         ed->setCurvesReady(ready);
         WTSLogger::log_by_cat("om_fit", ready ? LL_INFO : LL_WARN,
             "MarketReadiness: expiry {} curves {} (weight={:.2f}, publishes={}, "
-            "confirm={}, maxAge={:.0f}s)",
+            "confirm={}, maxAge={:.0f}s, reason={}, now={:.1f}, pubTime={:.1f}, reqOk={})",
             exp, ready ? "READY" : "not ready", getGvvWeight(exp), cnt,
-            confirm, m_config.volcurve_max_age);
+            confirm, m_config.volcurve_max_age,
+            ready ? "ok" : curveReason, now, pubTime, reqOk ? 1 : 0);
     }
 }
 
@@ -1096,6 +1120,10 @@ void OptionPricer2::decayGreeks(OptionData* option)
     }
 }
 
+// IV sentinel convention (2026-12-15 documented; do not clamp to 0 in logs):
+//   -1 : no book / invalid forward|maturity|discount / single-sided book
+//   -2 : two-sided book, but iv_ask - iv_bid >= bid_offer_vol_spread_cap
+//   -3 : BlackImpliedCalculator::volatility threw (no-arbitrage violation)
 void OptionPricer2::computeImpliedValues(OptionData* option,
     const OptionPricer2::BlackCalculatorInfo& bci)
 {

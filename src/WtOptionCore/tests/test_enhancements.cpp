@@ -265,20 +265,84 @@ void test_position_guard() {
     ASSERT_TRUE(guard.isOK());
     ASSERT_EQ(guard.getDiff(), 5);
 
-    // Breach path: same sequence with tolerance pinned to 0 (legacy fail-fast)
+    // 2026-12-17 P1: a fill against a stale broker snapshot is PROVISIONAL
+    // only (CTP snapshots are ~30s apart).  The mismatch must be confirmed by
+    // a subsequent broker snapshot with no fills to explain it.
     PositionGuard::Config breachCfg;
     breachCfg.tolerance = 0;
     PositionGuard guard0(breachCfg);
     guard0.onBrokerPosition(true, 10.0);
     guard0.onFill(true, 5);
-    // internal=15, broker=10, diff=5 > tolerance(0) -> disabled
-    ASSERT_TRUE(!guard0.isOK());
+    ASSERT_TRUE(guard0.isOK());          // not disabled on the fill itself
     ASSERT_EQ(guard0.getDiff(), 5);
+    guard0.onBrokerPosition(true, 10.0); // first snapshot still behind fills
+    ASSERT_TRUE(guard0.isOK());          // provisional confirmation window
+    guard0.onBrokerPosition(true, 10.0); // second snapshot, no fills -> breach
+    ASSERT_TRUE(!guard0.isOK());
 
     // Reconcile
     guard0.reconcile();
     ASSERT_TRUE(guard0.isOK());
     ASSERT_EQ(guard0.getInternalPos(), 10);
+
+    // Burst fills between snapshots (observed 6-lot burst, tolerance 5) must
+    // not disable once the next snapshot catches up.
+    {
+        PositionGuard::Config cfg;
+        cfg.tolerance = 5;
+        PositionGuard g(cfg);
+        double now = 100.0;
+        g.setGetTimeFn([&] { return now; });
+        g.onBrokerPosition(true, 6.0);
+        g.onFill(false, 6);              // internal=0, broker snapshot still 6
+        ASSERT_TRUE(g.isOK());
+        ASSERT_EQ(g.getDiff(), -6);
+        now += 30.0;
+        g.onBrokerPosition(true, 0.0);   // next snapshot absorbs all fills
+        ASSERT_TRUE(g.isOK());
+        ASSERT_EQ(g.getDiff(), 0);
+
+        // If the next snapshot is still stale, the following snapshot (no
+        // new fills) confirms a real divergence and disables.
+        PositionGuard gb(cfg);
+        double nowb = 100.0;
+        gb.setGetTimeFn([&] { return nowb; });
+        gb.onBrokerPosition(true, 6.0);
+        gb.onFill(false, 6);             // internal=0, broker=6
+        nowb += 30.0;
+        gb.onBrokerPosition(true, 6.0);  // stale snapshot: provisional
+        ASSERT_TRUE(gb.isOK());
+        nowb += 30.0;
+        gb.onBrokerPosition(true, 6.0);  // still mismatched, no fills -> disable
+        ASSERT_TRUE(!gb.isOK());
+
+        // Genuine mismatch with NO fills to explain it (e.g. missed fill /
+        // external broker change) disables on the broker update itself.
+        PositionGuard::Config cfg2;
+        cfg2.tolerance = 5;
+        PositionGuard g2(cfg2);
+        double now2 = 200.0;
+        g2.setGetTimeFn([&] { return now2; });
+        g2.onBrokerPosition(true, 10.0);
+        g2.onBrokerPosition(true, 4.0);  // broker truth moved, no fills
+        ASSERT_TRUE(!g2.isOK());
+
+        // Continuous fills cannot defer confirmation forever: the grace
+        // window bounds the provisional state.
+        PositionGuard::Config cfg3;
+        cfg3.tolerance = 5;
+        PositionGuard g3(cfg3);
+        double now3 = 300.0;
+        g3.setGetTimeFn([&] { return now3; });
+        g3.onBrokerPosition(true, 10.0);
+        g3.onFill(true, 6);              // internal=16
+        g3.onBrokerPosition(true, 10.0); // provisional
+        ASSERT_TRUE(g3.isOK());
+        now3 += 61.0;
+        g3.onFill(true, 1);              // another fill during grace
+        g3.onBrokerPosition(true, 10.0); // grace expired -> disable
+        ASSERT_TRUE(!g3.isOK());
+    }
 
     std::cout << "  PASS" << std::endl;
 }
@@ -581,16 +645,58 @@ void test_oqm_enhancements() {
         oqm.setPositionGuard(guard);
         ASSERT_TRUE(oqm.isGuardOK());
 
-        // Simulate discrepancy
+        // Simulate discrepancy: fill is provisional; a broker snapshot with
+        // no new fills to explain the diff confirms it and disables.
         guard->onBrokerPosition(true, 10.0);
-        guard->onFill(true, 20); // internal=30, broker=10, diff=20 > tolerance(0)
-
-        // Guard should now be disabled -> OQM should not be OK
+        guard->onFill(true, 20); // internal=30, broker=10, diff=20 > tolerance(5)
+        ASSERT_TRUE(oqm.isGuardOK());   // not disabled on fill itself
+        guard->onBrokerPosition(true, 10.0); // fills since last snapshot -> provisional
+        ASSERT_TRUE(oqm.isGuardOK());
+        guard->onBrokerPosition(true, 10.0); // no fills, still mismatched -> disable
         ASSERT_TRUE(!oqm.isGuardOK());
 
         // Reconcile
         guard->reconcile();
         ASSERT_TRUE(oqm.isGuardOK());
+    }
+
+    // 2026-12-17 P1: guard-disabled normal updates are suppressed, while the
+    // explicit cancel-only path (driven by CTG when guard is not OK) cancels
+    // resting orders so they are not frozen on the exchange.
+    {
+        OptionQuoteManager::Config cfg;
+        cfg.enable_quote_api = false;
+        cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+        cfg.time_in_force_ms = 0;
+        OptionQuoteManager oqm("guard_cancel", cfg);
+        auto guard = std::make_shared<PositionGuard>();
+        guard->onBrokerPosition(true, 0.0);
+        oqm.setPositionGuard(guard);
+        uint32_t nextId = 8000, sends = 0, cancels = 0;
+        oqm.setSendSingleFn([&](bool, double, uint32_t) { ++sends; return nextId++; });
+        oqm.setCancelOrderFn([&](uint32_t) { ++cancels; return true; });
+        oqm.setGetTimeFn([] { return 100.0; });
+        oqm.setActive(true);
+        MultiMarket desired;
+        desired.setBid(10.0, 1);
+        oqm.updateOrders(desired, false);
+        ASSERT_EQ(sends, 1u);
+
+        // Confirm a mismatch -> guard disabled.
+        guard->onFill(true, 20);
+        guard->onBrokerPosition(true, 0.0); // provisional (fills since snapshot)
+        guard->onBrokerPosition(true, 0.0); // confirmed
+        ASSERT_TRUE(!oqm.isGuardOK());
+
+        // Normal update is suppressed without cancelling (old behavior).
+        ASSERT_EQ(oqm.updateOrders(desired, false), 0);
+        ASSERT_EQ(cancels, 0u);
+
+        // Explicit cancel-only pass cancels the resting order and clears the
+        // current-market mirror so recovery can requote.
+        ASSERT_TRUE(oqm.updateOrders(desired, true) > 0);
+        ASSERT_TRUE(cancels > 0u);
+        ASSERT_TRUE(oqm.getCurrentMarket().empty());
     }
 
     // Test incremental diffing via public API
@@ -1992,7 +2098,9 @@ void test_dynamic_otg_wiring() {
     // after setup time (the production dynamic-discovery path).
     auto guard = std::make_shared<PositionGuard>();
     guard->onBrokerPosition(true, 10.0);
-    guard->onFill(true, 20);   // internal=30, broker=10 -> disabled
+    guard->onFill(true, 20);   // internal=30, broker=10 (provisional)
+    guard->onBrokerPosition(true, 10.0); // snapshot behind fills: provisional
+    guard->onBrokerPosition(true, 10.0); // no fills, still mismatched -> disabled
     otg->setPositionGuardLookup([&](const std::string&) { return guard; });
 
     auto ed = std::make_shared<ExpiryData>(202612, "TEST");
@@ -2524,6 +2632,7 @@ void test_volfit_startup_confirm_and_max_age() {
     auto f = VolFitFixture::make(cfg);
 
     f.grid->setComputeTime(1000.0);
+    f.pricer->setTime(1000.0);
     AsyncVolFitter fitter;
     f.publish(fitter, f.snap(0.22, 1, 0.0, 0.05));       // publish #1
     ASSERT_TRUE(f.ed->isFitReady());
@@ -2540,6 +2649,7 @@ void test_volfit_startup_confirm_and_max_age() {
 
     // Freshness: > volcurve_max_age since the last accepted publish
     f.grid->setComputeTime(1010.0);
+    f.pricer->setTime(1010.0);
     f.pricer->initValuesCompute(f.grid.get());
     ASSERT_TRUE(!f.ed->isCurvesReady());
     f.pricer->computeValue(od.get());
@@ -2932,6 +3042,17 @@ void test_time_service_midnight_rollover() {
         // ...and the clock must keep advancing within that new day.
         c6.hhmm = 1000; c6.ssms = 0;
         ASSERT_TRUE(svc6.nowSeconds(&c6) > c6after);
+
+        // 2026-12-16: intra-day regression (10:35:24 -> 10:14:59, e.g. delayed
+        // timer/snapshot sample) must NOT be misclassified as a day rollover —
+        // a false +86400s jump falsely expired volcurve_max_age(900s).
+        OptionTimeService svc7;
+        MockCtx c7{1035, 24000};
+        const double c7before = svc7.nowSeconds(&c7);
+        c7.hhmm = 1014; c7.ssms = 59000;
+        const double c7after = svc7.nowSeconds(&c7);
+        ASSERT_TRUE(c7after < c7before);
+        ASSERT_TRUE(std::fabs(c7after - 36899.0) < 1e-9);
     }
 
     std::cout << "  PASS" << std::endl;
@@ -4178,8 +4299,8 @@ void test_analysis_recorder() {
         ASSERT_TRUE(in.is_open());
         std::stringstream ss; ss << in.rdbuf();
         const std::string txt = ss.str();
-        ASSERT_TRUE(txt.find("ts,expiry,atmvol,fwd,dte") != std::string::npos);
-        ASSERT_TRUE(txt.find("2612,0.19,3650,30") != std::string::npos);
+        ASSERT_TRUE(txt.find("ts,expiry,atmvol,fwd,dte,bdte") != std::string::npos);
+        ASSERT_TRUE(txt.find("2612,0.19,3650,30,-1") != std::string::npos);
         ASSERT_TRUE(txt.find("2701,0.21,3660,60") != std::string::npos);
     }
     {
@@ -4194,13 +4315,13 @@ void test_analysis_recorder() {
         AnalysisRecorder ar(60.0);
         ar.setDir(dir);
         ASSERT_TRUE(ar.loadDay(20261120) > 0);   // rows from the earlier flush
-        ar.recordVol(2612, 0.22, 3655.0, 28);
+        ar.recordVol(2612, 0.22, 3655.0, 28, 20);
         ASSERT_TRUE(ar.maybeFlush(3000.0, 20261120));
         std::ifstream in(dir + "/volseries_20261120.csv");
         std::stringstream ss; ss << in.rdbuf();
         const std::string txt = ss.str();
-        ASSERT_TRUE(txt.find("2612,0.19,3650,30") != std::string::npos);   // pre-restart row kept
-        ASSERT_TRUE(txt.find("2612,0.22,3655,28") != std::string::npos);   // post-restart row added
+        ASSERT_TRUE(txt.find("2612,0.19,3650,30,-1") != std::string::npos); // pre-restart row kept
+        ASSERT_TRUE(txt.find("2612,0.22,3655,28,20") != std::string::npos); // post-restart row + bdte
         ASSERT_TRUE(txt.find("2612,0.19,3650,30\n2612,0.19,3650,30") == std::string::npos);  // no duplication
     }
     // day rollover keys a new file

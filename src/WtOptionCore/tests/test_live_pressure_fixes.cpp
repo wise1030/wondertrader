@@ -230,6 +230,44 @@ int main()
         ASSERT_TRUE(sig.getAction() == RiskAction::None);
     }
 
+    // ---------------------------------------------------------------
+    // 2026-12-16: intentional OQM cancel (repricing / purge) must NOT arm
+    // the reject-retry latch; unexpected zero-fill cancel still does.
+    // ---------------------------------------------------------------
+    {
+        OptionQuoteManager::Config cfg;
+        OptionQuoteManager oqm("T6", cfg);
+        oqm.setActive(true);
+        double now = 100.0;
+        oqm.setGetTimeFn([&]() { return now; });
+        uint32_t nextPair = 11;
+        oqm.setSendQuoteFn([&](double, uint32_t, double, double) {
+            uint32_t b = nextPair; nextPair += 2;
+            return std::make_pair(b, b + 1);
+        });
+        oqm.setCancelOrderFn([](uint32_t) { return true; });
+
+        MultiMarket mm;
+        mm.setBest(0, PriceSize(100.0, 1)); mm.setBest(1, PriceSize(101.0, 1));
+        // sendSingle calls sendQuote per side -> tracked ids are 11 (bid1), 14 (ask1)
+        oqm.updateOrders(mm, false);
+        oqm.onOrderStatusChange(11, true, 1.0, 1.0, 100.0, false);
+        oqm.onOrderStatusChange(14, false, 1.0, 1.0, 101.0, false);
+
+        // Intentional cancel: OQM clears desired -> cancelPending=true -> zero-fill ack
+        oqm.updateOrders(MultiMarket{}, false);
+        oqm.onOrderStatusChange(11, true, 1.0, 1.0, 100.0, true);
+        oqm.onOrderStatusChange(14, false, 1.0, 1.0, 101.0, true);
+        ASSERT_TRUE(!oqm.isRetryPending());  // no churn latch on intentional cancel
+
+        // Unexpected zero-fill cancel (no cancelPending) still arms retry latch
+        MultiMarket mm2;
+        mm2.setBest(0, PriceSize(102.0, 1)); mm2.setBest(1, PriceSize(103.0, 1));
+        oqm.updateOrders(mm2, false);        // pair 2 bid tracked id = 15
+        oqm.onOrderStatusChange(15, true, 1.0, 1.0, 102.0, true);
+        ASSERT_TRUE(oqm.isRetryPending());
+    }
+
     std::cout << "  PASS" << std::endl;
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

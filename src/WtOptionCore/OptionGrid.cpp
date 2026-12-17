@@ -498,7 +498,6 @@ ExpiryDataPtr OptionGrid::__getOrCreateExpiryData(uint32_t expiry) {
     }
 
     auto ed = std::make_shared<ExpiryData>(expiry, m_optionProduct);
-    ed->setBaseDataMgr(m_bdMgr);
     ed->setSessionInfo(m_sessInfo);
     ed->setStdPID(m_exchange + "." + m_optionProduct);
 
@@ -556,9 +555,7 @@ ExpiryDataPtr OptionGrid::__getOrCreateExpiryData(uint32_t expiry) {
         // For now, use flat as initial; update after updateDaysToExpiration.
     }
     ed->setRiskFreeRate(rate);
-    if (!m_bdMgr && !m_holidays.empty()) {
-        ed->setHolidays(&m_holidays);
-    }
+    ed->setHolidays(&m_holidays);
 
     // Set days to expiration
     // 优先从 IBaseDataMgr 获取精确到期日, fallback 用近似值
@@ -691,6 +688,13 @@ void OptionGrid::purgeExpired()
     WTSLogger::log_by_cat("om_fit", LL_INFO,
         "OptionGrid: purged {} expired expiries, {} options remain",
         dead.size(), m_allOptions.size());
+}
+
+void OptionGrid::setHolidays(std::set<uint32_t> h) {
+    m_holidays = std::move(h);
+    for (auto& [exp, ed] : m_expiries) {
+        if (ed) ed->setHolidays(&m_holidays);
+    }
 }
 
 void OptionGrid::refreshExpiryDays() {

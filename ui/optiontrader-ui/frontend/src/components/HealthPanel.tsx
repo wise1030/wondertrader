@@ -96,6 +96,7 @@ export const HealthPanel: React.FC = () => {
                 {/* P1/UI-1: severity (C6) + PositionGuard health (§7-2) + journal reconcile (P0-3) */}
                 <Item k="risk severity" v={fmt(risk?.severity, 2)} warn={!!risk && (risk.severity ?? 0) >= 1} />
                 <Item k="guard notOK/total" v={`${risk?.guardNotOk ?? '-'}/${risk?.guardTotal ?? '-'}`} warn={!!risk && (risk.guardNotOk ?? 0) > 0} />
+                <Item k="pnl seed pending/timedOut" v={`${risk?.riskSeedPending ?? 0}/${risk?.riskSeedTimedOut ?? 0}`} warn={!!risk && ((risk.riskSeedTimedOut ?? 0) > 0 || (risk.riskSeedPending ?? 0) > 0)} />
                 <Item k="reconcile unknownLive" v={fmt(risk?.reconcile?.unknownLive)} warn={!!risk && (risk.reconcile?.unknownLive ?? 0) > 0} />
                 {/* T5.5 (remediation): suspect checkpoint PnL contracts */}
                 <Item k="pnl unreconciled" v={risk?.reconcile?.pnlUnreconciled != null

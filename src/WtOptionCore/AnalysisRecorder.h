@@ -44,10 +44,12 @@ public:
     void setDir(const std::string& dir) { m_dir = dir; }
 
     /// Per-expiry vol/forward sample.  Buffers the latest value per expiry;
-    /// the flush writes ONE row per expiry.
-    void recordVol(uint32_t expiry, double atmvol, double fwd, int32_t dte) {
+    /// the flush writes ONE row per expiry.  dte = calendar days, bdte =
+    /// trading days (holidays.json); bdte = -1 when unknown (legacy callers).
+    void recordVol(uint32_t expiry, double atmvol, double fwd, int32_t dte,
+                   int32_t bdte = -1) {
         auto& s = m_vol[expiry];
-        s.atmvol = atmvol; s.fwd = fwd; s.dte = dte;
+        s.atmvol = atmvol; s.fwd = fwd; s.dte = dte; s.bdte = bdte;
         m_volDirty = true;
     }
 
@@ -64,10 +66,12 @@ public:
             std::string line;
             std::getline(in, line);   // header
             while (std::getline(in, line)) {
-                double ts, av, fw; int32_t exp, dte;
-                if (sscanf(line.c_str(), "%lf,%d,%lf,%lf,%d",
-                           &ts, &exp, &av, &fw, &dte) == 5) {
-                    m_volSeries.push_back({ts, (uint32_t)exp, av, fw, dte});
+                double ts, av, fw; int32_t exp, dte, bdte = -1;
+                // Backward compatible: 5-col legacy (no bdte) or 6-col (+bdte).
+                const int got = sscanf(line.c_str(), "%lf,%d,%lf,%lf,%d,%d",
+                                       &ts, &exp, &av, &fw, &dte, &bdte);
+                if (got >= 5) {
+                    m_volSeries.push_back({ts, (uint32_t)exp, av, fw, dte, bdte});
                     ++n;
                 }
             }
@@ -92,8 +96,8 @@ public:
     /// so the full-rewrite flush below keeps history across restarts
     /// (append mode used to duplicate every pre-restart minute).
     void seedVolRows(double nowSec, uint32_t expiry,
-                     double atmvol, double fwd, int32_t dte) {
-        m_volSeries.push_back(VolRec{nowSec, expiry, atmvol, fwd, dte});
+                     double atmvol, double fwd, int32_t dte, int32_t bdte = -1) {
+        m_volSeries.push_back(VolRec{nowSec, expiry, atmvol, fwd, dte, bdte});
     }
     void seedPfRows(double nowSec, double d, double g, double v, double t,
                     double pnl, double spot, double atmvol) {
@@ -120,13 +124,13 @@ public:
     bool pfPending() const { return m_pfDirty; }
 
 private:
-    struct VolRow { double atmvol = 0, fwd = 0; int32_t dte = 0; };
+    struct VolRow { double atmvol = 0, fwd = 0; int32_t dte = 0; int32_t bdte = -1; };
     struct PfRow   { double d = 0, g = 0, v = 0, t = 0, pnl = 0, spot = 0, atmvol = 0; };
     // Full-day series kept in memory: the flush REWRITES the day file
     // (truncate) instead of appending — an append after an intraday restart
     // duplicated every pre-restart minute and skewed the vol-cone
     // percentiles.  Day scale is tiny (~2k rows/file), rewrite is trivial.
-    struct VolRec { double ts; uint32_t expiry; double atmvol, fwd; int32_t dte; };
+    struct VolRec { double ts; uint32_t expiry; double atmvol, fwd; int32_t dte; int32_t bdte = -1; };
     struct PfRec  { double ts; double d, g, v, t, pnl, spot, atmvol; };
     std::vector<VolRec> m_volSeries;
     std::vector<PfRec>  m_pfSeries;
@@ -169,14 +173,14 @@ inline size_t AnalysisRecorder::flush(double nowSec, uint32_t tdate) {
     if (m_volDirty && !m_vol.empty()) {
         // fold the pending latest-per-expiry values into the series
         for (const auto& [exp, s] : m_vol)
-            m_volSeries.push_back(VolRec{nowSec, exp, s.atmvol, s.fwd, s.dte});
+            m_volSeries.push_back(VolRec{nowSec, exp, s.atmvol, s.fwd, s.dte, s.bdte});
         const std::string path = volPath(tdate);
         std::ofstream out(path, std::ios::trunc);
         if (out.is_open()) {
-            out << "ts,expiry,atmvol,fwd,dte\n";
+            out << "ts,expiry,atmvol,fwd,dte,bdte\n";
             for (const auto& r : m_volSeries)
                 out << (uint64_t)r.ts << ',' << r.expiry << ','
-                    << r.atmvol << ',' << r.fwd << ',' << r.dte << '\n';
+                    << r.atmvol << ',' << r.fwd << ',' << r.dte << ',' << r.bdte << '\n';
             ++rows;
         }
         m_volDirty = false;

@@ -19,6 +19,9 @@
 #pragma once
 
 #include "optioncoretypes.h"
+#include "WTSLogger.h"
+#include <atomic>
+#include <chrono>
 
 namespace wt_option {
 
@@ -62,8 +65,34 @@ public:
         const bool backwards = raw + kRolloverToleranceSec < m_lastRawSecOfDay;
         const bool nightWindowRegression =
             m_lastRawSecOfDay > kNightWindowSec && raw > kNightWindowSec;
-        if (m_haveRaw && backwards && !nightWindowRegression)
+        // 2026-12-16: day-rollover window guard. A genuine rollover only moves
+        // from an afternoon/evening close (>= 14:00) to an early-morning open
+        // (<= 12:00 next day). An intra-day regression (e.g. 10:35 -> 10:14
+        // from a delayed timer/snapshot sample) must NEVER add 86400s — doing
+        // so jumped nowSeconds +24h and falsely expired volcurve_max_age(900s),
+        // flipping curvesReady=false until the next fit publish.
+        const bool rolloverWindow =
+            m_lastRawSecOfDay >= 14.0 * 3600.0 && raw <= 12.0 * 3600.0;
+        if (m_haveRaw && backwards && !nightWindowRegression && rolloverWindow) {
             m_dayOffsetSec += 24.0 * 3600.0;
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "OptionTimeService: day rollover applied (last={:.1f}s raw={:.1f}s offset={:.0f}s)",
+                m_lastRawSecOfDay, raw, m_dayOffsetSec);
+        } else if (m_haveRaw && backwards && !nightWindowRegression && !rolloverWindow) {
+            // Preserve the legacy non-clamping return value (pinned by
+            // test_time_service_midnight_rollover), but surface intra-day
+            // regressions at most once per 60s wall time.
+            static std::atomic<uint64_t> s_lastWarnMs{0};
+            const uint64_t nowMs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+            if (nowMs - s_lastWarnMs.load(std::memory_order_relaxed) >= 60000) {
+                s_lastWarnMs.store(nowMs, std::memory_order_relaxed);
+                WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                    "OptionTimeService: intra-day backward step ignored (last={:.1f}s raw={:.1f}s, no +86400s)",
+                    m_lastRawSecOfDay, raw);
+            }
+        }
 
         m_lastRawSecOfDay = raw;
         m_haveRaw = true;

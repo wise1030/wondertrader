@@ -387,6 +387,23 @@ static void test_rate_curve_refresh()
     // Clearing the curve restores the flat rate.
     grid.setRateCurve({});
     ASSERT_TRUE(std::fabs(ed->getRiskFreeRate() - 0.03) < 1e-12);
+
+    // 2026-12-15 (2.2 + 2.5): single static-holiday path + session dte refresh.
+    // 2026-12-30 -> 2027-01-15: 16 calendar days; weekdays = 12 (Jan 1 is Fri);
+    // listing 2027-01-01 as a holiday drops trading days to 11.
+    {
+        std::set<uint32_t> hols = {20270101};
+        grid.setHolidays(std::move(hols));
+        grid.setCurrentDate(20261230);
+        grid.refreshExpiryDays();
+        ASSERT_EQ(ed->daysToExpiry(), 16);
+        ASSERT_EQ(ed->bdaysToExpiry(), 11);
+        // Session rollover across the holiday shrinks both calendar & trading days.
+        grid.setCurrentDate(20270105);
+        grid.refreshExpiryDays();
+        ASSERT_EQ(ed->daysToExpiry(), 10);
+        ASSERT_EQ(ed->bdaysToExpiry(), 8);
+    }
     std::cout << "  PASS" << std::endl;
 }
 

@@ -22,7 +22,6 @@
 
 // Forward declarations for WT types
 namespace wtp {
-    class IBaseDataMgr;
     class WTSSessionInfo;
 }
 
@@ -43,8 +42,8 @@ public:
     uint32_t getExpiry() const { return m_expiry; }
     const std::string& getOptionProduct() const { return m_optionProduct; }
 
-    // Trading calendar — uses IBaseDataMgr::isHoliday, or m_holidays if null
-    void setBaseDataMgr(wtp::IBaseDataMgr* bdMgr) { m_bdMgr = bdMgr; }
+    // Trading calendar — single static source: weekends + holidays.json (m_holidays).
+    // 2026-12-15: IBaseDataMgr dynamic path removed (was always null in production).
     void setSessionInfo(wtp::WTSSessionInfo* sessInfo) { m_sessionInfo = sessInfo; }
     void setStdPID(const std::string& pid) { m_stdPID = pid; }
     void setHolidays(const std::set<uint32_t>* holidays) { m_holidays = holidays; }
@@ -177,6 +176,12 @@ public:
     bool isCurvesReady() const { return m_curvesReady; }
     bool isValuesReady() const { return m_forwardReady && m_fitReady && m_curvesReady; }
 
+    /// 2026-12-16: unified single `fit` gate for UI Ready (session/drought latch
+    /// && pricer curve availability) + single block-reason string.
+    bool isFitGateReady() const { return m_fitReady && m_curvesReady; }
+    const std::string& getFitBlockReason() const { return m_fitBlockReason; }
+    void setFitBlockReason(const std::string& r) { m_fitBlockReason = r; }
+
     // EMA roll vs front
     EMAFilter& emaRollVsFront() { return m_emaRollVsFront; }
 
@@ -184,8 +189,7 @@ public:
     int32_t& numOptions() { return m_numOptions; }
 
 private:
-    // Trading calendar helpers (use IBaseDataMgr)
-    bool isTradingDay(uint32_t date) const;
+    // Trading calendar helper (static holidays.json + weekends)
     uint32_t countTradingDays(uint32_t fromDate, uint32_t toDate) const;
     uint32_t countCalendarDays(uint32_t fromDate, uint32_t toDate) const;
     /// Signed calendar-day difference: negative once currentDate is past expiry.
@@ -203,7 +207,6 @@ private:
 
     UnderlyingTradingData* m_hedgeUTD = nullptr;  // set by OTG (raw ptr, non-owning)
 
-    wtp::IBaseDataMgr* m_bdMgr = nullptr;
     wtp::WTSSessionInfo* m_sessionInfo = nullptr;
     const std::set<uint32_t>* m_holidays = nullptr;  // holiday calendar (from holidays.json)
 
@@ -242,7 +245,8 @@ private:
     double m_fwd = NAN;
     bool m_forwardReady = false;
     bool m_fitReady = false;
-    bool m_curvesReady = true;   // L4 dynamic; cleared/raised by OptionPricer2
+    bool m_curvesReady = true;   // L4 dynamic; sole writer: OptionPricer2::refreshCurvesReady
+    std::string m_fitBlockReason;   // unified fit-gate reason (empty = ready)
     uint64_t m_lastValidForwardTime = 0;  // last time forwardReady was set to true (for sticky semantics)
 
     // Synthetic forward spread (from put-call parity)

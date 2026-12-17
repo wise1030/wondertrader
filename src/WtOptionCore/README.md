@@ -184,7 +184,7 @@ Worker 线程 (唯一状态写者)
 - **批级作用域缓存与健康门**（`ISignal.h` / `CompositeOptionPricer`）：
   - `SignalScope`：`Global`（VegaFlow/DeltaFlow/AtmSig/RollEma，每批求值 1 次）、`PerExpiry`（ForwardSpread/FrontFutSkew/FrontAtmvFlow，每到期月 1 次）、`PerOption`（默认兜底）；`runScopeCanary()` 首批用真实合约差分自检，违约自动降级 `PerOption`；
   - `SignalHealth`：`WarmingUp / Ok / Stale / Fault`；NaN/Inf 连续 3 批进入 `Fault` 并自动摘除权重（半开探测自愈），输入超时标记 `Stale`，经 `AlphaDiag` / UI `HealthPanel` 可观测。
-- **Risk 信号**（`RiskSignals.*`）：`ToxicitySignal`（连续逆向成交→按合约 widen / Panic；自比较与计数首元素 break 缺陷已修复）、`PnlLimitSignal`（日内亏损→Panic）；widen 因子经 `sanitizeRiskWiden` 有限性校验并夹取 `[1.0, pricer.risk_widen_max]`（默认 5.0）。
+- **Risk 信号**（`RiskSignals.*`）：`ToxicitySignal`（成交后 `markout_sec`（默认 1.0s）中价偏离判逆向 → 按合约 widen / Panic；仅喂在跟踪合约中价，不扫全链）、`PnlLimitSignal`（日内亏损→Panic）；widen 因子经 `sanitizeRiskWiden` 有限性校验并夹取 `[1.0, pricer.risk_widen_max]`（默认 5.0）。
 - **方向预测器**（`Signals/DirectionPredictor.*`、`LinearComboDirectionPredictor.*`、`LinearModelDirectionPredictor.*`）：`ema_slope` / `linear_combo` / `linear_model`（模型文件 SHA256 审计），只喂全局标的价（防反馈），预测评估采样默认 200ms 节流；旧 `Predictor.h`（朴素 EMA + 定时器）已删除。
 - **信号工厂**（`SignalFactory.*`）：注册表创建，非全局状态。
 
@@ -257,7 +257,7 @@ Worker 线程 (唯一状态写者)
 - `ExpiryData::getMaturity()` 下限 1/252；`updateDaysToExpiration()` bdays=0 且 calendarDays>0 时取 1
 - `computeImpliedValues()` forward/maturity/discount 非正或 NaN 时跳过 IV
 - `refreshExpiryDays()` 每 session begin 刷新全部 expiry 的剩余天数（防近月 maturity 冻结）
-- 回测模式（bdMgr=null）holidays.json 按候选路径加载，且周末感知（与实盘 `IBaseDataMgr::isHoliday` 语义对齐）
+- 交易日计数单一路径：holidays.json 按候选路径加载（周末感知；静态表为唯一节假日源，无 bdMgr 回退），跨日由 `OptionExpiryLifecycle::onSessionBegin → refreshExpiryDays` 刷新
 
 ---
 
@@ -643,7 +643,7 @@ p50≈40-43µs / p95≈55-130µs（`-O3 -march=x86-64-v3` 库， dropsDelta=0）
 - **市场就绪 = 无门控有效点（`ptsU`）**：有活跃 mid（>threshold）且 IV 反演有效（>0）+ 双边覆盖。开盘稀疏（`ptsU < need`，如您所述：无成交/挂单不活跃/无最新 mid）→ 不拟合、就绪标志掉落 → pricer 置 `priced=false` → 不报价不扫描；`ptsU` 恢复后首次拟合自然启动（不带 delta 修剪，smile 得以成形）
 - **首拟合前 atmvol 市场引导（自动，无配置）**：进程启动后从未拟合过的 expiry（曲线版本为 0），其 `m_atmvol` 用平值 ±3% 内各腿 mid IV 的**中位数**引导（`OptionPricer2::initValuesCompute`）。作用：(1) 首拟合的 GVV 数值健康——拟合点是 `iv/atmVol`，默认 0.10 尺度下比值 ~1.7-2.5 已贴近 GVV 参数上限 2.0（IV>20% 会直接拟合失败走 fallback），引导后比值 ~1.0；(2) 首拟合前存储 Greeks 保持在市场量级。首次拟合发布后拟合尺度自动生效，引导停止
 - **市场就绪闸门（默认开启，无配置开关）——单标志语义**：无门控有效点 `ptsU < need`（或单边覆盖）意味着有效双边报价点不足——**市场数据未准备好**（开盘无成交/挂单不活跃/无最新 mid），此时该 expiry 不应有可信 theo，不应报价/扫描。实现上就绪态是 `ExpiryData::isFitReady` 这**一个**标志：session 开盘全部置 false；`publishFittedCurves` 接受新版本时置 true；点数持续干旱 >30s 重新置 false（滞回，防秒级抖动来回撤挂单）。pricer 在 `!fitReady` 时把 `computeValue`/`__computeValue`/`updateTheoreticalValues` 的产出标记为 `priced=false`（**Greeks 照常计算**，供拟合筛选），CTG 报价（refresh 的 `isPriced()` 门）与 scanner 分发（`dispatchOption` 的 `isPriced()` 门）自动失效，策略层**无**并行封锁集合
-- **三层风险控制（用户确认的分工）**：① **主控 = pricer 的持仓风险调节报单**（`risk_adjustment` 按组合希腊值调节报价偏移/宽度，逐 tick 生效）；② **兜底 = `delta_hedge`**（宽阈值 `threshold_delta`，组合 |delta| 超限才用期货对冲通道拉回，平时不触发）；③ **收盘 flatten**：收盘时刻**从框架 session 配置派生**（`WTSSessionInfo` 交易时段上跑中位间隔规则：section 结束后的间隔 ≥ 全时段间隔中位数即为日收盘——SHFE 日盘 15:00（隔 6h 到夜盘）与夜盘 01:00（隔 8h 到次日），2h 午休低于中位数永不触发；CFFEX 无夜盘只有 15:00；单时段市场唯一结束即收盘），**策略层只配提前量** `flatten_lead_seconds`（默认 60s，收盘前多久启动）。启动后 hedge 通道以半手死区把组合 delta 打到 ~0——**期权腿保留**（vega/theta 隔夜头寸不变），只把方向性敞口摘在段内；定价跨点差 +`flatten_aggr_ticks`(默认2) tick 保证收盘窗内成交（mocker 限价零排队模型下被动价可能整窗不成交）；`getPortfolioDelta` 含期货腿（`m_pfuDelta`）故自终止，解除（resume/session-begin）时撤销未成交单防跨休市遗留。`checkDeltaHedge` 不检查 `_traderCtx->enabled`，与 B4 停报价时序解耦（与期货做市 closeout"停报价后仍跑风控"语义一致）
+- **三层风险控制（用户确认的分工）**：① **主控 = pricer 的持仓风险调节报单**（`risk_adjustment` 按组合希腊值调节报价偏移/宽度，逐 tick 生效）；② **兜底 = `delta_hedge`**（宽阈值 `threshold_delta`，组合 |delta| 超限才用期货对冲通道拉回，平时不触发）；③ **收盘 flatten**：收盘时刻**从框架 session 配置派生**（`WTSSessionInfo` 交易时段上跑中位间隔规则：section 结束后的间隔 ≥ 全时段间隔中位数即为日收盘——SHFE 日盘 15:00（隔 6h 到夜盘）与夜盘 01:00（隔 8h 到次日），2h 午休低于中位数永不触发；CFFEX 无夜盘只有 15:00；单时段市场唯一结束即收盘），**策略层只配提前量** `flatten_lead_seconds`（默认 60s，收盘前多久启动）。启动后 hedge 通道以半手死区把组合 delta 打到 ~0——**期权腿保留**（vega/theta 隔夜头寸不变），只把方向性敞口摘在段内；定价跨点差 +`flatten_aggr_ticks`(默认2) tick 保证收盘窗内成交（mocker 限价零排队模型下被动价可能整窗不成交）；`getPortfolioDelta` 含期货腿（`m_pfuDelta`）故自终止，解除（resume/session-begin）时撤销未成交单防跨休市遗留。`checkDeltaHedge` 由 `hedgeGateOpen`（`channelReady && !channelDown && enabled && !sessionStopped`）门控——**停报价/Disabled 状态禁止一切新单（含收盘 flatten）**，收盘 flatten 须在进入 `SessionStopped` 前完成（与期货做市 closeout"停报价后仍跑风控"语义一致）
 - 每 session 结束输出 `QuoteDuty`（enabled 时长/占比）与 `OrderAnomaly` 归档，作为验收口径
 
 **验收基线（SHFE cu2607 期权链 56 期权 + 标的 × 20260602-0605，共 318.5 万 tick，2026-11-09 整改后复测）**：

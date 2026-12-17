@@ -82,10 +82,12 @@ struct UiExpiryView
 
     double fwd = 0;
     bool fwdReady = false;
+    /// 2026-12-16: merged single `fit` gate = session/drought latch && pricer
+    /// curve availability (required curves && startup-confirm && freshness).
     bool fitReady = false;
-    /// L4 dynamic curve readiness (2026-11-26): required curves available for
-    /// the current blend weight && startup-confirm && freshness.
+    /// @deprecated mirror alias of fitReady (kept for protocol compatibility).
     bool curvesReady = true;
+    std::string fitBlockReason;   // empty when fitReady; else session_open/drought/confirm_pending/stale/missing_curve/curve_pending
     bool underlyingValid = false;
 
     bool hasAtmVol = false;     double atmVol = 0;
@@ -244,6 +246,12 @@ struct UiSnapshotView
     uint32_t pnlUnreconciled = 0;
     /// Ch.19 #5: subset flagged at same-day restart (downtime fills unverified).
     uint32_t pnlDowntimeSuspect = 0;
+    // 2026-12-17 P0: PnL seed-gate observability — pending blockers, timed-out
+    // degraded contracts, and whether PnL/Greeks inputs are incomplete.
+    uint32_t riskSeedPending = 0;
+    uint32_t riskSeedTimedOut = 0;
+    bool pnlDegraded = false;
+    bool greeksDegraded = false;
     // P1/UI-1 (§7-2 实况): PositionGuard 健康聚合——guardNotOk = 处于
     // disabled/stale 的合约守卫数(>0 即有合约被守卫停报, 此前只在日志可见,
     // 22:22 fill 竞态短禁停 5s 自愈在 UI 上无任何痕迹)。

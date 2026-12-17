@@ -233,8 +233,9 @@ public:
     // --- Create option from stdCode (dynamic discovery) ---
     OptionDataPtr createOption(const std::string& stdCode);
 
-    // Holiday calendar (from holidays.json, used by ExpiryData when m_bdMgr is null)
-    void setHolidays(std::set<uint32_t> h) { m_holidays = std::move(h); }
+    // Holiday calendar (from holidays.json, single static source for ExpiryData).
+    // Defined in OptionGrid.cpp so already-created expiries are rebound too.
+    void setHolidays(std::set<uint32_t> h);
     size_t numHolidays() const { return m_holidays.size(); }
 
     // P10: Current trading date (set by strategy from stra_get_date)

@@ -89,7 +89,20 @@ private:
     int32_t  m_pendingAdjust = 0;       // C2: adjustment awaiting undo window
     double   m_pendingAdjustTime = 0;
 
+    // 2026-12-17 P1: CTP position snapshots arrive only on the periodic query
+    // (~30s).  Internal position is updated immediately on fills, so comparing
+    // it against the previous broker snapshot on every fill produced false
+    // disables whenever a burst exceeded tolerance (observed 6-lot bursts on
+    // 12-16 22:45 and 12-17 09:51).  Track fills since the last broker snapshot
+    // and only confirm a real breach when the snapshot fails to absorb them
+    // (or a mismatch persists past the confirmation grace).
+    int32_t  m_fillsSinceBroker = 0;
+    double   m_provisionalSince = 0;
+    double   m_lastFillTime = 0;
+    double   m_lastProvisionalLogTime = 0;
+
     void applyUndoIfDue(double now);
+    void logProvisional(const char* why, int32_t diff, double now);
 };
 
 using PositionGuardPtr = std::shared_ptr<PositionGuard>;

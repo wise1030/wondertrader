@@ -67,7 +67,9 @@ export interface ExpiryView {
   fwd: number | null;
   fwdReady: boolean;
   fitReady: boolean;
-  curvesReady?: boolean;   // MarketReadiness curve-confirmation (startup-confirm)
+  /** @deprecated mirror alias of fitReady (merged single fit gate, 2026-12-16) */
+  curvesReady?: boolean;
+  fitBlockReason?: string;   // '' when ready; else session_open/drought/confirm_pending/stale/missing_curve/curve_pending
   underlyingValid: boolean;
   atmVol: number | null;
   atmVolSprd: number | null;
@@ -165,6 +167,11 @@ export interface RiskView {
   };
   // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
   guardNotOk?: number;
+  // 2026-12-17 P0: PnL seed-gate observability (never silently blind/degraded)
+  riskSeedPending?: number;
+  riskSeedTimedOut?: number;
+  pnlDegraded?: boolean;
+  greeksDegraded?: boolean;
   // §1.3: risk-source registry panel (name/severity/line)
   riskSources?: { name: string; severity: number; line: string }[];       // contracts whose guard is disabled/stale
   guardTotal?: number;       // total per-contract guards

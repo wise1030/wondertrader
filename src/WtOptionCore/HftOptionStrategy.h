@@ -529,6 +529,7 @@ private:
     double _recoverySnapshotWaitSec = 30.0;
     bool _marketStaleActive = false;
     bool isMarketFresh(uint64_t nowMs) const;
+    std::string describeMarketStaleness(uint64_t nowMs) const;   // 2026-12-16: per-leg stale diagnostics
 
     // R8: unified trading state — single writer for enabled/panicked
     wt_option::TradingState _tstate;
@@ -645,7 +646,29 @@ private:
     /// D3 (2026-12-07): true while any position-carrying code is still
     /// waiting for its first-tick seed — risk gates fed by portfolio PnL
     /// must not evaluate the transient partial-seed reading.
+    ///
+    /// 2026-12-17 P0: a seed can be blocked forever by an illiquid contract
+    /// (e.g. deep-OTM option held short with no ticks after a restart).  Each
+    /// blocking code now has an active-trading timeout; on timeout it leaves
+    /// the gate-blocking set but stays in _pnlPendingInit so a late tick can
+    /// still restore its checkpoint.  Timed-out codes are surfaced as
+    /// degraded in logs/UI and contribute a broker-checked checkpoint
+    /// realized-PnL fallback until restored.
     bool pnlSeedWindowOpen() const;
+    bool isPnlSeedBlocking(const std::string& code) const;
+    void updatePnlSeedGate(double nowSec, bool tradingActive);
+    double pendingCheckpointFallbackPnl() const;
+    uint32_t pnlSeedPendingCount() const;
+    bool pnlSeedGreeksDegraded() const;
+    // 2026-12-17 P0 state: timed-out seed blockers (still pending for late
+    // tick restore), per-code accumulated active trading time, deferred
+    // restore warnings and timeout threshold.
+    std::set<std::string> _pnlSeedTimedOut;
+    std::set<std::string> _pnlSeedDeferWarned;
+    std::map<std::string, double> _pnlSeedActiveSec;
+    bool _pnlSeedTimerActive = false;
+    double _pnlSeedLastNowSec = 0.0;
+    double _pnlSeedTimeoutSec = 60.0;
 
     // Phase 2: scenario stress (delta-gamma-vega-theta) on the portfolio book
     wt_option::StressAnalyzer _stress;       // immutable scenario source after init

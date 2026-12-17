@@ -299,7 +299,14 @@ void ControllableTradingGrid::refresh() {
             // 2026-12-10 (purge mode): same gate — purge must NOT refill
             // desired from the stale ourMarket, or the maintenance refresh
             // would re-stage quotes at stale prices instead of cancelling.
-            if (!panicClear && m_ctx->enabled && !purge && otd->isActive()
+            // 2026-12-17 P1: when the position guard is disabled (confirmed
+            // discrepancy), clear desired and let the normal CANCEL path run
+            // through OQM cancel_only (which clears OTD currentMarket so the
+            // contract requotes cleanly after the guard recovers).  The old
+            // OQM-side early return froze resting orders without cancelling.
+            auto oqm = otd->getQuoteManager();
+            const bool guardBlocked = oqm && !oqm->isGuardOK();
+            if (!guardBlocked && !panicClear && m_ctx->enabled && !purge && otd->isActive()
                 && od->values(0).isPriced()) {
                 our_mkt = od->values(0).ourMarket();
                 // B13: Multi-source market merge - if a secondary source
@@ -417,7 +424,9 @@ void ControllableTradingGrid::refresh() {
             // cancels.  InstrumentTradingDataBase::updateOrders clears
             // m_currentMarket on a cancel_only pass, so the next batch sees
             // both sides empty -> UT_NONE (no churn).
-            if ((!m_ctx->enabled && !panicClear) || purge || !utd->isActive()) {
+            auto futOqm = utd->getQuoteManager();
+            const bool futGuardBlocked = futOqm && !futOqm->isGuardOK();
+            if ((!m_ctx->enabled && !panicClear) || purge || !utd->isActive() || futGuardBlocked) {
                 utd->multiMarket().clear();
             } else {
                 MultiMarket& our_mkt = utd->multiMarket();
@@ -772,6 +781,7 @@ void ControllableTradingGrid::drainPendingQuotes() {
         qm->scanCancelTimeouts(now);
         m_txCount += qm->expireTtl(now);
 
+        if (!qm->isGuardOK()) return;   // guard-disabled contract only cancels (handled by refresh)
         const bool retryDue = qm->isRetryPending() && qm->getRetryDelayRemaining() <= 0;
         const bool sendFailDue = qm->isSendFailPending() && qm->getSendFailDelayRemaining() <= 0;
         if (retryDue || sendFailDue)

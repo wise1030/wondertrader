@@ -134,8 +134,10 @@ void UiSnapshotBuilder::buildExpiry(const std::vector<StrikeDataPtr>& strikes,
     out.expiry = ed.getExpiry();
     out.fwd = ed.getForward();
     out.fwdReady = ed.isForwardReady();
-    out.fitReady = ed.isFitReady();
-    out.curvesReady = ed.isCurvesReady();
+    // 2026-12-16: single unified `fit` light (no more contradictory fit/curves).
+    out.fitReady = ed.isFitGateReady();
+    out.curvesReady = out.fitReady;   // deprecated mirror alias
+    out.fitBlockReason = ed.getFitBlockReason();
     out.underlyingValid = ed.isUnderlyingPriceValid();
     out.daysToExpiry = ed.daysToExpiry();
 
@@ -418,6 +420,11 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     // T5.5 (remediation): suspect checkpoint PnL contracts (UI warn-worthy).
     w.key("pnlUnreconciled"); w.Uint(v.pnlUnreconciled);
     w.key("downtimeSuspect"); w.Uint(v.pnlDowntimeSuspect);   // Ch.19 #5
+    // 2026-12-17 P0: PnL seed-gate observability
+    w.key("riskSeedPending"); w.Uint(v.riskSeedPending);
+    w.key("riskSeedTimedOut"); w.Uint(v.riskSeedTimedOut);
+    w.key("pnlDegraded"); w.Bool(v.pnlDegraded);
+    w.key("greeksDegraded"); w.Bool(v.greeksDegraded);
     w.EndObject();
     // P1/UI-1: PositionGuard health (§7-2: disabled guards were log-only)
     w.key("guardNotOk"); w.Uint(v.guardNotOk);
@@ -493,6 +500,7 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
         w.key("fwdReady"); w.Bool(e.fwdReady);
         w.key("fitReady"); w.Bool(e.fitReady);
         w.key("curvesReady"); w.Bool(e.curvesReady);
+        w.key("fitBlockReason"); w.String(e.fitBlockReason.c_str());
         w.key("underlyingValid"); w.Bool(e.underlyingValid);
         w.nullable("atmVol", e.hasAtmVol, e.atmVol);
         w.nullable("atmVolSprd", e.hasAtmVolSprd, e.atmVolSprd);

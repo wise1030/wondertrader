@@ -8,7 +8,6 @@
 #include <algorithm>
 
 #include "ExpiryData.h"
-#include "IBaseDataMgr.h"
 #include "WTSSessionInfo.hpp"
 #include "TimeUtils.hpp"
 #include "WTSLogger.h"
@@ -33,14 +32,11 @@ double ExpiryData::getForwardTheo(double spot) const {
     return spot * exp((m_riskFreeRate - m_repoRate) * daysToExpiry() / 365.0) - m_dividendCumsum;
 }
 
-bool ExpiryData::isTradingDay(uint32_t date) const {
-    if (!m_bdMgr) return false;
-    return !m_bdMgr->isHoliday(m_stdPID.c_str(), date, false);
-}
-
 uint32_t ExpiryData::countTradingDays(uint32_t fromDate, uint32_t toDate) const {
     if (fromDate >= toDate) return 0;
-    if (!m_bdMgr && !m_holidays) return 0;
+    // Single static path: weekends are non-trading even when not listed in
+    // holidays.json; listed dates come solely from m_holidays (no bdMgr fallback).
+    if (!m_holidays) return 0;
     uint32_t count = 0;
     uint32_t d = fromDate;
     while (d < toDate) {
@@ -51,16 +47,9 @@ uint32_t ExpiryData::countTradingDays(uint32_t fromDate, uint32_t toDate) const 
         if (day > daysInMonth[m-1]) { day = 1; m++; if (m > 12) { m = 1; y++; } }
         d = y * 10000 + m * 100 + day;
 
-        bool isHol = false;
-        if (m_bdMgr) {
-            isHol = m_bdMgr->isHoliday(m_stdPID.c_str(), d, false);
-        } else if (m_holidays) {
-            // mirror IBaseDataMgr::isHoliday: weekends are non-trading even
-            // when they are not listed in holidays.json
-            uint32_t wd = TimeUtils::getWeekDay(d);
-            isHol = (wd == 0 || wd == 6) ||
-                    (m_holidays->find(d) != m_holidays->end());
-        }
+        const uint32_t wd = TimeUtils::getWeekDay(d);
+        const bool isHol = (wd == 0 || wd == 6) ||
+                           (m_holidays->find(d) != m_holidays->end());
         if (!isHol) count++;
     }
     return count;
@@ -112,7 +101,7 @@ void ExpiryData::updateDaysToExpiration(uint32_t currentDate, uint32_t expiratio
     if (m_daysToExpiration != m_lastLoggedCal || m_bdaysToExpiration != m_lastLoggedBdays) {
         m_lastLoggedCal = m_daysToExpiration;
         m_lastLoggedBdays = m_bdaysToExpiration;
-        if (m_daysToExpiration > 0 && m_bdMgr) {
+        if (m_daysToExpiration > 0 && m_holidays && !m_holidays->empty()) {
             WTSLogger::log_by_cat("om_fit", LL_INFO,
                 "Expiry {} dte: calendar={} bdays={} (ratio={:.2f})",
                 m_expirationDate, m_daysToExpiration, m_bdaysToExpiration,

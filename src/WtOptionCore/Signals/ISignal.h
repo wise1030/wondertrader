@@ -4,6 +4,7 @@
 #include "WTSMarcos.h"
 #include <string>
 #include <memory>
+#include <vector>
 #include <cstdint>
 
 NS_WTP_BEGIN
@@ -158,6 +159,12 @@ public:
     virtual double getWidenFactor() const { return 1.0; }
     virtual RiskAction getActionByCode(const std::string& code) const { (void)code; return RiskAction::None; }
     virtual double getWidenFactorByCode(const std::string& code) const { (void)code; return 1.0; }
+    /// 2026-12-15: optional market-mid sample for markout-based risk signals
+    /// (Toxicity). Default no-op; callers feed only trackedCodes().
+    virtual void onMarket(const std::string& code, double mid, double nowSec) {
+        (void)code; (void)mid; (void)nowSec;
+    }
+    virtual std::vector<std::string> trackedCodes() const { return {}; }
     /// B20: clear latched state (session begin)
     virtual void reset() {}
 };

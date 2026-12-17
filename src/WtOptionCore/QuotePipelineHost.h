@@ -103,7 +103,8 @@ public:
             const auto atmVol = c.pricer ? c.pricer->getATMVol(kv.first) : 0.0;
             if (atmVol > 0 && kv.second)
                 c.recorder->recordVol(kv.first, atmVol,
-                    kv.second->getForward(), kv.second->daysToExpiry());
+                    kv.second->getForward(), kv.second->daysToExpiry(),
+                    kv.second->bdaysToExpiry());
         }
         if (c.risk) {
             if (auto pg = c.risk->getPositionGreeks()) {
@@ -192,6 +193,9 @@ public:
         OptionScanCoordinator* scanCoord = nullptr;
         AttributePublisher* attrPub = nullptr;
         bool collectAttrs = false;
+        // 2026-12-17 P0: fallback PnL for timed-out seed contracts whose
+        // tracker is not restored yet (broker-checked checkpoint realized).
+        std::function<double()> extraPnl;
     };
 
     /// P5 fused pass: mark PnL trackers (position-aware, not just active) and
@@ -274,6 +278,7 @@ public:
                 c.attrPub->collectOption(od->getCode(), otd.get(), od.get());
         }
         c.dirtyOptions->clear();
+        if (c.extraPnl) portfolioPnl += c.extraPnl();
         return portfolioPnl;
     }
 
@@ -457,6 +462,7 @@ public:
         bool* marketStaleActive = nullptr;   // read + write
         double marketStaleTimeoutMs = 0;
         std::function<bool(uint64_t)> isMarketFresh;
+        std::function<std::string()> describeStale;   // per-leg age diagnostics on stale entry
         std::function<void()> ctgRefreshDrain;   // refresh (stages CANCEL) + drain
         std::function<void()> markNeedsRefresh;  // _needsRefresh=_underlyingChanged=true
     };
@@ -466,6 +472,7 @@ public:
         const bool marketFresh = c.isMarketFresh(nowMs);
         if (!marketFresh && c.traderEnabled && !*c.marketStaleActive) {
             *c.marketStaleActive = true;
+            const std::string detail = c.describeStale ? c.describeStale() : "";
             WTSLogger::log_by_cat("om_recovery", LL_ERROR,
                 // 2026-12-10: wording fixed — the old "cancelling desired
                 // quotes and suspending refresh" was misleading: this drain
@@ -473,8 +480,9 @@ public:
                 // ourMarket → it staged nothing unless prices differed).
                 // The actual cancel mechanism is now CTG purge mode (desired
                 // cleared -> UT_CANCEL only) entered via ctgRefreshDrain.
-                "Market data stale (>{} ms); entering CTG purge mode (cancel-only maintenance, quote generation suspended)",
-                c.marketStaleTimeoutMs);
+                "Market data stale (>{} ms){}{}{}; entering CTG purge mode (cancel-only maintenance, quote generation suspended)",
+                c.marketStaleTimeoutMs,
+                detail.empty() ? "" : " [", detail, detail.empty() ? "" : "]");
             c.ctgRefreshDrain();
         } else if (marketFresh && *c.marketStaleActive) {
             *c.marketStaleActive = false;

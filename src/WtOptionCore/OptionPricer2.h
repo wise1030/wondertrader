@@ -336,6 +336,7 @@ private:
     friend class CompositeOptionPricer;
     friend class CompositeSpreadPricer;
     friend class CompositeOtcPricer;
+    friend class PeriodicCurveFitter;   // single-writer refreshCurvesReady
 
     void updateGvvParams(uint32_t exp, IVolCurvePtr curve) const;
     /// Dynamic readiness (L4): required-curves-available && startup-confirm &&

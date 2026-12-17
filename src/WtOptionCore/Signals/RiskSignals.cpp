@@ -20,11 +20,14 @@ bool ToxicitySignal::init(WTSVariant* cfg) {
     m_recoverySec     = cfg->has("recovery_sec") ? cfg->getDouble("recovery_sec") : 300.0;
     m_maxFillRatePerMin = cfg->has("max_fill_rate_per_min") ? cfg->getInt32("max_fill_rate_per_min") : 10;
     m_panicAdverseFills = cfg->has("panic_adverse_fills") ? cfg->getInt32("panic_adverse_fills") : 6;
+    m_markoutSec      = cfg->has("markout_sec") ? cfg->getDouble("markout_sec") : 1.0;
+    if (m_markoutSec < 0.0) m_markoutSec = 0.0;
     return true;
 }
 
 void ToxicitySignal::onFill(const std::string& code, bool isBuy, double qty, double price) {
     if (!m_enabled) return;
+    (void)qty;
     auto& hist = m_fillHistory[code];
     FillRecord rec;
     rec.time = m_signalTime;
@@ -32,47 +35,66 @@ void ToxicitySignal::onFill(const std::string& code, bool isBuy, double qty, dou
     rec.price = price;
     hist.push_back(rec);
 
-    // P0 (2026-12-12): resolve only the records that PRECEDE the new one.
-    // This loop used to walk the whole deque INCLUDING the record just pushed,
-    // so the new record was compared against its own price — both inequality
-    // branches are false for equal prices — and was immediately marked
-    // resolved with adverse=false.  The counting loop below then broke on that
-    // same newest record, pinning m_consecutiveAdverse at 0 forever, so
-    // getActionByCode / getWidenFactorByCode / the Panic escalation could never
-    // fire while the production config had this signal enabled.
-    if (hist.size() > 1) {
-        for (auto it = hist.begin(); it != hist.end() - 1; ++it) {
-            if (it->resolved) continue;
-            if (it->isBuy) {
-                if (price < it->price - 1e-9) it->adverse = true;
-            } else {
-                if (price > it->price + 1e-9) it->adverse = true;
-            }
-            it->resolved = true;
+    // 2026-12-15 (mid markout): a fill is judged against the post-fill mid
+    // once markout_sec has elapsed (resolved in onMarket / onBatchEnd via
+    // resolveDue), NOT against the next fill's price.  Comparing consecutive
+    // fills flagged every sell in a rising market (and every buy in a falling
+    // market) as adverse even when executed at fair value.
+    resolveDue();
+}
+
+void ToxicitySignal::onMarket(const std::string& code, double mid, double nowSec) {
+    if (!m_enabled) return;
+    m_signalTime = nowSec;
+    if (mid > 0.0 && std::isfinite(mid))
+        m_latestMid[code] = mid;
+    resolveDue();
+}
+
+std::vector<std::string> ToxicitySignal::trackedCodes() const {
+    std::vector<std::string> out;
+    out.reserve(m_fillHistory.size());
+    for (const auto& kv : m_fillHistory)
+        out.push_back(kv.first);
+    return out;
+}
+
+void ToxicitySignal::resolveDue() {
+    const double now = m_signalTime;
+    for (auto& [code, hist] : m_fillHistory) {
+        const auto midIt = m_latestMid.find(code);
+        const double mid = (midIt != m_latestMid.end()) ? midIt->second : 0.0;
+        const bool midValid = mid > 0.0 && std::isfinite(mid);
+        bool changed = false;
+        for (auto& r : hist) {
+            if (r.resolved) continue;
+            const double age = now - r.time;
+            if (age < m_markoutSec) continue;
+            // If no valid mid is available, hold until window expiry, then
+            // resolve non-adverse so missing quotes never wedge the streak.
+            if (!midValid && age < m_windowSec) continue;
+            r.adverse = midValid && (r.isBuy ? (mid < r.price - 1e-9)
+                                              : (mid > r.price + 1e-9));
+            r.resolved = true;
+            changed = true;
         }
-    }
+        if (!changed) continue;
 
-    // Count consecutive adverse fills, newest first.  P0 (2026-12-12): records
-    // that are still unresolved (the newest one, which has no following print
-    // yet) must be SKIPPED, not treated as a streak breaker.  Breaking on them
-    // is the second, independent half of the bug — with only the resolve loop
-    // fixed the count would still be pinned at 0.
-    //
-    // Consequence for callers: N prints can resolve at most N-1 records, so
-    // reaching max_adverse_fills (default 3) needs 4 prints, and
-    // panic_adverse_fills (default 6) needs 7.
-    int32_t adverseCount = 0;
-    for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
-        if (!it->resolved) continue;
-        if (it->adverse) adverseCount++;
-        else break;
-    }
-    m_consecutiveAdverse[code] = adverseCount;
+        // Count consecutive adverse fills, newest first.  Unresolved records
+        // (younger than markout_sec) are SKIPPED, never streak breakers.
+        int32_t adverseCount = 0;
+        for (auto it = hist.rbegin(); it != hist.rend(); ++it) {
+            if (!it->resolved) continue;
+            if (it->adverse) adverseCount++;
+            else break;
+        }
+        m_consecutiveAdverse[code] = adverseCount;
 
-    if (adverseCount >= m_maxAdverseFills && m_signalTime > 0) {
-        m_lastAdverseTime[code] = m_signalTime;
-        WTSLogger::log_by_cat("om_signal", LL_WARN,
-            "Toxicity {} adverse_fills={}", code, adverseCount);
+        if (adverseCount >= m_maxAdverseFills && now > 0) {
+            m_lastAdverseTime[code] = now;
+            WTSLogger::log_by_cat("om_signal", LL_WARN,
+                "Toxicity {} adverse_fills={}", code, adverseCount);
+        }
     }
 }
 
@@ -82,6 +104,7 @@ void ToxicitySignal::checkExpiry(double now) {
         while (!hist.empty() && (now - hist.front().time) > m_windowSec) {
             hist.pop_front();
         }
+        if (hist.empty()) m_latestMid.erase(code);
     }
     // Expire adverse state
     for (auto it = m_lastAdverseTime.begin(); it != m_lastAdverseTime.end();) {
@@ -99,6 +122,7 @@ void ToxicitySignal::onBatchEnd() {
     // m_curTime stuck at 0 — windows/recovery never expired)
     const double now = m_signalTime;
     if (now <= 0) return;  // no clock yet, nothing to expire
+    resolveDue();
     checkExpiry(now);
 
     // Check global fill rate
@@ -119,6 +143,7 @@ void ToxicitySignal::reset() {
     m_fillHistory.clear();
     m_lastAdverseTime.clear();
     m_consecutiveAdverse.clear();
+    m_latestMid.clear();
     m_globalWidenFactor = 1.0;
     m_globalActionEndTime = 0;
 }

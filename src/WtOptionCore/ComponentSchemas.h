@@ -280,7 +280,8 @@ inline const KeySet* signalParams(const std::string& type) {
         {"FrontAtmvFlow", {"weight","window_sec","max_vol_pts",
                            "min_samples","warmup_sec","stale_sec"}},
         {"Toxicity",      {"max_adverse_fills","window_sec","widen_factor",
-                           "recovery_sec","max_fill_rate_per_min","panic_adverse_fills"}},
+                           "recovery_sec","max_fill_rate_per_min","panic_adverse_fills",
+                           "markout_sec"}},
         {"PnlLimit",      {"max_daily_loss"}},
         // T1.8 D6 (remediation): ForwardSpread was registered but had no
         // params whitelist — every param key on it was flagged UNKNOWN (or,

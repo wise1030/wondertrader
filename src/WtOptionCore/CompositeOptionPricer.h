@@ -725,6 +725,9 @@ private:
     // v4: escalating panic blackout (starts at panic_blackout_interval, doubles
     // on re-arm within the blackout, cap 1800s). mutable: reset in isPanicked.
     mutable double m_panicBlackoutSec = 0;
+    // 2026-12-15: rate-limit panic re-arm warnings (log each escalation step,
+    // then at most one heartbeat per 60s once the 1800s cap is reached).
+    double m_lastPanicRearmLogSec = -1e12;
 
     class ExpiryRiskConfig
     {

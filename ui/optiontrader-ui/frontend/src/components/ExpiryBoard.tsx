@@ -4,8 +4,8 @@ import { ConfirmButton } from './ConfirmButton';
 
 // 2026-12-09: readiness chip (former summary strip) — same look as
 // ExpirySummaryView's Chip so the BOARD rows and the old strip agree.
-const Chip: React.FC<{ label: string; on: boolean }> = ({ label, on }) => (
-  <span className={`px-0.5 rounded text-[8px] font-bold ${on ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-700'}`}>{label}</span>
+const Chip: React.FC<{ label: string; on: boolean; title?: string }> = ({ label, on, title }) => (
+  <span title={title} className={`px-0.5 rounded text-[8px] font-bold ${on ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-700'}`}>{label}</span>
 );
 
 // ---------------------------------------------------------------------------
@@ -159,11 +159,11 @@ export const ExpiryBoard: React.FC<{
                   );
                 })()}
                 <td className="border border-gray-200 px-1 text-center">
-                  {/* readiness chips (former summary strip): fwd / fit / curves / und */}
+                  {/* readiness chips (merged single fit gate, 2026-12-16): fwd / fit / und */}
                   <span className="flex gap-0.5 justify-center">
                     <Chip label="fwd" on={e.fwdReady} />
-                    <Chip label="fit" on={e.fitReady} />
-                    <Chip label="curves" on={e.curvesReady !== false} />
+                    <Chip label="fit" on={e.fitReady}
+                      title={e.fitReady ? 'fit ready' : `fit blocked: ${e.fitBlockReason || 'unknown'}`} />
                     <Chip label="und" on={e.underlyingValid} />
                   </span>
                 </td>

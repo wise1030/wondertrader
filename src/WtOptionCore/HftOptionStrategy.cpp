@@ -2224,58 +2224,91 @@ void HftOptionStrategy::setupAsyncCallbacks()
         if (tick.preClose > 0) {
             _preCloseCache[code] = tick.preClose;   // P1-5: seed for next session begin
             if (_pnlPendingInit.count(code)) {
-                _pnlPendingInit.erase(code);
-                _pnlInited.insert(code);
                 auto cpIt = _pendingCheckpointStates.find(code);
+                bool applied = false;
                 if (cpIt != _pendingCheckpointStates.end()) {
                     // D1 layer-2 (2026-12-07): late-created tracker — apply
                     // the stashed checkpoint (realized + true cost basis)
                     // instead of the preSettle seed.
-                    const auto& cp = cpIt->second;
+                    //
+                    // 2026-12-17 P0: restoreState() is only valid when the
+                    // tracker actually exists.  On restart a futures tick can
+                    // arrive before __createExpiryTradingData creates its
+                    // UTD; the old code logged "restore" and erased the
+                    // checkpoint anyway, losing the carried position/PnL for
+                    // minutes (observed 12-17 09:18-09:34: futTrackerPos=0
+                    // vs futBookNet=-17, ~78k PnL missing).  Defer instead:
+                    // keep pending + checkpoint until a tracker exists.
                     if (_otg) {
                         auto utd = _otg->getUnderlyingTradingData(code);
-                        if (utd) utd->getPnlTracker()->restoreState(cp);
+                        if (utd) {
+                            utd->getPnlTracker()->restoreState(cpIt->second);
+                            applied = true;
+                        }
                         auto otd = _otg->getTradingData(code);
-                        if (otd) otd->getPnlTracker()->restoreState(cp);
+                        if (otd) {
+                            otd->getPnlTracker()->restoreState(cpIt->second);
+                            applied = true;
+                        }
                     }
-                    _pnlRestoredPos[code] = cp.position;
-                    if (cp.position != 0 || cp.realizedPnl != 0)
-                        WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                            "PnlTracker restore {} pos={} basis(checkpoint)={} realized={}",
-                            code, cp.position, cp.costBasis, cp.realizedPnl);
-                    // FIX (2026-12-09): one-shot — erase after applying.  The
-                    // stash previously lived forever, so any later re-arm of
-                    // _pnlPendingInit (e.g. the P1 reconnect guard) found it
-                    // again and restoreState()ed the stale session-begin
-                    // checkpoint back over LIVE tracker state, wiping booked
-                    // fills/realized (00:59 close-flatten incident: -37,100
-                    // booked loss erased, tracker reverted to pos=14).
-                    _pendingCheckpointStates.erase(cpIt);
+                    if (!applied) {
+                        if (!_pnlSeedDeferWarned.count(code)) {
+                            _pnlSeedDeferWarned.insert(code);
+                            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                                "PnlTracker restore deferred for {}: tracker not created yet "
+                                "(checkpoint pos={} kept pending)", code, cpIt->second.position);
+                        }
+                    } else {
+                        const auto& cp = cpIt->second;
+                        _pnlPendingInit.erase(code);
+                        _pnlSeedTimedOut.erase(code);
+                        _pnlSeedActiveSec.erase(code);
+                        _pnlSeedDeferWarned.erase(code);
+                        _pnlInited.insert(code);
+                        _pnlRestoredPos[code] = cp.position;
+                        if (cp.position != 0 || cp.realizedPnl != 0)
+                            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                                "PnlTracker restore {} pos={} basis(checkpoint)={} realized={}",
+                                code, cp.position, cp.costBasis, cp.realizedPnl);
+                        // FIX (2026-12-09): one-shot — erase after applying.
+                        _pendingCheckpointStates.erase(cpIt);
+                    }
                 } else {
-                // 12-02 UI audit: seed from the broker-SNAPSHOT position, not
-                // the live book — a reconnect session-begin re-arms this init
-                // while channel_ready's clearAll has emptied the book but the
-                // snapshots have not landed yet, and reading the book here
-                // wiped correct seeds to 0 (the P1 guard then blocked any
-                // re-seed). _snapshotPos survives that window.
-                const double pos = _snapshotPos.count(code)
-                    ? static_cast<double>(_snapshotPos[code])
-                    : _positionBook.net(code);
-                if (_otg) {
-                    auto utd = _otg->getUnderlyingTradingData(code);
-                    // User rule (2026-12-07): the PnL basis is preClose — the
-                    // interim preSettle preference (P1 pnl-basis fix) is
-                    // superseded by operator decision.
-                    const double basis = tick.preClose;
-                    if (utd) utd->getPnlTracker()->initPosition(pos, basis);
-                    auto otd = _otg->getTradingData(code);
-                    if (otd) otd->getPnlTracker()->initPosition(pos, basis);
-                }
-                if (pos != 0) {
-                    WTSLogger::log_by_cat("om_recovery", LL_INFO,
-                        "PnlTracker init {} pos={} basis(preClose)={}",
-                        code, pos, tick.preClose);
-                }
+                    // No checkpoint: seed from broker-SNAPSHOT position (not
+                    // live book; see 12-02 note).  Also defer if the tracker
+                    // has not been created yet.
+                    if (_otg) {
+                        auto utd = _otg->getUnderlyingTradingData(code);
+                        auto otd = _otg->getTradingData(code);
+                        if (utd || otd) {
+                            const double pos = _snapshotPos.count(code)
+                                ? static_cast<double>(_snapshotPos[code])
+                                : _positionBook.net(code);
+                            const double basis = tick.preClose;
+                            if (utd) utd->getPnlTracker()->initPosition(pos, basis);
+                            if (otd) otd->getPnlTracker()->initPosition(pos, basis);
+                            applied = true;
+                            if (pos != 0) {
+                                WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                                    "PnlTracker init {} pos={} basis(preClose)={}",
+                                    code, pos, tick.preClose);
+                            }
+                        }
+                    }
+                    if (!applied) {
+                        if (!_pnlSeedDeferWarned.count(code)) {
+                            _pnlSeedDeferWarned.insert(code);
+                            WTSLogger::log_by_cat("om_recovery", LL_WARN,
+                                "PnlTracker init deferred for {}: tracker not created yet "
+                                "(tick preClose={} kept pending)", code, tick.preClose);
+                        }
+                    } else {
+                        _pnlPendingInit.erase(code);
+                        _pnlSeedTimedOut.erase(code);
+                        _pnlSeedActiveSec.erase(code);
+                        _pnlSeedDeferWarned.erase(code);
+                        _pnlInited.insert(code);
+                    }
                 }
             }
         } else if (_pnlPendingInit.count(code)) {
@@ -2287,6 +2320,9 @@ void HftOptionStrategy::setupAsyncCallbacks()
             // un-seeded tracker holds pos=0 → contributes 0 to the
             // portfolio PnL and is never marked (mark gates on pos != 0).
             _pnlPendingInit.erase(code);
+            _pnlSeedTimedOut.erase(code);
+            _pnlSeedActiveSec.erase(code);
+            _pnlSeedDeferWarned.erase(code);
             _pnlInited.insert(code);
             _pendingCheckpointStates.erase(code);
             _pnlDisabledCodes.insert(code);
@@ -2404,6 +2440,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
             fc.marketStaleActive = &_marketStaleActive;
             fc.marketStaleTimeoutMs = _marketStaleTimeoutMs;
             fc.isMarketFresh = [this](uint64_t ms) { return isMarketFresh(ms); };
+            fc.describeStale = [this, nowMs]() { return describeMarketStaleness(nowMs); };
             fc.ctgRefreshDrain = [this]() {
                 // 2026-12-10 (purge mode / C-fix): entering stale now flips
                 // the CTG into cancel-only maintenance FIRST, so this drain
@@ -2453,6 +2490,18 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // checkRiskLimitsEx runs off position greeks (fresh after the
         // unconditional update above).
         const double nowUngated = _timeService.nowSeconds(_ctx);
+        // 2026-12-17 P0: advance per-contract PnL seed deadlines only while
+        // the strategy is actually trading (channel ready, enabled, not in
+        // session stop).  This guarantees a stalled/illiquid contract cannot
+        // keep the daily-loss/Greeks gates blind forever without letting
+        // pre-open quiet time consume the timeout and re-open the gates into
+        // a D3 partial-seed spike at the open.
+        {
+            const bool seedTradingActive = _tstate.channelReady &&
+                !_channelDown.load(std::memory_order_acquire) &&
+                _traderCtx && _traderCtx->enabled && !_sessionStopped;
+            updatePnlSeedGate(nowUngated, seedTradingActive);
+        }
         // §3.1 step 5j: periodic risk checks orchestration delegated to
         // QuotePipelineHost (checks UNGATED; hedge ORDER path gated on the
         // trading state — the P0 2026-11-24 fix).
@@ -2570,6 +2619,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
                 pc.markGuardSkips = &_pnlMarkGuardSkips;
                 pc.markGuardWarnSec = &_pnlMarkGuardWarnSec;
                 pc.nowSec = now;
+                pc.extraPnl = [this]() { return pendingCheckpointFallbackPnl(); };
                 portfolioPnl = wt_option::QuotePipelineHost::markAndComputePnl(pc);
             }
 
@@ -3769,6 +3819,17 @@ void HftOptionStrategy::restorePnlCheckpoint()
     // of the preSettle seed.  Trackers that DO exist are restored now and
     // removed from _pnlPendingInit so the first-tick seed cannot wipe them.
     _pendingCheckpointStates = states;
+    // 2026-12-17 P0: a checkpoint with a carried position/realized PnL must
+    // block the risk gates even before the first broker snapshot arrives.
+    // Previously pending was only armed by on_position() snapshots, so a
+    // restart whose snapshot was delayed could evaluate the risk gates on an
+    // empty book/0 PnL (observed 08:40:05 / 09:17:40 PnL split = 0 with 35
+    // open positions, and 09:18-09:34 missing futures trackers).
+    for (const auto& [code, cp] : states) {
+        if (_pnlDisabledCodes.count(code)) continue;
+        if (cp.position != 0 || cp.realizedPnl != 0.0)
+            _pnlPendingInit.insert(code);
+    }
     size_t applied = 0;
     auto restoreOne = [&](const std::string& code, wt_option::PnlTrackerPtr pt) {
         auto it = states.find(code);
@@ -3801,15 +3862,146 @@ void HftOptionStrategy::restorePnlCheckpoint()
 // (book cleared by channel_ready, _snapshotPos empty) and the gates
 // would consume partial-seed readings — the exact incident-(b) window.
 // Keep the gates blind until the snapshot channel is proven alive.
+//
+// 2026-12-17 P0: seed blockers now time out on active-trading time so a
+// single illiquid contract (C.116000 2026-12-16 23:35→00:58) cannot keep
+// RiskLimitsEx/PnlLimit blind forever.  Timed-out codes remain in
+// _pnlPendingInit for late-tick checkpoint restore but no longer block the
+// gates; their broker-checked checkpoint realized PnL is included by
+// pendingCheckpointFallbackPnl() until the tracker exists.
+bool HftOptionStrategy::isPnlSeedBlocking(const std::string& code) const
+{
+    if (_pnlDisabledCodes.count(code)) return false;
+    if (_positionBook.net(code) != 0) return true;
+    auto snapIt = _snapshotPos.find(code);
+    if (snapIt != _snapshotPos.end()) {
+        if (snapIt->second != 0) return true;
+        // Broker says flat: checkpoint may be stale (e.g. closed during
+        // downtime); do not block on it.
+        return false;
+    }
+    auto cpIt = _pendingCheckpointStates.find(code);
+    if (cpIt != _pendingCheckpointStates.end() && cpIt->second.position != 0)
+        return true;
+    return false;
+}
+
 bool HftOptionStrategy::pnlSeedWindowOpen() const
 {
-    if (!_brokerSnapshotSeen && !_pnlPendingInit.empty()) return true;
+    // Before the first broker snapshot, pending checkpoint/position codes
+    // still count as unknown exposure (A3), but a code already timed out is
+    // degraded rather than blocking forever.
     for (const auto& code : _pnlPendingInit) {
-        auto it = _snapshotPos.find(code);
-        if (it != _snapshotPos.end() && it->second != 0) return true;
-        if (_positionBook.net(code) != 0) return true;
+        if (_pnlSeedTimedOut.count(code)) continue;
+        if (isPnlSeedBlocking(code)) return true;
     }
     return false;
+}
+
+void HftOptionStrategy::updatePnlSeedGate(double nowSec, bool tradingActive)
+{
+    if (!tradingActive) {
+        // Pre-open / SessionStopped / channel down: wall-clock quiet must not
+        // consume the seed timeout (observed 08:40 snapshot → 09:00 first tick;
+        // a 60s wall timer would have opened the gates 19 minutes early and
+        // re-created the D3 partial-seed spike at the 09:00 reopen).
+        _pnlSeedTimerActive = false;
+        return;
+    }
+    double delta = 0.0;
+    if (!_pnlSeedTimerActive) {
+        _pnlSeedTimerActive = true;
+        _pnlSeedLastNowSec = nowSec;
+    } else {
+        delta = nowSec - _pnlSeedLastNowSec;
+        if (delta < 0.0) delta = 0.0;
+        _pnlSeedLastNowSec = nowSec;
+    }
+
+    for (auto it = _pnlPendingInit.begin(); it != _pnlPendingInit.end(); ) {
+        const std::string& code = *it;
+        if (!isPnlSeedBlocking(code)) {
+            _pnlSeedActiveSec.erase(code);
+            _pnlSeedTimedOut.erase(code);
+            ++it;
+            continue;
+        }
+        if (_pnlSeedTimedOut.count(code)) {
+            ++it;
+            continue;
+        }
+        double& elapsed = _pnlSeedActiveSec[code];
+        elapsed += delta;
+        if (elapsed >= _pnlSeedTimeoutSec) {
+            _pnlSeedTimedOut.insert(code);
+            const auto cpIt = _pendingCheckpointStates.find(code);
+            const int32_t brokerPos = _snapshotPos.count(code)
+                ? _snapshotPos[code]
+                : static_cast<int32_t>(_positionBook.net(code));
+            if (cpIt == _pendingCheckpointStates.end()) {
+                WTSLogger::log_by_cat("om_risk", LL_ERROR,
+                    "PnL seed TIMEOUT: {} pos={} waited {:.0f}s with no tick — "
+                    "no checkpoint fallback; risk gates released DEGRADED (PnL/Greeks may omit this contract)",
+                    code, brokerPos, elapsed);
+                pushUiAlert(2, fmt::format("PnL seed timeout: {} pos={} (no fallback, degraded)",
+                                           code, brokerPos));
+            } else if (brokerPos != cpIt->second.position) {
+                _pnlUnreconciled.insert(code);
+                WTSLogger::log_by_cat("om_risk", LL_ERROR,
+                    "PnL seed TIMEOUT: {} brokerPos={} checkpointPos={} mismatch — "
+                    "checkpoint fallback disabled; risk gates released DEGRADED",
+                    code, brokerPos, cpIt->second.position);
+                pushUiAlert(2, fmt::format("PnL seed timeout: {} pos mismatch (degraded)", code));
+            } else {
+                WTSLogger::log_by_cat("om_risk", LL_WARN,
+                    "PnL seed TIMEOUT: {} pos={} waited {:.0f}s with no tick — "
+                    "risk gates released with checkpoint realized fallback (degraded until first tick)",
+                    code, brokerPos, elapsed);
+                pushUiAlert(1, fmt::format("PnL seed timeout: {} pos={} (degraded, fallback applied)",
+                                           code, brokerPos));
+            }
+        }
+        ++it;
+    }
+}
+
+double HftOptionStrategy::pendingCheckpointFallbackPnl() const
+{
+    double sum = 0.0;
+    for (const auto& code : _pnlPendingInit) {
+        if (_pnlDisabledCodes.count(code)) continue;
+        auto cpIt = _pendingCheckpointStates.find(code);
+        if (cpIt == _pendingCheckpointStates.end()) continue;
+        // Only a broker-confirmed matching checkpoint is trusted; a mismatch
+        // is flagged unreconciled in updatePnlSeedGate and contributes 0.
+        auto snapIt = _snapshotPos.find(code);
+        if (snapIt != _snapshotPos.end() && snapIt->second != cpIt->second.position)
+            continue;
+        // Pending means the tracker has not been restored yet (on_tick erases
+        // pending on successful restore); its resetSession state contributes
+        // 0, so adding the checkpoint realized PnL cannot double count.
+        sum += cpIt->second.realizedPnl;
+    }
+    return sum;
+}
+
+uint32_t HftOptionStrategy::pnlSeedPendingCount() const
+{
+    uint32_t n = 0;
+    for (const auto& code : _pnlPendingInit) {
+        if (_pnlSeedTimedOut.count(code)) continue;
+        if (isPnlSeedBlocking(code)) ++n;
+    }
+    return n;
+}
+
+bool HftOptionStrategy::pnlSeedGreeksDegraded() const
+{
+    if (_pnlSeedTimedOut.empty()) return false;
+    // Any timed-out contract has no restored tick-based tracker / OptionRisk
+    // update yet; its Greeks exposure is therefore not guaranteed complete.
+    // Surface conservatively rather than assuming the position is tiny.
+    return true;
 }
 
 // ============================================================================
@@ -3947,6 +4139,12 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         // day's suspect PnL must not linger into a new trading day.
         _pnlUnreconciled.clear();
         _pnlDowntimeSuspect.clear();   // Ch.19 #5
+        // 2026-12-17 P0: fresh seed-gate deadlines/degraded state per session.
+        _pnlSeedTimedOut.clear();
+        _pnlSeedDeferWarned.clear();
+        _pnlSeedActiveSec.clear();
+        _pnlSeedTimerActive = false;
+        _pnlSeedLastNowSec = 0.0;
         // B20b: reset per-instrument PnL ledgers at the session boundary.
         // P1-5: seed the carried position + last known preClose.
         // User rule (2026-12-07): codes whose ticks carry no preClose have
@@ -4143,12 +4341,23 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
             if (!rec.done && !rec.rejected && rec.tag == wt_option::OrderTag::Hedge)
                 ++hedgeLive;
         }
-        WTSLogger::log_by_cat("om_recovery", _closeFlattenActive ? LL_WARN : LL_INFO,
+        // 2026-12-15 (false-positive fix): disarmCloseFlatten runs on the
+        // close-passed check AFTER session_end, so _closeFlattenActive is
+        // still true here even when delta already reached ~0. Only warn when
+        // delta is outside the half-lot flatten deadband or hedge orders are
+        // still live — an armed-but-flat flag is normal timing.
+        const double flatBand = std::max(0.5, 0.5 * _hedgeCfg.deltaPerLot);
+        const bool flattenIncomplete = _closeFlattenActive
+            && (std::fabs(netDelta) > flatBand || hedgeLive > 0);
+        WTSLogger::log_by_cat("om_recovery", flattenIncomplete ? LL_WARN : LL_INFO,
             "HedgeSessionEnd: netDelta={:.2f} hedgeOrdersLive={} closeFlattenStillArmed={}",
             netDelta, hedgeLive, _closeFlattenActive);
-        if (_closeFlattenActive)
+        if (flattenIncomplete)
             WTSLogger::log_by_cat("om_recovery", LL_WARN,
                 "HedgeSessionEnd: close-flatten STILL ARMED at session end — flatten incomplete, verify overnight delta exposure");
+        else if (_closeFlattenActive)
+            WTSLogger::log_by_cat("om_recovery", LL_INFO,
+                "HedgeSessionEnd: close-flatten complete at session end (netDelta within half-lot band; disarm runs at close-passed check)");
     };
     // FIX (2026-12-09): force a PnL checkpoint at session end.  The periodic
     // write is 300s tick-driven; fills in the tail window before the close
@@ -4986,6 +5195,11 @@ void HftOptionStrategy::checkRiskLimitsEx()
             if (otd) { pnlToday += otd->getPnlTracker()->getCurPnl(); }
         }
     }
+    // 2026-12-17 P0: timed-out (degraded) seed contracts have no restored
+    // tracker yet; include their broker-checked checkpoint realized PnL so a
+    // timeout does not silently drop already-booked daily PnL.
+    const double seedFallbackPnl = pendingCheckpointFallbackPnl();
+    pnlToday += seedFallbackPnl;
 
     // L3 (live-pressure-test-review 12-01): same-source companion total over
     // the FULL OTG set (all UTD + all options, no mark update), read at the
@@ -5028,6 +5242,7 @@ void HftOptionStrategy::checkRiskLimitsEx()
             fullPnl += pt->getCurPnl();
             if (pt->getPosition() != 0) ++seededNonzero;
         }
+        fullPnl += seedFallbackPnl;
     }
     if (_grid) {
         const double nowSplit = _timeService.nowSeconds(_ctx);
@@ -5352,7 +5567,19 @@ void HftOptionStrategy::setExpiryFitReady(uint32_t exp, bool ready, const char* 
 {
     if (!_grid) return;
     wt_option::ExpiryDataPtr ed = _grid->getExpiryData(exp);
-    if (!ed || ed->isFitReady() == ready) return;   // log transitions only
+    if (!ed) return;
+    // 2026-12-16: feed the unified fit-gate reason (session/drought latch).
+    if (!ready) {
+        const char* r = (reason && strstr(reason, "insufficient")) ? "drought"
+                      : (reason && strstr(reason, "session")) ? "session_open"
+                      : (reason && *reason ? reason : "session_open");
+        ed->setFitBlockReason(r);
+    } else if (ed->isCurvesReady()) {
+        ed->setFitBlockReason("");
+    } else {
+        ed->setFitBlockReason("curve_pending");
+    }
+    if (ed->isFitReady() == ready) return;   // log transitions only
     ed->setFitReady(ready);
     WTSLogger::log_by_cat("om_fit", ready ? LL_INFO : LL_WARN,
         "MarketReadiness: expiry {} {} — {} (no theo-based quoting/scanning while blocked)",
@@ -5381,6 +5608,32 @@ bool HftOptionStrategy::isMarketFresh(uint64_t nowMs) const
         }
     }
     return true;
+}
+
+// 2026-12-16: per-leg age breakdown emitted once on stale entry so SimNow
+// quiet-feed gaps vs a single dead leg are distinguishable in om_recovery.
+std::string HftOptionStrategy::describeMarketStaleness(uint64_t nowMs) const {
+    if (!_grid) return "no grid";
+    std::string out;
+    if (auto fe = _grid->frontExpiry()) {
+        const uint64_t ts = fe->underlyingUpdateTime();
+        const uint64_t age = (ts == 0 || nowMs < ts) ? 0 : (nowMs - ts);
+        out += fmt::format("frontUndAge={}ms", age);
+    }
+    if (!_grid->hasFreshOptionMarket(nowMs))
+        out += " optFeedStale=1";
+    if (_otg) {
+        for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
+            const auto& utd = pair.second;
+            if (utd && utd->isActive() &&
+                !utd->isMarketFresh(nowMs, _marketStaleTimeoutMs)) {
+                const uint64_t ts = utd->getMarketUpdateTime();
+                const uint64_t age = (ts == 0 || nowMs < ts) ? 0 : (nowMs - ts);
+                out += fmt::format(" utdStale={}:{}ms", pair.first, age);
+            }
+        }
+    }
+    return out.empty() ? "unknown" : out;
 }
 
 // ============================================================================
@@ -6544,6 +6797,9 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
             turnover += pt->getCurTurnover();
         }
     }
+    const double seedFallbackPnl = pendingCheckpointFallbackPnl();
+    cur += seedFallbackPnl;
+    realized += seedFallbackPnl;
     v.hasPnl = true;
     v.pnlCur = cur;
     v.pnlRealized = realized;
@@ -6571,6 +6827,11 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     // T5.5 (remediation): surface suspect checkpoint PnL contracts.
     v.pnlUnreconciled = static_cast<uint32_t>(_pnlUnreconciled.size());
     v.pnlDowntimeSuspect = static_cast<uint32_t>(_pnlDowntimeSuspect.size());   // Ch.19 #5
+    // 2026-12-17 P0: PnL seed-gate observability (never silently blind/degraded)
+    v.riskSeedPending = pnlSeedPendingCount();
+    v.riskSeedTimedOut = static_cast<uint32_t>(_pnlSeedTimedOut.size());
+    v.pnlDegraded = !_pnlSeedTimedOut.empty();
+    v.greeksDegraded = pnlSeedGreeksDegraded();
     // P1/UI-1: PositionGuard health aggregate (per-contract guards).
     v.guardTotal = static_cast<uint32_t>(_positionGuards.size());
     uint32_t notOk = 0;

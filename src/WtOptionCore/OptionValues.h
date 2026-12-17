@@ -303,6 +303,10 @@ public:
 
     double m_fees;
 
+    // IV sentinel legend (OptionPricer2::computeImpliedValues):
+    //   -1 = no book / invalid forward/maturity/discount / single-sided book
+    //   -2 = two-sided book but (iv_ask - iv_bid) >= bid_offer_vol_spread_cap
+    //   -3 = IV solver threw (price outside no-arbitrage bounds)
     double m_impliedVol;
     double m_impliedVolSprd;
     double m_impliedBidVol;

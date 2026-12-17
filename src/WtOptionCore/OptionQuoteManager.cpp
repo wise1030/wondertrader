@@ -620,6 +620,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
     auto& orders = isLong ? m_bidOrders : m_askOrders;
     bool found = false;
     bool wasNewOrder = false;
+    bool wasCancelPending = false;
 
     for (auto& o : orders) {
         if (o.localid == localid) {
@@ -631,6 +632,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
                 o.phase = OrderState::Phase::Live;   // C4
 
             if (isCanceled || leftQty == 0) {
+                wasCancelPending = o.cancelPending;
                 o.active = false;
                 o.cancelPending = false;
                 o.cancelRetry = 0;
@@ -695,8 +697,13 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
             }
         }
 
-        // Enhancement: Reject retry - detect full rejection (canceled with no fill)
-        if (isCanceled && leftQty == totalQty && m_rejectRetryCount < m_rejectMaxRetries) {
+        // Enhancement: Reject retry - detect full rejection (canceled with no fill).
+        // 2026-12-16: skip INTENTIONAL cancels (wasCancelPending — repricing /
+        // TTL / stale-purge initiated by OQM itself). Their zero-fill ack is
+        // expected and the next updateOrders diff already drives the new quote;
+        // arming m_retryPending here caused 400ms suppression + 3x re-send churn.
+        if (isCanceled && leftQty == totalQty && !wasCancelPending
+            && m_rejectRetryCount < m_rejectMaxRetries) {
             m_rejectRetryCount++;
             m_lastRejectTime = m_getTime ? m_getTime() : 0;
             m_retryPending = true;

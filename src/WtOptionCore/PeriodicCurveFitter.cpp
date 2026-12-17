@@ -421,10 +421,12 @@ void PeriodicCurveFitter::__fitExpiry_imp(
     m_expiryFitStatus[exp] = fit_ok;
     if (v.second) {
         v.second->setFitReady(fit_ok);
-        // 2026-11-26: the legacy synchronous fitter owns the curve-availability
-        // verdict for its path — mirror it into curvesReady (default true)
-        // so a previously cleared dynamic flag cannot keep the expiry dark.
-        v.second->setCurvesReady(fit_ok);
+        // 2026-12-16 (single-writer): OptionPricer2::refreshCurvesReady is the
+        // sole writer of curvesReady. In sync mode (no async publish yet,
+        // cnt==0) curvesReady stays at its default true and fitReady above
+        // gates isValuesReady() identically to the old direct write.
+        if (m_spBlackPricer)
+            m_spBlackPricer->refreshCurvesReady(exp);
     }
 }
 
