@@ -105,6 +105,10 @@ public:
         bool qtySplitUnknown = false;  // WT split one order into several ids;
                                        // totalQty is the WHOLE-order qty then
         OrderTag tag = OrderTag::Unknown;   // P1 batch-4.3
+        // Native quote legs share one key (the bid localid). Zero means this
+        // is an ordinary order; cancel-sweep request counting uses this to
+        // collapse two affected legs into one physical quoteAction.
+        uint64_t pairKey = 0;
         double issuePx = 0;
         double issuedTime = 0;      // seconds (strategy clock)
         double issueTimeSim = 0;    // same clock, captured at registration

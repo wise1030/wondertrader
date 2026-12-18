@@ -14,12 +14,15 @@
 #include "OptionValues.h"    // MultiMarket, PriceSize
 #include "RiskFilterChain.h"
 #include "QuoteStatistics.h"
+#include "OrderGateway.h"
 
 #include <string>
 #include <vector>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace wt_option {
 class PositionOffsetMgr;
@@ -37,7 +40,8 @@ public:
         uint32_t max_side_orders = 1;
         uint32_t max_position = 50;
         double time_in_force_ms = 45000;
-        bool enable_quote_api = true;
+        // Legacy parser mirror only. Runtime routing reads quote_style alone.
+        bool enable_quote_api = false;
         bool avoid_trade = false;
         std::string exchange = "SHFE";
         double tick_size = 0.5;
@@ -83,7 +87,13 @@ public:
 
         // --- A4: exchange quoting style (quantbox QuoteOrderManager absorption) ---
         enum QuoteStyle { QS_PAIRED = 0, QS_BUYSELL = 1 };
-        QuoteStyle quote_style = QS_PAIRED;
+        // Single runtime authority. New quoting_mode and legacy keys are
+        // resolved into this field by OqmConfigLoader.
+        QuoteStyle quote_style = QS_BUYSELL;
+        // False only for an unsupported quote combination (quote mode requires
+        // exactly one current desired pair). New orders are suppressed while
+        // cancel-only paths remain available; never silently switch modes.
+        bool quoting_config_valid = true;
         // SHFE/INE: close-side orders are capped by closeable volume
         bool enable_offset_guard = false;
 
@@ -97,16 +107,19 @@ public:
     };
 
     using GetTimeFn = std::function<double()>;
+    enum class SendKind : uint8_t { Quote, Ordinary };
     /// Returns true when an id==0 result came from a deterministic LOCAL gate
-    /// (channel down / forbidden backoff / price limit) rather than a
-    /// transient gateway failure — such blocks must not arm a 400ms retry loop.
-    using SendBlockedFn = std::function<bool(const std::string&)>;
+    /// (channel down / quote-only backoff / ordinary-only backoff / price
+    /// limit) rather than a transient gateway failure — such blocks must not
+    /// arm a 400ms retry loop. Quote and ordinary backoffs are independent.
+    using SendBlockedFn = std::function<bool(const std::string&, SendKind)>;
 
     OptionQuoteManager(const std::string& code, const Config& cfg);
     ~OptionQuoteManager() = default;
 
     // --- Core: update desired market -> send orders ---
-    int32_t updateOrders(const MultiMarket& desired, bool cancel_only = false);
+    int32_t updateOrders(const MultiMarket& desired, bool cancel_only = false,
+                         bool close_only = false);
 
     /// P0 fix (2026-11-25): live orders on one side, cancelPending included.
     uint32_t activeSideCount(bool isBuy) const;
@@ -152,13 +165,24 @@ public:
         double bidP, uint32_t bidQ, double askP, uint32_t askQ)>;
     void setSendQuoteFn(SendQuoteFn fn) { m_sendQuote = std::move(fn); }
 
+    /// CloseOnly ordinary order path. This is deliberately separate from the
+    /// buy_sell market-making sender: quote mode must never reuse the legacy
+    /// paired sendSingle path for a single leg.
+    using SendCloseFn = std::function<uint32_t(bool isBuy, double price, uint32_t qty)>;
+    void setSendCloseFn(SendCloseFn fn) { m_sendClose = std::move(fn); }
+
     /// Injectable cancel endpoints.  Production routes these through the same
     /// strategy gateway as new orders.
     using CancelOrderFn = std::function<bool(uint32_t localid)>;
-    /// 2026-12-01 (live-pressure-test ④): returns cancels actually issued —
-    /// the sweep path bypasses canCancel(), so OQM counts what was sent.
-    using CancelAllFn = std::function<uint32_t()>;
+    /// 2026-12-01 (live-pressure-test ④): returns the exact legs for which a
+    /// physical cancel was issued plus the actual request count. Partial
+    /// success must never mark unsent legs presumed-dead.
+    using CancelAllFn = std::function<CancelSweepResult()>;
+    /// Explicit new cancel attempt used by the pair watchdog. The ordinary
+    /// cancel endpoint de-duplicates a request that is already in flight.
+    using CancelRetryFn = std::function<bool(uint32_t)>;
     void setCancelOrderFn(CancelOrderFn fn) { m_cancelOrder = std::move(fn); }
+    void setCancelRetryFn(CancelRetryFn fn) { m_cancelRetry = std::move(fn); }
     void setCancelAllFn(CancelAllFn fn) { m_cancelAll = std::move(fn); }
 
     /// Called for every localid that enters OQM tracking.  The strategy uses
@@ -269,8 +293,26 @@ private:
     /// S0-9: send + track in one step; a zero id arms the send-failure latch
     /// so the level cannot stay unrealized behind the OTD mirror.
     uint32_t sendTracked(bool isBuy, double price, uint32_t qty);
-    void noteSendFailure();
+    void noteSendFailure(SendKind kind);
     bool sendCancelById(uint32_t localid);
+    bool sendCancelRetry(uint32_t localid);
+    int32_t updatePair(const MultiMarket& desired, bool closeOnly,
+                       double bidPx, uint32_t bidQty, bool blockBid,
+                       double askPx, uint32_t askQty, bool blockAsk,
+                       int32_t ttlTxns);
+    int32_t handleQuoteClose(const MultiMarket& desired, double bidPx,
+                             uint32_t bidQty, bool blockBid, double askPx,
+                             uint32_t askQty, bool blockAsk);
+    bool hasUnresolvedQuoteState() const;
+    bool hasUnresolvedPair() const;
+    bool hasActiveCloseOrder() const;
+    int32_t cancelQuotePair(uint64_t pairKey, bool forceRetry);
+    void trackQuotePair(double bidPx, uint32_t bidQty, uint32_t bidId,
+                        double askPx, uint32_t askQty, uint32_t askId);
+    void markQuoteLegTerminal(uint32_t localid);
+    void finalizePairReject(uint64_t pairKey);
+    uint32_t trackCloseOrder(bool isBuy, double price, uint32_t qty,
+                             uint32_t localid);
     void clearCancelStuck() { m_cancelStuck = false; m_cancelStuckSince = 0; }
     void applyOffsetGuard(uint32_t& qty, bool isBuy);             // A1 guard
 
@@ -281,7 +323,9 @@ private:
     PreTradeCheckFn m_preTradeCheck;   // A2
     SendSingleFn m_sendSingle;         // A4 test seam
     SendQuoteFn m_sendQuote;           // gateway seam
+    SendCloseFn m_sendClose;           // CloseOnly ordinary seam
     CancelOrderFn m_cancelOrder;       // gateway seam
+    CancelRetryFn m_cancelRetry;       // explicit new cancel attempt
     CancelAllFn m_cancelAll;           // gateway seam
     OrderIssuedFn m_orderIssued;       // production registration hook
 
@@ -299,6 +343,10 @@ private:
         enum class Phase : uint8_t { New, Live, CancelPending, Dead };
 
         uint32_t localid = 0;
+        // Zero for ordinary buy_sell/close orders. Native quote legs share the
+        // bid localid as their pair key.
+        uint64_t pairKey = 0;
+        bool closeOrder = false;
         bool isBuy = false;
         double price = 0;
         uint32_t qty = 0;
@@ -331,6 +379,24 @@ private:
         }
     };
 
+    /// Lightweight pair coordination only. Per-leg timeout/retry/unknown-live
+    /// mechanics remain in OrderState; this structure owns pair-level
+    /// cancellation, reject completion and generation bookkeeping.
+    struct PairState {
+        uint64_t key = 0;
+        uint32_t bidId = 0;
+        uint32_t askId = 0;
+        uint64_t generation = 0;
+        bool bidTerminal = false;
+        bool askTerminal = false;
+        bool cancelInFlight = false;
+        bool cancelRetryPending = false;
+        bool rejectPending = false;
+        bool rejectCounted = false;
+        uint32_t cancelAttempts = 0;
+        double cancelSentTime = 0;
+    };
+
     std::string m_code;
     Config m_cfg;
     GetTimeFn m_getTime;
@@ -361,6 +427,14 @@ private:
 
     std::vector<OrderState> m_bidOrders;
     std::vector<OrderState> m_askOrders;
+
+    // Session-lifetime pair bookkeeping. Entries are intentionally retained
+    // after terminal so a late second-leg reject callback remains attributable
+    // and cannot be reported as unowned or counted twice.
+    std::unordered_map<uint64_t, PairState> m_pairs;
+    std::unordered_map<uint32_t, uint64_t> m_orderPairs;
+    uint64_t m_pairGeneration = 0;
+    uint64_t m_currentPairKey = 0;
 
     MultiMarket m_orderMarketTracker;
     MultiMarket m_lastDesired;

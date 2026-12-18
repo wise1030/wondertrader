@@ -43,7 +43,12 @@ int main()
         double now = 0;
         oqm.setGetTimeFn([&]() { return now; });
         oqm.setCancelOrderFn([](uint32_t) { return true; });
-        oqm.setCancelAllFn([]() -> uint32_t { return 3; });
+        oqm.setCancelAllFn([]() {
+            CancelSweepResult r;
+            r.sentLocalIds = {1, 2, 3};
+            r.requestCount = 3;
+            return r;
+        });
 
         oqm.trackOrder(true, 100.0, 1, 1);
         oqm.trackOrder(true, 101.0, 1, 2);
@@ -70,7 +75,7 @@ int main()
         double now = 0;
         oqm.setGetTimeFn([&]() { return now; });
         oqm.setCancelOrderFn([](uint32_t) { return true; });
-        oqm.setCancelAllFn([]() -> uint32_t { return 0; });
+        oqm.setCancelAllFn([]() { return CancelSweepResult{}; });
 
         oqm.trackOrder(false, 120.0, 1, 20);
         oqm.trackOrder(false, 121.0, 1, 21);
@@ -98,7 +103,12 @@ int main()
         double now = 0;
         oqm.setGetTimeFn([&]() { return now; });
         oqm.setCancelOrderFn([](uint32_t) { return true; });
-        oqm.setCancelAllFn([]() -> uint32_t { return 1; });
+        oqm.setCancelAllFn([]() {
+            CancelSweepResult r;
+            r.sentLocalIds = {10, 12};   // re-sweep returns both live legs
+            r.requestCount = 2;
+            return r;
+        });
 
         oqm.trackOrder(true, 100.0, 2, 10);
         oqm.sendCancelAll();
@@ -115,7 +125,7 @@ int main()
         oqm.trackOrder(true, 102.0, 1, 12);
         oqm.sendCancelAll();                // re-sweep: 10 (reactivated) + 12
         ASSERT_EQ(oqm.presumedDeadCount(), 2);
-        ASSERT_EQ(oqm.getNumCancel(), 2);   // actual sweep requests: 1 + 1
+        ASSERT_EQ(oqm.getNumCancel(), 4);   // sweep1 request=2 + sweep2 request=2
         now = 6.0;                          // sweep stamped at t=0, ttl 5s
         oqm.scanCancelTimeouts(now);
         ASSERT_EQ(oqm.presumedDeadCount(), 2);        // unknown-live, not purged
@@ -236,6 +246,7 @@ int main()
     // ---------------------------------------------------------------
     {
         OptionQuoteManager::Config cfg;
+        cfg.quote_style = OptionQuoteManager::Config::QS_PAIRED;
         OptionQuoteManager oqm("T6", cfg);
         oqm.setActive(true);
         double now = 100.0;
@@ -246,26 +257,36 @@ int main()
             return std::make_pair(b, b + 1);
         });
         oqm.setCancelOrderFn([](uint32_t) { return true; });
+        oqm.setCancelAllFn([&]() {
+            CancelSweepResult r;
+            // One quoteAction covers both current legs.
+            r.sentLocalIds = {nextPair - 2, nextPair - 1};
+            r.requestCount = 1;
+            return r;
+        });
 
         MultiMarket mm;
         mm.setBest(0, PriceSize(100.0, 1)); mm.setBest(1, PriceSize(101.0, 1));
-        // sendSingle calls sendQuote per side -> tracked ids are 11 (bid1), 14 (ask1)
+        // Native quote mode sends ONE pair: tracked ids are 11 (bid), 12 (ask)
         oqm.updateOrders(mm, false);
         oqm.onOrderStatusChange(11, true, 1.0, 1.0, 100.0, false);
-        oqm.onOrderStatusChange(14, false, 1.0, 1.0, 101.0, false);
+        oqm.onOrderStatusChange(12, false, 1.0, 1.0, 101.0, false);
 
-        // Intentional cancel: OQM clears desired -> cancelPending=true -> zero-fill ack
+        // Intentional cancel: OQM clears desired -> physical sweep -> terminal
         oqm.updateOrders(MultiMarket{}, false);
         oqm.onOrderStatusChange(11, true, 1.0, 1.0, 100.0, true);
-        oqm.onOrderStatusChange(14, false, 1.0, 1.0, 101.0, true);
+        oqm.onOrderStatusChange(12, false, 1.0, 1.0, 101.0, true);
         ASSERT_TRUE(!oqm.isRetryPending());  // no churn latch on intentional cancel
 
-        // Unexpected zero-fill cancel (no cancelPending) still arms retry latch
+        // Pair entrust reject waits for BOTH legs, then arms exactly one retry.
         MultiMarket mm2;
         mm2.setBest(0, PriceSize(102.0, 1)); mm2.setBest(1, PriceSize(103.0, 1));
-        oqm.updateOrders(mm2, false);        // pair 2 bid tracked id = 15
-        oqm.onOrderStatusChange(15, true, 1.0, 1.0, 102.0, true);
+        oqm.updateOrders(mm2, false);        // pair 2 ids = 13 (bid), 14 (ask)
+        ASSERT_TRUE(oqm.onOrderRejected(13));
+        ASSERT_TRUE(!oqm.isRetryPending());  // first leg must not trigger retry
+        ASSERT_TRUE(oqm.onOrderRejected(14));
         ASSERT_TRUE(oqm.isRetryPending());
+        ASSERT_EQ(oqm.getNumReject(), 1);
     }
 
     std::cout << "  PASS" << std::endl;

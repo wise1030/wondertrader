@@ -140,7 +140,7 @@ Worker 线程 (唯一状态写者)
 |------|------|------|
 | ControllableTradingGrid | ControllableTradingGrid.* | 执行调度：refresh → check_markets → 排序 → TPS 限流（panic 增强）→ dropped-quote 保留重试；`FUTQMODE off` / UTD inactive 清 desired 触发 `UT_CANCEL`；合并后交叉对整对撤销；`BatchQuoteValidator` 整批否决；**每批维护通道**（无空队列早退：`scanCancelTimeouts` + `expireTtl` + 拒单/发送失败重试驱动） |
 | OptionQuoteManager | OptionQuoteManager.* | 单合约订单生命周期：增量价位 diffing、撤单三层节流、STP 自成交保护、late-fill 检测、cancel ack 看门狗、wait-for-cancels、谨慎翻面；独立 `expireTtl()` 纯撤维护（防 send→TTL→send 抖动）；原始发送失败闩（`SendBlockedFn` 本地拦截识别、按批去重、指数退避、上限耗尽暂停至变价） |
-| OrderGateway | OrderGateway.h | 下单/撤单统一出口（实盘→IHftStraCtx，回测→HftMocker）；按 `Paired + quoteCapable` 路由组合报价或普通报单（⚠️ 期权单边 paired 意图仍以单腿 0 量进 `stra_quote`，交易所整对替换语义待实盘确认） |
+| OrderGateway | OrderGateway.h | 下单/撤单统一出口（实盘→IHftStraCtx，回测→HftMocker）；`quoting_mode` 是唯一路由：Paired 直接走原生 quote（期权/期货同等，绝不 fallback），BuySell 走普通报单；撤单 sweep 返回实际发送腿与物理请求数 |
 | OptionTradingGrid | OptionTradingGrid.* | OTD/UTD 容器、OQM 装配与依赖注入（`PreTradeCheckFn` / `SendBlockedFn` / FilterChain / PositionGuard） |
 | BaseOrder / OptionOrder | BaseOrder.* / OptionOrder.* | 订单状态机、ValuesAtIssue、腿级 PnL |
 | OptionOrderInfo / FutureOrderInfo | 同名文件 | 订单快照 |

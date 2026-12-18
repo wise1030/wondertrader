@@ -151,7 +151,7 @@ inline const KeySet& oqmCommon() {
     static const KeySet k = {
         "max_side_orders", "max_position", "time_in_force_ms",
         "enable_quote_api", "avoid_trade", "check_potential_position",
-        "quote_style", "enable_offset_guard", "wait_for_cancels",
+        "quote_style", "quoting_mode", "enable_offset_guard", "wait_for_cancels",
         "cancel_ack_timeout_ms", "cancel_max_retries",
         // T1.5 D3 (remediation): order_delay_ms removed from the schema — the
         // loader reads it but zeroes it (delayed ordering not implemented);

@@ -33,6 +33,7 @@
 #include "../Share/CodeHelper.hpp"
 
 #include <exception>
+#include <algorithm>
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
 
@@ -1299,8 +1300,103 @@ bool TraderAdapter::doCancel(WTSOrderInfo* ordInfo)
 	return isSent;
 }
 
+bool TraderAdapter::isQuoteLocalId(uint32_t localid, uint64_t* pairKey /* = NULL */) const
+{
+	SpinLock lock(_mtx_quotes);
+	auto it = _quoteLegs.find(localid);
+	if (it == _quoteLegs.end())
+		return false;
+	if (pairKey)
+		*pairKey = it->second;
+	return true;
+}
+
+void TraderAdapter::rollbackQuoteLeg(uint32_t localid, double remaining)
+{
+	double delta = 0;
+	std::string stdCode;
+	{
+		SpinLock lock(_mtx_quotes);
+		auto leg = _quoteLegs.find(localid);
+		if (leg == _quoteLegs.end())
+			return;
+		auto pair = _quotePairs.find(leg->second);
+		if (pair == _quotePairs.end())
+			return;
+		QuotePairRecord& record = pair->second;
+		const bool isBid = localid == record.bidLocalId;
+		bool& rolledBack = isBid ? record.bidRolledBack : record.askRolledBack;
+		if (rolledBack)
+			return;
+		rolledBack = true;
+		if (isBid) {
+			delta = -remaining;
+			record.bidRemaining = 0;
+			record.bidTerminal = true;
+		} else {
+			delta = remaining;
+			record.askRemaining = 0;
+			record.askTerminal = true;
+		}
+		stdCode = record.stdCode;
+	}
+	if (!stdCode.empty() && !decimal::eq(delta, 0))
+		updateUndone(stdCode.c_str(), delta, true);
+}
+
+bool TraderAdapter::doQuoteCancel(uint64_t pairKey, bool forceAttempt)
+{
+	QuotePairRecord record;
+	{
+		SpinLock lock(_mtx_quotes);
+		auto it = _quotePairs.find(pairKey);
+		if (it == _quotePairs.end())
+			return false;
+		record = it->second;
+		if (record.bidTerminal && record.askTerminal)
+			return false;
+		// Multiple entry points collapse to one in-flight attempt. A watchdog
+		// or CancelRejected retry explicitly opens the next attempt.
+		if (record.cancelInFlight && !forceAttempt)
+			return false;
+	}
+
+	if (_trader_api == NULL || !checkCancelLimits(record.stdCode.c_str()))
+		return false;
+
+	WTSEntrustAction* action = WTSEntrustAction::create(
+		record.contract ? record.contract->getCode() : record.stdCode.c_str(),
+		record.contract ? record.contract->getExchg() : "");
+	action->setEntrustID(record.quoteEntrustID.c_str());
+	// No child OrderSysID here. The plugin resolves QuoteSysID/OrderId from
+	// its private quote state keyed by the pair entrust id. The opaque tag
+	// tells a plugin that this is an explicit NEW attempt (watchdog/retry).
+	action->setUserTag(forceAttempt ? "FORCE" : "");
+	action->setActionFlag(WAF_CANCEL);
+	const int32_t ret = _trader_api->quoteAction(action);
+	action->release();
+	const bool sent = ret >= 0;
+	{
+		SpinLock lock(_mtx_quotes);
+		auto it = _quotePairs.find(pairKey);
+		if (it != _quotePairs.end()) {
+			it->second.cancelInFlight = sent;
+			if (sent)
+				++it->second.cancelAttempt;
+		}
+	}
+	if (sent)
+		_cancel_time_cache[record.contract ? record.contract->getCode() : record.stdCode]
+			.emplace_back(TimeUtils::getLocalTimeNow());
+	return sent;
+}
+
 bool TraderAdapter::cancel(uint32_t localid)
 {
+	uint64_t pairKey = 0;
+	if (isQuoteLocalId(localid, &pairKey))
+		return doQuoteCancel(pairKey, false);
+
 	if (_orders == NULL || _orders->size() == 0)
 		return false;
 
@@ -1321,78 +1417,126 @@ bool TraderAdapter::cancel(uint32_t localid)
 	return bRet;
 }
 
-uint32_t TraderAdapter::quote(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, int flag, WTSContractInfo* cInfo)
+std::pair<uint32_t, uint32_t> TraderAdapter::quote(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, int flag, WTSContractInfo* cInfo /* = NULL */)
 {
-	if (bidQty == 0 && askQty == 0) return 0;
-	if (_trader_api == NULL) return 0;
+	if (bidQty <= 0 || askQty <= 0 || bidPrice <= 0 || askPrice <= 0)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+			"[{}] Quote rejected: {} requires two positive legs", _id.c_str(), stdCode);
+		return {0, 0};
+	}
+	if (_trader_api == NULL || !isReady())
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+			"[{}] Quote rejected: trading channel not ready", _id.c_str());
+		return {0, 0};
+	}
 
 	if (cInfo == NULL) cInfo = getContract(stdCode);
 	if (cInfo == NULL)
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
 			"[{}] Quote rejected: contract {} not found", _id.c_str(), stdCode);
-		return 0;
+		return {0, 0};
+	}
+	WTSCommodityInfo* commInfo = cInfo->getCommInfo();
+	WTSSessionInfo* sInfo = commInfo ? commInfo->getSessionInfo() : NULL;
+	if (isSelfMatched(stdCode) || (sInfo && !sInfo->isInTradingTime(WtHelper::getTime(), true)))
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+			"[{}] Quote rejected: {} self-match lock or trading session", _id.c_str(), stdCode);
+		return {0, 0};
 	}
 
 	WTSEntrust* bidEntrust = WTSEntrust::create(stdCode, bidQty, bidPrice, cInfo->getExchg());
 	bidEntrust->setDirection(WDT_LONG);
 	bidEntrust->setOffsetType(WOT_OPEN);
-	bidEntrust->setOrderFlag((WTSOrderFlag)flag);
+	bidEntrust->setPriceType(WPT_LIMITPRICE);
+	bidEntrust->setOrderFlag(WOF_QUOTE);
 	bidEntrust->setContractInfo(cInfo);
 
 	WTSEntrust* askEntrust = WTSEntrust::create(stdCode, askQty, askPrice, cInfo->getExchg());
 	askEntrust->setDirection(WDT_SHORT);
 	askEntrust->setOffsetType(WOT_OPEN);
-	askEntrust->setOrderFlag((WTSOrderFlag)flag);
+	askEntrust->setPriceType(WPT_LIMITPRICE);
+	askEntrust->setOrderFlag(WOF_QUOTE);
 	askEntrust->setContractInfo(cInfo);
 
-	_trader_api->makeEntrustID(bidEntrust->getEntrustID(), 64);
-	wt_strcpy(askEntrust->getEntrustID(), bidEntrust->getEntrustID());
-
-	uint32_t localid = makeLocalOrderID();
-	char* usertag = bidEntrust->getUserTag();
-	wt_strcpy(usertag, _order_pattern.c_str(), _order_pattern.size());
-	usertag[_order_pattern.size()] = '.';
-	fmtutil::format_to(usertag + _order_pattern.size() + 1, "{}", localid);
-	wt_strcpy(askEntrust->getUserTag(), bidEntrust->getUserTag());
-
-	int32_t ret = _trader_api->quoteInsert(bidEntrust, askEntrust);
-	if (ret < 0)
+	// QuoteRef comes from the framework entrust id. Bid/AskOrderRef are SDK
+	// specific and assigned inside the trader plugin before its API request.
+	if (!_trader_api->makeEntrustID(bidEntrust->getEntrustID(), 64))
 	{
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] Quote placing failed: {}", _id.c_str(), ret);
 		bidEntrust->release();
 		askEntrust->release();
-		return 0;
+		return {0, 0};
 	}
+	wt_strcpy(askEntrust->getEntrustID(), bidEntrust->getEntrustID());
 
+	// Allocate bid first: strategy-side setUserTag relies on ascending ids.
+	const uint32_t bidLocalId = makeLocalOrderID();
+	const uint32_t askLocalId = makeLocalOrderID();
+	auto writeTag = [this](WTSEntrust* entrust, uint32_t localid) {
+		char* usertag = entrust->getUserTag();
+		wt_strcpy(usertag, _order_pattern.c_str(), _order_pattern.size());
+		usertag[_order_pattern.size()] = '.';
+		fmtutil::format_to(usertag + _order_pattern.size() + 1, "{}", localid);
+	};
+	writeTag(bidEntrust, bidLocalId);
+	writeTag(askEntrust, askLocalId);
+
+	QuotePairRecord record;
+	record.pairKey = bidLocalId;
+	record.stdCode = stdCode;
+	record.quoteEntrustID = bidEntrust->getEntrustID();
+	record.contract = cInfo;
+	record.bidLocalId = bidLocalId;
+	record.askLocalId = askLocalId;
+	record.bidRemaining = bidQty;
+	record.askRemaining = askQty;
+
+	// Pair state and net undone reservation precede the API call so a fast
+	// callback can be attributed and a synchronous failure can be rolled back.
+	{
+		SpinLock lock(_mtx_quotes);
+		_quotePairs[record.pairKey] = record;
+		_quoteLegs[bidLocalId] = record.pairKey;
+		_quoteLegs[askLocalId] = record.pairKey;
+	}
+	updateUndone(stdCode, bidQty, true);
+	updateUndone(stdCode, -askQty, true);
+
+	const int32_t ret = _trader_api->quoteInsert(bidEntrust, askEntrust);
 	bidEntrust->release();
 	askEntrust->release();
-	return localid;
+	if (ret < 0)
+	{
+		// The request never reached the counter. Remove the pair and restore
+		// exactly the signed reservations made above.
+		{
+			SpinLock lock(_mtx_quotes);
+			_quotePairs.erase(record.pairKey);
+			_quoteLegs.erase(bidLocalId);
+			_quoteLegs.erase(askLocalId);
+		}
+		updateUndone(stdCode, -bidQty, true);
+		updateUndone(stdCode, askQty, true);
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+			"[{}] Quote placing failed: {}", _id.c_str(), ret);
+		return {0, 0};
+	}
+
+	_order_time_cache[cInfo->getCode()].emplace_back(TimeUtils::getLocalTimeNow());
+	return {bidLocalId, askLocalId};
 }
 
 bool TraderAdapter::cancelQuote(uint32_t localid)
 {
-	if (_trader_api == NULL)
-		return false;
-
-	SpinLock lock(_mtx_orders);
-	auto it = _orders->find(localid);
-	if (it == _orders->end())
-		return false;
-
-	WTSOrderInfo* orderInfo = (WTSOrderInfo*)it->second;
-	if(orderInfo == NULL || !orderInfo->isAlive())
-		return false;
-
-	WTSEntrustAction* action = WTSEntrustAction::create(orderInfo->getCode(), orderInfo->getExchg());
-	action->setEntrustID(orderInfo->getEntrustID());
-	action->setOrderID(orderInfo->getOrderID());
-	action->setActionFlag(WAF_CANCEL);
-	
-	int ret = _trader_api->quoteAction(action);
-	action->release();
-
-	return (ret >= 0);
+	uint64_t pairKey = 0;
+	if (!isQuoteLocalId(localid, &pairKey))
+		return cancel(localid);   // ordinary retry is a new attempt by definition
+	// Explicit NEW attempt: used only by the pair watchdog / CancelRejected
+	// retry, never by duplicate ordinary cancel entry points.
+	return doQuoteCancel(pairKey, true);
 }
 
 void TraderAdapter::onPushQuote(WTSEntrust* quoteInfo)
@@ -1403,28 +1547,62 @@ void TraderAdapter::onPushQuote(WTSEntrust* quoteInfo)
 OrderIDs TraderAdapter::cancelAll(const char* stdCode)
 {
 	OrderIDs ret;
+	const bool isAll = strlen(stdCode) == 0;
 
-	bool isAll = strlen(stdCode) == 0;
+	// Ordinary orders: copy ids first so quote lookups and API calls never run
+	// while holding the order-map lock.
+	std::vector<uint32_t> ordinaryIds;
 	if (_orders != NULL && _orders->size() > 0)
 	{
 		SpinLock lock(_mtx_orders);
 		for (auto it = _orders->begin(); it != _orders->end(); it++)
 		{
 			WTSOrderInfo* orderInfo = (WTSOrderInfo*)it->second;
-			if(!orderInfo->isAlive())
+			if (orderInfo == NULL || !orderInfo->isAlive())
 				continue;
-
 			WTSContractInfo* cInfo = orderInfo->getContractInfo();
-			if (isAll || strcmp(stdCode, cInfo->getFullCode()) == 0)
-			{
-				if(doCancel(orderInfo))
-				{
-					ret.emplace_back(it->first);
-				}
-			}
+			if (!isAll && (cInfo == NULL || strcmp(stdCode, cInfo->getFullCode()) != 0))
+				continue;
+			if (isQuoteLocalId(it->first))
+				continue;   // quote legs are handled once per pair below
+			ordinaryIds.emplace_back(it->first);
 		}
 	}
+	for (uint32_t localid : ordinaryIds)
+	{
+		if (cancel(localid))
+			ret.emplace_back(localid);
+	}
 
+	// Quote pairs: one physical quoteAction per pair. Every call is a NEW sweep
+	// attempt; only pairs actually sent contribute BOTH affected leg ids.
+	std::vector<uint64_t> pairKeys;
+	{
+		SpinLock lock(_mtx_quotes);
+		for (const auto& item : _quotePairs) {
+			const QuotePairRecord& record = item.second;
+			if (record.bidTerminal && record.askTerminal)
+				continue;
+			if (!isAll && record.stdCode != stdCode)
+				continue;
+			pairKeys.emplace_back(item.first);
+		}
+	}
+	for (uint64_t pairKey : pairKeys)
+	{
+		QuotePairRecord record;
+		{
+			SpinLock lock(_mtx_quotes);
+			auto it = _quotePairs.find(pairKey);
+			if (it == _quotePairs.end())
+				continue;
+			record = it->second;
+		}
+		if (!doQuoteCancel(pairKey, true))
+			continue;   // AwaitingId/sync failure: NO affected ids returned
+		ret.emplace_back(record.bidLocalId);
+		ret.emplace_back(record.askLocalId);
+	}
 	return ret;
 }
 
@@ -1441,7 +1619,7 @@ OrderIDs TraderAdapter::cancel(const char* stdCode, bool isBuy, double qty /* = 
 		for (auto it = _orders->begin(); it != _orders->end(); it++)
 		{
 			WTSOrderInfo* orderInfo = (WTSOrderInfo*)it->second;
-			if(!orderInfo->isAlive())
+			if(!orderInfo->isAlive() || isQuoteLocalId(it->first))
 				continue;
 
 			bool bBuy = (orderInfo->getDirection() == WDT_LONG && orderInfo->getOffsetType() == WOT_OPEN) || (orderInfo->getDirection() == WDT_SHORT && orderInfo->getOffsetType() != WOT_OPEN);
@@ -1661,6 +1839,12 @@ void TraderAdapter::onRspEntrust(WTSEntrust* entrust, WTSError *err)
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, err->getMessage());
 		WTSContractInfo* cInfo = entrust->getContractInfo();
+		if (cInfo == NULL || cInfo->getCommInfo() == NULL)
+		{
+			WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+				"[{}] Order placing failed without contract info: {}", _id.c_str(), err->getMessage());
+			return;
+		}
 		WTSCommodityInfo* commInfo = cInfo->getCommInfo();
 		std::string stdCode;
 		if (commInfo->getCategoty() == CC_FutOption || commInfo->getCategoty() == CC_SpotOption)
@@ -1686,6 +1870,59 @@ void TraderAdapter::onRspEntrust(WTSEntrust* entrust, WTSError *err)
 
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, 
 			"[{}] Order placing failed: {}, instrument: {}, action: {}, qty: {}", _id.c_str(), err->getMessage(), entrust->getCode(), action.c_str(), qty);
+
+		// Native quote errors reuse the existing SPI entry. Quote legs use
+		// their PairRecord for exactly-once rollback/notification and never
+		// consult the aggregate _undone_qty value (an equal pair is zero).
+		if (StrUtil::startsWith(entrust->getUserTag(), _order_pattern.c_str(), true))
+		{
+			char* quoteTag = (char*)entrust->getUserTag();
+			quoteTag += _order_pattern.size() + 1;
+			const uint32_t quoteLocalId = strtoul(quoteTag, NULL, 10);
+			uint64_t pairKey = 0;
+			if (isQuoteLocalId(quoteLocalId, &pairKey))
+			{
+				if (err->getErrorCode() == WEC_ORDERCANCEL)
+				{
+					// A rejected cancel opens the next attempt; it is never an
+					// insert rejection and must not reach on_entrust(false).
+					SpinLock lock(_mtx_quotes);
+					auto pair = _quotePairs.find(pairKey);
+					if (pair != _quotePairs.end())
+						pair->second.cancelInFlight = false;
+					return;
+				}
+
+				double remaining = 0;
+				bool notify = false;
+				{
+					SpinLock lock(_mtx_quotes);
+					auto pair = _quotePairs.find(pairKey);
+					if (pair == _quotePairs.end())
+						return;
+					QuotePairRecord& record = pair->second;
+					const bool isBid = quoteLocalId == record.bidLocalId;
+					remaining = isBid ? record.bidRemaining : record.askRemaining;
+					bool& notified = isBid ? record.bidRejectNotified : record.askRejectNotified;
+					if (!notified) {
+						notified = true;
+						notify = true;
+					}
+				}
+				if (notify)
+				{
+					// Emit only AFTER this leg's remaining reservation was
+					// rolled back. OQM starts pair retry after both legs reach
+					// their logical terminal.
+					rollbackQuoteLeg(quoteLocalId, remaining);
+					for (auto sink : _sinks)
+						sink->on_entrust(quoteLocalId, stdCode.c_str(), false, err->getMessage());
+					if (_notifier)
+						_notifier->notify(id(), fmt::format(" Quote placing failed: {}", err->getMessage()).c_str());
+				}
+				return;
+			}
+		}
 
 		//如果下单失败, 要更新未完成数量
 		//实盘中发现错误单有时候会推送两次
@@ -2304,11 +2541,40 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 
 			bool isBuy = (isLong&&isOpen) || (!isLong && !isOpen);
 
-			updateUndone(stdCode.c_str(), qty*(isBuy ? -1 : 1), true);
+			if (isQuoteLocalId(localid))
+			{
+				// Pair leg: exactly-once rollback through the PairRecord. A
+				// quote-level reject may have rolled this leg back already.
+				rollbackQuoteLeg(localid, qty);
+			}
+			else
+			{
+				updateUndone(stdCode.c_str(), qty*(isBuy ? -1 : 1), true);
+			}
 
 			WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, "[{}] Order {} of {} canceled:{}, action: {}, leftqty: {}",
 				_id.c_str(), orderInfo->getUserTag(), stdCode.c_str(), orderInfo->getStateMsg(),
 				formatAction(orderInfo->getDirection(), orderInfo->getOffsetType()), qty);
+		}
+		else if (isQuoteLocalId(localid))
+		{
+			// Live quote child: keep pair remaining aligned with the broker.
+			SpinLock lock(_mtx_quotes);
+			auto leg = _quoteLegs.find(localid);
+			if (leg != _quoteLegs.end()) {
+				auto pair = _quotePairs.find(leg->second);
+				if (pair != _quotePairs.end()) {
+					if (localid == pair->second.bidLocalId) {
+						pair->second.bidRemaining = orderInfo->getVolLeft();
+						pair->second.bidTerminal = orderInfo->getVolLeft() <= 0;
+					} else {
+						pair->second.askRemaining = orderInfo->getVolLeft();
+						pair->second.askTerminal = orderInfo->getVolLeft() <= 0;
+					}
+					if (pair->second.bidTerminal && pair->second.askTerminal)
+						pair->second.cancelInFlight = false;
+				}
+			}
 		}
 	}
 
@@ -2445,6 +2711,20 @@ void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 		char* userTag = (char*)tradeRecord->getUserTag();
 		userTag += _order_pattern.size() + 1;
 		localid = strtoul(userTag, NULL, 10);
+
+		if (isQuoteLocalId(localid))
+		{
+			SpinLock lock(_mtx_quotes);
+			auto leg = _quoteLegs.find(localid);
+			if (leg != _quoteLegs.end()) {
+				auto pair = _quotePairs.find(leg->second);
+				if (pair != _quotePairs.end()) {
+					double& remaining = localid == pair->second.bidLocalId
+						? pair->second.bidRemaining : pair->second.askRemaining;
+					remaining = std::max(0.0, remaining - vol);
+				}
+			}
+		}
 
 		updateUndone(stdCode.c_str(), vol*(isBuy ? -1 : 1), true);
 	}

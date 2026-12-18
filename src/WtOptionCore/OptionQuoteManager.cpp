@@ -26,7 +26,8 @@ OptionQuoteManager::OptionQuoteManager(const std::string& code, const Config& cf
 // updateOrders - core: incremental desired -> cancel old -> send new
 // ============================================================================
 
-int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel_only)
+int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel_only,
+                                         bool close_only)
 {
     const double now = m_getTime ? m_getTime() : 0.0;
     m_lastUpdateCycleTime = now;
@@ -37,7 +38,14 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
         // polluted local mirror must not silently leave orders resting during
         // SessionStopped.  The exchange may reject an over-cap cancel; that
         // rejection is safer than silently not attempting it.
-        int32_t cancels = cancelSide(true, true) + cancelSide(false, true);
+        int32_t cancels = 0;
+        if (m_cfg.quote_style == Config::QS_PAIRED) {
+            // Pair-aware sweep covers every current AND old generation plus
+            // ordinary orders, and marks only the legs actually sent.
+            cancels = static_cast<int32_t>(sendCancelAll());
+        } else {
+            cancels = cancelSide(true, true) + cancelSide(false, true);
+        }
 
         // If previous contract-wide swept ids are still presumed-dead, a
         // per-order stop path cannot retry them (they are intentionally
@@ -52,6 +60,16 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
             }
         }
         return cancels;
+    }
+
+    // An invalid quote configuration suppresses NEW pair submissions while
+    // preserving all cancel/risk-reduction paths. It never silently changes
+    // quoting_mode or falls back to ordinary buy/sell legs.
+    if (!m_cfg.quoting_config_valid && !cancel_only && !close_only) {
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
+            "OQM: {} quoting configuration invalid — new quotes suppressed; cancels remain active",
+            m_code);
+        return 0;
     }
 
     if (m_cancelStuck) {
@@ -354,6 +372,11 @@ int32_t OptionQuoteManager::updateOrders(const MultiMarket& desired, bool cancel
     // (P1-2); carry their txn count so the TPS budget sees them.
     int32_t txns = ttlTxns;
 
+    if (m_cfg.quote_style == Config::QS_PAIRED) {
+        return updatePair(desired, close_only, newBid.px(), bidQty, blockBid,
+                          newAsk.px(), askQty, blockAsk, ttlTxns);
+    }
+
     // Bid side
     if (blockBid) {
         txns += cancelSide(true);
@@ -404,9 +427,11 @@ int32_t OptionQuoteManager::expireTtl(double now)
                     }
                     continue;
                 }
-                sendCancelById(o.localid);
-                o.cancelPending = true;
-                ++ttlTxns;
+                if (sendCancelById(o.localid)) {
+                    o.cancelPending = true;
+                    o.cancelSentTime = now;
+                    ++ttlTxns;
+                }
             }
         }
     }
@@ -429,21 +454,9 @@ void OptionQuoteManager::trackOrder(bool isBuy, double px, uint32_t sz, uint32_t
 {
     if (localid == 0) return;
     auto& orders = isBuy ? m_bidOrders : m_askOrders;
-    // B21 fix applies ONLY to a native replacing quote API.  In buy/sell mode
-    // a same-price submission does not replace the resting order; marking the
-    // old id dead here would hide a real exchange layer and let later layers
-    // stack (2026-12-04 multilayer review).
-    const bool native_replace = m_cfg.enable_quote_api
-        && m_cfg.quote_style == OptionQuoteManager::Config::QS_PAIRED;
-    if (native_replace) {
-        for (auto& o : orders) {
-            if (o.active && o.localid != localid &&
-                std::abs(o.price - px) < 1e-6) {
-                o.active = false;  // superseded (late acks for this id are ignored)
-                o.phase = OrderState::Phase::Dead;
-            }
-        }
-    }
+    // Ordinary orders never replace an exchange order merely because a new
+    // same-price request was sent. Native quote pairs use trackQuotePair and
+    // conservatively cancel/wait before sending a replacement generation.
     double now = m_getTime ? m_getTime() : 0;
     OrderState st;
     st.localid = localid; st.isBuy = isBuy; st.price = px; st.qty = sz;
@@ -461,122 +474,246 @@ int32_t OptionQuoteManager::updateSide(bool isBuy, const PriceSize& desired)
     auto& orders = isBuy ? m_bidOrders : m_askOrders;
     int32_t txns = 0;
 
-    // If desired is empty: cancel all on this side
     if (desired.empty()) {
         if (canCancel()) txns += cancelSide(isBuy);
         return txns;
     }
 
-    // Check if there's already an active order at the desired price
-    int32_t missing = getMissingPriceLevelSize(desired.px(), static_cast<uint32_t>(desired.sz()), isBuy);
+    const int32_t missing = getMissingPriceLevelSize(
+        desired.px(), static_cast<uint32_t>(desired.sz()), isBuy);
+    if (missing == 0)
+        return 0;
 
-    if (missing == 0) {
-        // Already have the right size at this price -> nothing to do
+    bool hasPending = false;
+    for (const auto& o : orders) {
+        if (o.cancelPending) { hasPending = true; break; }
+    }
+    if (m_cfg.wait_for_cancels && hasPending)
+        return 0;
+
+    // buy_sell ordinary orders NEVER replace an exchange order. Cancel every
+    // active same-side order and wait for the ack before sending the new size.
+    // Native quote mode never enters updateSide (it uses updatePair).
+    if (canCancel()) {
+        for (auto& o : orders) {
+            if (o.active && !o.cancelPending) {
+                if (sendCancelById(o.localid)) {
+                    o.cancelPending = true;
+                    o.cancelSentTime = m_getTime ? m_getTime() : 0;
+                    ++txns;
+                }
+            }
+        }
+    }
+
+    if (m_cfg.max_side_orders > 0 && activeSideCount(isBuy) >= m_cfg.max_side_orders)
+        return txns;   // cancel-pending layers still count until terminal
+
+    const uint32_t id = sendTracked(isBuy, desired.px(),
+                                    static_cast<uint32_t>(desired.sz()));
+    if (id != 0)
+        ++txns;
+    return txns;
+}
+
+// ============================================================================
+// Native quote pair — one complete two-leg submission, conservative
+// cancel-before-requote, and explicit CloseOnly handling.
+// ============================================================================
+
+bool OptionQuoteManager::hasActiveCloseOrder() const
+{
+    for (const auto* orders : {&m_bidOrders, &m_askOrders})
+        for (const auto& o : *orders)
+            if (o.active && o.closeOrder)
+                return true;
+    return false;
+}
+
+bool OptionQuoteManager::hasUnresolvedPair() const
+{
+    for (const auto& item : m_pairs) {
+        const PairState& pair = item.second;
+        if (!pair.bidTerminal || !pair.askTerminal || pair.cancelInFlight
+            || pair.cancelRetryPending || pair.rejectPending)
+            return true;
+    }
+    return false;
+}
+
+bool OptionQuoteManager::hasUnresolvedQuoteState() const
+{
+    for (const auto* orders : {&m_bidOrders, &m_askOrders})
+        for (const auto& o : *orders)
+            if (o.active)
+                return true;
+    return hasUnresolvedPair();
+}
+
+void OptionQuoteManager::trackQuotePair(double bidPx, uint32_t bidQty, uint32_t bidId,
+                                        double askPx, uint32_t askQty, uint32_t askId)
+{
+    const uint64_t key = bidId;
+    const double now = m_getTime ? m_getTime() : 0;
+
+    OrderState bid;
+    bid.localid = bidId;
+    bid.pairKey = key;
+    bid.isBuy = true;
+    bid.price = bidPx;
+    bid.qty = bidQty;
+    bid.active = true;
+    bid.issueTime = now;
+    bid.phase = OrderState::Phase::New;
+    m_bidOrders.push_back(bid);
+
+    OrderState ask;
+    ask.localid = askId;
+    ask.pairKey = key;
+    ask.isBuy = false;
+    ask.price = askPx;
+    ask.qty = askQty;
+    ask.active = true;
+    ask.issueTime = now;
+    ask.phase = OrderState::Phase::New;
+    m_askOrders.push_back(ask);
+
+    PairState pair;
+    pair.key = key;
+    pair.bidId = bidId;
+    pair.askId = askId;
+    pair.generation = ++m_pairGeneration;
+    m_pairs[key] = pair;
+    m_orderPairs[bidId] = key;
+    m_orderPairs[askId] = key;
+    m_currentPairKey = key;
+    if (m_orderIssued) {
+        m_orderIssued(true, bidPx, bidQty, bidId);
+        m_orderIssued(false, askPx, askQty, askId);
+    }
+
+    // One physical quote request = one logical new order for risk ladders.
+    ++m_numNewOrders;
+    rebuildOrderMarketTracker();
+}
+
+uint32_t OptionQuoteManager::trackCloseOrder(bool isBuy, double price,
+                                             uint32_t qty, uint32_t localid)
+{
+    if (localid == 0)
+        return 0;
+    trackOrder(isBuy, price, qty, localid);
+    auto& orders = isBuy ? m_bidOrders : m_askOrders;
+    for (auto& o : orders) {
+        if (o.localid == localid) {
+            o.closeOrder = true;
+            break;
+        }
+    }
+    return localid;
+}
+
+int32_t OptionQuoteManager::handleQuoteClose(const MultiMarket& desired,
+                                             double bidPx, uint32_t bidQty,
+                                             bool blockBid, double askPx,
+                                             uint32_t askQty, bool blockAsk)
+{
+    // A close order already in flight owns the reducing flow. Never cancel it
+    // here and never stack a second close generation.
+    if (hasActiveCloseOrder()) {
+        m_lastDesired = desired;
         return 0;
     }
 
-    if (missing > 0) {
-        // Need to add size - but with single-level quote API, we cancel and resend
-        // (exchange quote API replaces the previous quote)
+    // Every unresolved NEW/OLD quote generation and ordinary order must reach
+    // a safe terminal first. Only then may the reducing leg be sent.
+    if (hasUnresolvedQuoteState()) {
+        const uint32_t sent = sendCancelAll();
+        m_lastDesired = desired;
+        return static_cast<int32_t>(sent);
+    }
 
-        // Wait-for-cancels: don't send new if cancels still pending
-        bool hasPending = false;
-        for (const auto& o : orders) {
-            if (o.cancelPending) { hasPending = true; break; }
-        }
-
-        if (m_cfg.wait_for_cancels && hasPending) {
-            // Skip for now, will retry next cycle
-            return 0;
-        }
-
-        // Standard path: cancel old + send new quote
-        if (canCancel()) {
-            // Cancel orders at different prices
-            for (auto& o : orders) {
-                if (o.active && !o.cancelPending &&
-                    std::abs(o.price - desired.px()) > 1e-6) {
-                    sendCancelById(o.localid);
-                    o.cancelPending = true;
-                    ++txns;
-                }
-            }
-
-            // If quote API replaces automatically, no need to cancel same-price orders
-            if (!m_cfg.enable_quote_api) {
-                // Non-quote API: need to cancel same-price orders too for size change
-                for (auto& o : orders) {
-                    if (o.active && !o.cancelPending) {
-                        sendCancelById(o.localid);
-                        o.cancelPending = true;
-                        ++txns;
-                    }
-                }
-            }
-        }
-
-        // Send new quote/order (A4: style-aware single leg)
-        {
-            // P0 fix (2026-11-25): enforce max_side_orders — parsed but never
-            // checked, so with wait_for_cancels=false replacements went out
-            // before cancel acks landed and one side could hold several live
-            // orders (multi-layer ordBid/ordAsk in the UI was REAL backend
-            // state). cancelPending still counts: until the ack lands the
-            // venue may hold it. Cancels above stay unblocked (excess-size
-            // reduction must never deadlock on this gate).
-            // A native same-price quote replacement does not add a second
-            // layer, so max_side_orders must not wait for a cancel ack that
-            // was intentionally never requested. Any other-price live order
-            // still forces the conservative cancel/ack path.
-            bool nativeSamePriceReplace = false;
-            if (m_cfg.enable_quote_api) {
-                bool hasSame = false, hasOther = false;
-                for (const auto& o : orders) {
-                    if (!o.active) continue;
-                    if (std::abs(o.price - desired.px()) <= 1e-6) hasSame = true;
-                    else hasOther = true;
-                }
-                nativeSamePriceReplace = hasSame && !hasOther;
-            }
-            if (!nativeSamePriceReplace && m_cfg.max_side_orders > 0
-                && activeSideCount(isBuy) >= m_cfg.max_side_orders)
-                return txns;   // wait for acks; retry next cycle
-            const uint32_t id = sendTracked(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
-            if (id != 0) {
-                ++txns;
-            }
-        }
-    } else {
-        // missing < 0: too much size at this price -> need to cancel some
-        if (m_cfg.enable_quote_api && m_cfg.quote_style == OptionQuoteManager::Config::QS_PAIRED) {
-            // Paired quote API on a replacing exchange: just resend with new
-            // size (auto-replaces) — B21: track the NEW localid
-            // This branch is already a native same-price replacement; it
-            // cannot create an additional live layer, so no side-count gate.
-            const uint32_t id = sendTracked(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
-            if (id != 0) {
-                ++txns;
-            }
-        } else if (canCancel()) {
-            // Buy/Sell mode or non-replacing venue: cancel same-price orders,
-            // then resend with correct size
-            for (auto& o : orders) {
-                if (o.active && !o.cancelPending &&
-                    std::abs(o.price - desired.px()) < 1e-6) {
-                    sendCancelById(o.localid);
-                    o.cancelPending = true;
-                    ++txns;
-                }
-            }
-            if (m_cfg.max_side_orders > 0 && activeSideCount(isBuy) >= m_cfg.max_side_orders)
-                return txns;   // wait for the cancel acks before resending
-            const uint32_t id = sendTracked(isBuy, desired.px(), static_cast<uint32_t>(desired.sz()));
-            if (id != 0) {
-                ++txns;
-            }
+    int32_t txns = 0;
+    if (!blockBid && bidPx > 0 && bidQty > 0 && m_sendClose) {
+        const uint32_t id = m_sendClose(true, bidPx, bidQty);
+        if (id != 0) {
+            trackCloseOrder(true, bidPx, bidQty, id);
+            ++txns;
+        } else {
+            noteSendFailure(SendKind::Ordinary);
         }
     }
+    if (!blockAsk && askPx > 0 && askQty > 0 && m_sendClose) {
+        const uint32_t id = m_sendClose(false, askPx, askQty);
+        if (id != 0) {
+            trackCloseOrder(false, askPx, askQty, id);
+            ++txns;
+        } else {
+            noteSendFailure(SendKind::Ordinary);
+        }
+    }
+    m_lastDesired = desired;
     return txns;
+}
+
+int32_t OptionQuoteManager::updatePair(const MultiMarket& desired, bool closeOnly,
+                                       double bidPx, uint32_t bidQty, bool blockBid,
+                                       double askPx, uint32_t askQty, bool blockAsk,
+                                       int32_t ttlTxns)
+{
+    if (closeOnly)
+        return handleQuoteClose(desired, bidPx, bidQty, blockBid,
+                                askPx, askQty, blockAsk) + ttlTxns;
+
+    const bool bidValid = !blockBid && bidPx > 0 && bidQty > 0;
+    const bool askValid = !blockAsk && askPx > 0 && askQty > 0;
+
+    // Market-making is strictly two-sided. Any missing/blocked leg suppresses
+    // the WHOLE pair; no zero-qty quote and no ordinary single-leg fallback.
+    if (!bidValid || !askValid) {
+        const uint32_t sent = hasUnresolvedQuoteState() ? sendCancelAll() : 0;
+        m_lastDesired = desired;
+        return static_cast<int32_t>(sent) + ttlTxns;
+    }
+
+    const PriceSize& curBid = m_orderMarketTracker.getBestBid();
+    const PriceSize& curAsk = m_orderMarketTracker.getBestAsk();
+    const bool same = curBid.px() == bidPx && curBid.sz() == static_cast<int32_t>(bidQty)
+        && curAsk.px() == askPx && curAsk.sz() == static_cast<int32_t>(askQty);
+    if (same && !hasActiveCloseOrder()) {
+        m_lastDesired = desired;
+        return ttlTxns;
+    }
+
+    // v1 does not assume native replacement. Cancel EVERY unresolved old
+    // generation/ordinary order and wait for safe terminals before sending the
+    // next pair. This may add latency, but it cannot stack two live pairs.
+    if (hasUnresolvedQuoteState()) {
+        const uint32_t sent = sendCancelAll();
+        m_lastDesired = desired;
+        return static_cast<int32_t>(sent) + ttlTxns;
+    }
+
+    const auto ids = sendQuote(bidPx, bidQty, askPx, askQty);
+    if (ids.first == 0 || ids.second == 0) {
+        noteSendFailure(SendKind::Quote);
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
+            "OQM: {} native quote submission failed (ids={},{}) — no fallback",
+            m_code, ids.first, ids.second);
+        m_lastDesired = desired;
+        return ttlTxns;
+    }
+
+    trackQuotePair(bidPx, bidQty, ids.first, askPx, askQty, ids.second);
+    m_sendFailPending = false;
+    m_sendFailStreak = 0;
+    m_sendFailExhausted = false;
+    m_lastDesired = desired;
+    WTSLogger::log_by_cat("om_quote", LL_INFO,
+        "OQM: {} native quote pair sent gen={} bid={}x{} id={} ask={}x{} id={}",
+        m_code, m_pairGeneration, bidPx, bidQty, ids.first,
+        askPx, askQty, ids.second);
+    return 1 + ttlTxns;
 }
 
 // ============================================================================
@@ -621,12 +758,14 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
     bool found = false;
     bool wasNewOrder = false;
     bool wasCancelPending = false;
+    uint64_t pairKey = 0;
 
     for (auto& o : orders) {
         if (o.localid == localid) {
             // B24 fix: qty is initialized with the target size at send time, so
             // `o.qty == 0` never fired — onOrderSent/latency stats were dead.
             wasNewOrder = !o.acknowledged;
+            pairKey = o.pairKey;
             o.acknowledged = true;
             if (o.phase == OrderState::Phase::New)
                 o.phase = OrderState::Phase::Live;   // C4
@@ -657,7 +796,8 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
     if (!found) {
         // A late terminal for a TTL-erased old id only proves that id is dead.
         // Keep frozen if other swept ids are still unknown-live.
-        if (m_cancelStuck && presumedDeadCount() == 0)
+        if (m_cancelStuck && presumedDeadCount() == 0
+            && cancelPendingCount() == 0 && !hasUnresolvedPair())
             clearCancelStuck();
     }
 
@@ -665,9 +805,12 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
         orders.erase(std::remove_if(orders.begin(), orders.end(),
             [](const OrderState& o) { return !o.active; }),
             orders.end());
+        if (pairKey != 0 && (isCanceled || leftQty == 0))
+            markQuoteLegTerminal(localid);
         // Only unfreeze when every swept/unknown-live id has reached a
         // terminal.  An UnTrd ack for one id must not expose remaining layers.
-        if (presumedDeadCount() == 0)
+        if (presumedDeadCount() == 0 && cancelPendingCount() == 0
+            && !hasUnresolvedPair())
             clearCancelStuck();
         rebuildOrderMarketTracker();
 
@@ -692,7 +835,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
             }
 
             // Reject: canceled with no fill at all
-            if (isCanceled && leftQty == totalQty) {
+            if (isCanceled && leftQty == totalQty && pairKey == 0) {
                 m_quoteStats->onReject(m_code);
             }
         }
@@ -703,7 +846,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
         // expected and the next updateOrders diff already drives the new quote;
         // arming m_retryPending here caused 400ms suppression + 3x re-send churn.
         if (isCanceled && leftQty == totalQty && !wasCancelPending
-            && m_rejectRetryCount < m_rejectMaxRetries) {
+            && pairKey == 0 && m_rejectRetryCount < m_rejectMaxRetries) {
             m_rejectRetryCount++;
             m_lastRejectTime = m_getTime ? m_getTime() : 0;
             m_retryPending = true;
@@ -727,11 +870,13 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
 // ============================================================================
 bool OptionQuoteManager::onOrderRejected(uint32_t localid)
 {
+    uint64_t pairKey = 0;
     bool found = false;
     for (int i = 0; i < 2; ++i) {
         auto& orders = i == 0 ? m_bidOrders : m_askOrders;
         for (auto& o : orders) {
             if (o.localid == localid && o.active) {
+                pairKey = o.pairKey;
                 o.active = false;
                 o.cancelPending = false;
                 o.cancelRetry = 0;
@@ -741,29 +886,59 @@ bool OptionQuoteManager::onOrderRejected(uint32_t localid)
             }
         }
     }
-    if (!found) return false;
+
+    // A native quote leg remains owned after its OrderState was erased by an
+    // earlier terminal callback. The session-lifetime localid->pair mapping is
+    // the tombstone that prevents an unowned report or a second pair count.
+    if (pairKey == 0) {
+        auto mapping = m_orderPairs.find(localid);
+        if (mapping != m_orderPairs.end())
+            pairKey = mapping->second;
+    }
 
     for (int i = 0; i < 2; ++i) {
         auto& orders = i == 0 ? m_bidOrders : m_askOrders;
         orders.erase(std::remove_if(orders.begin(), orders.end(),
-            [](const OrderState& o) { return !o.active; }), orders.end());
+            [](const OrderState& o) { return !o.active; }),
+            orders.end());
     }
-    if (presumedDeadCount() == 0)
+
+    if (pairKey != 0) {
+        auto it = m_pairs.find(pairKey);
+        if (it == m_pairs.end())
+            return false;
+        PairState& pair = it->second;
+        if (pair.rejectCounted)
+            return true;   // duplicate second-leg callback, already finalized
+        pair.rejectPending = true;
+        markQuoteLegTerminal(localid);
+        rebuildOrderMarketTracker();
+        if (!pair.rejectCounted) {
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                "OQM: {} pair={} first-leg reject id={} — retry frozen until sibling terminal",
+                m_code, pairKey, localid);
+        }
+        if (presumedDeadCount() == 0 && cancelPendingCount() == 0
+            && !hasUnresolvedPair())
+            clearCancelStuck();
+        return true;
+    }
+
+    if (!found)
+        return false;
+
+    if (presumedDeadCount() == 0 && cancelPendingCount() == 0
+        && !hasUnresolvedPair())
         clearCancelStuck();
     rebuildOrderMarketTracker();
 
     if (m_quoteStats)
         m_quoteStats->onReject(m_code);
-    m_numReject++;   // P2-3: previously never incremented anywhere
-    // P0 fix (2026-11-24): record the reject time unconditionally — the
-    // reject-release window (reject_release_sec) keys on it, and the retry
-    // pacing below only updated it while retry budget remained (after
-    // exhaustion the window would have been measured from a stale stamp).
+    ++m_numReject;
     m_lastRejectTime = m_getTime ? m_getTime() : 0;
 
-    // Same retry policy as a zero-fill cancel: the level must come back.
     if (m_rejectRetryCount < m_rejectMaxRetries) {
-        m_rejectRetryCount++;
+        ++m_rejectRetryCount;
         m_retryPending = true;
         WTSLogger::log_by_cat("om_quote", LL_WARN,
             "OQM reject retry (entrust): {} attempt {}/{} pending",
@@ -822,9 +997,12 @@ void OptionQuoteManager::onFill(uint32_t localid, bool isLong,
     // updated leftQty), so we don't duplicate the work here.
     if (m_quoteStats) m_quoteStats->onFill(m_code);
 
-    // Enhancement: Reset reject retry counter on successful fill
-    m_rejectRetryCount = 0;
-    m_retryPending = false;
+    // A fill never clears a pair reject that is still waiting for its sibling
+    // terminal. Once the pair is fully resolved the normal fill reset applies.
+    if (!hasUnresolvedPair()) {
+        m_rejectRetryCount = 0;
+        m_retryPending = false;
+    }
 }
 
 // ============================================================================
@@ -891,7 +1069,7 @@ double OptionQuoteManager::getSendFailDelayRemaining() const {
     return delay - elapsed;
 }
 
-void OptionQuoteManager::noteSendFailure() {
+void OptionQuoteManager::noteSendFailure(SendKind kind) {
     const double now = m_getTime ? m_getTime() : 0.0;
     ++m_sendFailCount;
     if (!m_cfg.enable_send_fail_retry || m_cfg.send_fail_max_retries == 0)
@@ -899,7 +1077,7 @@ void OptionQuoteManager::noteSendFailure() {
     // Deterministic local blocks (channel down / forbidden backoff / price
     // limit) are already logged at the gateway — arming a 400ms retry loop
     // here would only spam WARN logs without ever reaching the wire.
-    if (m_sendBlockedFn && m_sendBlockedFn(m_code))
+    if (m_sendBlockedFn && m_sendBlockedFn(m_code, kind))
         return;
 
     // Count ONE failed round per updateOrders pass even when both bid and ask
@@ -941,7 +1119,7 @@ uint32_t OptionQuoteManager::sendTracked(bool isBuy, double price, uint32_t qty)
     } else if (qty > 0 && price > 0) {
         // qty == 0 / price <= 0 is a local short-circuit in sendSingle, not a
         // gateway failure — do not arm the retry latch for it.
-        noteSendFailure();
+        noteSendFailure(SendKind::Ordinary);
     }
     return id;
 }
@@ -1030,19 +1208,16 @@ std::pair<uint32_t, uint32_t> OptionQuoteManager::sendQuote(
     return m_sendQuote(bidP, bidQ, askP, askQ);
 }
 
-// A4: style-aware single-leg issuer
-// 2026-12-09: the style check happens HERE (OQM semantics), while the
-// venue/interface choice happens in the gateway at send time:
-//   paired  -> a one-sided PAIR intent (gateway routes to the quote API when
-//              the venue/style allows, else splits into an order leg)
-//   buy_sell -> a plain order leg (gateway submitLeg)
+// A4: style-aware single-leg issuer. buy_sell uses the ordinary sender.
+// Native quote mode NEVER enters this path: a single leg or a zero-qty pair
+// is not a valid representation. CloseOnly uses the dedicated sendClose seam.
 uint32_t OptionQuoteManager::sendSingle(bool isBuy, double price, uint32_t qty)
 {
     if (qty == 0 || price <= 0) return 0;
     if (m_cfg.quote_style == OptionQuoteManager::Config::QS_PAIRED) {
-        auto ids = sendQuote(isBuy ? price : 0.0, isBuy ? qty : 0,
-                             isBuy ? 0.0 : price, isBuy ? 0 : qty);
-        return isBuy ? ids.first : ids.second;
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
+            "OQM: {} single-leg send attempted in native quote mode — blocked", m_code);
+        return 0;
     }
     if (m_sendSingle)
         return m_sendSingle(isBuy, price, qty);
@@ -1105,13 +1280,105 @@ bool OptionQuoteManager::sendCancelById(uint32_t localid) {
     return sent;
 }
 
+bool OptionQuoteManager::sendCancelRetry(uint32_t localid)
+{
+    if (m_cancelRetry)
+        return m_cancelRetry(localid);
+    // Test/legacy wiring fallback. Production wires the explicit retry seam.
+    return m_cancelOrder && m_cancelOrder(localid);
+}
+
+int32_t OptionQuoteManager::cancelQuotePair(uint64_t pairKey, bool forceRetry)
+{
+    auto it = m_pairs.find(pairKey);
+    if (it == m_pairs.end())
+        return 0;
+    PairState& pair = it->second;
+    if (pair.bidTerminal && pair.askTerminal)
+        return 0;
+    // Same in-flight attempt: every entry point collapses to one physical
+    // request. A watchdog/CancelRejected retry explicitly opens a new attempt.
+    if (pair.cancelInFlight && !forceRetry)
+        return 0;
+
+    const uint32_t representative = !pair.bidTerminal ? pair.bidId : pair.askId;
+    const bool sent = forceRetry ? sendCancelRetry(representative)
+                                 : (m_cancelOrder && m_cancelOrder(representative));
+    const double now = m_getTime ? m_getTime() : 0;
+    if (!sent) {
+        pair.cancelInFlight = false;
+        pair.cancelRetryPending = true;
+        return 0;
+    }
+
+    pair.cancelInFlight = true;
+    pair.cancelRetryPending = false;
+    pair.cancelSentTime = now;
+    ++pair.cancelAttempts;
+    ++m_numCancel;
+    for (auto* orders : {&m_bidOrders, &m_askOrders}) {
+        for (auto& o : *orders) {
+            if (o.pairKey == pairKey && o.active) {
+                o.cancelPending = true;
+                o.cancelSentTime = now;
+                o.phase = OrderState::Phase::CancelPending;
+            }
+        }
+    }
+    return 1;
+}
+
+void OptionQuoteManager::markQuoteLegTerminal(uint32_t localid)
+{
+    auto mapping = m_orderPairs.find(localid);
+    if (mapping == m_orderPairs.end())
+        return;
+    auto it = m_pairs.find(mapping->second);
+    if (it == m_pairs.end())
+        return;
+    PairState& pair = it->second;
+    if (localid == pair.bidId)
+        pair.bidTerminal = true;
+    else if (localid == pair.askId)
+        pair.askTerminal = true;
+    if (pair.bidTerminal && pair.askTerminal) {
+        pair.cancelInFlight = false;
+        pair.cancelRetryPending = false;
+        pair.cancelSentTime = 0;
+        if (pair.rejectPending)
+            finalizePairReject(pair.key);
+    }
+}
+
+void OptionQuoteManager::finalizePairReject(uint64_t pairKey)
+{
+    auto it = m_pairs.find(pairKey);
+    if (it == m_pairs.end())
+        return;
+    PairState& pair = it->second;
+    if (!pair.bidTerminal || !pair.askTerminal)
+        return;   // first-leg reject freezes; never retry with a live sibling
+    pair.rejectPending = false;
+    if (pair.rejectCounted)
+        return;
+    pair.rejectCounted = true;
+
+    if (m_quoteStats)
+        m_quoteStats->onReject(m_code);
+    ++m_numReject;
+    m_lastRejectTime = m_getTime ? m_getTime() : 0;
+    if (m_rejectRetryCount < m_rejectMaxRetries) {
+        ++m_rejectRetryCount;
+        m_retryPending = true;
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
+            "OQM pair reject retry: {} pair={} attempt {}/{} pending after BOTH legs terminal",
+            m_code, pairKey, m_rejectRetryCount, m_rejectMaxRetries);
+    }
+    pushQuoteStats();
+}
+
 void OptionQuoteManager::scanCancelTimeouts(double now)
 {
-    // 2026-12-04 multilayer review: presumed-dead orders are NOT purged back
-    // into a quote-eligible state.  After the configured TTL they become
-    // "unknown-live": they remain in activeSideCount (so max_side_orders keeps
-    // blocking), stay excluded from missing-size math, and alert once.  Only
-    // a terminal callback or explicit reconcile may clear them.
     if (m_cfg.presumed_dead_ttl_sec > 0) {
         for (auto* orders : {&m_bidOrders, &m_askOrders}) {
             for (auto& o : *orders) {
@@ -1128,28 +1395,56 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
     }
 
     if (m_cfg.cancel_ack_timeout_ms <= 0) return;
-
     const double timeout = m_cfg.cancel_ack_timeout_ms / 1000.0;
     bool any_pending = false;
     bool sweep_needed = false;
+
+    // One pair watchdog owner. A retry is a NEW physical attempt and bypasses
+    // the Adapter's same-in-flight-attempt de-duplication.
+    for (auto& item : m_pairs) {
+        PairState& pair = item.second;
+        if (pair.bidTerminal && pair.askTerminal) continue;
+        if (!pair.cancelInFlight && !pair.cancelRetryPending) continue;
+        any_pending = true;
+        if (pair.cancelSentTime == 0) {
+            pair.cancelSentTime = now;
+            continue;
+        }
+        if (now - pair.cancelSentTime < timeout) continue;
+
+        if (pair.cancelAttempts < m_cfg.cancel_max_retries && canCancel()) {
+            const int32_t sent = cancelQuotePair(pair.key, true);
+            pair.cancelSentTime = now;
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "OQM: {} pair={} cancel retry attempt {}/{} sent={}",
+                m_code, pair.key, pair.cancelAttempts, m_cfg.cancel_max_retries, sent);
+            if (sent == 0)
+                pair.cancelRetryPending = true;
+        } else if (!m_cancelStuck) {
+            m_cancelStuck = true;
+            if (m_cancelStuckSince <= 0) m_cancelStuckSince = now;
+            sweep_needed = true;
+        }
+    }
+
     for (auto* orders : {&m_bidOrders, &m_askOrders}) {
         for (auto& o : *orders) {
-            if (!o.active || !o.cancelPending) continue;
+            if (!o.active || !o.cancelPending || o.pairKey != 0) continue;
             any_pending = true;
             if (o.cancelSentTime == 0) {
-                o.cancelSentTime = now;   // bootstrap for cancels sent before this watchdog
+                o.cancelSentTime = now;
                 continue;
             }
             if (now - o.cancelSentTime < timeout) continue;
 
             if (o.cancelRetry < m_cfg.cancel_max_retries && canCancel()) {
-                o.cancelRetry++;
+                ++o.cancelRetry;
                 o.cancelSentTime = now;
-                sendCancelById(o.localid);
+                const bool sent = sendCancelRetry(o.localid);
                 WTSLogger::log_by_cat("om_quote", LL_WARN,
-                    "OQM: {} cancel ack timeout ({:.0f}ms), retry #{}/{} id={}",
+                    "OQM: {} cancel ack timeout ({:.0f}ms), retry #{}/{} id={} sent={}",
                     m_code, m_cfg.cancel_ack_timeout_ms, o.cancelRetry,
-                    m_cfg.cancel_max_retries, o.localid);
+                    m_cfg.cancel_max_retries, o.localid, sent);
             } else if (!m_cancelStuck) {
                 m_cancelStuck = true;
                 if (m_cancelStuckSince <= 0) m_cancelStuckSince = now;
@@ -1157,10 +1452,8 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
             }
         }
     }
+
     if (sweep_needed) {
-        // Last resort: the exchange-side cancel may be silently lost. Ask the
-        // engine for a contract-wide cancel sweep, then keep the instrument
-        // frozen until a terminal callback arrives.
         sendCancelAll();
         m_cancelStuck = true;
         if (m_cancelStuckSince <= 0) m_cancelStuckSince = now;
@@ -1168,33 +1461,53 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
             "OQM: {} cancel ack lost after {} retries, cancelAll sweep issued; instrument frozen",
             m_code, m_cfg.cancel_max_retries);
     }
-    // A swept order can still be unknown-live after its cancelPending flag is
-    // cleared.  Do not let a quiet cancel watchdog (or an UnTrd ack for one
-    // order) unfreeze the contract while other swept ids lack terminals.
-    if (!any_pending && presumedDeadCount() == 0) clearCancelStuck();
+    if (!any_pending && presumedDeadCount() == 0 && cancelPendingCount() == 0
+        && !hasUnresolvedPair())
+        clearCancelStuck();
 }
 
 uint32_t OptionQuoteManager::sendCancelAll() {
     if (!m_cancelAll) return 0;
-    // 2026-12-04 multilayer review: call the contract-wide cancel BEFORE
-    // marking anything.  sent==0 means the gateway did not report any cancel
-    // request, so we must NOT mark local orders dead and must NOT consume the
-    // exchange-cancel mirror by `marked`.  The caller keeps m_cancelStuck set;
-    // orders stay blocking until a terminal callback / explicit reconcile.
-    const uint32_t sent = m_cancelAll();
-    if (sent == 0) {
+    const CancelSweepResult result = m_cancelAll();
+    if (result.requestCount == 0 && result.sentLocalIds.empty()) {
+        // Nothing was physically sent. Keep every local order/pair active and
+        // retryable; never manufacture presumed-dead state or cancel counts.
+        for (auto& item : m_pairs) {
+            PairState& pair = item.second;
+            if (!pair.bidTerminal || !pair.askTerminal) {
+                pair.cancelInFlight = false;
+                pair.cancelRetryPending = true;
+            }
+        }
         WTSLogger::log_by_cat("om_quote", LL_ERROR,
-            "OQM: {} contract-wide cancel returned 0 — orders remain blocking; "
+            "OQM: {} contract-wide cancel sent nothing — orders remain blocking; "
             "no presumed-dead marking and no cancel-count fallback",
             m_code);
         return 0;
     }
 
     const double now = m_getTime ? m_getTime() : 0;
+    std::unordered_set<uint64_t> sentPairs;
     uint32_t marked = 0;
-    for (auto* orders : {&m_bidOrders, &m_askOrders}) {
-        for (auto& o : *orders) {
-            if (o.active && !o.presumedDead) {
+    for (uint32_t id : result.sentLocalIds) {
+        auto mapping = m_orderPairs.find(id);
+        if (mapping != m_orderPairs.end()) {
+            if (!sentPairs.insert(mapping->second).second)
+                continue;
+            auto pit = m_pairs.find(mapping->second);
+            if (pit == m_pairs.end())
+                continue;
+            PairState& pair = pit->second;
+            pair.cancelInFlight = true;
+            pair.cancelRetryPending = false;
+            pair.cancelSentTime = now;
+            ++pair.cancelAttempts;
+        }
+
+        for (auto* orders : {&m_bidOrders, &m_askOrders}) {
+            for (auto& o : *orders) {
+                if (o.localid != id || !o.active)
+                    continue;
                 o.presumedDead = true;
                 o.presumedDeadTime = now;
                 o.cancelPending = false;
@@ -1206,21 +1519,31 @@ uint32_t OptionQuoteManager::sendCancelAll() {
         }
     }
 
-    // Count actual requests, never the local book size.  This removes the old
-    // "fall back to marked" path that manufactured cancel volume when the
-    // engine returned 0 and let presumed-dead TTL hide real layers.
-    m_numCancel += static_cast<int32_t>(sent);
-    m_orderMarketTracker.clear();
+    // Partial success: every unresolved pair absent from the sent set remains
+    // explicitly retryable. Never inherit the old "sent>0 marks everything".
+    for (auto& item : m_pairs) {
+        PairState& pair = item.second;
+        if ((pair.bidTerminal && pair.askTerminal) || sentPairs.count(pair.key) != 0)
+            continue;
+        pair.cancelInFlight = false;
+        pair.cancelRetryPending = true;
+    }
+
+    // requestCount is the physical request count. Pair legs may contribute two
+    // sent IDs for one quoteAction; ordinary partial success is represented by
+    // exactly the IDs returned by the gateway.
+    m_numCancel += static_cast<int32_t>(result.requestCount);
+    rebuildOrderMarketTracker();
     WTSLogger::log_by_cat("om_quote", LL_WARN,
-        "OQM: {} cancelAll sweep issued, {} local orders presumed-dead, "
-        "cancels sent {} (day total {})",
-        m_code, marked, sent, m_numCancel);
-    return sent;
+        "OQM: {} cancelAll sweep issued, {} local legs presumed-dead, "
+        "physical requests {} (day total {})",
+        m_code, marked, result.requestCount, m_numCancel);
+    return result.requestCount;
 }
 
 int32_t OptionQuoteManager::cancelSide(bool isBuy, bool ignore_daily_gate) {
-    auto& orders = isBuy ? m_bidOrders : m_askOrders;
     int32_t sent = 0;  // B22a: count cancels issued THIS call
+    auto& orders = isBuy ? m_bidOrders : m_askOrders;
     if (ignore_daily_gate && !canCancel() && !m_stopCancelGateLogged) {
         WTSLogger::log_by_cat("om_quote", LL_ERROR,
             "OQM: {} stop/reconcile cancel bypasses exhausted day gate "
@@ -1229,12 +1552,28 @@ int32_t OptionQuoteManager::cancelSide(bool isBuy, bool ignore_daily_gate) {
             m_code, m_numCancel);
         m_stopCancelGateLogged = true;
     }
+
+    if (m_cfg.quote_style == Config::QS_PAIRED) {
+        // One quoteAction cancels BOTH legs. Calls for the bid and ask sides in
+        // the same pass collapse to the first in-flight attempt.
+        std::unordered_set<uint64_t> pairKeys;
+        for (const auto& o : orders)
+            if (o.active && o.pairKey != 0)
+                pairKeys.insert(o.pairKey);
+        for (uint64_t key : pairKeys) {
+            if (ignore_daily_gate || canCancel())
+                sent += cancelQuotePair(key, false);
+        }
+    }
+
     for (auto& o : orders) {
-        if (o.active && !o.cancelPending && !o.presumedDead) {
+        if (o.active && !o.cancelPending && !o.presumedDead && o.pairKey == 0) {
             if (ignore_daily_gate || canCancel()) {
-                sendCancelById(o.localid);
-                o.cancelPending = true;
-                sent++;
+                if (sendCancelById(o.localid)) {
+                    o.cancelPending = true;
+                    o.cancelSentTime = m_getTime ? m_getTime() : 0;
+                    ++sent;
+                }
             }
         }
     }
@@ -1246,9 +1585,9 @@ void OptionQuoteManager::cancelByPrice(bool isBuy, double price) {
     for (auto& o : orders) {
         if (o.active && !o.cancelPending && !o.presumedDead &&
             std::abs(o.price - price) < 1e-6) {
-            if (canCancel()) {
-                sendCancelById(o.localid);
+            if (canCancel() && sendCancelById(o.localid)) {
                 o.cancelPending = true;
+                o.cancelSentTime = m_getTime ? m_getTime() : 0;
             }
         }
     }

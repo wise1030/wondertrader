@@ -129,9 +129,8 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
     if (m_orderGateway) {
         om->setSendQuoteFn([this, code](double bidP, uint32_t bidQ,
                                          double askP, uint32_t askQ) {
-            // 2026-12-09: ROUTED — the gateway resolves style (hot) + venue
-            // capability at send time; a non-quote-capable venue (futures)
-            // is split into order legs here, never reaching the quote API.
+            // quoting_mode is the only routing authority. Paired always sends
+            // the complete native pair and never falls back to order legs.
             return m_orderGateway->submitQuote(code, bidP, bidQ, askP, askQ);
         });
         // 2026-12-09: single-side submissions are ALWAYS ordinary orders
@@ -149,6 +148,12 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
             }
             return ids.empty() ? 0 : ids[0];
         });
+        // CloseOnly is always an ordinary order. submitLeg reports the full
+        // localid vector through orderIssued and never enters the quote path.
+        om->setSendCloseFn([this, code](bool isBuy, double px,
+                                      uint32_t qty) -> uint32_t {
+            return m_orderGateway->submitLeg(code, isBuy, px, qty);
+        });
         if (omCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
             && m_orderIssuedFn) {
             // Paired-quote path: OQM trackOrder mirrors the pair id.
@@ -161,7 +166,10 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
         om->setCancelOrderFn([this](uint32_t localid) {
             return m_orderGateway->cancelOrder(localid);
         });
-        om->setCancelAllFn([this, code]() -> uint32_t {
+        om->setCancelRetryFn([this](uint32_t localid) {
+            return m_orderGateway->cancelRetry(localid);
+        });
+        om->setCancelAllFn([this, code]() {
             return m_orderGateway->cancelAll(code);
         });
     }
@@ -461,9 +469,8 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
     if (m_orderGateway) {
         futOm->setSendQuoteFn([this, hedgeCode](double bidP, uint32_t bidQ,
                                                  double askP, uint32_t askQ) {
-            // 2026-12-09: ROUTED — a futures contract can NEVER reach the
-            // quote API (venue capability derived at send time); paired
-            // intent on a non-capable venue is split into order legs.
+            // Futures market making is symmetric with option market making:
+            // a configured Paired intent sends the complete native pair.
             return m_orderGateway->submitQuote(hedgeCode, bidP, bidQ, askP, askQ);
         });
         // 2026-12-09: single-side submissions are ALWAYS ordinary orders
@@ -479,6 +486,12 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
             }
             return ids.empty() ? 0 : ids[0];
         });
+        // CloseOnly is always an ordinary order. submitLeg reports the full
+        // localid vector through orderIssued and never enters the quote path.
+        futOm->setSendCloseFn([this, hedgeCode](bool isBuy, double px,
+                                      uint32_t qty) -> uint32_t {
+            return m_orderGateway->submitLeg(hedgeCode, isBuy, px, qty);
+        });
         if (futOmCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
             && m_orderIssuedFn) {
             futOm->setOrderIssuedFn([this, hedgeCode](bool isBuy, double px,
@@ -489,7 +502,10 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
         futOm->setCancelOrderFn([this](uint32_t localid) {
             return m_orderGateway->cancelOrder(localid);
         });
-        futOm->setCancelAllFn([this, hedgeCode]() -> uint32_t {
+        futOm->setCancelRetryFn([this](uint32_t localid) {
+            return m_orderGateway->cancelRetry(localid);
+        });
+        futOm->setCancelAllFn([this, hedgeCode]() {
             return m_orderGateway->cancelAll(hedgeCode);
         });
     }
@@ -552,9 +568,8 @@ void OptionTradingGrid::rewireOqmSenders()
     if (!m_orderGateway) return;
 
     // Futures UTD OQMs — keyed/labelled by their hedge code.
-    // 2026-12-09: wiring is now style-independent (submitQuote routes;
-    // submitLeg is always an order) — this pass is an idempotent consistency
-    // step, no longer carrying style decisions.
+    // Idempotent consistency pass. submitQuote is controlled solely by
+    // quoting_mode; submitLeg is always an ordinary CloseOnly order.
     for (auto& kv : m_tblUnderlyingTradingData) {
         auto om = kv.second ? kv.second->getQuoteManager() : nullptr;
         if (!om) continue;
@@ -574,6 +589,12 @@ void OptionTradingGrid::rewireOqmSenders()
             }
             return ids.empty() ? 0 : ids[0];
         });
+        // CloseOnly is always an ordinary order. submitLeg reports the full
+        // localid vector through orderIssued and never enters the quote path.
+        om->setSendCloseFn([this, code](bool isBuy, double px,
+                                      uint32_t qty) -> uint32_t {
+            return m_orderGateway->submitLeg(code, isBuy, px, qty);
+        });
         if (m_futureOqmCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
             && m_orderIssuedFn) {
             om->setOrderIssuedFn([this, code](bool isBuy, double px,
@@ -584,7 +605,10 @@ void OptionTradingGrid::rewireOqmSenders()
         om->setCancelOrderFn([this](uint32_t localid) {
             return m_orderGateway->cancelOrder(localid);
         });
-        om->setCancelAllFn([this, code]() -> uint32_t {
+        om->setCancelRetryFn([this](uint32_t localid) {
+            return m_orderGateway->cancelRetry(localid);
+        });
+        om->setCancelAllFn([this, code]() {
             return m_orderGateway->cancelAll(code);
         });
     }
@@ -610,6 +634,12 @@ void OptionTradingGrid::rewireOqmSenders()
             }
             return ids.empty() ? 0 : ids[0];
         });
+        // CloseOnly is always an ordinary order. submitLeg reports the full
+        // localid vector through orderIssued and never enters the quote path.
+        om->setSendCloseFn([this, code](bool isBuy, double px,
+                                      uint32_t qty) -> uint32_t {
+            return m_orderGateway->submitLeg(code, isBuy, px, qty);
+        });
         if (m_optionOqmCfg.quote_style != OptionQuoteManager::Config::QS_BUYSELL
             && m_orderIssuedFn) {
             om->setOrderIssuedFn([this, code](bool isBuy, double px,
@@ -620,7 +650,10 @@ void OptionTradingGrid::rewireOqmSenders()
         om->setCancelOrderFn([this](uint32_t localid) {
             return m_orderGateway->cancelOrder(localid);
         });
-        om->setCancelAllFn([this, code]() -> uint32_t {
+        om->setCancelRetryFn([this](uint32_t localid) {
+            return m_orderGateway->cancelRetry(localid);
+        });
+        om->setCancelAllFn([this, code]() {
             return m_orderGateway->cancelAll(code);
         });
     }

@@ -280,12 +280,17 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     WTSVariant* omCfg = cfg->get("orderManager");
     wt_option::ParseDiagnostics oqmDiag;
     wt_option::OptionQuoteManager::Config optionOqmCfg, futureOqmCfg;
+    // The whole section may be missing in a non-strict run. Always enter the
+    // unified parser so the safe no-key default (buy_sell) wins over the
+    // legacy Config struct defaults.
     if (omCfg) {
         if (const auto* ks = wt_option::schema::forSection("orderManager"))
             wt_option::checkUnknownKeys(omCfg, "orderManager", *ks, oqmDiag);
-        optionOqmCfg = wt_option::parseOqmConfig(omCfg->get("option"), false, oqmDiag);
-        futureOqmCfg = wt_option::parseOqmConfig(omCfg->get("future"), true, oqmDiag);
     }
+    optionOqmCfg = wt_option::parseOqmConfig(omCfg ? omCfg->get("option") : nullptr,
+                                             false, oqmDiag);
+    futureOqmCfg = wt_option::parseOqmConfig(omCfg ? omCfg->get("future") : nullptr,
+                                             true, oqmDiag);
     _optionOqmCfg = optionOqmCfg;
     _futureOqmCfg = futureOqmCfg;
     // 2026-12-10: dump the EFFECTIVE OQM send config — the YAML dup-key
@@ -293,12 +298,13 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
     // config can silently diverge; this line makes the divergence visible
     // in every startup log.
     WTSLogger::log_by_cat("om_recovery", LL_INFO,
-        "Effective OQM cfg — option: style={} quote_api={} max_side={} max_pos={} | future: style={} quote_api={} max_side={} max_pos={}",
-        _optionOqmCfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED ? "paired" : "buy_sell",
-        _optionOqmCfg.enable_quote_api,
+        "Effective OQM cfg — option: quoting_mode={} valid={} max_side={} max_pos={} | "
+        "future: quoting_mode={} valid={} max_side={} max_pos={}",
+        _optionOqmCfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED ? "quote" : "buy_sell",
+        _optionOqmCfg.quoting_config_valid,
         _optionOqmCfg.max_side_orders, _optionOqmCfg.max_position,
-        _futureOqmCfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED ? "paired" : "buy_sell",
-        _futureOqmCfg.enable_quote_api,
+        _futureOqmCfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED ? "quote" : "buy_sell",
+        _futureOqmCfg.quoting_config_valid,
         _futureOqmCfg.max_side_orders, _futureOqmCfg.max_position);
     WTSLogger::log_by_cat("om_recovery", LL_INFO,
         "ConfigDiagnostics summary (OQM): unknown={} deprecated={}",
@@ -1469,8 +1475,11 @@ void HftOptionStrategy::setupPricer()
             [this](uint32_t localid) -> bool {
                 return executeCancel(localid);
             },
-            [this](const std::string& code) -> uint32_t {
-                return executeCancel(code);
+            [this](uint32_t localid) -> bool {
+                return executeCancelQuote(localid);
+            },
+            [this](const std::string& code) {
+                return executeCancelSweep(code);
             },
             [this](const std::string& code, bool isBuy, double price,
                    uint32_t qty, const std::vector<uint32_t>& ids) {
@@ -1480,24 +1489,15 @@ void HftOptionStrategy::setupPricer()
                 registerIssuedOrderIds(code, ids, price, qty, isBuy);
             }
         });
-    // 2026-12-09: send-style / venue routing — resolved AT SEND TIME, fully
-    // decoupled from OQM creation (the 12-09 incident: futures markup quotes
-    // were hard-wired into the paired quote-API path at OQM creation).
+    // 2026-12-17: quoting_mode is the single routing authority. The contract
+    // category only selects which configuration block applies; it is never a
+    // venue-capability probe. Option and future market making are symmetric.
     _orderGateway->setStyleResolver([this](const std::string& code) {
-        // paired is only meaningful with the quote API enabled; anything
-        // else routes through the order path.
         const bool isOpt = CodeHelper::isStdChnFutOptCode(code.c_str());
         const auto& cfg = isOpt ? _optionOqmCfg : _futureOqmCfg;
-        return (cfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED
-                && cfg.enable_quote_api)
+        return cfg.quote_style == wt_option::OptionQuoteManager::Config::QS_PAIRED
             ? wt_option::OrderGateway::SendStyle::Paired
             : wt_option::OrderGateway::SendStyle::BuySell;
-    });
-    _orderGateway->setQuoteCapableFn([](const std::string& code) {
-        // Venue capability from the instrument type: only standardized
-        // futures-OPTION codes can carry a CTP combined quote.  A futures
-        // contract can never reach the quote API regardless of configuration.
-        return CodeHelper::isStdChnFutOptCode(code.c_str());
     });
     _otg->setOrderGateway(_orderGateway);
     _otg->setTimeFn([this]() {
@@ -1526,11 +1526,14 @@ void HftOptionStrategy::setupPricer()
 
     // S0-9 (2026-12-13): deterministic local gates that return id==0 without
     // touching the wire — OQM must not arm its 400ms send-fail retry for these.
-    _otg->setSendBlockedFn([this](const std::string& code) -> bool {
+    _otg->setSendBlockedFn([this](const std::string& code,
+                                  wt_option::OptionQuoteManager::SendKind kind) -> bool {
         if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire))
             return true;
-        auto it = _forbiddenBackoff.find(code);
-        return it != _forbiddenBackoff.end()
+        auto& backoff = kind == wt_option::OptionQuoteManager::SendKind::Quote
+            ? _quoteSendBackoff : _forbiddenBackoff;
+        auto it = backoff.find(code);
+        return it != backoff.end()
             && _timeService.nowSeconds(_ctx) < it->second;
     });
 
@@ -3719,7 +3722,10 @@ wt_option::ChannelRecoveryController::Hooks HftOptionStrategy::buildChannelRecov
             if (guard) guard->reset();
         return _positionGuards.size();
     };
-    H.clearForbiddenBackoff = [this]() { _forbiddenBackoff.clear(); };
+    H.clearForbiddenBackoff = [this]() {
+        _forbiddenBackoff.clear();
+        _quoteSendBackoff.clear();
+    };
     H.restoreOqmCounters = [this]() {
         // L2b (live-pressure-test-review 12-01): restore on the FIRST ready
         // event when the managers exist; once per process (④c keeps counters
@@ -4111,6 +4117,7 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         for (auto& [gcode, guard] : _positionGuards)
             if (guard) guard->reset();
         _forbiddenBackoff.clear();
+        _quoteSendBackoff.clear();
     };
     H.analysisLoadDay = [this](uint32_t tdate) {
         // P1 audit fix: re-ingest the same day's analysis series
@@ -4840,19 +4847,25 @@ std::pair<uint32_t, uint32_t> HftOptionStrategy::executeQuoteIds(
     double askP, uint32_t askQ)
 {
     if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire)) return {0, 0};
+    // A native quote is one complete pair. There is no single-leg or zero-qty
+    // representation; such an intent is a local configuration/routing bug.
+    if (bidQ == 0 || askQ == 0 || bidP <= 0 || askP <= 0) {
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
+            "Quote rejected locally: {} requires two positive legs, got bid={}x{} ask={}x{}",
+            code, bidP, bidQ, askP, askQ);
+        return {0, 0};
+    }
     // R1: reject out-of-limit quotes before hitting the wire
     if (!withinPriceLimits(code, bidP) || !withinPriceLimits(code, askP)) return {0, 0};
 
-    // P0 fix (2026-11-24): per-code quiet window after an empty OrderIDs
-    // result (riskmon exclusion / funds reject) — stops re-piercing the
-    // framework's "is forbidden to trade" check on every quote cycle
-    // (1,467 spam lines in 19 min for one contract on 11-24).
+    // Quote-only quiet window. The ordinary-order backoff is deliberately NOT
+    // consulted here: quote failure must never block QM_CLOSE/flatten.
     {
-        auto it = _forbiddenBackoff.find(code);
-        if (it != _forbiddenBackoff.end())
+        auto it = _quoteSendBackoff.find(code);
+        if (it != _quoteSendBackoff.end())
         {
             if (_timeService.nowSeconds(_ctx) < it->second) return {0, 0};
-            _forbiddenBackoff.erase(it);
+            _quoteSendBackoff.erase(it);
         }
     }
 
@@ -4863,19 +4876,40 @@ std::pair<uint32_t, uint32_t> HftOptionStrategy::executeQuoteIds(
 
     if (ids.first == 0 && ids.second == 0)
     {
-        _forbiddenBackoff[code] = _timeService.nowSeconds(_ctx) + _forbiddenBackoffSec;
+        _quoteSendBackoff[code] = _timeService.nowSeconds(_ctx) + _forbiddenBackoffSec;
         WTSLogger::log_by_cat("om_quote", LL_WARN,
-            "Quote gateway: {} got empty ids (forbidden/rejected pre-trade), backing off {:.0f}s",
+            "Quote gateway: {} got empty ids (channel/contract/counter failure), backing off quote only {:.0f}s",
             code, _forbiddenBackoffSec);
         return ids;
     }
+    if (ids.first == 0 || ids.second == 0)
+    {
+        // Native quote is all-or-none at the local boundary. A mixed result
+        // violates the adapter contract; never mirror a partial desired pair.
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
+            "Quote gateway contract violation: {} returned mixed ids={},{} — pair not registered",
+            code, ids.first, ids.second);
+        // Best-effort containment for a broken sender: do not leave the lone
+        // live leg unmanaged while the pair itself is rejected locally.
+        if (ids.first != 0) _ctx->stra_cancel(ids.first);
+        if (ids.second != 0) _ctx->stra_cancel(ids.second);
+        return {0, 0};
+    }
 
-    if (ids.first != 0)
-        registerIssuedOrderIds(code, {ids.first}, bidP, bidQ, true,
-                               wt_option::OrderTag::MM);
-    if (ids.second != 0)
-        registerIssuedOrderIds(code, {ids.second}, askP, askQ, false,
-                               wt_option::OrderTag::MM);
+    registerIssuedOrderIds(code, {ids.first}, bidP, bidQ, true,
+                           wt_option::OrderTag::MM);
+    registerIssuedOrderIds(code, {ids.second}, askP, askQ, false,
+                           wt_option::OrderTag::MM);
+    // Both legs of one physical quote request share the bid localid as key.
+    {
+        auto& orders = _orderRegistry.orders();
+        auto bidIt = orders.find(ids.first);
+        if (bidIt != orders.end())
+            bidIt->second.pairKey = ids.first;
+        auto askIt = orders.find(ids.second);
+        if (askIt != orders.end())
+            askIt->second.pairKey = ids.first;
+    }
     return ids;
 }
 
@@ -5090,12 +5124,41 @@ bool HftOptionStrategy::executeCancel(uint32_t localid)
     return _ctx->stra_cancel(localid);
 }
 
+bool HftOptionStrategy::executeCancelQuote(uint32_t localid)
+{
+    if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire)) return false;
+    // A watchdog/CancelRejected retry is a NEW physical attempt. Adapter's
+    // ordinary cancel endpoint de-duplicates an attempt that is still in
+    // flight; stra_cancel_quote explicitly opens the next attempt.
+    return _ctx->stra_cancel_quote(localid);
+}
+
+wt_option::CancelSweepResult HftOptionStrategy::executeCancelSweep(
+    const std::string& code)
+{
+    wt_option::CancelSweepResult result;
+    if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire))
+        return result;
+
+    result.sentLocalIds = _ctx->stra_cancel_all(code.c_str());
+    // Adapter returns legs only when their physical request was sent. A native
+    // quote pair therefore contributes both legs for ONE physical request.
+    std::unordered_set<uint64_t> countedPairs;
+    for (uint32_t id : result.sentLocalIds) {
+        const auto* rec = _orderRegistry.get(id);
+        if (rec != nullptr && rec->pairKey != 0) {
+            if (countedPairs.insert(rec->pairKey).second)
+                ++result.requestCount;
+        } else {
+            ++result.requestCount;
+        }
+    }
+    return result;
+}
+
 int32_t HftOptionStrategy::executeCancel(const std::string& code)
 {
-    if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire)) return 0;
-
-    auto ids = _ctx->stra_cancel_all(code.c_str());
-    return static_cast<int32_t>(ids.size());
+    return static_cast<int32_t>(executeCancelSweep(code).requestCount);
 }
 
 // ============================================================================

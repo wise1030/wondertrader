@@ -1,6 +1,7 @@
 #include "OqmConfigLoader.h"
 #include "ComponentSchemas.h"
 #include "WTSLogger.h"
+#include "../Share/fmtlib.h"
 
 namespace wt_option {
 
@@ -25,7 +26,6 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.max_side_orders = node->has("max_side_orders") ? node->getUInt32("max_side_orders") : 1;
     cfg.max_position = node->has("max_position") ? node->getUInt32("max_position") : (isFuture ? 10 : 50);
     cfg.time_in_force_ms = node->has("time_in_force_ms") ? node->getDouble("time_in_force_ms") : 45000;
-    cfg.enable_quote_api = node->has("enable_quote_api") ? node->getBoolean("enable_quote_api") : !isFuture;
     cfg.avoid_trade = node->has("avoid_trade") ? node->getBoolean("avoid_trade") : false;
     cfg.check_potential_position = node->has("check_potential_position")
         ? node->getBoolean("check_potential_position") : isFuture;
@@ -37,26 +37,57 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.hard_flat_after_n_fills = node->has("hard_flat_after_n_fills") ? node->getInt32("hard_flat_after_n_fills") : 0;
     cfg.reject_release_sec = node->has("reject_release_sec") ? node->getDouble("reject_release_sec") : 300.0;
 
-    std::string qs = node->has("quote_style") ? node->getCString("quote_style") : "";
-    if (qs.empty()) {
-        // Missing key: intentional per-side defaults (options paired, futures
-        // buy_sell) — unchanged from the 2026-12-10 safe defaults.
-        cfg.quote_style = isFuture ? OptionQuoteManager::Config::QS_BUYSELL
-                                   : OptionQuoteManager::Config::QS_PAIRED;
-    } else if (qs == "buy_sell") {
-        cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
-    } else if (qs == "paired") {
-        cfg.quote_style = OptionQuoteManager::Config::QS_PAIRED;
+    // Legacy effective values. They are used ONLY when at least one legacy key
+    // is explicitly present and quoting_mode is absent. The legacy defaults
+    // intentionally mirror the pre-v2 loader so explicit old configurations
+    // migrate without a routing change.
+    const bool hasLegacyStyle = node->has("quote_style");
+    const bool hasLegacyApi = node->has("enable_quote_api");
+    const bool hasLegacy = hasLegacyStyle || hasLegacyApi;
+    bool legacyApi = hasLegacyApi ? node->getBoolean("enable_quote_api") : !isFuture;
+    bool legacyPaired = false;
+    if (hasLegacyStyle) {
+        const std::string qs = node->getCString("quote_style");
+        if (qs == "paired") {
+            legacyPaired = true;
+        } else if (qs != "buy_sell") {
+            diag.warn(fmt::format("{}.quote_style='{}' is not one of paired/buy_sell — "
+                                  "legacy mapping uses buy_sell", path, qs));
+        }
     } else {
-        // T3.3 (remediation): an UNRECOGNIZED value must never silently fall
-        // through to paired — a typo'd style on an option would route live
-        // quotes into the combined-quote API with garbage semantics. The
-        // order path is always safe, so fall back to buy_sell and warn.
-        WTSLogger::log_by_cat("om_recovery", LL_WARN,
-            "{}.quote_style='{}' is not one of paired/buy_sell — "
-            "falling back to buy_sell (order path)",
-            path, qs);
-        cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+        legacyPaired = !isFuture;
+    }
+    const bool legacyQuote = legacyPaired && legacyApi;
+
+    bool effectiveQuote = false;
+    if (node->has("quoting_mode")) {
+        const std::string mode = node->getCString("quoting_mode");
+        if (mode == "quote") {
+            effectiveQuote = true;
+        } else if (mode != "buy_sell") {
+            diag.warn(fmt::format("{}.quoting_mode='{}' is not quote/buy_sell — "
+                                  "configuration parse default buy_sell", path, mode));
+        }
+        if (hasLegacy && effectiveQuote != legacyQuote) {
+            diag.warn(fmt::format("{} quoting_mode={} conflicts with legacy quote_style/"
+                                  "enable_quote_api mapping={} — quoting_mode wins",
+                                  path, effectiveQuote ? "quote" : "buy_sell",
+                                  legacyQuote ? "quote" : "buy_sell"));
+        }
+    } else if (hasLegacy) {
+        effectiveQuote = legacyQuote;
+    }
+
+    // Single runtime authority. enable_quote_api remains a compatibility
+    // mirror for diagnostics/old tooling and is never read by OQM routing.
+    cfg.quote_style = effectiveQuote ? OptionQuoteManager::Config::QS_PAIRED
+                                     : OptionQuoteManager::Config::QS_BUYSELL;
+    cfg.enable_quote_api = effectiveQuote;
+    if (effectiveQuote && cfg.max_side_orders != 1) {
+        cfg.quoting_config_valid = false;
+        diag.warn(fmt::format("{} quoting_mode=quote requires max_side_orders == 1 "
+                              "(got {}) — new quotes disabled; no buy_sell fallback",
+                              path, cfg.max_side_orders));
     }
 
     cfg.enable_offset_guard = node->has("enable_offset_guard") ? node->getBoolean("enable_offset_guard") : false;

@@ -525,6 +525,13 @@ target_link_libraries(test_oqm_config_loader PRIVATE WtOptionCore WTSTools WTSUt
 target_include_directories(test_oqm_config_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_oqm_config_loader COMMAND test_oqm_config_loader)
 
+# Test: 2026-12-17 native quote pair lifecycle (no fallback / conservative
+# requote / per-leg reject / partial sweep / CloseOnly / new cancel attempts)
+add_executable(test_quote_pair_lifecycle tests/test_quote_pair_lifecycle.cpp)
+target_link_libraries(test_quote_pair_lifecycle PRIVATE WtOptionCore WTSTools WTSUtils)
+target_include_directories(test_quote_pair_lifecycle PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_quote_pair_lifecycle COMMAND test_quote_pair_lifecycle)
+
 # Test: T5.1/T5.6 (remediation) PnL checkpoint atomic write + known-good fallback
 add_executable(test_pnl_checkpoint tests/test_pnl_checkpoint.cpp)
 target_link_libraries(test_pnl_checkpoint PRIVATE WtOptionCore WTSTools WTSUtils)

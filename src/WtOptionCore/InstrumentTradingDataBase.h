@@ -85,7 +85,8 @@ public:
     int32_t updateOrders(bool cancel_only = false) {
         if (!m_quoteOM) return 0;
 
-        int32_t txns = m_quoteOM->updateOrders(m_multiMarket, cancel_only);
+        const bool closeOnly = m_quoteMode == QM_CLOSE || m_quoteMode == QM_FLAT;
+        int32_t txns = m_quoteOM->updateOrders(m_multiMarket, cancel_only, closeOnly);
         m_lastDesiredMarket = m_multiMarket;
         if (cancel_only) {
             m_currentMarket.clear();

@@ -1,0 +1,1872 @@
+#include "TraderEsunny.h"
+
+#include "../Includes/WTSError.hpp"
+#include "../Includes/WTSContractInfo.hpp"
+#include "../Includes/WTSSessionInfo.hpp"
+#include "../Includes/WTSTradeDef.hpp"
+#include "../Includes/WTSDataDef.hpp"
+#include "../Includes/WTSVariant.hpp"
+#include "../Includes/IBaseDataMgr.h"
+
+#include "../Share/decimal.h"
+#include "../Share/ModuleHelper.hpp"
+
+#include <boost/filesystem.hpp>
+
+//By Wesley @ 2022.01.05
+#include "../Share/fmtlib.h"
+
+#include <chrono>
+#include <thread>
+template<typename... Args>
+
+inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, const Args&... args)
+{
+	if (sink == NULL)
+		return;
+
+	const char* buffer = fmtutil::format(format, args...);
+
+	sink->handleTraderLog(ll, buffer);
+}
+
+uint32_t strToTime(const char* strTime)
+{
+	std::string str;
+	const char* pos = strTime;
+	while (strlen(pos) > 0)
+	{
+		if (pos[0] != ':')
+		{
+			str.append(pos, 1);
+		}
+		pos++;
+	}
+
+	return strtoul(str.c_str(), NULL, 10);
+}
+
+
+uint64_t extractOrdTime(const char* dateTime, uint32_t& curDate)
+{
+	std::string sDtTm = dateTime;
+	if (sDtTm.find('-') == -1)
+	{
+		const StringVector& ay = StrUtil::split(dateTime, ".");
+
+		std::string sDate = "20";
+		sDate += ay[0].substr(0, 6);
+		curDate = strtoul(sDate.c_str(), NULL, 10);
+
+		std::string sTime = ay[0].substr(6) + ay[1].substr(0, 3);
+
+		return TimeUtils::makeTime(curDate, strtoul(sTime.c_str(), NULL, 10));
+	}
+	else
+	{
+		StringVector ay = StrUtil::split(dateTime, " ");
+		StrUtil::replace(ay[0], "-", "");
+		curDate = strtoul(ay[0].c_str(), NULL, 10);
+		return TimeUtils::makeTime(curDate, strToTime(ay[1].c_str()));
+	}
+}
+
+extern "C"
+{
+	EXPORT_FLAG ITraderApi* createTrader()
+	{
+		TraderEsunny* instance = new TraderEsunny();
+		return instance;
+	}
+
+	EXPORT_FLAG void deleteTrader(ITraderApi*& trader)
+	{
+		if (nullptr != trader)
+		{
+			delete trader;
+			trader = nullptr;
+		}
+	}
+}
+
+TraderEsunny::TraderEsunny()
+{
+	m_bReady = false;
+	m_isUdpAuth = false;
+	m_bUdpMode = false;
+	client_reqid = 0;
+	m_orderID = 0;
+	m_orderRef = 0;
+	client_sequenceid = 0;
+	m_mapPosition = NULL;
+	m_ayOrders = NULL;
+	m_ayTrades = NULL;
+	m_ayPositions = NULL;
+	m_ayFund = NULL;
+	m_ayQryPositions = NULL;
+
+	m_accountIndex = 0;
+	m_udpAuthCode = 0;
+
+	m_contractIndex.clear();
+	client_Ptr = std::make_unique<TUdpClient>();
+
+	//m_strFlowDir = "EsunnyTDFlow";
+}
+
+TraderEsunny::~TraderEsunny()
+{
+	if (m_pUserAPI) {
+		m_funcDestroyer(m_pUserAPI);
+		m_pUserAPI = nullptr;
+	}
+	if (m_bUdpMode) client_Ptr->Close();
+	if (m_ayPositions) m_ayPositions->clear();
+	if (m_ayTrades) m_ayTrades->clear();
+	if (m_ayOrders) m_ayOrders->clear();
+	if (m_ayFund) m_ayFund->clear();
+	if (m_ayQryPositions) m_ayQryPositions->clear();
+	m_ayPositions = NULL;
+	m_ayTrades = NULL;
+	m_ayOrders = NULL;
+	m_ayFund = NULL;
+	m_ayQryPositions = NULL;
+}
+
+bool TraderEsunny::init(WTSVariant* params)
+{
+	m_nPort = params->getInt32("port");
+	m_FrontIP = params->getCString("frontip");
+	m_FrontPort = params->getInt32("frontport");
+	m_strAccountNo = params->getCString("user");
+	m_strPassWord = params->getCString("pass");
+	m_strAppId = params->getCString("appid");
+	m_strLicenseNo = params->getCString("licenseno");
+	m_strBroker = params->get("broker")->asCString();
+	m_strFlowDir = params->get("flowdir")->asCString();
+	m_strLogPath = params->getCString("logpath");
+	m_bUdpMode = std::strcmp(params->getCString("orderchannel"), "UDP") == 0;
+	// 席位索引(文档: 0=轮询席位, 非0=指定席位)。
+	// 2026-12-08 修复: 原实现把 0 强制回退为 1, 挡住了轮询席位配置 —— 仿真环境实测
+	// 指定席位 1 报 ErrCode 20033(席位异常) 1164 次; 显式配 0 启用轮询。
+	if (params->get("seatindex"))
+		m_seatIndex = params->getUInt32("seatindex");
+
+	m_strModule = params->getCString("esunnymodule");
+
+	if (m_strModule.empty())
+	{
+		/*
+#ifdef _WIN32
+		m_strModule =  "libdstartradeapi.dll";
+#else
+		m_strModule = "libdstartradeapi.so";
+#endif*/
+		m_strModule = "libdstartradeapi";
+	}
+	m_strModule = getBinDir() + DLLHelper::wrap_module(m_strModule.c_str(), "");
+	m_hInstQMX = DLLHelper::load_library(m_strModule.c_str());
+	m_funcCreator = (QMXCreator)DLLHelper::get_symbol(m_hInstQMX, "CreateDstarTradeApi");
+	m_funcDestroyer = (QMXDestroyer)DLLHelper::get_symbol(m_hInstQMX, "FreeDstarTradeApi");
+	m_strFlowDir = StrUtil::standardisePath(m_strFlowDir);
+	return true;
+
+
+}
+
+void TraderEsunny::connect()
+{
+	m_pUserAPI = m_funcCreator();
+	if (!m_pUserAPI) {
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Create DstarAPI failed.");
+	}
+	else {
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] Create DstarAPI success,the version:{}", m_pUserAPI->GetApiVersion());
+	}
+	DoLogin();
+}
+
+void TraderEsunny::disconnect()
+{
+	if (m_pUserAPI)
+	{
+		m_funcDestroyer(m_pUserAPI);
+		m_pUserAPI = nullptr;
+	}
+	if (m_bUdpMode && client_Ptr) client_Ptr->Close();
+	m_isUdpAuth = false;
+	m_bReady = false;
+	m_wrapperState = WS_NOTLOGIN;
+}
+
+bool TraderEsunny::isConnected()
+{
+	return m_bReady && (m_wrapperState == WS_ALLREADY);
+}
+
+std::string fmtUInt64(uint64_t v)
+{
+	char buf[64] = { 0 };
+#ifdef _WIN32
+	int pos = sprintf(buf, "%I64u", v);
+#else
+	int pos = sprintf(buf, "%llu", (unsigned long long)v);
+#endif
+	return buf;
+}
+
+bool TraderEsunny::makeEntrustID(char* buffer, int length)
+{
+	if (buffer == NULL || length == 0)
+		return false;
+
+	try
+	{
+		memset(buffer, 0, length);
+		uint32_t orderref = m_orderRef.fetch_add(1) + 1;
+		fmt::format_to(buffer, "{:06d}#{:010d}#{:06d}", m_accountIndex, (uint32_t)m_udpAuthCode, orderref);
+		return true;
+	}
+	catch (...)
+	{
+
+	}
+
+	return false;
+}
+
+
+void TraderEsunny::generateEntrustID(char* buffer, uint32_t accountIndex, uint32_t udpAuthCode, uint32_t orderRef)
+{
+	fmtutil::format_to(buffer, "{:06d}#{:010d}#{:06d}", accountIndex, udpAuthCode, orderRef);
+}
+
+//DstarApiExchangeType(单字符) -> CTP风格交易所代码
+static const char* mapExchangeId(char ex)
+{
+	switch (ex)
+	{
+	case DSTAR_API_EXCHANGE_ZCE:	return "CZCE";
+	case DSTAR_API_EXCHANGE_SHFE:	return "SHFE";
+	case DSTAR_API_EXCHANGE_INE:	return "INE";
+	case DSTAR_API_EXCHANGE_CFFEX:	return "CFFEX";
+	case DSTAR_API_EXCHANGE_DCE:	return "DCE";
+	case DSTAR_API_EXCHANGE_GFEX:	return "GFEX";
+	case DSTAR_API_EXCHANGE_SGE:	return "SGE";
+	default:						return "";
+	}
+}
+
+std::string TraderEsunny::getExchangeOf(const char* contractNo)
+{
+	auto it = m_mapContractExchg.find(toEsunnyCode(contractNo));	//快照键为全大写
+	if (it != m_mapContractExchg.end() && !it->second.empty())
+		return it->second;
+	return "CZCE";	//合约快照未就绪前的回退(原硬编码行为)
+}
+
+std::string TraderEsunny::toEsunnyCode(const char* frameworkCode)
+{
+	std::string ret = frameworkCode ? frameworkCode : "";
+	std::transform(ret.begin(), ret.end(), ret.begin(), ::toupper);
+	return ret;
+}
+
+std::string TraderEsunny::toFrameworkCode(const char* esunnyCode, const std::string& exchg)
+{
+	std::string ret = esunnyCode ? esunnyCode : "";
+	if (exchg != "CZCE")	//框架惯例: CZCE大写(AP610), 其余小写(ao2701)
+		std::transform(ret.begin(), ret.end(), ret.begin(), ::tolower);
+	return ret;
+}
+
+int TraderEsunny::getContractIdx(std::string contractNo)
+{
+	auto it = m_contractIndex.find(toEsunnyCode(contractNo.c_str()));	//快照键为全大写
+	if (it == m_contractIndex.end())
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] ContractIndex not found for {}, order will NOT be sent", contractNo);
+		return -1;
+	}
+	return it->second;
+}
+
+WTSEntrust* TraderEsunny::makeEntrust(const DstarApiOrderField* entrustField)
+{
+	const std::string exchg = getExchangeOf(entrustField->ContractNo1);
+	const std::string fwCode = toFrameworkCode(entrustField->ContractNo1, exchg);
+	WTSContractInfo* ct = m_bdMgr->getContract(fwCode.c_str(), exchg.c_str());
+	if (ct == NULL)
+		return NULL;
+
+	WTSEntrust* pRet = WTSEntrust::create(
+		fwCode.c_str(),
+		entrustField->OrderQty,
+		entrustField->OrderPrice,
+		ct->getExchg());
+
+	pRet->setContractInfo(ct);
+
+	pRet->setDirection(wrapDirectionType(entrustField->Direct, entrustField->Offset));
+	pRet->setPriceType(wrapPriceType(entrustField->OrderType));
+	pRet->setOffsetType(wrapOffsetType(entrustField->Offset));
+	pRet->setOrderFlag(WOF_NOR);
+
+	generateEntrustID(pRet->getEntrustID(), m_accountIndex, m_udpAuthCode, entrustField->Reference);
+	const char* usertag = m_eidCache.get(pRet->getEntrustID());
+	if (strlen(usertag) > 0)
+		pRet->setUserTag(usertag);
+
+
+	return pRet;
+}
+
+bool TraderEsunny::notifyQuoteLegReject(const esunny_quote::QuotePairSnapshot& snapshot,
+	char direct, const char* message)
+{
+	if (!m_quoteState.consumeInsertReject(snapshot.definition.reference, direct))
+		return false;
+	if (!m_Sink || !m_bdMgr)
+		return true;
+
+	WTSContractInfo* contract = m_bdMgr->getContract(
+		snapshot.definition.code.c_str(), snapshot.definition.exchange.c_str());
+	if (contract == NULL)
+		return true;
+
+	const esunny_quote::QuoteLeg& leg =
+		direct == esunny_quote::DIRECT_BUY ? snapshot.definition.buy : snapshot.definition.sell;
+	WTSEntrust* entrust = WTSEntrust::create(contract->getCode(), leg.quantity,
+		leg.price, contract->getExchg());
+	entrust->setContractInfo(contract);
+	entrust->setDirection(wrapDirectionType(
+		direct == esunny_quote::DIRECT_BUY ? DSTAR_API_DIRECT_BUY : DSTAR_API_DIRECT_SELL,
+		leg.offset));
+	entrust->setOffsetType(wrapOffsetType(leg.offset));
+	entrust->setPriceType(WPT_LIMITPRICE);
+	entrust->setOrderFlag(WOF_QUOTE);
+	entrust->setUserTag(leg.userTag.c_str());
+	WTSError* err = makeErrorInfo(WEC_ORDERINSERT, message);
+	if (err != NULL && m_Sink != NULL)
+		m_Sink->onRspEntrust(entrust, err);
+	if (err != NULL)
+		err->release();
+	entrust->release();
+	return true;
+}
+
+WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
+{
+	const std::string orderExchg = getExchangeOf(orderField->ContractNo1);
+	WTSContractInfo* contract = m_bdMgr->getContract(toFrameworkCode(orderField->ContractNo1, orderExchg).c_str(), orderExchg.c_str());
+	if (contract == NULL) return NULL;
+	WTSOrderInfo* pRet = WTSOrderInfo::create();
+	pRet->setPrice(orderField->OrderPrice);
+	pRet->setVolume(orderField->OrderQty);
+	pRet->setDirection(wrapDirectionType(orderField->Direct, orderField->Offset));
+	pRet->setPriceType(wrapPriceType(orderField->OrderType));
+	pRet->setOffsetType(wrapOffsetType(orderField->Offset));
+	pRet->setVolTraded(orderField->MatchQty);
+	pRet->setVolLeft(orderField->OrderQty - orderField->MatchQty);
+	pRet->setCode(contract->getCode());
+	pRet->setExchange(contract->getExchg());
+	pRet->setOrderFlag(WOF_NOR);
+
+	uint32_t curDate = m_uDate;
+	if (strlen(orderField->ExchInsertTime))
+		pRet->setOrderTime(extractOrdTime(orderField->ExchInsertTime, curDate));
+	pRet->setOrderDate(curDate);
+	pRet->setOrderState(wrapOrderState(orderField->OrderState));
+	//pRet->setEntrustID(StrUtil::printf("%s.Ord.%s", m_strUser.c_str(), orderField->OrderNo).c_str());
+	//pRet->setOrderID(orderField->OrderId);
+
+	long long val = orderField->OrderId;
+	char strID[64];
+	sprintf(strID, "%lld", val);
+	pRet->setOrderID(strID);
+	char ch = orderField->OrderState;
+	std::string str(1, ch);
+	const char* strStateMsg = str.c_str();
+	pRet->setStateMsg(strStateMsg);
+
+	//generateEntrustID(pRet->getEntrustID(), atoi(orderField->Reference));
+	generateEntrustID(pRet->getEntrustID(), m_accountIndex, m_udpAuthCode, orderField->Reference);
+
+	// Quote children must resolve Direct+OrderId to their own opaque tag. The
+	// quote EntrustID cache points only at the bid tag and must not be reused
+	// for the sell leg.
+	esunny_quote::QuotePair quotePair;
+	esunny_quote::QuoteLeg quoteLeg;
+	const bool quoteChild = m_quoteState.resolveLeg(
+		static_cast<int64_t>(orderField->Reference), orderField->Direct,
+		static_cast<uint64_t>(orderField->OrderId), quotePair, quoteLeg);
+
+	const char* usertag = m_eidCache.get(pRet->getEntrustID());
+	if (quoteChild)
+	{
+		usertag = quoteLeg.userTag.c_str();
+		pRet->setOrderFlag(WOF_QUOTE);
+	}
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] userTag:{}", usertag);
+	if (strlen(usertag) == 0)
+	{
+		pRet->setUserTag(pRet->getEntrustID());
+	}
+	else
+	{
+		pRet->setUserTag(usertag);
+
+		if (strlen(pRet->getOrderID()) > 0)
+		{
+			write_log(m_Sink, LL_INFO, "[TraderEsunny] orderID:{},userTag:{}", pRet->getOrderID(), usertag);
+			m_oidCache.put(StrUtil::trim(pRet->getOrderID()).c_str(), usertag, 0, [this](const char* message) {
+				write_log(m_Sink, LL_ERROR, message);
+				});
+		}
+	}
+	return pRet;
+}
+
+WTSTradeInfo* TraderEsunny::makeTradeInfo(const DstarApiMatchField* tradeField)
+{
+	const std::string tradeExchg = getExchangeOf(tradeField->ContractNo);
+	const std::string tradeFwCode = toFrameworkCode(tradeField->ContractNo, tradeExchg);
+	WTSContractInfo* contract = m_bdMgr->getContract(tradeFwCode.c_str(), tradeExchg.c_str());
+	if (contract == NULL)
+		return NULL;
+
+	WTSTradeInfo* pRet = WTSTradeInfo::create(tradeFwCode.c_str(), contract->getExchg());
+	pRet->setVolume(tradeField->MatchQty);
+	pRet->setPrice(tradeField->MatchPrice);
+
+	long long vall = tradeField->MatchId;
+	char strIDD[64];
+	sprintf(strIDD, "%lld", vall);
+	pRet->setTradeID(strIDD);
+	pRet->setContractInfo(contract);
+
+	//MatchTime格式: yyyymmddhhmmss(14字符), 显式清零保证终止
+	const char* strr = tradeField->MatchTime;
+	char buffer[20] = { 0 };
+	strncpy(buffer, strr, sizeof(buffer) - 1);
+	char* cTime = buffer;
+
+	std::string strTime = (std::string)cTime;
+	uint32_t uTime = strtoul((strTime.substr(8)).c_str(), NULL, 10);
+	uint32_t uDate = strtoul((strTime.substr(0, 8)).c_str(), NULL, 10);
+	//如果是夜盘时间，并且成交日期等于交易日，说明成交日期是需要修正
+	//因为夜盘是提前的，成交日期必然小于交易日
+	//但是这里只能做一个简单修正了
+	if (uTime >= 210000 && uDate == m_lDate)
+	{
+		uDate = TimeUtils::getNextDate(uDate, -1);
+	}
+
+	pRet->setTradeDate(uDate);
+	pRet->setTradeTime(TimeUtils::makeTime(uDate, uTime * 1000));
+
+	WTSDirectionType dType = wrapDirectionType(tradeField->Direct, tradeField->Offset);
+
+	pRet->setDirection(dType);
+	pRet->setOffsetType(wrapOffsetType(tradeField->Offset));
+	//OrderId为unsigned long long, 必须%lld(Windows下long=32位会截断)
+	long long val = tradeField->OrderId;
+	char strID[64];
+	sprintf(strID, "%lld", val);
+	pRet->setRefOrder(strID);
+	pRet->setTradeType((WTSTradeType)tradeField->OrderType);
+	double amount = contract->getCommInfo()->getVolScale() * tradeField->MatchQty * pRet->getPrice();
+	pRet->setAmount(amount);
+
+	const char* usertag = m_oidCache.get(StrUtil::trim(pRet->getRefOrder()).c_str());
+	if (strlen(usertag) == 0)
+	{
+		esunny_quote::QuotePair quotePair;
+		esunny_quote::QuoteLeg quoteLeg;
+		if (m_quoteState.resolveLeg(
+			static_cast<int64_t>(tradeField->Reference), tradeField->Direct,
+			static_cast<uint64_t>(tradeField->OrderId), quotePair, quoteLeg))
+			usertag = quoteLeg.userTag.c_str();
+	}
+	if (strlen(usertag))
+		pRet->setUserTag(usertag);
+
+	return pRet;
+}
+
+WTSPositionItem* TraderEsunny::makePositionItem(const DstarApiPositionField* position_info, WTSDirectionType dType)
+{
+	std::string exchg = getExchangeOf(position_info->ContractNo);
+	std::string code = toFrameworkCode(position_info->ContractNo, exchg);
+	WTSContractInfo* contract = m_bdMgr->getContract(code.c_str(), exchg.c_str());
+	if (contract && dType == WDT_LONG)
+	{
+		WTSCommodityInfo* commInfo = contract->getCommInfo();
+		std::string key = code;
+		WTSPositionItem* pos = WTSPositionItem::create(code.c_str(), commInfo->getCurrency(), commInfo->getExchg());
+		pos->setContractInfo(contract);
+		pos->setDirection(dType);
+
+		const double volScale = commInfo->getVolScale();
+		pos->setNewPosition((double)position_info->TodayBuyQty);
+		pos->setPrePosition((double)position_info->PreBuyQty);
+		//持仓成本/保证金口径对齐CTP(PositionCost含乘数): 均价×数量×合约乘数
+		pos->setMargin((double)(position_info->BuyAvgPrice * position_info->TodayBuyQty * volScale));
+		pos->setDynProfit(0);
+		pos->setPositionCost((double)(position_info->BuyAvgPrice * (position_info->TodayBuyQty + position_info->PreBuyQty) * volScale));
+		pos->setAvgPrice(position_info->BuyAvgPrice);
+		//可用=总买持仓(Esunny持仓为成交后净值,无平仓冻结数据,不再错误扣减TodaySellQty)
+		pos->setAvailNewPos((double)position_info->TodayBuyQty);
+		pos->setAvailPrePos((double)position_info->PreBuyQty);
+		return pos;
+	}
+	else if (contract && dType == WDT_SHORT)
+	{
+		WTSCommodityInfo* commInfo = contract->getCommInfo();
+		std::string key = code;
+		WTSPositionItem* pos = WTSPositionItem::create(code.c_str(), commInfo->getCurrency(), commInfo->getExchg());
+		pos->setContractInfo(contract);
+		pos->setDirection(dType);
+
+		const double volScale = commInfo->getVolScale();
+		pos->setNewPosition((double)position_info->TodaySellQty);
+		pos->setPrePosition((double)position_info->PreSellQty);
+		pos->setMargin((double)(position_info->SellAvgPrice * position_info->TodaySellQty * volScale));
+		pos->setDynProfit(0);
+		pos->setPositionCost((double)(position_info->SellAvgPrice * (position_info->TodaySellQty + position_info->PreSellQty) * volScale));
+		pos->setAvgPrice(position_info->SellAvgPrice);
+		//可用=总卖持仓(Esunny持仓为成交后净值,无平仓冻结数据)
+		pos->setAvailNewPos((double)position_info->TodaySellQty);
+		pos->setAvailPrePos((double)position_info->PreSellQty);
+		return pos;
+	}
+	return nullptr;
+}
+
+WTSError* TraderEsunny::makeError(const DstarApiOrderField* rspInfo, WTSErroCode ec /* = WEC_NONE */)
+{
+	WTSError* pRet = WTSError::create(ec, fmtutil::format("{}({})", "", rspInfo->ErrCode));
+	return pRet;
+}
+
+WTSError* TraderEsunny::makeErrorInfo(WTSErroCode errCode, const char* msg)
+{
+	WTSError* pRet = WTSError::create(errCode, msg);
+	return pRet;
+}
+
+void TraderEsunny::release()
+{
+	if (m_pUserAPI)
+	{
+		m_funcDestroyer(m_pUserAPI);
+		m_pUserAPI = nullptr;
+	}
+	if (m_bUdpMode && client_Ptr) client_Ptr->Close();
+}
+
+
+//文档§10: UDP协议头+主体为1字节对齐; DstarApiHead={u16 ProtocolCode, u16 DataLen}=4字节恰好无填充, 静态断言锁定
+static_assert(sizeof(DstarApiHead) == 4, "DstarApiHead must be 4 bytes (1-byte aligned, no padding)");
+
+inline void FillHead(DstarApiHead* head, DstarApiProtocolCodeType protocol, int nLen)
+{
+	head->ProtocolCode = protocol;
+	head->DataLen = nLen;
+}
+
+int TraderEsunny::SubmitSystemInfo()
+{
+	char systeminfo[1024] = { 0 };
+	int nLen = 1024;
+	unsigned int nVersion = 0;
+	int ret = m_pUserAPI->GetSystemInfo(systeminfo, &nLen, &nVersion);
+	if (ret != 0)
+	{
+		return ret;
+	}
+
+	DstarApiSubmitInfoField pSubmitInfo = { 0 };
+	strncpy(pSubmitInfo.AccountNo, m_LoginReq.AccountNo, sizeof(DstarApiAccountNoType) - 1);
+	pSubmitInfo.AuthType = DSTAR_API_AUTHTYPE_DIRECT;
+	pSubmitInfo.AuthKeyVersion = nVersion;
+	memcpy(pSubmitInfo.SystemInfo, systeminfo, nLen);
+	strncpy(pSubmitInfo.LicenseNo, m_LoginReq.LicenseNo, sizeof(DstarApiLicenseNoType) - 1);
+	strncpy(pSubmitInfo.ClientAppId, m_LoginReq.AppId, sizeof(DstarApiAppIdType) - 1);
+
+	m_pUserAPI->SetSubmitInfo(&pSubmitInfo);
+
+	return ret;
+}
+
+void TraderEsunny::UdpAuth()
+{
+	char sendbuf[1024] = { 0 };
+	DstarApiHead* head = (DstarApiHead*)sendbuf;
+	DstarApiReqUdpAuthField* req = (DstarApiReqUdpAuthField*)&sendbuf[sizeof(DstarApiHead)];
+	FillHead(head, CMD_API_Req_UdpAuth, sizeof(DstarApiReqUdpAuthField));
+	req->AccountIndex = GetAccountIndex();
+	req->UdpAuthCode = GetUdpAuthCode();
+	req->ReqIdMode = DSTAR_API_REQIDMODE_NOCHECK;
+	int bRet = client_Ptr->Send(sendbuf, sizeof(DstarApiReqUdpAuthField) + sizeof(DstarApiHead));
+	if (bRet != 0)
+	{
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] Udp auth error,errcode:{}", bRet);
+	}
+	else
+	{
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] Udp auth success,errcode:{}", bRet);
+	}
+}
+
+void TraderEsunny::registerSpi(ITraderSpi* listener)
+{
+	m_Sink = listener;
+	if (m_Sink)
+	{
+		m_bdMgr = listener->getBaseDataMgr();
+	}
+}
+
+
+
+int TraderEsunny::wrapDirectionType(WTSDirectionType dirType, WTSOffsetType offsetType)
+{
+	if (WDT_LONG == dirType)
+		if (offsetType == WOT_OPEN)
+			return DSTAR_API_DIRECT_BUY;
+		else
+			return DSTAR_API_DIRECT_SELL;
+	else
+		if (offsetType == WOT_OPEN)
+			return DSTAR_API_DIRECT_SELL;
+		else
+			return DSTAR_API_DIRECT_BUY;
+}
+
+WTSDirectionType TraderEsunny::wrapDirectionType(DstarApiDirectType dirType, DstarApiOffsetType offType)
+{
+	if (DSTAR_API_DIRECT_BUY == dirType)
+		if (offType == DSTAR_API_OFFSET_OPEN)
+			return WDT_LONG;
+		else
+			return WDT_SHORT;
+	else
+		if (offType == DSTAR_API_OFFSET_OPEN)
+			return WDT_SHORT;
+		else
+			return WDT_LONG;
+}
+
+
+bool TraderEsunny::extractEntrustID(const char* entrustid, uint32_t& accountIndex, uint32_t& udpAuthCode, uint32_t& orderRef)
+{
+	thread_local static char buffer[64];
+	wt_strcpy(buffer, entrustid);
+	char* s = buffer;
+	auto idx = StrUtil::findFirst(s, '#');
+	if (idx == std::string::npos)
+		return false;
+	s[idx] = '\0';
+	accountIndex = strtoul(s, NULL, 10);
+	s += idx + 1;
+
+	idx = StrUtil::findFirst(s, '#');
+	if (idx == std::string::npos)
+		return false;
+	s[idx] = '\0';
+	udpAuthCode = strtoul(s, NULL, 10);
+	s += idx + 1;
+
+	orderRef = strtoul(s, NULL, 10);
+
+	return true;
+}
+
+int TraderEsunny::wrapPriceType(WTSPriceType priceType)
+{
+	if (WPT_ANYPRICE == priceType)
+		return DSTAR_API_ORDERTYPE_MARKET;
+	else if (WPT_LIMITPRICE == priceType)
+		return DSTAR_API_ORDERTYPE_LIMIT;
+
+	return DSTAR_API_ORDERTYPE_NONE;
+}
+
+WTSPriceType TraderEsunny::wrapPriceType(DstarApiOrderTypeType priceType)
+{
+	if (DSTAR_API_ORDERTYPE_MARKET == priceType)
+		return WPT_ANYPRICE;
+	else if (DSTAR_API_ORDERTYPE_LIMIT == priceType)
+		return WPT_LIMITPRICE;
+	else
+		return WPT_ANYPRICE;
+}
+
+int TraderEsunny::wrapOffsetType(WTSOffsetType offType)
+{
+	if (WOT_OPEN == offType)
+		return DSTAR_API_OFFSET_OPEN;
+	else if (WOT_CLOSE == offType)
+		return DSTAR_API_OFFSET_CLOSE;
+	else if (WOT_CLOSETODAY == offType)
+		return DSTAR_API_OFFSET_CLOSETODAY;
+	return -1;
+}
+
+WTSOffsetType TraderEsunny::wrapOffsetType(DstarApiOffsetType offType)
+{
+	if (DSTAR_API_OFFSET_OPEN == offType)
+		return WOT_OPEN;
+	else if (DSTAR_API_OFFSET_CLOSE == offType)
+		return WOT_CLOSE;
+	else if (DSTAR_API_OFFSET_CLOSETODAY == offType)
+		return WOT_CLOSETODAY;
+	else
+		return WOT_FORCECLOSE;
+}
+
+WTSOrderState TraderEsunny::wrapOrderState(DstarApiOrderStateType orderState)
+{
+	switch (orderState)
+	{
+	case DSTAR_API_STATUS_ACCEPT:
+		return WOS_NotTraded_NotQueuing;
+	case DSTAR_API_STATUS_QUEUE:
+		return WOS_NotTraded_Queuing;
+	case DSTAR_API_STATUS_PARTFILL:
+		return WOS_PartTraded_Queuing;
+	case DSTAR_API_STATUS_FILL:
+		return WOS_AllTraded;
+	case DSTAR_API_STATUS_FAIL:
+	case DSTAR_API_STATUS_DELETE:
+	case DSTAR_API_STATUS_LEFTDELETE:
+	case DSTAR_API_STATUS_SYSDELETE:
+		return WOS_Canceled;
+	//注: APPLY(行权)/SUSPENDED(挂起)/TRIGGERED(触发)等未覆盖状态落入default=提交中;
+	//期货普通委托不触及, 行权/策略单场景需补充映射
+	default:
+		return WOS_Submitting;
+	}
+}
+
+void TraderEsunny::DoLogin()
+{
+	if (m_pUserAPI == nullptr) return;
+
+	/*
+#if defined WIN32 || defined _WIN32
+	char log_path[] = "C:/EsunnyLogPath/";
+#else
+	char log_path[] = "/home/esunny/logpath/";
+#endif
+*/
+
+	if (m_strLogPath.empty())
+	{
+#if defined WIN32 || defined _WIN32
+		m_strLogPath = "C://EsunnyLogPath//";
+#else
+		m_strLogPath = "/home/esunny/logpath/";
+#endif
+	}
+	strncpy(m_LoginReq.AccountNo, m_strAccountNo.c_str(), sizeof(DstarApiAccountNoType) - 1);
+	strncpy(m_LoginReq.Password, m_strPassWord.c_str(), sizeof(DstarApiPasswdType) - 1);
+	strncpy(m_LoginReq.AppId, m_strAppId.c_str(), sizeof(DstarApiAppIdType) - 1);
+	strncpy(m_LoginReq.LicenseNo, m_strLicenseNo.c_str(), sizeof(DstarApiLicenseNoType) - 1);
+
+	m_pUserAPI->RegisterSpi(this);
+	m_pUserAPI->RegisterFrontAddress((char*)m_FrontIP.c_str(), m_FrontPort);
+	//m_pUserAPI->SetApiLogPath(log_path);
+	m_pUserAPI->SetApiLogPath((char*)m_strLogPath.c_str());
+	m_pUserAPI->SetLoginInfo(&m_LoginReq);   //设置用户信息
+	m_pUserAPI->SetCpuId(0, 1);               //线程核绑定
+	m_pUserAPI->SetSubscribeStartId(-1);
+
+	if (m_bUdpMode)  write_log(m_Sink, LL_INFO, "[TraderEsunny] Select UDP Mode,FrontIP:{},Port:{}", m_FrontIP, m_nPort);
+	else {
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] Select TCP Mode,FrontIP:{},Port:{}", m_FrontIP, m_FrontPort);
+	}
+
+	int ret = SubmitSystemInfo();
+	if (ret != 0)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Submit SystemInfo Failed:{}", ret);
+	}
+
+	if (m_bUdpMode) {
+		int bRet = client_Ptr->Init(m_FrontIP.c_str(), m_nPort);
+		if (bRet != 0)
+		{
+			write_log(m_Sink, LL_ERROR, "[TraderEsunny] UDP Initialization failed:{}", ret);
+		}
+		else {
+			write_log(m_Sink, LL_INFO, "[TraderEsunny] UDP Initialization success:{}", ret);
+		}
+	}
+
+	ret = m_pUserAPI->Init();
+	if (ret != 0)
+	{
+		// 2026-12-09: Init 失败重试 —— 20:40 夜盘开盘前窗口实测仿真前置瞬态拒绝(-5),
+		// 原实现单次失败即整个交易时段无交易通道(且无重试无告警)。同步重试阻塞
+		// trader init 线程, MD 解析器独立加载不受影响; 12次×15s=3分钟覆盖开盘前窗。
+		constexpr int MAX_INIT_RETRIES = 12;
+		for (int i = 1; i <= MAX_INIT_RETRIES && ret != 0; i++)
+		{
+			write_log(m_Sink, LL_ERROR, "[TraderEsunny] Login initialization failed:{} (retry {}/{})",
+			          ret, i, MAX_INIT_RETRIES);
+			std::this_thread::sleep_for(std::chrono::seconds(15));
+			ret = m_pUserAPI->Init();
+		}
+		if (ret != 0)
+			write_log(m_Sink, LL_ERROR,
+			          "[TraderEsunny] Login initialization FAILED_FINAL:{} after {} retries — trading channel dead until next restart",
+			          ret, MAX_INIT_RETRIES);
+		else
+			write_log(m_Sink, LL_INFO, "[TraderEsunny] Login initialization recovered on retry");
+	}
+}
+
+
+int TraderEsunny::login(const char* user, const char* pass, const char* productInfo)
+{
+	return 0;
+}
+
+int TraderEsunny::logout()
+{
+	return 0;
+}
+
+/*
+DstarApiAuthCodeType TraderEsunny::GetUdpAuthCode()
+{
+	return m_LoginInfo.UdpAuthCode;
+}
+*/
+
+void TraderEsunny::OnApiReady(const DstarApiSerialIdType nSerialId)
+{
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] API Is Ready,SerialID:{}", nSerialId);
+	m_bReady = true;
+	m_wrapperState = WS_ALLREADY;
+	if (m_bUdpMode) UdpAuth();
+	if (!m_pUserAPI) return;
+
+	//Esunny快照模型(文档§5.3): Init自动推送的OnRspFund/OnRspPosition/OnRspOrder/OnRspMatch
+	//已累积于m_ayXxx, OnApiReady标志快照就绪——在此统一投递(恰为框架channel-ready同步时点)
+	if (NULL == m_ayFund) m_ayFund = WTSArray::create();
+	if (NULL == m_ayPositions) m_ayPositions = WTSArray::create();
+	if (NULL == m_ayOrders) m_ayOrders = WTSArray::create();
+	if (NULL == m_ayTrades) m_ayTrades = WTSArray::create();
+
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] Snapshot ready, deliver: fund:{}, positions:{}, orders:{}, trades:{}",
+		m_ayFund->size(), m_ayPositions->size(), m_ayOrders->size(), m_ayTrades->size());
+	if (m_Sink)
+	{
+		m_Sink->onRspAccount(m_ayFund);
+		m_Sink->onRspPosition(m_ayPositions);
+		m_Sink->onRspOrders(m_ayOrders);
+		m_Sink->onRspTrades(m_ayTrades);
+	}
+	m_ayFund->clear();
+	m_ayPositions->clear();
+	m_ayOrders->clear();
+	m_ayTrades->clear();
+}
+
+
+bool TraderEsunny::IsErrorRspInfo(const DstarApiRspLoginField* pRspInfo)
+{
+	if (pRspInfo && pRspInfo->ErrorCode != 0)
+		return true;
+
+	return false;
+}
+
+void TraderEsunny::OnRspUserLogin(const DstarApiRspLoginField* pRspUserLogin)
+{
+	m_LoginInfo = *pRspUserLogin;
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] Login Response,AccountIndex:{},AccountNo:{},UdpAuthCode:{},ErrCode:{}", pRspUserLogin->AccountIndex, pRspUserLogin->AccountNo, pRspUserLogin->UdpAuthCode, pRspUserLogin->ErrorCode);
+
+	if (!IsErrorRspInfo(pRspUserLogin))
+	{
+		m_wrapperState = WS_LOGINED;
+		m_accountIndex = pRspUserLogin->AccountIndex;
+		m_udpAuthCode = pRspUserLogin->UdpAuthCode;
+
+		m_lDate = std::atoi(pRspUserLogin->TradeDate);
+		write_log(m_Sink, LL_INFO, "[TraderEsunny][{}] Login succeed...,TradeDate:{},AccountIndex:{},UdpAuthCode:{}", pRspUserLogin->AccountNo,m_lDate, m_accountIndex,m_udpAuthCode);
+		
+
+		{
+			//初始化委托单缓存器
+			std::stringstream ss;
+			ss << m_strFlowDir << "local/" << m_strBroker << "/";
+			std::string path = StrUtil::standardisePath(ss.str());
+			if (!StdFile::exists(path.c_str()))
+				boost::filesystem::create_directories(path.c_str());
+			ss << m_strAccountNo << "_eid.sc";
+			m_eidCache.init(ss.str().c_str(), m_lDate, [this](const char* message) {
+				write_log(m_Sink, LL_WARN, message);
+				});
+		}
+
+		{
+			//初始化订单标记缓存器
+			std::stringstream ss;
+			ss << m_strFlowDir << "local/" << m_strBroker << "/";
+			std::string path = StrUtil::standardisePath(ss.str());
+			if (!StdFile::exists(path.c_str()))
+				boost::filesystem::create_directories(path.c_str());
+			ss << m_strAccountNo << "_oid.sc";
+			m_oidCache.init(ss.str().c_str(), m_lDate, [this](const char* message) {
+				write_log(m_Sink, LL_WARN, message);
+				});
+		}
+
+
+		if (m_Sink) {
+			m_Sink->onLoginResult(true, "login success.", std::atoi(pRspUserLogin->TradeDate));
+			write_log(m_Sink, LL_INFO, "[TraderEsunny][{}] Send Login Info Success.", pRspUserLogin->AccountNo);
+		}
+	}
+	else
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny][{}] Login failed: {}", pRspUserLogin->AccountNo, pRspUserLogin->ErrorCode);
+		m_wrapperState = WS_LOGINFAILED;
+
+		std::string errMsg = "errCode:" + std::to_string(pRspUserLogin->ErrorCode);
+		if (m_Sink) {
+			//	m_Sink->onLoginResult(false, fmt::format("{}", pRspUserLogin->ErrorCode).c_str(), std::atoi(pRspUserLogin->TradeDate));
+			std::string errMsg = "errCode:" + std::to_string(pRspUserLogin->ErrorCode);
+			m_Sink->onLoginResult(false, errMsg.c_str(), std::atoi(pRspUserLogin->TradeDate));
+		}
+	}
+}
+
+void TraderEsunny::OnRspUdpAuth(const DstarApiRspUdpAuthField* pRspUdpAuth)
+{
+	if (pRspUdpAuth->ErrorCode == 0)
+	{
+		m_isUdpAuth = true;
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] UdpAuth Success,AccountIndex:{} UdpAuthCode:{} ErrorCode:{}", pRspUdpAuth->AccountIndex, pRspUdpAuth->UdpAuthCode, pRspUdpAuth->ErrorCode);
+	}
+	else {
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] UdpAuth Failed,AccountIndex:{} UdpAuthCode:{} ErrorCode:{}", pRspUdpAuth->AccountIndex, pRspUdpAuth->UdpAuthCode, pRspUdpAuth->ErrorCode);
+	}
+}
+
+int TraderEsunny::orderInsert(WTSEntrust* entrust)
+{
+	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Trading channels have not been ready");
+		return -1;
+	}
+
+	if (m_bUdpMode && !m_isUdpAuth) return -1;
+
+	//合约索引前置校验(未命中=-1, 不下单)
+	const int contractIdx = getContractIdx(entrust->getCode());
+	if (contractIdx < 0) return -1;
+
+	int iResult = 0;
+	if (m_bUdpMode)  //UDP下单
+	{
+		std::string strCode = entrust->getCode();
+		char sendbuf[1024] = { 0 };
+		DstarApiHead* head = (DstarApiHead*)sendbuf;
+		DstarApiReqOrderInsertField* req = (DstarApiReqOrderInsertField*)&sendbuf[sizeof(DstarApiHead)];
+		FillHead(head, CMD_API_Req_OrderInsert, sizeof(DstarApiReqOrderInsertField));
+		req->Direct = wrapDirectionType(entrust->getDirection(), entrust->getOffsetType());
+		req->Offset = wrapOffsetType(entrust->getOffsetType());
+		req->Hedge = DSTAR_API_HEDGE_SPECULATE;	//futu全投机; 通用化时需从entrust接线套保标志
+		req->OrderType = wrapPriceType(entrust->getPriceType());
+		//WOF_FAK->IOC(即时部分,对齐CTP: IOC+VC_AV); WOF_FOK->FOK(即时全部)
+		req->ValidType = (entrust->getOrderFlag() == WOF_FAK) ? DSTAR_API_VALID_IOC
+			: (entrust->getOrderFlag() == WOF_FOK) ? DSTAR_API_VALID_FOK : DSTAR_API_VALID_GFD;
+		//报单引用统一从entrustID提取(框架下单前已makeEntrustID), 失败则自增取新
+		{
+			uint32_t accountIdx = 0, authCode = 0, orderref = 0;
+			if (extractEntrustID(entrust->getEntrustID(), accountIdx, authCode, orderref))
+				req->Reference = orderref;
+			else
+				req->Reference = m_orderRef.fetch_add(1) + 1;
+		}
+		req->SeatIndex = m_seatIndex;
+		req->AccountIndex = GetAccountIndex();;
+		req->UdpAuthCode = GetUdpAuthCode();
+		req->ClientReqId = client_reqid++;
+		req->ContractIndex = contractIdx;
+		strncpy(req->ContractNo, toEsunnyCode(entrust->getCode()).c_str(), sizeof(DstarApiContractNoType) - 1);	//易盛合约号全大写
+		req->OrderQty = entrust->getVolume();
+		req->OrderPrice = entrust->getPrice();
+		req->MinQty = 0;
+		iResult = client_Ptr->Send(sendbuf, sizeof(DstarApiReqOrderInsertField) + sizeof(DstarApiHead));
+	}
+	else
+	{
+		std::string strContractCode = entrust->getCode();
+		DstarApiReqOrderInsertField reqOrder;
+		memset(&reqOrder, 0, sizeof(reqOrder));
+
+		if (strlen(entrust->getUserTag()) > 0)
+		{
+			m_eidCache.put(entrust->getEntrustID(), entrust->getUserTag(), 0, [this](const char* message) {
+				write_log(m_Sink, LL_WARN, message);
+				});
+		}
+
+		//买卖方向
+		reqOrder.Direct = wrapDirectionType(entrust->getDirection(), entrust->getOffsetType());
+		//开平标志
+		reqOrder.Offset = wrapOffsetType(entrust->getOffsetType());
+		//投机套保(futu全投机; 通用化时需从entrust接线)
+		reqOrder.Hedge = DSTAR_API_HEDGE_SPECULATE;
+		// 委托类型
+		reqOrder.OrderType = wrapPriceType(entrust->getPriceType());
+		// 有效类型: WOF_FAK->IOC(即时部分,对齐CTP), WOF_FOK->FOK(即时全部)
+		reqOrder.ValidType = (entrust->getOrderFlag() == WOF_FAK) ? DSTAR_API_VALID_IOC
+			: (entrust->getOrderFlag() == WOF_FOK) ? DSTAR_API_VALID_FOK : DSTAR_API_VALID_GFD;
+
+		// 席位索引,0轮询席位,非0指定席位
+		reqOrder.SeatIndex = m_seatIndex;
+		// 客户索引
+		reqOrder.AccountIndex = m_LoginInfo.AccountIndex;
+		// 合约索引
+		reqOrder.ContractIndex = contractIdx;
+		// 合约编号
+		strncpy(reqOrder.ContractNo, toEsunnyCode(strContractCode.c_str()).c_str(), sizeof(DstarApiContractNoType) - 1);	//易盛合约号全大写
+		// 委托数量
+		reqOrder.OrderQty = entrust->getVolume();
+		// 最小成交量
+		reqOrder.MinQty = 0;
+		// 委托价格
+		reqOrder.OrderPrice = entrust->getPrice();
+		// 客户请求号
+		reqOrder.ClientReqId = client_reqid++;
+		// 报单引用统一从entrustID提取(框架下单前已makeEntrustID), 失败则自增取新
+		{
+			uint32_t accountIdx = 0, authCode = 0, orderref = 0;
+			if (extractEntrustID(entrust->getEntrustID(), accountIdx, authCode, orderref))
+				reqOrder.Reference = orderref;
+			else
+				reqOrder.Reference = m_orderRef.fetch_add(1) + 1;
+		}
+
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] Order inserting,EntrustID:{},UserTag:{},OrderRef:{}", entrust->getEntrustID(), entrust->getUserTag(), reqOrder.Reference);
+		// udp认证码
+		reqOrder.UdpAuthCode = m_LoginInfo.UdpAuthCode;
+		iResult = m_pUserAPI->ReqOrderInsert(&reqOrder);
+	}
+
+	if (iResult != 0)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Order inserting failed: {}", iResult);
+	}
+	else {
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] Order inserting success,clientReqId:{},reference:{}", client_reqid, m_orderRef);
+	}
+	return 0;
+}
+
+
+int TraderEsunny::orderAction(WTSEntrustAction* action)
+{
+	if (m_wrapperState != WS_ALLREADY || m_pUserAPI == nullptr || !m_bReady)
+		return -1;
+	if (m_bUdpMode && !m_isUdpAuth) return -1;
+
+	//OrderId为unsigned long long, stoull解析+异常保护(空/非数字直接拒绝)
+	unsigned long long orderId = 0;
+	try {
+		orderId = std::stoull(action->getOrderID());
+	}
+	catch (...) {
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] cancel order failed, invalid OrderID:{}", action->getOrderID());
+		return -1;
+	}
+
+	int iRet = 0;
+	if (m_bUdpMode)
+	{
+		uint32_t accountIdx, authCode, orderref;
+		if (!extractEntrustID(action->getEntrustID(), accountIdx, authCode, orderref))
+		{
+			write_log(m_Sink, LL_ERROR, "[TraderEsunny] cancel order by UDP error,orderref is not exists.");
+			return -1;
+		}
+
+		//UDP撤单
+		char sendbuf[256] = { 0 };
+		DstarApiHead* head = (DstarApiHead*)sendbuf;
+		head->ProtocolCode = CMD_API_Req_OrderDelete;
+		head->DataLen = sizeof(DstarApiReqOrderDeleteField);
+		DstarApiReqOrderDeleteField* req = (DstarApiReqOrderDeleteField*)&sendbuf[sizeof(DstarApiHead)];
+		req->AccountIndex = GetAccountIndex();
+		req->ClientReqId = client_reqid++;
+		req->UdpAuthCode = GetUdpAuthCode();
+		req->SeatIndex = m_seatIndex;     //0从报单席位撤单,非0从指定席位撤单
+		req->Reference = orderref;
+		req->OrderId = orderId; // 对委托号相对应系统号的单子进行撤单(此字段为必填项)
+		iRet = client_Ptr->Send(sendbuf, sizeof(DstarApiReqOrderDeleteField) + sizeof(DstarApiHead)); //UDP发送
+	}
+	else
+	{
+		uint32_t accountIdx, authCode, orderref;
+		if (!extractEntrustID(action->getEntrustID(), accountIdx, authCode, orderref))
+		{
+			write_log(m_Sink, LL_ERROR, "[TraderEsunny] cancel order by TCP error,orderref is not exists.");
+			return -1;
+		}
+
+		DstarApiReqOrderDeleteField  req;
+		memset(&req, 0, sizeof(req));
+		req.AccountIndex = GetAccountIndex();
+		req.ClientReqId = client_reqid++;
+		req.Reference = orderref;
+
+		req.OrderId = orderId;
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] cancel order,orderid:{},reference:{}", action->getOrderID(), orderref);
+		req.UdpAuthCode = GetUdpAuthCode();
+		req.SeatIndex = m_seatIndex;
+		iRet = m_pUserAPI->ReqOrderDelete(&req);
+	}
+	if (iRet != 0)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Sending cancel request failed: errCode{},orderId:{}", iRet, action->getOrderID());
+	}
+
+	return 0;
+}
+
+
+
+int TraderEsunny::queryAccount()
+{
+	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY)
+	{
+		return -1;
+	}
+
+	//Esunny为快照+按需查询模型: 运行时资金查询直连ReqQryFund, 应答走OnRspQryFund
+	//节流>=5s(参照文档对ReqLastClientReqId的限频约定)
+	uint64_t nowMs = (uint64_t)TimeUtils::getLocalTimeNow();
+	if (nowMs - m_lastQryFundMs < 5000)
+		return 0;
+	m_lastQryFundMs = nowMs;
+	int bRet = m_pUserAPI->ReqQryFund();
+	if (bRet != 0)
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] ReqQryFund failed: {}", bRet);
+	return bRet;
+}
+
+int TraderEsunny::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
+{
+	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY || !m_bReady)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Quote inserting: trading channel not ready");
+		return -1;
+	}
+	if (bidEntrust == NULL || askEntrust == NULL)
+		return -1;
+
+	const std::string contractCode = bidEntrust->getCode();
+	const int quoteContractIdx = getContractIdx(contractCode);
+	if (quoteContractIdx < 0)
+		return -1;
+
+	// SDK contract for CZCE/SHFE requires equal buy/sell quantities. Reject
+	// locally; quote mode never silently modifies or falls back to orders.
+	if (!esunny_quote::validateQuoteQuantities(
+		getExchangeOf(contractCode.c_str()),
+		bidEntrust->getVolume(), askEntrust->getVolume()))
+	{
+		write_log(m_Sink, LL_ERROR,
+			"[TraderEsunny] Quote rejected: unequal/invalid quantities {} bid={} ask={}",
+			contractCode, bidEntrust->getVolume(), askEntrust->getVolume());
+		return -1;
+	}
+
+	uint32_t accountIdx = 0, authCode = 0, quoteRef = 0;
+	if (!extractEntrustID(bidEntrust->getEntrustID(), accountIdx, authCode, quoteRef)
+		|| strlen(bidEntrust->getUserTag()) == 0 || strlen(askEntrust->getUserTag()) == 0)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Quote rejected: invalid entrust id or user tag");
+		return -1;
+	}
+
+	esunny_quote::QuotePair pair;
+	pair.reference = static_cast<int64_t>(quoteRef);
+	pair.clientReqId = client_reqid + 1;
+	pair.entrustId = bidEntrust->getEntrustID();
+	pair.code = contractCode;
+	pair.exchange = getExchangeOf(contractCode.c_str());
+	pair.buy.direct = esunny_quote::DIRECT_BUY;
+	pair.buy.direction = bidEntrust->getDirection();
+	pair.buy.offset = bidEntrust->getOffsetType();
+	pair.buy.price = bidEntrust->getPrice();
+	pair.buy.quantity = bidEntrust->getVolume();
+	pair.buy.userTag = bidEntrust->getUserTag();
+	pair.sell.direct = esunny_quote::DIRECT_SELL;
+	pair.sell.direction = askEntrust->getDirection();
+	pair.sell.offset = askEntrust->getOffsetType();
+	pair.sell.price = askEntrust->getPrice();
+	pair.sell.quantity = askEntrust->getVolume();
+	pair.sell.userTag = askEntrust->getUserTag();
+	if (!m_quoteState.registerQuote(pair))
+		return -1;
+
+	if (strlen(bidEntrust->getUserTag()) > 0)
+	{
+		m_eidCache.put(bidEntrust->getEntrustID(), bidEntrust->getUserTag(), 0,
+			[this](const char* message) { write_log(m_Sink, LL_WARN, message); });
+	}
+
+	DstarApiReqOfferInsertNewField req;
+	memset(&req, 0x00, sizeof(req));
+	req.BuyOffset = wrapOffsetType(bidEntrust->getOffsetType());
+	req.SellOffset = wrapOffsetType(askEntrust->getOffsetType());
+	req.SeatIndex = m_seatIndex;
+	req.AccountIndex = GetAccountIndex();
+	req.ClientReqId = pair.clientReqId;
+	req.ContractIndex = quoteContractIdx;
+	strncpy(req.ContractNo, toEsunnyCode(contractCode.c_str()).c_str(),
+		sizeof(DstarApiContractNoType) - 1);
+	req.BuyOrderQty = bidEntrust->getVolume();
+	req.SellOrderQty = askEntrust->getVolume();
+	req.BuyPrice = bidEntrust->getPrice();
+	req.SellPrice = askEntrust->getPrice();
+	req.Reference = pair.reference;
+	req.ReplaceId = DSTAR_API_REPLACE_NORMAL;   // v1 never assumes native replace
+
+	const int iResult = m_pUserAPI->ReqOfferInsertNew(&req);
+	if (iResult != 0)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Quote inserting failed: {}", iResult);
+		m_quoteState.unregisterQuote(pair.reference);
+		return -1;
+	}
+
+	write_log(m_Sink, LL_INFO,
+		"[TraderEsunny] Quote inserted: contract={} ref={} bid={}x{} ask={}x{}",
+		contractCode, pair.reference, req.BuyPrice, req.BuyOrderQty,
+		req.SellPrice, req.SellOrderQty);
+	return 0;
+}
+
+int TraderEsunny::quoteAction(WTSEntrustAction* action)
+{
+	// Esunny has no separate quote-cancel API; ReqOrderDelete identifies the
+	// report by its OrderId. When the report has not arrived yet, beginCancel
+	// records AwaitingOrderId and returns "not sent"; no 0 or child ID is ever
+	// substituted. The caller's next retry is a new physical attempt.
+	if (m_wrapperState != WS_ALLREADY || m_pUserAPI == nullptr || !m_bReady)
+		return -1;
+	if (action == NULL || strlen(action->getEntrustID()) == 0)
+		return -1;
+
+	const uint32_t clientReqId = ++client_reqid;
+	esunny_quote::CancelRequest request =
+		m_quoteState.beginCancel(action->getEntrustID(), clientReqId,
+			strcmp(action->getUserTag(), "FORCE") == 0);
+	if (request.kind != esunny_quote::CancelBeginKind::Ready)
+	{
+		write_log(m_Sink, LL_INFO,
+			"[TraderEsunny] cancel quote not sent: kind={} entrust={}",
+			static_cast<int>(request.kind), action->getEntrustID());
+		return -1;
+	}
+
+	DstarApiReqOrderDeleteField req;
+	memset(&req, 0, sizeof(req));
+	req.AccountIndex = GetAccountIndex();
+	req.ClientReqId = request.clientReqId;
+	req.Reference = request.reference;
+	req.OrderId = request.orderId;
+	req.UdpAuthCode = GetUdpAuthCode();
+	req.SeatIndex = m_seatIndex;
+	const int iRet = m_pUserAPI->ReqOrderDelete(&req);
+	m_quoteState.finishCancel(request.token, iRet == 0);
+	if (iRet != 0)
+	{
+		write_log(m_Sink, LL_ERROR,
+			"[TraderEsunny] Sending quote cancel failed: errCode={},orderId={}",
+			iRet, request.orderId);
+		return -1;
+	}
+	return 0;
+}
+
+int TraderEsunny::queryPositions()
+{
+	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY)
+	{
+		return -1;
+	}
+
+	//Esunny为快照+按需查询模型: 运行时持仓查询直连ReqQryPosition, 应答走OnRspQryPosition(bLast)
+	//节流>=5s(参照文档对ReqLastClientReqId的限频约定)
+	uint64_t nowMs = (uint64_t)TimeUtils::getLocalTimeNow();
+	if (nowMs - m_lastQryPosMs < 5000)
+		return 0;
+	m_lastQryPosMs = nowMs;
+	int bRet = m_pUserAPI->ReqQryPosition();
+	if (bRet != 0)
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] ReqQryPosition failed: {}", bRet);
+	return bRet;
+}
+
+int TraderEsunny::queryOrders()
+{
+	//Esunny快照模型(文档§5): 委托由Init自动快照OnRspOrder覆盖(已在OnApiReady统一投递), 无按需查询接口
+	return 0;
+}
+
+int TraderEsunny::queryTrades()
+{
+	//Esunny快照模型(文档§5): 成交由Init自动快照OnRspMatch覆盖(已在OnApiReady统一投递), 无按需查询接口
+	return 0;
+}
+
+int TraderEsunny::querySettlement(uint32_t uDate)
+{
+	return 0;
+}
+
+void TraderEsunny::OnRspOrder(const DstarApiOrderField* pOrder)
+{
+	if (NULL == m_ayOrders) m_ayOrders = WTSArray::create();
+	WTSOrderInfo* orderInfo = makeOrderInfo(pOrder);
+	if (orderInfo)
+	{
+		m_ayOrders->append(orderInfo, true);
+	}
+}
+
+void TraderEsunny::OnRspQryPosition(const DstarApiPositionField* pPosition, bool bLast)
+{
+	//运行时按需持仓查询应答(ReqQryPosition的响应): 累积到独立数组,bLast统一投递
+	//(与Init快照数组m_ayPositions隔离; pPosition在bLast时可能为NULL)
+	if (pPosition)
+	{
+		if (NULL == m_ayQryPositions)
+			m_ayQryPositions = WTSArray::create();
+
+		WTSPositionItem* pos_buy = makePositionItem(pPosition, WDT_LONG);
+		if (pos_buy) m_ayQryPositions->append(pos_buy, false);
+		WTSPositionItem* pos_sell = makePositionItem(pPosition, WDT_SHORT);
+		if (pos_sell) m_ayQryPositions->append(pos_sell, false);
+	}
+
+	if (bLast)
+	{
+		if (NULL == m_ayQryPositions)
+			m_ayQryPositions = WTSArray::create();
+		write_log(m_Sink, LL_INFO, "[TraderEsunny] QryPosition done, deliver {} position items.", m_ayQryPositions->size());
+		if (m_Sink) m_Sink->onRspPosition(m_ayQryPositions);
+		m_ayQryPositions->clear();
+	}
+}
+
+void TraderEsunny::OnRspContract(const DstarApiContractField* pContract)
+{
+	m_nContractIdx = pContract->ContractIndex;
+	std::string strCode = pContract->ContractNo;
+	//全量建立合约索引与交易所映射(删除原19个AP/PF硬编码白名单)
+	m_contractIndex[strCode] = pContract->ContractIndex;
+	m_mapContractExchg[strCode] = mapExchangeId(pContract->ExchangeId);
+	//合约快照INFO级输出(排障关键: 确认仿真环境品种覆盖与ContractNo格式), 稳定后可降DEBUG
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspContract ExchangeId:{} ContractIndex:{} ContractNo:{}", pContract->ExchangeId, pContract->ContractIndex, pContract->ContractNo);
+}
+
+void TraderEsunny::OnRspCmbContract(const DstarApiCmbContractField* pCmbContract)
+{
+}
+
+void TraderEsunny::OnFrontDisconnected()
+{
+	m_wrapperState = WS_NOTLOGIN;
+	if (m_Sink)
+		m_Sink->handleEvent(WTE_Close, 0);
+}
+
+void TraderEsunny::OnRspError(DstarApiErrorCodeType nErrorCode)
+{
+	write_log(m_Sink, LL_ERROR, "[TraderEsunny] Api Run failed,ErrCode:{}", nErrorCode);
+	//m_Sink->handleTraderLog(LL_ERROR, fmtutil::format("{} Rsponse ErrCode: {} : {}", nErrorCode));
+}
+
+void TraderEsunny::OnRspPwdMod(const DstarApiRspPwdModField* pRspPwdModField)
+{
+}
+
+void TraderEsunny::OnRspSubmitInfo(const DstarApiRspSubmitInfoField* pRspSubmitInfo)
+{
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] {} Submit SystemInfo Response,ErrCode:{}", pRspSubmitInfo->AccountNo, pRspSubmitInfo->ErrorCode);
+}
+
+void TraderEsunny::OnRspSeat(const DstarApiSeatField* pSeat)
+{
+}
+
+void TraderEsunny::OnRspTrdFeeParam(const DstarApiTrdFeeParamField* pFeeParam)
+{
+}
+
+///保证金参数响应
+void TraderEsunny::OnRspTrdMarParam(const DstarApiTrdMarParamField* pMarParam)
+{
+}
+
+///交易权限响应
+void TraderEsunny::OnRspTradeRight(const DstarApiTradeRightField* pTradeRight)
+{
+}
+
+///客户品种白名单响应
+void TraderEsunny::OnRspAccountCommList(const DstarApiAccountCommListField* pAccountCommList)
+{
+}
+
+///市场状态信息响应
+void TraderEsunny::OnRspTrdExchangeState(const DstarApiTrdExchangeStateField* pTrdExchangeState)
+{
+}
+
+///资金快照响应
+void TraderEsunny::OnRspFund(const DstarApiFundField* pFund)
+{
+	WTSAccountInfo* fundInfo = WTSAccountInfo::create();
+	fundInfo->setPreBalance(pFund->PreEquity);
+	fundInfo->setCloseProfit(pFund->CloseProfit);
+	fundInfo->setDynProfit(pFund->PositionProfit);
+	fundInfo->setMargin(pFund->Margin);
+	fundInfo->setAvailable(pFund->Avail);
+	fundInfo->setCommission(pFund->Fee);
+	fundInfo->setFrozenMargin(pFund->FrozenMargin);
+	//fundInfo->setFrozenCommission(pFund->F);
+	fundInfo->setDeposit(pFund->CashIn);
+	fundInfo->setWithdraw(pFund->CashOut);
+	fundInfo->setBalance(fundInfo->getPreBalance() + fundInfo->getCloseProfit() - fundInfo->getCommission() + fundInfo->getDeposit() - fundInfo->getWithdraw());
+	fundInfo->setCurrency("CNY");
+	//write_log(m_Sink, LL_INFO, "[TraderEsunny] QryFund Response Info1,AccountNo:{}", pFund->AccountNo);
+	if (NULL == m_ayFund) m_ayFund = WTSArray::create();
+	m_ayFund->append(fundInfo, false);
+}
+
+///昨持仓快照响应(当日不变的BOD权威源, 缓存供日亏锚定/对账使用)
+void TraderEsunny::OnRspPrePosition(const DstarApiPrePositionField* pPrePosition)
+{
+	if (NULL == pPrePosition) return;
+	m_mapPrePos[pPrePosition->ContractNo] = *pPrePosition;
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRspPrePosition ContractNo:{}, PreBuy:{}@{}, PreSell:{}@{}",
+		pPrePosition->ContractNo, pPrePosition->PreBuyQty, pPrePosition->PreBuyAvgPrice,
+		pPrePosition->PreSellQty, pPrePosition->PreSellAvgPrice);
+}
+
+///实时持仓快照响应
+void TraderEsunny::OnRspPosition(const DstarApiPositionField* pPosition)
+{
+	//write_log(m_Sink, LL_INFO, "[TraderEsunny] Run Function OnRspPosition Sequence:{}.", client_sequenceid);
+	//write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspPosition,AccountNo:{},ContractNo:{},PreBuyQty:{},TodayBuyQty:{},PreSellQty:{},TodaySellQty:{},BuyAvgPrice:{},SellAvgPrice:{}", pPosition->AccountNo, pPosition->ContractNo, pPosition->PreBuyQty, pPosition->TodayBuyQty, pPosition->PreSellQty, pPosition->TodaySellQty, pPosition->BuyAvgPrice, pPosition->SellAvgPrice);
+	client_sequenceid++;
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRspPosition,ContractNo:{}", pPosition->ContractNo);
+	if (NULL == m_ayPositions)
+		m_ayPositions = WTSArray::create();
+
+	WTSPositionItem* pos_buy = makePositionItem(pPosition, WDT_LONG);
+	if (pos_buy) m_ayPositions->append(pos_buy, false);
+	WTSPositionItem* pos_sell = makePositionItem(pPosition, WDT_SHORT);
+	if (pos_sell) m_ayPositions->append(pos_sell, false);
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRspPosition,ContractNo:{},PositionData:{}", pPosition->ContractNo, m_ayPositions->size());
+}
+
+
+void TraderEsunny::OnRspOffer(const DstarApiOfferField* pOffer)
+{
+	// Query/snapshot reports share the same classification as OnRtnOffer. State
+	// deduplicates insert/cancel errors across both channels.
+	if (pOffer == NULL)
+		return;
+
+	const int64_t reference = static_cast<int64_t>(pOffer->Reference);
+	const uint64_t orderId = static_cast<uint64_t>(pOffer->OrderId);
+	esunny_quote::OfferStatus status = esunny_quote::OfferStatus::Live;
+	switch (pOffer->OrderState) {
+	case DSTAR_API_STATUS_FILL: status = esunny_quote::OfferStatus::Filled; break;
+	case DSTAR_API_STATUS_FAIL: status = esunny_quote::OfferStatus::Failed; break;
+	case DSTAR_API_STATUS_DELETE:
+	case DSTAR_API_STATUS_LEFTDELETE:
+	case DSTAR_API_STATUS_SYSDELETE:
+		status = esunny_quote::OfferStatus::Canceled; break;
+	default: break;
+	}
+
+	const auto event = m_quoteState.onOffer(reference, orderId, pOffer->ErrCode,
+		status, pOffer->BuyMatchQty, pOffer->SellMatchQty);
+	esunny_quote::QuotePairSnapshot snapshot;
+	if (!m_quoteState.snapshot(reference, snapshot))
+		return;
+
+	if (event.kind == esunny_quote::QuoteEventKind::InsertRejected)
+	{
+		const std::string message = "Esunny quote insert rejected: ErrCode=" +
+			std::to_string(pOffer->ErrCode);
+		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
+		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
+	}
+
+	WTSContractInfo* contract = m_bdMgr->getContract(
+		snapshot.definition.code.c_str(), snapshot.definition.exchange.c_str());
+	if (contract != NULL && m_Sink != NULL)
+	{
+		WTSEntrust* quote = WTSEntrust::create(contract->getCode(),
+			pOffer->BuyMatchQty + pOffer->SellMatchQty, pOffer->BuyPrice,
+			contract->getExchg());
+		quote->setContractInfo(contract);
+		quote->setOrderFlag(WOF_QUOTE);
+		quote->setUserTag(snapshot.definition.buy.userTag.c_str());
+		quote->setEntrustID(snapshot.definition.entrustId.c_str());
+		m_Sink->onPushQuote(quote);
+		quote->release();
+	}
+}
+
+///成交响应
+void TraderEsunny::OnRspMatch(const DstarApiMatchField* pMatch)
+{
+	if (NULL == m_ayTrades) m_ayTrades = WTSArray::create();
+	WTSTradeInfo* traderInfo = makeTradeInfo(pMatch);
+	if (traderInfo) m_ayTrades->append(traderInfo, true);
+}
+
+///出入金响应
+void TraderEsunny::OnRspCashInOut(const DstarApiCashInOutField* pCashInOut)
+{
+}
+
+///报单应答
+void TraderEsunny::OnRspOrderInsert(const DstarApiRspOrderInsertField* pOrderInsert)
+{
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspOrderInsert AccountNo:{} ClientReqId:{} SeatIndex:{} OrderId:{} ErrCode:{} MaxClientReqId:{} InsertTime:{} Reference:{}",
+		pOrderInsert->AccountNo,
+		pOrderInsert->ClientReqId,
+		pOrderInsert->SeatIndex,
+		pOrderInsert->OrderId,
+		pOrderInsert->ErrCode,
+		pOrderInsert->MaxClientReqId,
+		pOrderInsert->InsertTime,
+		pOrderInsert->Reference);
+
+	//报单应答错误必须投递(UDP模式下这是唯一拒单通道, 策略侧on_entrust错误计数/熔断依赖)
+	if (pOrderInsert->ErrCode != 0 && m_Sink)
+	{
+		char msg[128];
+		snprintf(msg, sizeof(msg), "OrderInsert rejected, ErrCode:%u, OrderId:%llu",
+			(unsigned)pOrderInsert->ErrCode, (unsigned long long)pOrderInsert->OrderId);
+		WTSError* err = makeErrorInfo(WEC_ORDERINSERT, msg);
+		m_Sink->onTraderError(err);
+		err->release();
+	}
+}
+
+void TraderEsunny::OnRspOfferInsert(const DstarApiRspOfferInsertField* pOfferInsert)
+{
+	if (pOfferInsert == NULL)
+		return;
+
+	const int64_t reference = static_cast<int64_t>(pOfferInsert->Reference);
+	const auto event = m_quoteState.onInsertAck(reference,
+		pOfferInsert->ClientReqId,
+		static_cast<uint64_t>(pOfferInsert->OrderId),
+		pOfferInsert->ErrCode);
+	if (event.kind != esunny_quote::QuoteEventKind::InsertRejected)
+		return;
+
+	esunny_quote::QuotePairSnapshot snapshot;
+	if (!m_quoteState.snapshot(reference, snapshot))
+		return;
+	const std::string message = "Esunny quote insert rejected: ErrCode=" +
+		std::to_string(pOfferInsert->ErrCode);
+	notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
+	notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
+}
+
+///撤单应答
+void TraderEsunny::OnRspOrderDelete(const DstarApiRspOrderDeleteField* pOrderDelete)
+{
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspOrderDelte AccountNo:{} ClientReqId:{} SeatIndex:{} OrderId:{} ErrCode:{} MaxClientReqId:{} InsertTime:{} Reference:{}",
+		pOrderDelete->AccountNo,
+		pOrderDelete->ClientReqId,
+		pOrderDelete->SeatIndex,
+		pOrderDelete->OrderId,
+		pOrderDelete->ErrCode,
+		pOrderDelete->MaxClientReqId,
+		pOrderDelete->InsertTime,
+		pOrderDelete->Reference);
+
+	//撤单应答错误必须投递(撤单失败的唯一通道之一)
+	const auto deleteEvent = m_quoteState.onDeleteAck(
+		static_cast<int64_t>(pOrderDelete->Reference),
+		static_cast<uint64_t>(pOrderDelete->OrderId),
+		pOrderDelete->ClientReqId, pOrderDelete->ErrCode);
+	if (pOrderDelete->ErrCode != 0 && m_Sink)
+	{
+		char msg[128];
+		snprintf(msg, sizeof(msg), "OrderDelete rejected, ErrCode:%u, OrderId:%llu",
+			(unsigned)pOrderDelete->ErrCode, (unsigned long long)pOrderDelete->OrderId);
+		WTSError* err = makeErrorInfo(WEC_ORDERCANCEL, msg);
+		m_Sink->onTraderError(err);
+		err->release();
+	}
+}
+
+///最新请求号应答
+void TraderEsunny::OnRspLastReqId(const DstaApiRspLastReqIdField* pLastReqId)
+{
+}
+
+// 密码修改通知（收到此通知后API会主动断开连接）
+void TraderEsunny::OnRtnPwdMod(const DstarApiPwdModField* pPwdModField)
+{
+
+}
+
+///委托通知 (撤单失败时返回委托通知,委托状态不变,包含撤单失败的错误码)
+void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
+{
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRtnOrder AccountNo:{} ContractNo1:{} ContractNo2:{} Direct:{} "
+		"ExchInsertTime:{} Fee:{} FrozenMargin:{} Hedge:{} Margin:{} MatchQty:{} "
+		"MinQty:{} Offset:{} OrderId:{} OrderLocalNo:{} OrderPrice:{} OrderQty:{} "
+		"OrderState:{} OrderType:{} UpSeatNo:{} SystemNo:{} UpdateTime:{} SeatIndex:{} "
+		"CmbId:{} ErrCode:{} Reference:{}", pOrder->AccountNo,
+		pOrder->ContractNo1,
+		pOrder->ContractNo2,
+		pOrder->Direct,
+		pOrder->ExchInsertTime,
+		pOrder->Fee,
+		pOrder->FrozenMargin,
+		pOrder->Hedge,
+		pOrder->Margin,
+		pOrder->MatchQty,
+		pOrder->MinQty,
+		pOrder->Offset,
+		pOrder->OrderId,
+		pOrder->OrderLocalNo,
+		pOrder->OrderPrice,
+		pOrder->OrderQty,
+		pOrder->OrderState,
+		pOrder->OrderType,
+		pOrder->UpSeatNo,
+		pOrder->SystemNo,
+		pOrder->UpdateTime,
+		pOrder->SeatIndex,
+		pOrder->CmbId,
+		pOrder->ErrCode,
+	    pOrder->Reference);
+
+	// Native quote child attribution. Actual fills remain in Match callbacks.
+	esunny_quote::QuoteEventKind childEventKind = esunny_quote::QuoteEventKind::Unknown;
+	{
+		esunny_quote::OfferStatus childStatus = esunny_quote::OfferStatus::Live;
+		switch (pOrder->OrderState) {
+		case DSTAR_API_STATUS_FILL: childStatus = esunny_quote::OfferStatus::Filled; break;
+		case DSTAR_API_STATUS_FAIL: childStatus = esunny_quote::OfferStatus::Failed; break;
+		case DSTAR_API_STATUS_DELETE:
+		case DSTAR_API_STATUS_LEFTDELETE:
+		case DSTAR_API_STATUS_SYSDELETE:
+			childStatus = esunny_quote::OfferStatus::Canceled; break;
+		default: break;
+		}
+		const auto childEvent = m_quoteState.onOrderNotification(
+			static_cast<int64_t>(pOrder->Reference), pOrder->Direct,
+			static_cast<uint64_t>(pOrder->OrderId), pOrder->ErrCode, childStatus);
+		childEventKind = childEvent.kind;
+		if (childEvent.kind == esunny_quote::QuoteEventKind::InsertRejected)
+		{
+			esunny_quote::QuotePairSnapshot snapshot;
+			if (m_quoteState.snapshot(childEvent.reference, snapshot))
+			{
+				const std::string message = "Esunny quote child rejected: ErrCode=" +
+					std::to_string(pOrder->ErrCode);
+				// One child FAIL confirms the pair insert failed. Notify BOTH
+				// legs exactly once; otherwise OQM could freeze on a sibling.
+				notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
+				notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
+			}
+		}
+	}
+
+	if (!m_orderInfo[pOrder->OrderId] &&
+		childEventKind != esunny_quote::QuoteEventKind::InsertRejected)
+	{
+		WTSEntrust* entrust = makeEntrust(pOrder);
+		WTSError* err = nullptr;
+		err = WTSError::create(pOrder->ErrCode != 0 ? WEC_ORDERINSERT : WEC_NONE,
+			pOrder->ErrCode != 0 ? "Order Insert Error." : "Order Insert Success.");
+
+		if (nullptr == entrust) {
+			err->release();
+			write_log(m_Sink, LL_ERROR, "[TraderEsunny] makeEntrust failed, contract:{}", pOrder->ContractNo1);
+		}
+		if (m_Sink && entrust) {
+			m_Sink->onRspEntrust(entrust, err);
+			write_log(m_Sink, LL_INFO, "[TraderEsunny] Send RspEntrust Info Success, ContractNo:{}", pOrder->AccountNo);
+		}
+		if(entrust) entrust->release();
+		if(err) err->release();
+	}
+	//去重记录: 终态(FILL/FAIL/DELETE/LEFTDELETE/SYSDELETE)即清除, 防无界增长
+	switch (pOrder->OrderState)
+	{
+	case DSTAR_API_STATUS_FILL:
+	case DSTAR_API_STATUS_FAIL:
+	case DSTAR_API_STATUS_DELETE:
+	case DSTAR_API_STATUS_LEFTDELETE:
+	case DSTAR_API_STATUS_SYSDELETE:
+		m_orderInfo.erase(pOrder->OrderId);
+		break;
+	default:
+		m_orderInfo[pOrder->OrderId]++;
+		break;
+	}
+
+	WTSOrderInfo* orderInfo = makeOrderInfo(pOrder);
+	if (orderInfo)
+	{
+		if (m_Sink) {
+			m_Sink->onPushOrder(orderInfo);
+		}
+		orderInfo->release();
+	}
+}
+
+///成交通知
+void TraderEsunny::OnRtnMatch(const DstarApiMatchField* pMatch)
+{
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRtnMatch MatchId:{} AccountNo:{} CloseProfit:{} ContractNo:{} Direct:{} ExchMatchNo:{} Fee:{} FrozenMargin:{} Hedge:{} Margin:{} MatchId:{} MatchPrice:{} MatchQty:{} MatchTime:{} Offset:{} OrderId:{} OrderType:{} Premium:{} Reference:{} SerialId:{} SystemNo:{} UpdateTime:{}", pMatch->MatchId, pMatch->AccountNo, pMatch->CloseProfit, pMatch->ContractNo, pMatch->Direct, pMatch->ExchMatchNo, pMatch->Fee, pMatch->FrozenMargin, pMatch->Hedge, pMatch->Margin, pMatch->MatchId, pMatch->MatchPrice, pMatch->MatchQty, pMatch->MatchTime, pMatch->Offset, pMatch->OrderId, pMatch->OrderType, pMatch->Premium, pMatch->Reference, pMatch->SerialId, pMatch->SystemNo, pMatch->UpdateTime);
+	WTSTradeInfo* tRecord = makeTradeInfo(pMatch);
+	if (tRecord)
+	{
+		if (m_Sink)
+			m_Sink->onPushTrade(tRecord);
+		tRecord->release();
+	}
+}
+
+///出入金通知
+void TraderEsunny::OnRtnCashInOut(const DstarApiCashInOutField* pCashInOut)
+{
+}
+
+///报价通知 (撤单失败时返回报价通知,报价状态不变,包含撤单失败的错误码)
+void TraderEsunny::OnRtnOffer(const DstarApiOfferField* pOffer)
+{
+	if (pOffer == NULL)
+		return;
+
+	const int64_t reference = static_cast<int64_t>(pOffer->Reference);
+	const uint64_t orderId = static_cast<uint64_t>(pOffer->OrderId);
+	esunny_quote::OfferStatus status = esunny_quote::OfferStatus::Live;
+	switch (pOffer->OrderState) {
+	case DSTAR_API_STATUS_FILL: status = esunny_quote::OfferStatus::Filled; break;
+	case DSTAR_API_STATUS_FAIL: status = esunny_quote::OfferStatus::Failed; break;
+	case DSTAR_API_STATUS_DELETE:
+	case DSTAR_API_STATUS_LEFTDELETE:
+	case DSTAR_API_STATUS_SYSDELETE:
+		status = esunny_quote::OfferStatus::Canceled; break;
+	default: break;
+	}
+
+	const auto event = m_quoteState.onOffer(reference, orderId, pOffer->ErrCode,
+		status, pOffer->BuyMatchQty, pOffer->SellMatchQty);
+
+	esunny_quote::QuotePairSnapshot snapshot;
+	const bool known = m_quoteState.snapshot(reference, snapshot);
+	if (!known)
+		return;
+
+	// Cancel failure is reported on a Live/Offer with an error code. It must
+	// preserve the quote and never become an insert rejection.
+	if (event.kind == esunny_quote::QuoteEventKind::InsertRejected)
+	{
+		const std::string message = "Esunny quote insert rejected: ErrCode=" +
+			std::to_string(pOffer->ErrCode);
+		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
+		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
+		return;
+	}
+
+	// Status/diagnostic push only. BuyMatchQty/SellMatchQty are cumulative
+	// pair state and are NOT synthesized into fills; actual fills stay in
+	// OnRspMatch/OnRtnMatch.
+	WTSContractInfo* contract = m_bdMgr->getContract(
+		snapshot.definition.code.c_str(), snapshot.definition.exchange.c_str());
+	if (contract != NULL && m_Sink != NULL)
+	{
+		WTSEntrust* quote = WTSEntrust::create(contract->getCode(),
+			pOffer->BuyMatchQty + pOffer->SellMatchQty, pOffer->BuyPrice,
+			contract->getExchg());
+		quote->setContractInfo(contract);
+		quote->setOrderFlag(WOF_QUOTE);
+		quote->setUserTag(snapshot.definition.buy.userTag.c_str());
+		quote->setEntrustID(snapshot.definition.entrustId.c_str());
+		m_Sink->onPushQuote(quote);
+		quote->release();
+	}
+}
+
+///询价通知
+void TraderEsunny::OnRtnEnquiry(const DstarApiEnquiryField* pEnquiry)
+{
+}
+///市场状态通知
+void TraderEsunny::OnRtnTrdExchangeState(const DstarApiTrdExchangeStateField* pTrdExchangeState)
+{
+}
+
+///浮盈通知
+void TraderEsunny::OnRtnPosiProfit(const DstarApiPosiProfitField* pPosiProfit)
+{
+}
+
+///席位信息通知
+void TraderEsunny::OnRtnSeat(const DstarApiSeatField* pSeat)
+{
+}
+
+///交易权限通知 (当添加或者修改某个品种交易权限时，会推送此通知)
+void TraderEsunny::OnRtnTradeRight(const DstarApiTradeRightField* pTradeRight)
+{
+}
+
+///交易权限删除通知 (当删除某个品种交易权限时，会推送此通知)
+void TraderEsunny::OnRtnTradeRightDel(const DstarApiTradeRightDelField* pTradeRightDel)
+{
+}
+
+///资金查询响应(运行时按需查询ReqQryFund的应答)
+void TraderEsunny::OnRspQryFund(const DstarApiFundField* pFund)
+{
+	if (NULL == pFund) return;
+	//仅投递本次查询的资金应答(快照资金已在OnApiReady统一投递, 不动快照数组)
+	WTSArray* ayFund = WTSArray::create();
+	WTSAccountInfo* fundInfo = WTSAccountInfo::create();
+	fundInfo->setPreBalance(pFund->PreEquity);
+	fundInfo->setCloseProfit(pFund->CloseProfit);
+	fundInfo->setDynProfit(pFund->PositionProfit);
+	fundInfo->setMargin(pFund->Margin);
+	fundInfo->setAvailable(pFund->Avail);
+	fundInfo->setCommission(pFund->Fee);
+	fundInfo->setFrozenMargin(pFund->FrozenMargin);
+	fundInfo->setDeposit(pFund->CashIn);
+	fundInfo->setWithdraw(pFund->CashOut);
+	fundInfo->setBalance(fundInfo->getPreBalance() + fundInfo->getCloseProfit() - fundInfo->getCommission() + fundInfo->getDeposit() - fundInfo->getWithdraw());
+	fundInfo->setCurrency("CNY");
+	ayFund->append(fundInfo, false);
+	if (m_Sink) m_Sink->onRspAccount(ayFund);
+	ayFund->release();
+}

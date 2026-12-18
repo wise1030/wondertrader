@@ -12,8 +12,9 @@
 namespace wt_option {
 
 /// Parse one OQM block (orderManager.option or orderManager.future).
-/// Futures defaults differ intentionally (2026-12-10 safe defaults):
-/// buy_sell + enable_quote_api=false; options default paired + true.
+/// quoting_mode is the single runtime authority. With no new or legacy key the
+/// safe default is buy_sell for BOTH sides; explicit legacy keys are mapped
+/// once for compatibility. enable_quote_api is retained only as a mirror.
 OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
                                           ParseDiagnostics& diag);
 

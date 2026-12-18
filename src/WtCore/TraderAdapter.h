@@ -16,6 +16,10 @@
 #include "../Share/StdUtils.hpp"
 #include "../Share/SpinMutex.hpp"
 
+#include <cstdint>
+#include <unordered_map>
+#include <utility>
+
 NS_WTP_BEGIN
 class WTSVariant;
 class ActionPolicyMgr;
@@ -131,6 +135,30 @@ private:
 	uint32_t doEntrust(WTSEntrust* entrust);
 	bool	doCancel(WTSOrderInfo* ordInfo);
 
+	struct QuotePairRecord
+	{
+		uint64_t	pairKey = 0;
+		std::string	stdCode;
+		std::string	quoteEntrustID;
+		WTSContractInfo* contract = NULL;
+		uint32_t	bidLocalId = 0;
+		uint32_t	askLocalId = 0;
+		double		bidRemaining = 0;
+		double		askRemaining = 0;
+		bool		bidTerminal = false;
+		bool		askTerminal = false;
+		bool		bidRolledBack = false;
+		bool		askRolledBack = false;
+		bool		bidRejectNotified = false;
+		bool		askRejectNotified = false;
+		bool		cancelInFlight = false;
+		uint64_t	cancelAttempt = 0;
+	};
+
+	bool doQuoteCancel(uint64_t pairKey, bool forceAttempt);
+	void rollbackQuoteLeg(uint32_t localid, double remaining);
+	bool isQuoteLocalId(uint32_t localid, uint64_t* pairKey = NULL) const;
+
 	inline void	printPosition(const char* stdCode, const PosItem& pItem);
 
 	inline WTSContractInfo* getContract(const char* stdCode);
@@ -169,8 +197,9 @@ public:
 	OrderIDs buy(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo = NULL);
 	OrderIDs sell(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo = NULL);
 	
-	// 双边报价接口
-	uint32_t quote(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, int flag, WTSContractInfo* cInfo = NULL);
+	// 双边报价接口：返回真实 {bidLocalId, askLocalId}。本地提交是
+	// all-or-none；同步失败返回 {0,0}。
+	std::pair<uint32_t, uint32_t> quote(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, int flag, WTSContractInfo* cInfo = NULL);
 	
 	bool	cancel(uint32_t localid);
 	OrderIDs cancel(const char* stdCode, bool isBuy, double qty = 0);
@@ -266,6 +295,12 @@ private:
 
 	SpinMutex	_mtx_orders;
 	OrderMap*	_orders;
+
+	// Broker-neutral quote pair state. SDK-specific Ref/SysID mappings stay in
+	// the trader plugin and are deliberately absent from this record.
+	mutable SpinMutex	_mtx_quotes;
+	std::unordered_map<uint64_t, QuotePairRecord>	_quotePairs;
+	std::unordered_map<uint32_t, uint64_t>		_quoteLegs;
 	wt_hashset<std::string> _orderids;	//主要用于标记有没有处理过该订单
 
 	wt_hashmap<std::string, std::string>		_trade_refs;	//用于记录成交单和订单的匹配

@@ -74,7 +74,7 @@ struct Fixture {
         cfg.send_fail_max_retries = maxSendFailRetries;
         otg->setFutureOQMConfig(cfg);
         otg->setTimeFn([this]() { return now; });
-        otg->setSendBlockedFn([this](const std::string&) { return localBlocked; });
+        otg->setSendBlockedFn([this](const std::string&, OptionQuoteManager::SendKind) { return localBlocked; });
 
         OrderGateway::Handlers handlers;
         handlers.submitQuote = [&](const std::string&, double, uint32_t, double, uint32_t) {
@@ -94,7 +94,7 @@ struct Fixture {
                 qm->onOrderStatusChange(id, it->second.first, it->second.second, 0, 0.0, true);
             return true;
         };
-        handlers.cancelAll = [](const std::string&) -> uint32_t { return 0; };
+        handlers.cancelAll = [](const std::string&) { return CancelSweepResult{}; };
         otg->setOrderGateway(std::make_shared<OrderGateway>(handlers));
 
         ed = std::make_shared<ExpiryData>(202612, "TEST");

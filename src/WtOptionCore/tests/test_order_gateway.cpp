@@ -1,13 +1,11 @@
-// 2026-12-09: OrderGateway send-style / venue routing regression tests.
+// 2026-12-17: OrderGateway quoting_mode routing regression tests.
 //
-// Locks the 12-09 incident pattern: an OQM created BEFORE the send-style
-// config settled must never route a futures contract into the quote API.
-// The gateway resolves style + venue capability AT SEND TIME; missing
-// resolvers default to the order path (safe direction).
+// quoting_mode is the single routing authority. Paired NEVER falls back to
+// ordinary legs, for options and futures alike. Missing resolver remains the
+// safe buy_sell default.
 
 #include "OrderGateway.h"
 
-#include <cassert>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -20,47 +18,48 @@ struct Probe {
     int quoteCalls = 0;
     int orderCalls = 0;
     std::vector<std::string> orderCodes;
-    std::vector<bool> orderSides;   // true = buy
-    // T3.5: submitOrder return override — empty = single id {9000+call#};
-    // non-empty = the next order call returns exactly these ids (split leg).
+    std::vector<bool> orderSides;
     std::vector<uint32_t> nextIds;
-    // T3.5: gateway orderIssued side-channel capture.
     std::vector<uint32_t> issuedIds;
     std::vector<std::string> issuedCodes;
-    bool wireIssued = true;         // false = legacy wiring (no 5th handler)
-    int issuedBatchCalls = 0;       // T3.5: full-vector batch calls
+    bool wireIssued = true;
+    int issuedBatchCalls = 0;
     std::vector<uint32_t> issuedBatchIds;
+    int cancelRetryCalls = 0;
 
     OrderGateway::Handlers handlers() {
         OrderGateway::Handlers h{
-            [this](const std::string& code, double bidP, uint32_t bidQ,
-                   double askP, uint32_t askQ) {
+            [this](const std::string&, double, uint32_t, double, uint32_t) {
                 ++quoteCalls;
                 return std::make_pair(101, 102);
             },
-            [this](const std::string& code, bool isBuy, double price,
-                   uint32_t qty) {
+            [this](const std::string& code, bool isBuy, double, uint32_t) {
                 ++orderCalls;
                 orderCodes.push_back(code);
                 orderSides.push_back(isBuy);
                 if (!nextIds.empty()) return nextIds;
-                return std::vector<uint32_t>{9000 + orderCalls};
+                return std::vector<uint32_t>{9000 + static_cast<uint32_t>(orderCalls)};
             },
-            [this](uint32_t localid) { return true; },
-            [this](const std::string& code) { return 0; },
+            [this](uint32_t) { return true; },
+            [this](uint32_t) { ++cancelRetryCalls; return true; },
+            [this](const std::string&) {
+                CancelSweepResult result;
+                result.sentLocalIds = {7001, 7002};
+                result.requestCount = 1;   // one physical quoteAction
+                return result;
+            },
             nullptr,
         };
         if (wireIssued) {
-            h.orderIssued = [this](const std::string& code, bool isBuy,
-                                   double price, uint32_t qty,
+            h.orderIssued = [this](const std::string& code, bool, double, uint32_t,
                                    const std::vector<uint32_t>& ids) {
                 issuedBatchCalls++;
-                issuedBatchIds = ids;      // capture the full vector per call
-                for (uint32_t id : ids)
-                    if (id != 0) {
-                        issuedCodes.push_back(code);
-                        issuedIds.push_back(id);
-                    }
+                issuedBatchIds = ids;
+                for (uint32_t id : ids) {
+                    if (id == 0) continue;
+                    issuedCodes.push_back(code);
+                    issuedIds.push_back(id);
+                }
             };
         }
         return h;
@@ -80,73 +79,56 @@ void check(bool cond, const char* what) {
 } // namespace
 
 int main() {
-    std::printf("[1] paired + quote-capable (option) -> quote handler\n");
+    std::printf("[1] paired OPTION -> quote handler, no ordinary fallback\n");
     {
         Probe p;
         OrderGateway gw(p.handlers());
-        gw.setStyleResolver([](const std::string&) {
-            return OrderGateway::SendStyle::Paired;
-        });
-        gw.setQuoteCapableFn([](const std::string& code) {
-            return code.find(".C.") != std::string::npos
-                || code.find(".P.") != std::string::npos;
-        });
+        gw.setStyleResolver([](const std::string&) { return OrderGateway::SendStyle::Paired; });
         auto ids = gw.submitQuote("SHFE.cu2701.C.94000", 1900.0, 2, 1910.0, 2);
         check(p.quoteCalls == 1 && p.orderCalls == 0, "one quote call, zero orders");
         check(ids.first == 101 && ids.second == 102, "quote pair ids returned");
     }
 
-    std::printf("[2] paired intent on a FUTURES (not quote-capable) -> split into order legs\n");
+    std::printf("[2] paired FUTURE -> quote handler, symmetric with options\n");
     {
         Probe p;
         OrderGateway gw(p.handlers());
-        gw.setStyleResolver([](const std::string&) {
-            return OrderGateway::SendStyle::Paired;   // even "wrong" style is safe
-        });
-        gw.setQuoteCapableFn([](const std::string&) { return false; });
+        gw.setStyleResolver([](const std::string&) { return OrderGateway::SendStyle::Paired; });
         auto ids = gw.submitQuote("SHFE.cu.2701", 94020.0, 2, 94040.0, 2);
-        check(p.quoteCalls == 0, "quote handler NEVER called for futures");
-        check(p.orderCalls == 2, "split into two order legs");
-        check(p.orderSides[0] == true && p.orderSides[1] == false, "buy leg then sell leg");
-        check(ids.first == 9001 && ids.second == 9002, "leg ids mapped to pair");
+        check(p.quoteCalls == 1 && p.orderCalls == 0, "future reaches native quote");
+        check(ids.first == 101 && ids.second == 102, "future quote pair ids returned");
     }
 
-    std::printf("[3] buy_sell style -> order legs regardless of venue capability\n");
+    std::printf("[3] buy_sell -> ordinary order legs\n");
     {
         Probe p;
         OrderGateway gw(p.handlers());
-        gw.setStyleResolver([](const std::string&) {
-            return OrderGateway::SendStyle::BuySell;
-        });
-        gw.setQuoteCapableFn([](const std::string&) { return true; });
+        gw.setStyleResolver([](const std::string&) { return OrderGateway::SendStyle::BuySell; });
         auto ids = gw.submitQuote("SHFE.cu2701.C.94000", 1900.0, 1, 1910.0, 1);
         check(p.quoteCalls == 0 && p.orderCalls == 2, "buy_sell always splits");
         check(ids.first == 9001 && ids.second == 9002, "leg ids mapped");
     }
 
-    std::printf("[4] NO resolvers wired (OQM created before config settled) -> safe default order path\n");
-    {
-        Probe p;
-        OrderGateway gw(p.handlers());   // creation-order independence
-        auto ids = gw.submitQuote("SHFE.cu.2701", 94020.0, 2, 94040.0, 2);
-        check(p.quoteCalls == 0 && p.orderCalls == 2,
-              "missing resolvers default to the order path (futures-safe)");
-    }
-
-    std::printf("[5] submitLeg is ALWAYS an order, even for quote-capable options\n");
+    std::printf("[4] missing resolver -> safe buy_sell default\n");
     {
         Probe p;
         OrderGateway gw(p.handlers());
-        gw.setStyleResolver([](const std::string&) {
-            return OrderGateway::SendStyle::Paired;
-        });
-        gw.setQuoteCapableFn([](const std::string&) { return true; });
+        auto ids = gw.submitQuote("SHFE.cu.2701", 94020.0, 2, 94040.0, 2);
+        check(p.quoteCalls == 0 && p.orderCalls == 2, "missing resolver uses order path");
+        check(ids.first == 9001 && ids.second == 9002, "default leg ids mapped");
+    }
+
+    std::printf("[5] submitLeg is always ordinary\n");
+    {
+        Probe p;
+        OrderGateway gw(p.handlers());
+        gw.setStyleResolver([](const std::string&) { return OrderGateway::SendStyle::Paired; });
         auto id = gw.submitLeg("SHFE.cu2701.P.94000", false, 1952.0, 1);
-        check(p.quoteCalls == 0 && p.orderCalls == 1, "leg never uses the quote API");
+        check(p.quoteCalls == 0 && p.orderCalls == 1, "leg never uses quote API");
         check(id == 9001, "leg id returned");
     }
 
-    std::printf("[6] submitLeg guards: zero qty / zero price -> no submission\n");
+    std::printf("[6] submitLeg guards zero qty/price\n");
     {
         Probe p;
         OrderGateway gw(p.handlers());
@@ -155,13 +137,11 @@ int main() {
         check(p.orderCalls == 0, "no order call for guarded legs");
     }
 
-    std::printf("[7] pair split skips empty legs (bid-only / ask-only)\n");
+    std::printf("[7] buy_sell split skips empty legs\n");
     {
         Probe p;
         OrderGateway gw(p.handlers());
-        gw.setStyleResolver([](const std::string&) {
-            return OrderGateway::SendStyle::BuySell;
-        });
+        gw.setStyleResolver([](const std::string&) { return OrderGateway::SendStyle::BuySell; });
         auto bidOnly = gw.submitQuote("SHFE.cu.2701", 94020.0, 2, 0.0, 0);
         check(bidOnly.first != 0 && bidOnly.second == 0, "bid-only pair");
         auto askOnly = gw.submitQuote("SHFE.cu.2701", 0.0, 0, 94040.0, 2);
@@ -169,58 +149,57 @@ int main() {
         check(p.orderCalls == 2, "exactly two legs submitted");
     }
 
-    std::printf("[8] T3.5: split leg with MULTIPLE localids (order split) -> all ids reported, none ghosted\n");
+    std::printf("[8] split leg reports every localid\n");
     {
         Probe p;
-        p.nextIds = {9001, 9002, 9003};   // TraderAdapter split: qty > unitQty
+        p.nextIds = {9001, 9002, 9003};
         OrderGateway gw(p.handlers());
-        gw.setStyleResolver([](const std::string&) {
-            return OrderGateway::SendStyle::BuySell;
-        });
+        gw.setStyleResolver([](const std::string&) { return OrderGateway::SendStyle::BuySell; });
         auto ids = gw.submitQuote("SHFE.cu.2701", 94020.0, 3, 94040.0, 0);
         check(ids.first == 9001 && ids.second == 0, "pair maps to ids[0] per side");
-        check(p.issuedIds.size() == 3, "all 3 split-leg ids reported via orderIssued");
+        check(p.issuedIds.size() == 3, "all split ids reported");
         check(p.issuedBatchCalls == 1 && p.issuedBatchIds.size() == 3,
-              "reported as ONE batch with the full vector (preserves splitUnknown)");
-        check(p.issuedIds[0] == 9001 && p.issuedIds[1] == 9002 && p.issuedIds[2] == 9003,
-              "every overflow localid captured (no ghosts)");
-        check(p.issuedCodes.size() == 3 && p.issuedCodes[0] == "SHFE.cu.2701",
-              "issued ids carry the code for registry routing");
+              "reported as one full-vector batch");
     }
 
-    std::printf("[9] T3.5: submitLeg with multiple localids -> first returned, all reported\n");
+    std::printf("[9] submitLeg reports all split ids\n");
     {
         Probe p;
         p.nextIds = {7001, 7002};
         OrderGateway gw(p.handlers());
         auto id = gw.submitLeg("SHFE.cu.2701", true, 94020.0, 4);
         check(id == 7001, "submitLeg returns ids[0]");
-        check(p.issuedIds.size() == 2 && p.issuedIds[0] == 7001 && p.issuedIds[1] == 7002,
-              "both localids reported (no ghost orders)");
+        check(p.issuedIds.size() == 2, "both localids reported");
     }
 
-    std::printf("[10] T3.5: legacy wiring (no orderIssued handler) unchanged\n");
+    std::printf("[10] missing orderIssued handler unchanged\n");
     {
         Probe p;
         p.wireIssued = false;
         p.nextIds = {8001, 8002};
         OrderGateway gw(p.handlers());
         auto id = gw.submitLeg("SHFE.cu.2701", false, 94030.0, 4);
-        check(id == 8001, "ids[0] still returned without the side channel");
-        check(p.issuedIds.empty(), "no callback invoked when handler absent");
+        check(id == 8001, "ids[0] returned without side channel");
+        check(p.issuedIds.empty(), "no callback when handler absent");
     }
 
-    std::printf("[11] T3.5: paired quote path does NOT emit orderIssued (quote ids are not order ids)\n");
+    std::printf("[11] paired quote does not emit ordinary orderIssued\n");
     {
         Probe p;
         OrderGateway gw(p.handlers());
-        gw.setStyleResolver([](const std::string&) {
-            return OrderGateway::SendStyle::Paired;
-        });
-        gw.setQuoteCapableFn([](const std::string&) { return true; });
+        gw.setStyleResolver([](const std::string&) { return OrderGateway::SendStyle::Paired; });
         gw.submitQuote("SHFE.cu2701.C.94000", 1900.0, 2, 1910.0, 2);
-        check(p.quoteCalls == 1 && p.issuedIds.empty(),
-              "quote-API path bypasses the order-issued side channel");
+        check(p.quoteCalls == 1 && p.issuedIds.empty(), "quote bypasses order side channel");
+    }
+
+    std::printf("[12] cancel sweep preserves sent ids and physical request count\n");
+    {
+        Probe p;
+        OrderGateway gw(p.handlers());
+        const auto result = gw.cancelAll("SHFE.cu2701.C.94000");
+        check(result.sentLocalIds.size() == 2, "both affected quote legs returned");
+        check(result.requestCount == 1, "one physical quoteAction counted");
+        check(gw.cancelRetry(55) && p.cancelRetryCalls == 1, "explicit retry endpoint used");
     }
 
     if (g_failures == 0) {

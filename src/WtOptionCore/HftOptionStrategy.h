@@ -548,6 +548,9 @@ private:
     // (1,467 spam lines in 19 min for one contract on 11-24).  Cleared on
     // channel_ready / session begin so a recovery re-probes every code.
     std::unordered_map<std::string, double> _forbiddenBackoff;
+    // Native-quote failures must never cool down ordinary reducing orders
+    // (QM_CLOSE/flatten), and ordinary failures must never cool down quote.
+    std::unordered_map<std::string, double> _quoteSendBackoff;
     static constexpr double _forbiddenBackoffSec = 60.0;
 
     void setState(wt_option::TradingStateType t, const std::string& reason);
@@ -922,5 +925,10 @@ private:
     /// configuration for expiries that started disabled.
     bool setExpiryEnabled(uint32_t exp, bool enable);
     bool executeCancel(uint32_t localid);
+    /// Explicit NEW cancel attempt (pair watchdog / CancelRejected retry).
+    bool executeCancelQuote(uint32_t localid);
+    /// Full sweep result: only legs whose physical cancel was sent are listed.
+    wt_option::CancelSweepResult executeCancelSweep(const std::string& code);
+    /// Legacy count contract for CTG/UI callers.
     int32_t executeCancel(const std::string& code);
 };

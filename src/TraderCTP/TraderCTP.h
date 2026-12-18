@@ -12,6 +12,9 @@
 #include <string>
 #include <queue>
 #include <stdint.h>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include "../Includes/WTSTypes.h"
 #include "../Includes/ITraderApi.h"
@@ -173,6 +176,45 @@ private:
 	WTSError*		makeError(CThostFtdcRspInfoField* rspInfo, WTSErroCode ec = WEC_NONE);
 	WTSTradeInfo*	makeTradeInfo(CThostFtdcTradeField *tradeField);
 
+	struct QuoteLegState
+	{
+		WTSContractInfo*	contract = NULL;
+		WTSDirectionType	direction = WDT_LONG;
+		WTSOffsetType		offset = WOT_OPEN;
+		double				price = 0;
+		double				qty = 0;
+		std::string			userTag;
+		bool				rejectNotified = false;
+	};
+
+	struct QuoteState
+	{
+		std::string		key;
+		uint32_t		quoteRef = 0;
+		uint32_t		frontID = 0;
+		uint32_t		sessionID = 0;
+		uint32_t		bidRef = 0;
+		uint32_t		askRef = 0;
+		std::string		quoteSysID;
+		std::string		bidSysID;
+		std::string		askSysID;
+		QuoteLegState	bid;
+		QuoteLegState	ask;
+	};
+
+	bool			resolveQuoteLeg(uint32_t frontID, uint32_t sessionID, uint32_t orderRef,
+									const char* orderSysID, QuoteState** state, QuoteLegState** leg);
+	bool			resolveQuoteLeg(uint32_t frontID, uint32_t sessionID, uint32_t orderRef,
+									const char* orderSysID, const QuoteState** state, const QuoteLegState** leg) const;
+	QuoteState*		findQuoteState(uint32_t frontID, uint32_t sessionID, uint32_t quoteRef);
+	QuoteState*		findQuoteStateByRef(uint32_t quoteRef);
+	WTSEntrust*		makeQuoteLegEntrust(const QuoteState& state, const QuoteLegState& leg);
+	void			notifyQuoteReject(uint32_t quoteRef, CThostFtdcRspInfoField* rspInfo);
+	void			notifyQuoteCancelError(uint32_t frontID, uint32_t sessionID, uint32_t quoteRef,
+										  CThostFtdcRspInfoField* rspInfo);
+	void			eraseQuoteState(const std::string& key, uint32_t quoteRef, uint32_t bidRef, uint32_t askRef);
+	void			clearQuoteStates();
+
 	void			generateEntrustID(char* buffer, uint32_t frontid, uint32_t sessionid, uint32_t orderRef);
 	bool			extractEntrustID(const char* entrustid, uint32_t &frontid, uint32_t &sessionid, uint32_t &orderRef);
 
@@ -239,5 +281,12 @@ protected:
 	WtKVCache		m_eidCache;
 	//订单标记缓存器
 	WtKVCache		m_oidCache;
+
+	// SDK-private quote maps. These are never exposed through ITraderApi or
+	// WTSEntrust. A 0/0 child lookup is resolved ONLY when the OrderRef maps
+	// to exactly one live quote state; ambiguity is reported as unknown.
+	mutable std::mutex	m_mtxQuote;
+	std::unordered_map<std::string, QuoteState>	m_quoteStates;
+	std::unordered_map<uint32_t, std::vector<std::string>> m_quoteRefs;
 };
 

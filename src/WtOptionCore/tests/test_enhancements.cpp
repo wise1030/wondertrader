@@ -954,6 +954,7 @@ void test_oqm_cancel_timeout() {
     uint32_t nextId = 700;
     int sends = 0;
     oqm.setSendSingleFn([&](bool, double, uint32_t) { sends++; return nextId++; });
+    oqm.setCancelOrderFn([&](uint32_t) { return true; });
     double now = 0.0;
     oqm.setGetTimeFn([&] { return now; });
     oqm.setActive(true);
@@ -1183,7 +1184,7 @@ void test_p0_1_disabled_cancels_hedge() {
             qm->onOrderStatusChange(id, it->second.first, it->second.second, 0, 0.0, true);
         return true;
     };
-    handlers.cancelAll = [](const std::string&) -> uint32_t { return 0; };
+    handlers.cancelAll = [](const std::string&) { return CancelSweepResult{}; };
     otg->setOrderGateway(std::make_shared<OrderGateway>(handlers));
 
     auto ed = std::make_shared<ExpiryData>(202612, "TEST");
@@ -1271,8 +1272,8 @@ void test_p1_1_entrust_reject_clears_order() {
     std::cout << "  PASS" << std::endl;
 }
 
-void test_native_same_price_replace_side_gate() {
-    std::cout << "=== test_native_same_price_replace_side_gate ===" << std::endl;
+void test_native_pair_conservative_requote() {
+    std::cout << "=== test_native_pair_conservative_requote ===" << std::endl;
     using namespace wt_option;
     OptionQuoteManager::Config cfg;
     cfg.enable_quote_api = true;
@@ -1281,31 +1282,44 @@ void test_native_same_price_replace_side_gate() {
     cfg.time_in_force_ms = 0;
     OptionQuoteManager qm("TEST.OPT", cfg);
     uint32_t nextId = 7000;
-    uint32_t sends = 0, cancels = 0;
-    // 2026-12-09: paired-mode singles are one-sided PAIR intents — they go
-    // through the pair sender (whose gateway route decides quote API vs
-    // order legs).  Wire the pair sender, not sendSingleFn.
+    uint32_t sends = 0, cancelRequests = 0;
+    uint32_t bidId = 0, askId = 0;
     qm.setSendQuoteFn([&](double, uint32_t, double, uint32_t) {
         ++sends;
-        return std::make_pair(nextId++, nextId++);
+        bidId = nextId++;
+        askId = nextId++;
+        return std::make_pair(bidId, askId);
     });
-    qm.setCancelOrderFn([&](uint32_t) { ++cancels; return true; });
+    qm.setCancelAllFn([&]() {
+        CancelSweepResult result;
+        // Native quoteAction affects both current legs in one physical request.
+        result.sentLocalIds = {nextId - 2, nextId - 1};
+        result.requestCount = 1;
+        ++cancelRequests;
+        return result;
+    });
     qm.setGetTimeFn([] { return 100.0; });
     qm.setActive(true);
 
     MultiMarket desired;
     desired.setBid(10.0, 1);
+    desired.setAsk(11.0, 1);
     qm.updateOrders(desired, false);
     ASSERT_EQ(sends, 1u);
 
-    // Same-price increase and decrease are venue replacements, not new layers.
-    desired.setBid(10.0, 2);
+    // v1 does not assume auto replacement. A changed pair cancels the old
+    // generation and waits before sending the next complete pair.
+    desired.setBid(10.5, 1);
+    desired.setAsk(11.5, 1);
+    qm.updateOrders(desired, false);
+    ASSERT_EQ(sends, 1u);
+    ASSERT_EQ(cancelRequests, 1u);
+    ASSERT_EQ(qm.getNumCancel(), 1u);
+
+    qm.onOrderStatusChange(bidId, true, 1, 1, 10.0, true);
+    qm.onOrderStatusChange(askId, false, 1, 1, 11.0, true);
     qm.updateOrders(desired, false);
     ASSERT_EQ(sends, 2u);
-    desired.setBid(10.0, 1);
-    qm.updateOrders(desired, false);
-    ASSERT_EQ(sends, 3u);
-    ASSERT_EQ(cancels, 0u);
     std::cout << "  PASS" << std::endl;
 }
 
@@ -1346,7 +1360,7 @@ void test_sweep_sent_zero_is_safe() {
     cfg.max_side_orders = 1;
     cfg.time_in_force_ms = 0;
     OptionQuoteManager qm("TEST.OPT", cfg);
-    qm.setCancelAllFn([]() -> uint32_t { return 0; });
+    qm.setCancelAllFn([]() { return CancelSweepResult{}; });
     qm.setGetTimeFn([] { return 0.0; });
     qm.setActive(true);
 
@@ -1370,7 +1384,12 @@ void test_presumed_dead_ttl_blocks_unknown_live() {
     cfg.max_side_orders = 1;
     cfg.time_in_force_ms = 0;
     OptionQuoteManager qm("TEST.OPT", cfg);
-    qm.setCancelAllFn([]() -> uint32_t { return 1; });
+    qm.setCancelAllFn([]() {
+            CancelSweepResult r;
+            r.sentLocalIds = {10};
+            r.requestCount = 1;
+            return r;
+        });
     qm.setGetTimeFn([] { return 0.0; });
     qm.setActive(true);
 
@@ -2227,12 +2246,10 @@ void test_otg_gateway_senders() {
             cancelSent.push_back(localid);
             return true;
         },
-        [](const std::string&) -> uint32_t { return 0; }
+        [](uint32_t) { return true; },
+        [](const std::string&) { return CancelSweepResult{}; }
     });
     gateway->setStyleResolver([&](const std::string&) { return gatewayStyle; });
-    gateway->setQuoteCapableFn([](const std::string& code) {
-        return code.find("OPT") != std::string::npos;   // TEST.OPT* are quote-capable
-    });
     otg->setOrderGateway(gateway);
     otg->setOrderIssuedFn([&](const std::string&, bool, double,
                               uint32_t, uint32_t localid) {
@@ -2286,7 +2303,7 @@ void test_otg_gateway_senders() {
     pairedDesired.setBest(0, PriceSize(98.0, 2));
     pairedDesired.setBest(1, PriceSize(102.0, 3));
     const int32_t pairedTxns = qm2->updateOrders(pairedDesired, false);
-    ASSERT_EQ(pairedTxns, 2);
+    ASSERT_EQ(pairedTxns, 1);   // one physical native quote request
     ASSERT_EQ(quoteSent.first, 321u);
     ASSERT_EQ(quoteSent.second, 654u);
     ASSERT_EQ(issued.size(), (size_t)6);
@@ -4783,7 +4800,7 @@ int main() {
     test_simul_combo_order();
     test_p0_1_disabled_cancels_hedge();
     test_p1_1_entrust_reject_clears_order();
-    test_native_same_price_replace_side_gate();
+    test_native_pair_conservative_requote();
     test_buy_sell_same_price_never_supersedes();
     test_sweep_sent_zero_is_safe();
     test_presumed_dead_ttl_blocks_unknown_live();

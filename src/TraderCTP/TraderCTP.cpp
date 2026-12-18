@@ -23,6 +23,7 @@
 #include "../WTSTools/WTSLogger.h"
 
 #include <boost/filesystem.hpp>
+#include <algorithm>
 
 //By Wesley @ 2022.01.05
 #include "../Share/fmtlib.h"
@@ -482,17 +483,16 @@ int TraderCTP::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 		write_log(m_sink, LL_ERROR, "[TraderCTP] Trading channel not ready");
 		return -1;
 	}
+	if (bidEntrust == NULL || askEntrust == NULL)
+		return -1;
 
 	CThostFtdcInputQuoteField req;
 	memset(&req, 0, sizeof(req));
 	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
 	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
 
-	// P0 (2026-11-18): the paired-quote caller passes the WT stdCode
-	// ("SHFE.cu2701.P.104000") verbatim — not a valid CTP InstrumentID
-	// (rejected with 找不到合约(16)). Normalize through the base data
-	// manager, falling back to CodeHelper extraction on a miss — the same
-	// normalization doEntrust applies via TraderAdapter::getContract.
+	// The paired-quote caller passes a WT stdCode. Normalize through base data,
+	// falling back to CodeHelper extraction on a miss.
 	const char* rawCode = bidEntrust->getCode();
 	std::string nativeCode(rawCode);
 	std::string nativeExchg = bidEntrust->getExchg();
@@ -511,45 +511,94 @@ int TraderCTP::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 			nativeExchg = ci._exchg;
 		}
 	}
+	if (quoteCt == NULL)
+		quoteCt = bidEntrust->getContractInfo();
+	if (quoteCt == NULL)
+		return -1;
 
 	wt_strcpy(req.InstrumentID, nativeCode.c_str());
 	wt_strcpy(req.ExchangeID, nativeExchg.c_str());
 
-	if (strlen(bidEntrust->getUserTag()) == 0)
+	uint32_t frontID = 0, sessionID = 0, quoteRef = 0;
+	if (!extractEntrustID(bidEntrust->getEntrustID(), frontID, sessionID, quoteRef)
+		|| strlen(bidEntrust->getUserTag()) == 0 || strlen(askEntrust->getUserTag()) == 0)
 	{
-		fmt::format_to(req.QuoteRef, "{}", m_orderRef.fetch_add(0));
-	}
-	else
-	{
-		uint32_t fid, sid, orderref;
-		extractEntrustID(bidEntrust->getEntrustID(), fid, sid, orderref);
-		fmt::format_to(req.QuoteRef, "{}", orderref);
+		// No fetch_add(0) fallback: an unowned quote would break attribution.
+		write_log(m_sink, LL_ERROR, "[TraderCTP] Quote rejected: invalid entrust id or user tag");
+		return -1;
 	}
 
-	if (strlen(bidEntrust->getUserTag()) > 0)
-	{
-		m_eidCache.put(bidEntrust->getEntrustID(), bidEntrust->getUserTag(), 0, [this](const char* message) {
-			write_log(m_sink, LL_WARN, message);
-		});
-	}
+	// QuoteRef was already consumed by makeEntrustID. Reserve two UNIQUE child
+	// refs from the same atomic sequence; they need not be QuoteRef+1/+2.
+	const uint32_t base = m_orderRef.fetch_add(2);
+	const uint32_t bidRef = base + 1;
+	const uint32_t askRef = base + 2;
+	fmt::format_to(req.QuoteRef, "{}", quoteRef);
+	fmt::format_to(req.BidOrderRef, "{}", bidRef);
+	fmt::format_to(req.AskOrderRef, "{}", askRef);
 
 	req.BidPrice = bidEntrust->getPrice();
 	req.BidVolume = (int)bidEntrust->getVolume();
 	req.BidOffsetFlag = wrapOffsetType(bidEntrust->getOffsetType());
 	req.BidHedgeFlag = THOST_FTDC_HF_Speculation;
-
 	req.AskPrice = askEntrust->getPrice();
 	req.AskVolume = (int)askEntrust->getVolume();
 	req.AskOffsetFlag = wrapOffsetType(askEntrust->getOffsetType());
 	req.AskHedgeFlag = THOST_FTDC_HF_Speculation;
 
-	int iResult = m_pUserAPI->ReqQuoteInsert(&req, genRequestID());
+	QuoteState state;
+	state.quoteRef = quoteRef;
+	state.frontID = frontID;
+	state.sessionID = sessionID;
+	state.bidRef = bidRef;
+	state.askRef = askRef;
+	char keyBuffer[64] = { 0 };
+	generateEntrustID(keyBuffer, frontID, sessionID, quoteRef);
+	state.key = keyBuffer;
+	state.bid.contract = quoteCt;
+	state.bid.direction = bidEntrust->getDirection();
+	state.bid.offset = bidEntrust->getOffsetType();
+	state.bid.price = bidEntrust->getPrice();
+	state.bid.qty = bidEntrust->getVolume();
+	state.bid.userTag = bidEntrust->getUserTag();
+	state.ask.contract = quoteCt;
+	state.ask.direction = askEntrust->getDirection();
+	state.ask.offset = askEntrust->getOffsetType();
+	state.ask.price = askEntrust->getPrice();
+	state.ask.qty = askEntrust->getVolume();
+	state.ask.userTag = askEntrust->getUserTag();
+
+	{
+		std::lock_guard<std::mutex> lock(m_mtxQuote);
+		if (m_quoteStates.find(state.key) != m_quoteStates.end())
+			return -1;
+		m_quoteStates[state.key] = state;
+		m_quoteRefs[quoteRef].push_back(state.key);
+	}
+
+	// Full child entrust ids are useful when the broker echoes a real session.
+	// A 0/0 child never consults this persistent key; it uses the unique-ref
+	// private map above to avoid cross-session misattribution.
+	char childKey[64] = { 0 };
+	generateEntrustID(childKey, frontID, sessionID, bidRef);
+	m_eidCache.put(childKey, state.bid.userTag.c_str(), 0, [this](const char* message) {
+		write_log(m_sink, LL_WARN, message);
+	});
+	generateEntrustID(childKey, frontID, sessionID, askRef);
+	m_eidCache.put(childKey, state.ask.userTag.c_str(), 0, [this](const char* message) {
+		write_log(m_sink, LL_WARN, message);
+	});
+	m_eidCache.put(state.key.c_str(), state.bid.userTag.c_str(), 0, [this](const char* message) {
+		write_log(m_sink, LL_WARN, message);
+	});
+
+	const int iResult = m_pUserAPI->ReqQuoteInsert(&req, genRequestID());
 	if (iResult != 0)
 	{
 		write_log(m_sink, LL_ERROR, "[TraderCTP] Quote inserting failed: {}", iResult);
+		eraseQuoteState(state.key, quoteRef, bidRef, askRef);
 		return -1;
 	}
-
 	return 0;
 }
 
@@ -572,13 +621,31 @@ int TraderCTP::quoteAction(WTSEntrustAction* action)
 	req.SessionID = sessionid;
 	req.ActionFlag = wrapActionFlag(action->getActionFlag());
 	wt_strcpy(req.InstrumentID, action->getCode());
-	wt_strcpy(req.QuoteSysID, action->getOrderID());
 	wt_strcpy(req.ExchangeID, action->getExchg());
+
+	// QuoteSysID is optional for CTP cancellation. The Adapter never sees it;
+	// resolve it from the plugin-private pair state when already reported.
+	{
+		std::lock_guard<std::mutex> lock(m_mtxQuote);
+		if (QuoteState* state = findQuoteState(frontid, sessionid, orderref))
+		{
+			if (!state->quoteSysID.empty())
+				wt_strcpy(req.QuoteSysID, state->quoteSysID.c_str());
+			if (state->bid.contract != NULL)
+			{
+				wt_strcpy(req.InstrumentID, state->bid.contract->getCode());
+				wt_strcpy(req.ExchangeID, state->bid.contract->getExchg());
+			}
+		}
+	}
+	// Unknown pair: QuoteRef+Front+Session remain sufficient. Never fill a
+	// caller-supplied child OrderSysID as if it were a QuoteSysID.
 
 	int iResult = m_pUserAPI->ReqQuoteAction(&req, genRequestID());
 	if (iResult != 0)
 	{
 		write_log(m_sink, LL_ERROR, "[TraderCTP] Sending quote cancel request failed: {}", iResult);
+		return -1;
 	}
 
 	return 0;
@@ -748,7 +815,12 @@ void TraderCTP::OnRspUserLogin(CThostFtdcRspUserLoginField *pRspUserLogin, CThos
 		m_sessionID = pRspUserLogin->SessionID;
 		m_orderRef = atoi(pRspUserLogin->MaxOrderRef);
 		///获取当前交易日
-		m_lDate = atoi(m_pUserAPI->GetTradingDay());
+		const uint32_t loginDate = atoi(m_pUserAPI->GetTradingDay());
+		// Same-day reconnect/restart keeps quote mappings for late callbacks.
+		// A new trading day cannot receive yesterday's broker callbacks.
+		if (m_lDate != 0 && m_lDate != loginDate)
+			clearQuoteStates();
+		m_lDate = loginDate;
 
 		write_log(m_sink, LL_INFO, "[TraderCTP][{}-{}] Login succeed, AppID: {}, Sessionid: {}, login time: {}...",
 			m_strBroker.c_str(), m_strUser.c_str(), m_strAppID.c_str(), m_sessionID, pRspUserLogin->LoginTime);
@@ -904,13 +976,8 @@ void TraderCTP::OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrderAct
 
 void TraderCTP::OnRspQuoteInsert(CThostFtdcInputQuoteField *pInputQuote, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
 {
-	if(IsErrorRspInfo(pRspInfo))
-	{
-		WTSError *err = makeError(pRspInfo, WEC_ORDERINSERT);
-		if (m_sink)
-			m_sink->onTraderError(err);
-		err->release();
-	}
+	if (pInputQuote != NULL && IsErrorRspInfo(pRspInfo))
+		notifyQuoteReject((uint32_t)atoi(pInputQuote->QuoteRef), pRspInfo);
 }
 
 void TraderCTP::OnRtnQuote(CThostFtdcQuoteField *pQuote)
@@ -922,74 +989,76 @@ void TraderCTP::OnRtnQuote(CThostFtdcQuoteField *pQuote)
 	if (contract == NULL)
 		return;
 
+	const uint32_t quoteRef = (uint32_t)atoi(pQuote->QuoteRef);
+	std::string quoteTag;
+	{
+		std::lock_guard<std::mutex> lock(m_mtxQuote);
+		QuoteState* state = findQuoteState(pQuote->FrontID, pQuote->SessionID, quoteRef);
+		if (state == NULL)
+			state = findQuoteStateByRef(quoteRef);
+		if (state != NULL) {
+			if (strlen(pQuote->QuoteSysID) > 0)
+				state->quoteSysID = pQuote->QuoteSysID;
+			if (strlen(pQuote->BidOrderSysID) > 0)
+				state->bidSysID = pQuote->BidOrderSysID;
+			if (strlen(pQuote->AskOrderSysID) > 0)
+				state->askSysID = pQuote->AskOrderSysID;
+			quoteTag = state->bid.userTag;
+		}
+	}
+
 	WTSEntrust* quote = WTSEntrust::create(
 		pQuote->InstrumentID,
-		(double)(pQuote->BidVolume + pQuote->AskVolume),	// 总量 = bid + ask, 占位用
-		pQuote->BidPrice,									// price 字段塞 BidPrice
+		(double)(pQuote->BidVolume + pQuote->AskVolume),
+		pQuote->BidPrice,
 		contract->getExchg());
 	quote->setContractInfo(contract);
 	quote->setOrderFlag(WOF_QUOTE);
+	generateEntrustID(quote->getEntrustID(), pQuote->FrontID, pQuote->SessionID, quoteRef);
+	quote->setUserTag(quoteTag.empty() ? quote->getEntrustID() : quoteTag.c_str());
 
-	// 生成 entrustID (同 makeOrderInfo 模式)
-	generateEntrustID(quote->getEntrustID(), pQuote->FrontID, pQuote->SessionID, atoi(pQuote->QuoteRef));
-
-	// 反查 userTag
-	const char* usertag = m_eidCache.get(quote->getEntrustID());
-	if (strlen(usertag) == 0)
-		quote->setUserTag(quote->getEntrustID());
-	else
-		quote->setUserTag(usertag);
-
-	// 业务错误 (做市报价被交易所拒)
-	if (pQuote->QuoteStatus == THOST_FTDC_OST_Canceled
-		|| pQuote->OrderSubmitStatus >= THOST_FTDC_OSS_InsertRejected)
+	// Event classification is exact: Canceled/replaced is a normal terminal;
+	// only InsertRejected is an insert failure and only CancelRejected is a
+	// cancel failure.
+	if (pQuote->OrderSubmitStatus == THOST_FTDC_OSS_InsertRejected
+		|| pQuote->OrderSubmitStatus == THOST_FTDC_OSS_CancelRejected)
 	{
-		// StatusMsg 已含拒单原因, ErrorMsg 透传
-		WTSError* err = WTSError::create(WEC_ORDERINSERT, pQuote->StatusMsg);
-		if (m_sink)
-			m_sink->onTraderError(err, NULL);
-		err->release();
+		// OnRtnQuote carries StatusMsg but no CThostFtdcRspInfoField. Preserve
+		// the broker text with a non-zero synthetic id so the existing error
+		// channel remains usable; exact broker ids still arrive via OnRsp/OnErr.
+		CThostFtdcRspInfoField statusInfo;
+		memset(&statusInfo, 0, sizeof(statusInfo));
+		wt_strcpy(statusInfo.ErrorMsg, pQuote->StatusMsg);
+		statusInfo.ErrorID = 1;
+		if (pQuote->OrderSubmitStatus == THOST_FTDC_OSS_InsertRejected)
+			notifyQuoteReject(quoteRef, &statusInfo);
+		else
+			notifyQuoteCancelError(pQuote->FrontID, pQuote->SessionID, quoteRef, &statusInfo);
 	}
 
 	if (m_sink)
 		m_sink->onPushQuote(quote);
-
 	quote->release();
 }
 
 void TraderCTP::OnErrRtnQuoteInsert(CThostFtdcInputQuoteField *pInputQuote, CThostFtdcRspInfoField *pRspInfo)
 {
-	if (IsErrorRspInfo(pRspInfo))
-	{
-		WTSError* error = makeError(pRspInfo, WEC_ORDERINSERT);
-		if (m_sink)
-			m_sink->onTraderError(error, NULL);
-		error->release();
-	}
+	if (pInputQuote != NULL && IsErrorRspInfo(pRspInfo))
+		notifyQuoteReject((uint32_t)atoi(pInputQuote->QuoteRef), pRspInfo);
 }
 
 void TraderCTP::OnErrRtnQuoteAction(CThostFtdcQuoteActionField *pQuoteAction, CThostFtdcRspInfoField *pRspInfo)
 {
-	if (IsErrorRspInfo(pRspInfo))
-	{
-		WTSError* error = makeError(pRspInfo, WEC_ORDERCANCEL);
-		if (m_sink)
-			m_sink->onTraderError(error, NULL);
-		error->release();
-	}
+	if (pQuoteAction != NULL && IsErrorRspInfo(pRspInfo))
+		notifyQuoteCancelError(pQuoteAction->FrontID, pQuoteAction->SessionID,
+			(uint32_t)atoi(pQuoteAction->QuoteRef), pRspInfo);
 }
 
 void TraderCTP::OnRspQuoteAction(CThostFtdcInputQuoteActionField *pInputQuoteAction, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
 {
-	if (IsErrorRspInfo(pRspInfo))
-	{
-		WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
-		if (m_sink)
-			m_sink->onTraderError(error, NULL);
-
-		if (error)
-			error->release();
-	}
+	if (pInputQuoteAction != NULL && IsErrorRspInfo(pRspInfo))
+		notifyQuoteCancelError(pInputQuoteAction->FrontID, pInputQuoteAction->SessionID,
+			(uint32_t)atoi(pInputQuoteAction->QuoteRef), pRspInfo);
 }
 
 void TraderCTP::OnRspQryTradingAccount(CThostFtdcTradingAccountField *pTradingAccount, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
@@ -1408,6 +1477,181 @@ int TraderCTP::wrapActionFlag(WTSActionFlag actionFlag)
 }
 
 
+TraderCTP::QuoteState* TraderCTP::findQuoteState(uint32_t frontID, uint32_t sessionID, uint32_t quoteRef)
+{
+	char key[64] = { 0 };
+	generateEntrustID(key, frontID, sessionID, quoteRef);
+	auto it = m_quoteStates.find(key);
+	return it == m_quoteStates.end() ? NULL : &it->second;
+}
+
+TraderCTP::QuoteState* TraderCTP::findQuoteStateByRef(uint32_t quoteRef)
+{
+	auto refs = m_quoteRefs.find(quoteRef);
+	if (refs == m_quoteRefs.end() || refs->second.size() != 1)
+		return NULL;   // zero or ambiguous across sessions: never guess
+	auto it = m_quoteStates.find(refs->second.front());
+	return it == m_quoteStates.end() ? NULL : &it->second;
+}
+
+bool TraderCTP::resolveQuoteLeg(uint32_t frontID, uint32_t sessionID, uint32_t orderRef,
+	const char* orderSysID, QuoteState** state, QuoteLegState** leg)
+{
+	if (state == NULL || leg == NULL)
+		return false;
+	std::lock_guard<std::mutex> lock(m_mtxQuote);
+	QuoteState* found = NULL;
+	if (frontID != 0 || sessionID != 0)
+	{
+		for (auto& item : m_quoteStates) {
+			QuoteState& candidate = item.second;
+			if (candidate.frontID == frontID && candidate.sessionID == sessionID
+				&& (candidate.bidRef == orderRef || candidate.askRef == orderRef)) {
+				if (found != NULL && found != &candidate)
+					return false;
+				found = &candidate;
+			}
+		}
+	}
+	if (found == NULL && orderSysID != NULL && strlen(orderSysID) > 0)
+	{
+		for (auto& item : m_quoteStates) {
+			QuoteState& candidate = item.second;
+			if (candidate.bidSysID == orderSysID || candidate.askSysID == orderSysID) {
+				if (found != NULL && found != &candidate)
+					return false;
+				found = &candidate;
+			}
+		}
+	}
+	if (found == NULL && frontID == 0 && sessionID == 0)
+		found = findQuoteStateByRef(orderRef);
+	if (found == NULL)
+		return false;
+	if (orderSysID != NULL && strlen(orderSysID) > 0) {
+		if (orderSysID == found->bidSysID && orderRef == found->bidRef)
+			*leg = &found->bid;
+		else if (orderSysID == found->askSysID && orderRef == found->askRef)
+			*leg = &found->ask;
+		else
+			return false;
+	} else if (orderRef == found->bidRef) {
+		*leg = &found->bid;
+	} else if (orderRef == found->askRef) {
+		*leg = &found->ask;
+	} else {
+		return false;
+	}
+	*state = found;
+	return true;
+}
+
+bool TraderCTP::resolveQuoteLeg(uint32_t frontID, uint32_t sessionID, uint32_t orderRef,
+	const char* orderSysID, const QuoteState** state, const QuoteLegState** leg) const
+{
+	QuoteState* mutableState = NULL;
+	QuoteLegState* mutableLeg = NULL;
+	const bool ok = const_cast<TraderCTP*>(this)->resolveQuoteLeg(
+		frontID, sessionID, orderRef, orderSysID, &mutableState, &mutableLeg);
+	if (ok) {
+		*state = mutableState;
+		*leg = mutableLeg;
+	}
+	return ok;
+}
+
+WTSEntrust* TraderCTP::makeQuoteLegEntrust(const QuoteState& state, const QuoteLegState& leg)
+{
+	if (leg.contract == NULL)
+		return NULL;
+	WTSEntrust* entrust = WTSEntrust::create(leg.contract->getCode(), leg.qty,
+		leg.price, leg.contract->getExchg());
+	entrust->setContractInfo(leg.contract);
+	entrust->setDirection(leg.direction);
+	entrust->setOffsetType(leg.offset);
+	entrust->setPriceType(WPT_LIMITPRICE);
+	entrust->setOrderFlag(WOF_QUOTE);
+	entrust->setUserTag(leg.userTag.c_str());
+	entrust->setEntrustID(state.key.c_str());
+	return entrust;
+}
+
+void TraderCTP::notifyQuoteReject(uint32_t quoteRef, CThostFtdcRspInfoField* rspInfo)
+{
+	QuoteState snapshot;
+	{
+		std::lock_guard<std::mutex> lock(m_mtxQuote);
+		QuoteState* state = findQuoteState(m_frontID, m_sessionID, quoteRef);
+		if (state == NULL)
+			state = findQuoteStateByRef(quoteRef);
+		if (state == NULL) {
+			write_log(m_sink, LL_ERROR,
+				"[TraderCTP] Quote reject for unknown/ambiguous QuoteRef={}", quoteRef);
+			return;
+		}
+		snapshot = *state;
+		// Idempotent across OnRsp/OnErrRtn/OnRtn triple callbacks.
+		state->bid.rejectNotified = true;
+		state->ask.rejectNotified = true;
+	}
+	if (!IsErrorRspInfo(rspInfo))
+		return;
+	WTSError* err = makeError(rspInfo, WEC_ORDERINSERT);
+	for (QuoteLegState* leg : {&snapshot.bid, &snapshot.ask}) {
+		WTSEntrust* entrust = makeQuoteLegEntrust(snapshot, *leg);
+		if (entrust != NULL && m_sink != NULL)
+			m_sink->onRspEntrust(entrust, err);
+		if (entrust != NULL)
+			entrust->release();
+	}
+	err->release();
+}
+
+void TraderCTP::notifyQuoteCancelError(uint32_t frontID, uint32_t sessionID, uint32_t quoteRef,
+	CThostFtdcRspInfoField* rspInfo)
+{
+	QuoteState snapshot;
+	{
+		std::lock_guard<std::mutex> lock(m_mtxQuote);
+		QuoteState* state = findQuoteState(frontID, sessionID, quoteRef);
+		if (state == NULL)
+			state = findQuoteStateByRef(quoteRef);
+		if (state != NULL)
+			snapshot = *state;
+	}
+	QuoteState* state = snapshot.key.empty() ? NULL : &snapshot;
+	if (state == NULL || !IsErrorRspInfo(rspInfo))
+		return;
+	WTSError* err = makeError(rspInfo, WEC_ORDERCANCEL);
+	WTSEntrust* entrust = makeQuoteLegEntrust(*state, state->bid);
+	if (entrust != NULL && m_sink != NULL)
+		m_sink->onRspEntrust(entrust, err);
+	if (entrust != NULL)
+		entrust->release();
+	err->release();
+}
+
+void TraderCTP::eraseQuoteState(const std::string& key, uint32_t quoteRef,
+	uint32_t /*bidRef*/, uint32_t /*askRef*/)
+{
+	std::lock_guard<std::mutex> lock(m_mtxQuote);
+	m_quoteStates.erase(key);
+	auto refs = m_quoteRefs.find(quoteRef);
+	if (refs != m_quoteRefs.end()) {
+		auto& keys = refs->second;
+		keys.erase(std::remove(keys.begin(), keys.end(), key), keys.end());
+		if (keys.empty())
+			m_quoteRefs.erase(refs);
+	}
+}
+
+void TraderCTP::clearQuoteStates()
+{
+	std::lock_guard<std::mutex> lock(m_mtxQuote);
+	m_quoteStates.clear();
+	m_quoteRefs.clear();
+}
+
 WTSOrderInfo* TraderCTP::makeOrderInfo(CThostFtdcOrderField* orderField)
 {
 	WTSContractInfo* contract = m_bdMgr->getContract(orderField->InstrumentID, orderField->ExchangeID);
@@ -1422,13 +1666,16 @@ WTSOrderInfo* TraderCTP::makeOrderInfo(CThostFtdcOrderField* orderField)
 	pRet->setPriceType(wrapPriceType(orderField->OrderPriceType));
 	pRet->setOffsetType(wrapOffsetType(orderField->CombOffsetFlag[0]));
 
-	// 注:CTP quote 衍生 order 在 CThostFtdcOrderField 上 OrderSource=Participant('0'),
-	// 与普通限价单无差异(CTP API 头无 OSRC_Quote 枚举,见 PDF V3.5 §4.2.10)。
-	// 因此衍生子单走 WOF_NOR 路径,与 WOF_QUOTE 在当前消费方(TraderAdapter
-	// b_cancels/s_cancels 统计)行为完全等价。
-	// TODO: 若未来需差异化统计 quote 撤单率,在 OnRtnQuote 同步建立
-	//       AskOrderRef/BidOrderRef -> WOF_QUOTE 反查表,在此处查表标记。
-	if (orderField->TimeCondition == THOST_FTDC_TC_GFD)
+	// Quote child orders are attributed through the plugin-private Ref/SysID
+	// map and retain WOF_QUOTE for downstream pair cancellation.
+	QuoteState* quoteState = NULL;
+	QuoteLegState* quoteLeg = NULL;
+	const bool isQuoteLeg = resolveQuoteLeg(orderField->FrontID, orderField->SessionID,
+		(uint32_t)atoi(orderField->OrderRef), orderField->OrderSysID,
+		&quoteState, &quoteLeg);
+	if (isQuoteLeg)
+		pRet->setOrderFlag(WOF_QUOTE);
+	else if (orderField->TimeCondition == THOST_FTDC_TC_GFD)
 	{
 		pRet->setOrderFlag(WOF_NOR);
 	}
@@ -1468,7 +1715,13 @@ WTSOrderInfo* TraderCTP::makeOrderInfo(CThostFtdcOrderField* orderField)
 	pRet->setStateMsg(orderField->StatusMsg);
 
 
-	const char* usertag = m_eidCache.get(pRet->getEntrustID());
+	const char* usertag = "";
+	// A 0/0 child MUST NOT hit the un-generationed persistent key. Only a
+	// uniquely resolved private quote leg may supply its tag.
+	if (orderField->FrontID != 0 || orderField->SessionID != 0)
+		usertag = m_eidCache.get(pRet->getEntrustID());
+	if (strlen(usertag) == 0 && isQuoteLeg)
+		usertag = quoteLeg->userTag.c_str();
 	if(strlen(usertag) == 0)
 	{
 		pRet->setUserTag(pRet->getEntrustID());
@@ -1587,6 +1840,17 @@ WTSTradeInfo* TraderCTP::makeTradeInfo(CThostFtdcTradeField *tradeField)
 	pRet->setAmount(amount);
 
 	const char* usertag = m_oidCache.get(StrUtil::trim(pRet->getRefOrder()).c_str());
+	if (strlen(usertag) == 0)
+	{
+		// Trade has no Front/Session. OrderRef is usable only when the private
+		// quote map resolves it UNIQUELY; an old/new session collision stays
+		// unknown instead of being guessed.
+		QuoteState* quoteState = NULL;
+		QuoteLegState* quoteLeg = NULL;
+		if (resolveQuoteLeg(0, 0, (uint32_t)atoi(tradeField->OrderRef),
+			tradeField->OrderSysID, &quoteState, &quoteLeg))
+			usertag = quoteLeg->userTag.c_str();
+	}
 	if (strlen(usertag))
 		pRet->setUserTag(usertag);
 
