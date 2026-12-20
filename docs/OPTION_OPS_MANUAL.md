@@ -3,7 +3,7 @@
 - **适用版本**：`fc4793a5` / 生产构建 `43ae9587`（2026-12-13 起）
 - **生产主机**：`ubuntu@129.211.5.54`
 - **项目根目录**：`/home/ubuntu/projects/wondertrader`（下文记为 `$ROOT`）
-- **配套文档**：配置说明见 [`docs/OPTION_CONFIG_GUIDE.md`](OPTION_CONFIG_GUIDE.md)；UI 操作见 [`ui/optiontrader-ui/docs/USER-MANUAL.md`](../ui/optiontrader-ui/docs/USER-MANUAL.md)
+- **配套文档**：配置说明见 [`docs/OPTION_CONFIG_GUIDE.md`](OPTION_CONFIG_GUIDE.md)；UI 操作见 [`src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md`](../src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md)
 
 ---
 
@@ -13,7 +13,7 @@
 |---|---|---|---|
 | 期权做市策略 | `dist/WtRunnerOption/WtRunner -c config.yaml -l logcfg.yaml` | UiBridge `127.0.0.1:8710`（仅回环） | 本次运维对象 |
 | 期权策略插件 | `dist/WtRunnerOption/hft/libWtOptionCore.so` | — | 由 `LD_LIBRARY_PATH=./hft` 加载 |
-| 监控 UI 中间件 | `ui/optiontrader-ui/middleware/main.py`（hermes-venv `python3`） | `0.0.0.0:8002`（token 鉴权） | 独立进程，重启不影响交易 |
+| 监控 UI 中间件 | `src/WtOptionCore/ui/optiontrader-ui/middleware/main.py`（hermes-venv `python3`） | `0.0.0.0:8002`（token 鉴权） | 独立进程，重启不影响交易 |
 | 期货做市策略（**隔离，勿动**） | `dist/WtRunnerFutu/WtUftRunner` | — | **严禁** `pkill WtUftRunner` 或运行 `wt_restart.sh` |
 
 > ⚠️ 停止期权进程只能匹配 `pgrep -f "WtRunner -c config.yaml"`（官方脚本已内置），**禁止** `pkill -f WtRunner` 这类模糊匹配。
@@ -46,7 +46,7 @@ $ROOT/dist/monitor/
 ├── cfg_validator/                  # run_config_validator + libWtOptionCore.so（须与发布版本同步）
 └── ui_middleware_guard.sh          # UI 中间件守护（cron */2 分钟，每天；:8002 不听则拉起）
 
-$ROOT/ui/optiontrader-ui/
+$ROOT/src/WtOptionCore/ui/optiontrader-ui/
 ├── start_ui.sh                     # 仅支持 start | stop（不支持 restart 参数）
 ├── middleware/main.py
 └── frontend/dist/                  # React SPA 静态产物
@@ -112,17 +112,17 @@ grep -hE "ConfigDiagnostics summary|Effective OQM cfg|Alpha mode:|session begin|
 
 ```bash
 cd /mnt/d/gf_pc/WonderTrader/wondertrader
-git status --short -- src/WtOptionCore ui/optiontrader-ui   # 确认无遗漏未提交改动
+git status --short -- src/WtOptionCore   # 确认无遗漏未提交改动
 REV=$(git rev-parse --short HEAD)
 
 rm -rf ~/wt_rel_src ~/build/wt_rel_$REV && mkdir -p ~/wt_rel_src
 git archive HEAD src | tar -x -C ~/wt_rel_src --strip-components=1
 cmake ~/wt_rel_src -B ~/build/wt_rel_$REV -DCMAKE_BUILD_TYPE=Release
 cmake --build ~/build/wt_rel_$REV -j$(nproc)
-(cd ~/build/wt_rel_$REV/WtOptionCore && ctest --output-on-failure -j4)   # 须 27/27
-python3 scripts/check_abi_headers.py ~/wt_rel_src/WtOptionCore          # 须 120/120
+(cd ~/build/wt_rel_$REV/WtOptionCore && ctest --output-on-failure -j4)   # 须 30/30
+python3 scripts/check_abi_headers.py ~/wt_rel_src/WtOptionCore          # 须 123/123
 
-(cd ui/optiontrader-ui/frontend && npm run check && npm run build)      # tsc -b + vitest + 协议同步 + 打包
+(cd src/WtOptionCore/ui/optiontrader-ui/frontend && npm run check && npm run build)      # tsc -b + vitest + 协议同步 + 打包
 ```
 
 ### 3.2 配置增量合并（严禁用本地模板盲覆盖线上配置）
@@ -149,15 +149,15 @@ TAG=$(date +%Y%m%d)-pre-$REV
 $SSH "set -e
   cp -a $DIST/hft/libWtOptionCore.so $DIST/hft/libWtOptionCore.so.bak-$TAG
   cp -a $DIST/config.yaml $DIST/config.yaml.bak-$TAG
-  cp -a $ROOT/ui/optiontrader-ui/middleware/main.py $ROOT/ui/optiontrader-ui/middleware/main.py.bak-$TAG
-  cp -a $ROOT/ui/optiontrader-ui/frontend/dist $ROOT/ui/optiontrader-ui/frontend/dist.bak-$TAG"
+  cp -a $ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py $ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py.bak-$TAG
+  cp -a $ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist $ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist.bak-$TAG"
 
 scp ~/build/wt_rel_$REV/WtOptionCore/libWtOptionCore.so ubuntu@129.211.5.54:$DIST/hft/libWtOptionCore.so.new
 scp /tmp/prod_after.yaml ubuntu@129.211.5.54:$DIST/config.yaml.new-$TAG
 scp ~/build/wt_rel_$REV/WtOptionCore/{run_config_validator,libWtOptionCore.so} \
   ubuntu@129.211.5.54:$ROOT/dist/monitor/cfg_validator/
-rsync -az --delete ui/optiontrader-ui/frontend/dist/ ubuntu@129.211.5.54:$ROOT/ui/optiontrader-ui/frontend/dist/
-scp ui/optiontrader-ui/middleware/main.py ubuntu@129.211.5.54:$ROOT/ui/optiontrader-ui/middleware/main.py
+rsync -az --delete src/WtOptionCore/ui/optiontrader-ui/frontend/dist/ ubuntu@129.211.5.54:$ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist/
+scp src/WtOptionCore/ui/optiontrader-ui/middleware/main.py ubuntu@129.211.5.54:$ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py
 
 # 服务端预检（旧进程继续运行）
 $SSH "set -e
@@ -175,8 +175,8 @@ $SSH "set -e
   mv -f $DIST/hft/libWtOptionCore.so.new $DIST/hft/libWtOptionCore.so
   mv -f $DIST/config.yaml.new-$TAG $DIST/config.yaml
   bash $ROOT/dist/monitor/wt_restart_option.sh
-  bash $ROOT/ui/optiontrader-ui/start_ui.sh stop
-  bash $ROOT/ui/optiontrader-ui/start_ui.sh start
+  bash $ROOT/src/WtOptionCore/ui/optiontrader-ui/start_ui.sh stop
+  bash $ROOT/src/WtOptionCore/ui/optiontrader-ui/start_ui.sh start
   sleep 8
   pgrep -af 'WtRunner -c config.yaml'
   pgrep -af 'WtUftRunner'
@@ -204,10 +204,10 @@ $SSH "set -e
   cp -a $DIST/hft/libWtOptionCore.so.bak-$TAG $DIST/hft/libWtOptionCore.so
   cp -a $DIST/config.yaml.bak-$TAG $DIST/config.yaml
   bash $ROOT/dist/monitor/wt_restart_option.sh
-  cp -a $ROOT/ui/optiontrader-ui/middleware/main.py.bak-$TAG $ROOT/ui/optiontrader-ui/middleware/main.py
-  rm -rf $ROOT/ui/optiontrader-ui/frontend/dist
-  cp -a $ROOT/ui/optiontrader-ui/frontend/dist.bak-$TAG $ROOT/ui/optiontrader-ui/frontend/dist
-  bash $ROOT/ui/optiontrader-ui/start_ui.sh stop && bash $ROOT/ui/optiontrader-ui/start_ui.sh start"
+  cp -a $ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py.bak-$TAG $ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py
+  rm -rf $ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist
+  cp -a $ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist.bak-$TAG $ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist
+  bash $ROOT/src/WtOptionCore/ui/optiontrader-ui/start_ui.sh stop && bash $ROOT/src/WtOptionCore/ui/optiontrader-ui/start_ui.sh start"
 ```
 
 > 注意：若故障版本运行期间产生过新成交，`generated/pnl_checkpoint_<tdate>.json` 与 `journals/` 会继续累积；回滚 `.so` 不会回滚成交与持仓，重启后依靠 SWEEP 门控等待柜台快照交叉校验。
@@ -227,7 +227,7 @@ $SSH "set -e
 | `quoting` 粘性消失、价差异常收窄 | `pricer.quoting:` 块存在但漏写 `sticky_base` / `improve_retreat_ratio`（缺键取 0.0） | 显式补齐 `0.5 / 3.0` 并校验重启 |
 | `expiries missing underlyingCode: YYYYMM` | 12-07 强校验：`future` 类型必须逐月显式指定定价标的 | 为该 expiry 补 `underlyingCode` 与 `hedgeCode` |
 | `aepInline=true REJECTED` | 生产误配回测内联开关 | 从生产配置删除 `aepInline`（代码已自动保持异步 worker，无需紧急处理） |
-| 页面 `disconnected` / HTTP 403 | 未种 token cookie / **URL 把占位符尖括号 `< >` 也复制进了 `?token=%3C...%3E`** / 旧标签页失效 / `:8002` 进程退出 | 按 [`USER-MANUAL.md` §1](../ui/optiontrader-ui/docs/USER-MANUAL.md) 带**不带尖括号**的 `?token=ws-...` 重开（对照 `middleware.env` 的 `WTOPTION_UI_TOKEN`）；检查 `ui_middleware_guard.sh` |
+| 页面 `disconnected` / HTTP 403 | 未种 token cookie / **URL 把占位符尖括号 `< >` 也复制进了 `?token=%3C...%3E`** / 旧标签页失效 / `:8002` 进程退出 | 按 [`USER-MANUAL.md` §1](../src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md) 带**不带尖括号**的 `?token=ws-...` 重开（对照 `middleware.env` 的 `WTOPTION_UI_TOKEN`）；检查 `ui_middleware_guard.sh` |
 
 ---
 

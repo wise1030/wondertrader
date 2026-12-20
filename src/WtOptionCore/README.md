@@ -15,7 +15,7 @@ WtOptionCore 是 WonderTrader 量化交易平台下的**期权做市引擎**，�
 > **当前状态（2026-12-13）**：已在生产环境（`129.211.5.54` `WtRunnerOption`）全量上线运行。
 > 近期主线：**配置组合治理与单一 schema 权威**（`ComponentSchemas.h` + `ConfigValidator`，启动 0 unknown）→ **报价风控与义务合规**（shift ±halfSpread 钳制、三道交叉撤单、市场就绪 `isPriced` 门、自有标的 fail-closed）→ **源码级全面审计与止血加固**（4 个 P0：压力 vega ×100、纯日盘跨日时钟、`FUTQMODE off` 撤单、期货单笔 `max_qsize`；S0-4 组合单残腿自动平仓；S0-9 静止批次 TTL 与受限发送失败重试；信号作用域批缓存 + 健康门 N1–N4）。
 > **验证基线**：Linux 原生 ext4 Release 构建，CTest **27/27**，`default` / `scan_norand` golden 结构基线逐字匹配，`aepInline` 回测双跑成交集逐字节一致，前端 `tsc -b` + vitest 20/20 + 协议同步 0 漂移。
-> **配套文档**：策略配置详解见 [`docs/OPTION_CONFIG_GUIDE.md`](../../docs/OPTION_CONFIG_GUIDE.md)；生产发布/回滚/巡检/排障见 [`docs/OPTION_OPS_MANUAL.md`](../../docs/OPTION_OPS_MANUAL.md)；UI 操作见 [`ui/optiontrader-ui/docs/USER-MANUAL.md`](../../ui/optiontrader-ui/docs/USER-MANUAL.md)。
+> **配套文档**：策略配置详解见 [`docs/OPTION_CONFIG_GUIDE.md`](../../docs/OPTION_CONFIG_GUIDE.md)；生产发布/回滚/巡检/排障见 [`docs/OPTION_OPS_MANUAL.md`](../../docs/OPTION_OPS_MANUAL.md)；UI 操作见 [`ui/optiontrader-ui/docs/USER-MANUAL.md`](ui/optiontrader-ui/docs/USER-MANUAL.md)。
 > **已知结构性债务**：`HftOptionStrategy`（6,798 行 .cpp / 898 行 .h）仍待按 `SessionScheduler → VolFitDriver → ExecutionAdapter` 继续拆分；事件管线为批级单 `try`（异常会跳过同批剩余事件与 `on_batch_complete`）；ABI 哈希仍在 configure 期冻结；CTG 排序/TPS 本体与完整报价链路仍缺端到端直测（`test_ctg_ranking.cpp` 文件头声明与实际用例不符）。
 
 ---
@@ -710,7 +710,7 @@ p50≈40-43µs / p95≈55-130µs（`-O3 -march=x86-64-v3` 库， dropsDelta=0）
 
 发行构建使用 `-O3 -march=x86-64-v3 -flto -fno-math-errno`（避免 `-march=native` 换机 SIGILL）。
 **`-Wall -Wextra -Wshadow -Wmisleading-indentation` 已在库目标启用**（框架头 `-isystem`、`-Wno-unused-parameter`），改动文件须保持零告警。
-前端检查（⚠️ 根 `tsconfig` 为 project-references 壳，裸 `tsc --noEmit` 不检查任何文件）：`cd ui/optiontrader-ui/frontend && npm run check`（`tsc -b` + `vitest run` + `check_protocol_sync.py`）。
+前端检查（⚠️ 根 `tsconfig` 为 project-references 壳，裸 `tsc --noEmit` 不检查任何文件）：`cd src/WtOptionCore/ui/optiontrader-ui/frontend && npm run check`（`tsc -b` + `vitest run` + `check_protocol_sync.py`）。
 
 ### 部署与插件边界
 

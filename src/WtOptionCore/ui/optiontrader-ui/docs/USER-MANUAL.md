@@ -251,4 +251,4 @@ REST 入口：`POST /api/param`（body `{"key":"...","value":...}`，需 token c
 | age 变灰/红 | >1s 黄、>3s 红：检查策略进程与 middleware 日志 |
 | 改 max_tps 不生效 | 确认 ack ok；生效于**下一个 TPS 窗口**；`share_domain` 部署走共享内存 |
 | 想临时开放写命令 | 服务器配置 `params.ui.readonly:false` 并重启策略；**验证后立即恢复 true** |
-| 服务进程 | 策略 `WtRunner`（dist/WtRunnerOption）；UI `start_ui.sh [start\|stop]`（~/projects/wondertrader/ui/optiontrader-ui） |
+| 服务进程 | 策略 `WtRunner`（dist/WtRunnerOption）；UI `start_ui.sh [start\|stop]`（~/projects/wondertrader/src/WtOptionCore/ui/optiontrader-ui） |

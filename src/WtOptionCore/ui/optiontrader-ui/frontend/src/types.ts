@@ -1,5 +1,5 @@
 // Protocol types for the WtOptionCore P1 UI bridge (JSON Lines).
-// Mirrors src/WtOptionCore/UiSnapshotView.h + UiSnapshotBuilder encode*().
+// Mirrors ../UiSnapshotView.h + ../UiSnapshotBuilder.cpp encode*().
 
 export interface LegView {
   code: string;

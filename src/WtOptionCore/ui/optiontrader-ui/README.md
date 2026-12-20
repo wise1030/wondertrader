@@ -23,7 +23,7 @@ WtRunner(HftOptionStrategy)                    本目录
 ## 启动（服务器）
 
 ```bash
-cd ui/optiontrader-ui
+cd <仓库根目录>/src/WtOptionCore/ui/optiontrader-ui
 ./start_ui.sh            # setsid nohup 起 middleware :8002（运维纪律同 dist/start.sh）
 ```
 

@@ -15,17 +15,17 @@ set(OPTION_CORE_SOURCES
     core/OptionAsyncEventProcessor.cpp
     core/OptionScanCoordinator.cpp
     trading/OptionHedgeCoordinator.cpp
-    core/OptionConfigLoader.cpp
+    config/OptionConfigLoader.cpp
     data/OptionExpiryLifecycle.cpp
     core/OptionCommandHandlers.cpp
-    core/ParamRegistry.cpp
+    config/ParamRegistry.cpp
     trading/IHedgeExecuteUnit.cpp
 
-    # Math
+    # Greeks & Black pricing math
     data/OptionGreeks.cpp
-    math/BlackCalc.cpp
+    pricing/BlackCalc.cpp
     data/StrikeData.cpp
-    math/BlackImpliedCalculator.cpp
+    pricing/BlackImpliedCalculator.cpp
 
     # Data
     data/ExpiryData.cpp
@@ -38,8 +38,8 @@ set(OPTION_CORE_SOURCES
     # Pricing
     pricing/OptionPricer2.cpp
     pricing/CompositeOptionPricer.cpp
-    core/PricerConfigLoader.cpp
-    core/OqmConfigLoader.cpp
+    config/PricerConfigLoader.cpp
+    config/OqmConfigLoader.cpp
     core/StrategyComposer.cpp
     Scanners/ScannerConfigLoader.cpp
     pricing/GammaScalpOptionPricer.cpp
@@ -50,8 +50,8 @@ set(OPTION_CORE_SOURCES
     pricing/PeriodicCurveFitter.cpp
     vol/PowerVolCurve.cpp
 
-    # Strike grids (quantbox optioncore absorption, R3)
-    strike/StrikeFinders.cpp
+    # Strike finders / grids (data)
+    data/StrikeFinders.cpp
 
     # Risk + Trading data
     risk/OptionRisk.cpp
@@ -59,8 +59,8 @@ set(OPTION_CORE_SOURCES
     data/OptionTradingData.cpp
     data/UnderlyingTradingData.cpp
 
-    # PnL
-    pnl/PnlTracker.cpp
+    # PnL (risk accounting)
+    risk/PnlTracker.cpp
 
     # Quote statistics
     quote/QuoteStatistics.cpp
@@ -128,7 +128,7 @@ set(OPTION_CORE_HEADERS
     pricing/OptionPricerMode.h
     core/OptionAsyncEventProcessor.h
     core/OptionTimeService.h
-    core/OptionConfigLoader.h
+    config/OptionConfigLoader.h
     quote/LatencyHistogram.h
     core/SingleFlightTaskRunner.h
     pricing/AsyncVolFitter.h
@@ -137,11 +137,11 @@ set(OPTION_CORE_HEADERS
     trading/PositionBook.h
     optioncoretypes.h
     data/OptionGreeks.h
-    math/BlackCalc.h
-    math/BlackImpliedCalculator.h
+    pricing/BlackCalc.h
+    pricing/BlackImpliedCalculator.h
     data/OptionValues.h
     data/StrikeData.h
-    math/WLS3.h
+    vol/WLS3.h
     data/ExpiryData.h
     data/OptionData.h
     data/OptionRiskData.h
@@ -159,16 +159,16 @@ set(OPTION_CORE_HEADERS
     vol/GvvVolCurve.h
     pricing/PeriodicCurveFitter.h
     vol/PowerVolCurve.h
-    strike/IStrikeFinder.h
-    strike/CffexIOStrikeFinder.h
-    strike/DceMOStrikeFinder.h
+    data/IStrikeFinder.h
+    data/CffexIOStrikeFinder.h
+    data/DceMOStrikeFinder.h
     risk/OptionRisk.h
     pricing/StressAnalyzer.h
     data/OptionTradingData.h
     data/InstrumentTradingDataBase.h
     data/UnderlyingTradingData.h
     data/ExpiryTradingData.h
-    pnl/PnlTracker.h
+    risk/PnlTracker.h
     quote/QuoteStatistics.h
     data/OptionList.h
     pricing/CompositeOptionPricer.h
@@ -217,17 +217,17 @@ set(OPTION_CORE_HEADERS
     pricing/IPricerCapabilities.h
     core/StrategyComposer.h
     core/ComponentCatalog.h
-    core/ComponentSchemas.h
-    core/ConfigValidator.h
-    core/ConfigDiagnostics.h
-    core/PricerConfigLoader.h
-    core/OqmConfigLoader.h
+    config/ComponentSchemas.h
+    config/ConfigValidator.h
+    config/ConfigDiagnostics.h
+    config/PricerConfigLoader.h
+    config/OqmConfigLoader.h
     trading/ChannelRecoveryController.h
     quote/QuotePipelineHost.h
     core/SignalHost.h
-    pnl/PnlCheckpoint.h
-    core/HotParamStore.h
-    core/ParamRegistry.h
+    risk/PnlCheckpoint.h
+    config/HotParamStore.h
+    config/ParamRegistry.h
     quote/MmMetrics.h
     core/Sha256.h
     pricing/PredictionEvaluator.h
@@ -237,13 +237,13 @@ set(OPTION_CORE_HEADERS
     # T7.2 (remediation): transitive closure of the listed headers — every
     # one of these participates in the ABI surface (scripts/check_abi_headers.py
     # guards this list against future additions).
-    pnl/AnalysisRecorder.h
+    risk/AnalysisRecorder.h
     quote/AttributePublisher.h
     trading/BaseOrder.h
     quote/BatchQuoteValidator.h
     trading/DeltaHedgeExecutor.h
     pricing/ExpirationSimulator.h
-    math/GarchLiteEstimator.h
+    vol/GarchLiteEstimator.h
     trading/HedgeController.h
     trading/IHedgeExecuteUnit.h
     trading/OptionOrder.h
@@ -259,7 +259,7 @@ set(OPTION_CORE_HEADERS
     # surface (included by HftOptionStrategy.cpp / CompositeOptionPricer.cpp
     # / ControllableTradingGrid.cpp and by tests) but were absent from this
     # list, so a changed .so was not detected by a stale test binary.
-    strike/ListedStrikeFinder.h
+    data/ListedStrikeFinder.h
     quote/QuoteRiskHelpers.h
     trading/TradingStateArbiter.h
 )
@@ -326,7 +326,7 @@ endif()
 # Phase-1 reorg (2026-12-20): category sub-directories join the module root on
 # the include path so existing bare-name includes keep resolving after the move.
 set(OPTION_CORE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
-foreach(_d core data math pricing vol strike quote trading risk pnl ui)
+foreach(_d config core data pricing quote risk trading ui vol)
     list(APPEND OPTION_CORE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/${_d})
 endforeach()
 

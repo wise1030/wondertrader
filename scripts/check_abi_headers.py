@@ -31,6 +31,17 @@ def listed_headers():
     return [ln.strip() for ln in m.group(1).split("\n")
             if re.fullmatch(r"[A-Za-z0-9_/]+\.h", ln.strip())]
 
+def include_dirs():
+    """Category sub-directories declared by OPTION_CORE_INCLUDE_DIRS in CMakeLists."""
+    txt = open(CMAKE, encoding="utf-8").read()
+    lines = [ln for ln in txt.split("\n") if not ln.lstrip().startswith("#")]
+    txt_nc = "\n".join(lines)
+    out = []
+    for m in re.finditer(r"foreach\(_d\s+([^)]+)\)", txt_nc):
+        for d in m.group(1).split():
+            out.append(os.path.join(MODULE, d))
+    return out
+
 def quoted_includes(path):
     out = []
     try:
@@ -41,9 +52,10 @@ def quoted_includes(path):
         out.append(mm.group(1))
     return out
 
+INCLUDE_DIRS = include_dirs()
+
 def resolve(name, cur_dir):
-    for base in (cur_dir, MODULE, os.path.join(MODULE, "Signals"),
-                 os.path.join(MODULE, "Scanners"), MODULE + "/.."):
+    for base in (cur_dir, MODULE, *INCLUDE_DIRS, MODULE + "/.."):
         cand = os.path.normpath(os.path.join(base, name))
         if os.path.isfile(cand):
             return cand
