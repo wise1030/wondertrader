@@ -323,12 +323,11 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_link_options(WtOptionCore PRIVATE -flto)
 endif()
 
-# Phase-1 reorg (2026-12-20): category sub-directories join the module root on
-# the include path so existing bare-name includes keep resolving after the move.
+# Stage-2 reorg (2026-12-21): cross-directory includes are qualified with their
+# category prefix (e.g. "data/OptionData.h", matching "Scanners/IScanModule.h").
+# Only the module root stays on the include path — category sub-directories are
+# deliberately NOT added, so same-name headers cannot be picked up ambiguously.
 set(OPTION_CORE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
-foreach(_d config core data pricing quote risk trading ui vol)
-    list(APPEND OPTION_CORE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/${_d})
-endforeach()
 
 target_include_directories(WtOptionCore PUBLIC
     ${OPTION_CORE_INCLUDE_DIRS}
