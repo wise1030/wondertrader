@@ -484,15 +484,20 @@ target_link_libraries(test_alpha_architecture PRIVATE WtOptionCore WtCore WTSToo
 target_include_directories(test_alpha_architecture PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_alpha_architecture COMMAND test_alpha_architecture)
 
-# Synthetic replay-style benchmark harness (not registered as a pass/fail test)
+# Synthetic replay-style benchmark harness.  P2-10 (2026-12-20): registered
+# as a smoke ctest with a small workload — it always exits 0, so the value is
+# keeping the target building/running, not asserting a latency budget.
 add_executable(test_replay_benchmark tests/test_replay_benchmark.cpp)
 target_link_libraries(test_replay_benchmark PRIVATE WtOptionCore)
+add_test(NAME test_replay_benchmark COMMAND test_replay_benchmark 200 20)
 
-# ema_slope parameter-grid calibration tool (§2.7 follow-up; data-dependent,
-# not a pass/fail ctest).  Reads EMA_CALIB_CSV, outputs a calibration report.
+# ema_slope parameter-grid calibration tool (§2.7 follow-up; data-dependent).
+# Reads EMA_CALIB_CSV, outputs a calibration report; with no data it prints
+# "skipping calibration" and returns 0, so the smoke ctest stays green.
 add_executable(test_ema_slope_calibration tests/test_ema_slope_calibration.cpp)
 target_link_libraries(test_ema_slope_calibration PRIVATE WtOptionCore WtCore WTSTools WTSUtils)
 target_include_directories(test_ema_slope_calibration PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME test_ema_slope_calibration COMMAND test_ema_slope_calibration)
 
 # P1 UI bridge: builder/encoder unit tests + loopback integration test
 add_executable(test_uibridge tests/test_uibridge.cpp)

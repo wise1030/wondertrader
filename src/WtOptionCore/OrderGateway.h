@@ -177,8 +177,11 @@ private:
     }
 
     SendStyle sendStyle(const std::string& code) const {
-        // Safe default: BuySell (order path) — a missing resolver must never
-        // route a futures contract into the quote API.
+        // Safe default: BuySell (order path).  2026-12-20 (P2-13): the old
+        // comment claimed a missing resolver must never route a FUTURES
+        // contract into the quote API — that is no longer the semantics:
+        // quoting_mode is the single routing authority and option/future
+        // market making are symmetric.  The default is style-agnostic.
         return m_styleFn ? m_styleFn(code) : SendStyle::BuySell;
     }
     void reportSubmit(const std::string& code, uint32_t requests) const {

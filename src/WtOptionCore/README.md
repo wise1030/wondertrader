@@ -333,7 +333,7 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 | riskFreeRate / riskFreeRateCurve | double / array | 0.03 / [] | flat 利率 / 期限结构 [{days, rate}] |
 | maxTPS | int | 50 | 每秒最大交易数 |
 | minComputeInterval | double | 0.02 | 最小计算间隔（秒） |
-| marketFreshTimeoutMs | int | 3000 | 行情新鲜度门限（超时停止报价刷新） |
+| marketFreshTimeoutMs | int | 3000 | 行情新鲜度门限（超时停止报价刷新）。生产显式配 8000（SimNow 夜盘 tick 间隔偶超 8s，最大心跳间隔 98s）；12-18 夜盘 `Market data stale` / `CTG purge mode ON` 各 38 次，属该门限与柜台心跳的耦合，**未做自适应**（P2-11 待办） |
 | use_parallel | bool | false | OpenMP 并行定价 |
 | sessionSchedule | object | - | 盘中停止调度（stopLeadSeconds/resumeLagSeconds） |
 | pricer | object | - | 定价器参数（含 volCurve.fitter，见下） |
@@ -446,13 +446,15 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 
 | 字段 | 默认（option / future） | 说明 |
 |------|------|------|
-| enable_quote_api | true / false | 双边报价 API（false=普通报单；期货恒走普通报单） |
-| quote_style | "paired" / "buy_sell" | 报价风格（未知值告警并回退 `buy_sell`） |
+| **quoting_mode** | 未配置→按旧键推导 | `"quote" \| "buy_sell"`，**唯一路由权威**（2026-12-17 起）。显式声明时旧键冲突会告警且以 `quoting_mode` 为准 |
+| enable_quote_api | true / false | ⚠️ legacy 旧键（仅在未声明 `quoting_mode` 时参与推导） |
+| quote_style | "paired" / "buy_sell" | ⚠️ legacy 旧键（未知值告警并回退 `buy_sell`） |
 | avoid_trade | false | tracker 与 desired 双边全等时跳过 |
 | check_potential_position | false / true | 潜在持仓上限检查（配 `max_position`） |
 | max_side_orders / max_position | 1 / 50（期货 10） | 每方向最大订单层数 / 单合约持仓上限 |
 | wait_for_cancels / cancel_max_retries | false / 3 | 撤单未确认不发新单 / 看门狗重发次数 |
-| cancel_ack_timeout_ms / presumed_dead_ttl_sec | 2000 / 10.0 | 撤单 ack 看门狗超时 / swept 单 unknown-live 告警阈值 |
+| cancel_ack_timeout_ms / presumed_dead_ttl_sec | **5000** / 10.0 | 撤单 ack 看门狗超时（2026-12-20 由 2000 上调，与生产 future OQM 对齐；12-18 夜盘 SimNow 撤单回报延迟 24-36s）/ swept 单 unknown-live 告警阈值 |
+| **cancel_retry_backoff** | 2.0 | 撤单重试间隔倍数：第 k 次重试等待 `base × backoff^k`（1x/2x/4x），次数不变；预算耗尽后回落基础间隔判定 stuck（2026-12-20）。`1.0` 恢复旧的定间隔行为 |
 | time_in_force_ms | 45000 | 挂单存活毫秒（静止批次由 `expireTtl` 独立维护，只撤不重发） |
 | max_cancels_allowed / cancel_buffer / cancel_soft_max | 0 / 0 / 0 | 日撤单硬上限（0=不限）/ 安全余量 / 软告警阈值 |
 | reject_max_new_orders / reject_release_sec | -1 / 300 | 拒单阶梯阈值 / 静默自愈窗口 |
@@ -461,6 +463,21 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 | enable_ioc / order_delay_ms | false / 0 | ⚠️ 已解析未实现（`order_delay_ms>0` 启动 WARN 并清零） |
 
 > 完整 OQM 与 `riskFilters` 键表见 [`docs/OPTION_CONFIG_GUIDE.md`](../../docs/OPTION_CONFIG_GUIDE.md)。
+
+#### `quoting_mode` 真值表（2026-12-20 修订）
+
+| 配置 | option | future |
+|------|--------|--------|
+| `quoting_mode: quote` | 原生 quote | 原生 quote（需柜台/交易所实测后显式声明） |
+| `quoting_mode: buy_sell` | 普通报单双腿 | 普通报单双腿 |
+| 仅旧键 `quote_style: paired` + `enable_quote_api: true` | 原生 quote | **回落 `buy_sell` 并 WARN**（P1-2：deb6abee 之前能力门强制期货走普通报单，未声明 `quoting_mode` 不得静默改变路由） |
+| 仅旧键 `quote_style: buy_sell` | 普通报单 | 普通报单 |
+| 两者都无 | 期权按旧默认（paired+api=true） | 普通报单 |
+
+`EXPIRYENABLE` 是**热开关，不持久**：重启后回到 config 的 `enable` 值。2026-12-20 起新增
+全 expiry 静默看门狗（`checkAllExpiriesSilent`）——可报价区间且交易状态为 Normal 时，若没有任何
+expiry 同时满足「config `enable=true` 且 `curvesReady`」持续 >30s，则 `pushUiAlert(level 2)`，
+每 300s 重复。
 
 ### pricer.alpha / pricer.quoting / pricer.risk_widen_max
 
