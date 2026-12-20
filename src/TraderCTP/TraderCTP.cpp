@@ -961,8 +961,21 @@ void TraderCTP::OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrderAct
 		// PROBE 2026-12-09 REMOVED (diagnosis complete): the field-15 rejects
 		// were futures inserts misrouted into the quote API (see the
 		// OnRspOrderInsert removal note).
+
+		// 阶段0（2026-12-20）：网关自打日志 —— 原始码/文本/单号只落网关日志，
+		// 不再依赖适配器打印（后续收窄上送内容后仍可排障）。
+		write_log(m_sink, LL_ERROR, "[TraderCTP] Cancel rejected: ErrorID={}, msg={}, instrument={}, exchange={}, front={}, session={}, orderref={}, ordersysid={}",
+			pRspInfo->ErrorID, pRspInfo->ErrorMsg,
+			pInputOrderAction != NULL ? pInputOrderAction->InstrumentID : "",
+			pInputOrderAction != NULL ? pInputOrderAction->ExchangeID : "",
+			pInputOrderAction != NULL ? (int)pInputOrderAction->FrontID : 0,
+			pInputOrderAction != NULL ? (int)pInputOrderAction->SessionID : 0,
+			pInputOrderAction != NULL ? pInputOrderAction->OrderRef : "",
+			pInputOrderAction != NULL ? pInputOrderAction->OrderSysID : "");
+
 		WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
-		WTSEntrustAction* action = makeAction(pInputOrderAction);
+		// 原实现直接解引用 pInputOrderAction，这里补空指针保护（行为不变，仅避免崩溃）
+		WTSEntrustAction* action = pInputOrderAction != NULL ? makeAction(pInputOrderAction) : NULL;
 		if (m_sink)
 			m_sink->onTraderError(error, action);
 
