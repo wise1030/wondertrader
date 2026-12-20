@@ -249,9 +249,16 @@ void TraderYD::notifyFailedOrder(const YDInputOrder *pFailedOrder, const YDInstr
 
 void TraderYD::notifyFailedCancelOrder(const YDFailedCancelOrder *pFailedCancelOrder, const YDExchange *pExchange, const YDAccount *pAccount)
 {
+	// 阶段0（2026-12-20）：网关自打日志 + 修复 WTSError 泄漏（原实现未 release）
+	write_log(m_sink, LL_ERROR, "[TraderYD] Cancel rejected: ErrorNo={}, OrderSysID={}, ExchangeRef={}",
+		pFailedCancelOrder->ErrorNo, (int)pFailedCancelOrder->OrderSysID, (int)pFailedCancelOrder->ExchangeRef);
+
 	WTSError* error = makeError(pFailedCancelOrder->ErrorNo, WEC_ORDERCANCEL);
 	if (m_sink)
 		m_sink->onTraderError(error);
+
+	if (error)
+		error->release();
 }
 
 
