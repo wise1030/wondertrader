@@ -52,13 +52,22 @@ struct QuoteStatsResult {
     double   avgSpreadTicks = 0;           ///< 加权平均价差(tick)
     uint64_t spreadSampleCount = 0;       ///< 价差样本数
 
-    // Order lifecycle
+    // Order lifecycle — LEG counters (ack-driven, one per OrderState).
+    // P1-6 (2026-12-20): in native quote mode ONE physical quote request
+    // produces TWO legs, so these are NOT the exchange's request counts.
+    // physicalRequests / physicalCancels below are the request-side view.
     uint32_t ordersSent = 0;
     uint32_t fills = 0;
     uint32_t cancels = 0;
     uint32_t rejects = 0;
     double   fillRatio = 0;               ///< fills / ordersSent
     double   cancelRatio = 0;             ///< cancels / ordersSent
+
+    // P1-6 (2026-12-20): PHYSICAL request counters (send-driven).  A native
+    // quote insert / quoteAction counts once here regardless of how many legs
+    // it produced; in buy_sell mode these equal the leg counters.
+    uint32_t physicalRequests = 0;
+    uint32_t physicalCancels = 0;
 
     // Quote latency (microseconds)
     uint64_t avgLatencyUs = 0;
@@ -105,11 +114,19 @@ public:
                 uint32_t uTimeHHMM, uint32_t secInMin,
                 bool isAtBest);
 
-    /// Order lifecycle events (from OQM callbacks)
+    /// Order lifecycle events (from OQM callbacks) — LEG granularity.
     void onOrderSent();
     void onFill();
     void onCancel();
     void onReject();
+
+    /// P1-6 (2026-12-20): PHYSICAL request events (one per request actually
+    /// issued to the gateway, regardless of leg count).
+    void onPhysicalRequest();
+    void onPhysicalCancel();
+    void restorePhysicalCounters(uint32_t requests, uint32_t cancels) {
+        _physicalRequests = requests; _physicalCancels = cancels;
+    }
 
     /// P1 batch-3.3: restore persisted order counters (same trading day only).
     void restoreCounters(uint32_t orders, uint32_t fills, uint32_t cancels, uint32_t rejects) {
@@ -158,11 +175,14 @@ private:
     double _totalSpreadTicks = 0;
     uint64_t _spreadSampleCount = 0;
 
-    // Order lifecycle
+    // Order lifecycle (legs)
     uint32_t _ordersSent = 0;
     uint32_t _fills = 0;
     uint32_t _cancels = 0;
     uint32_t _rejects = 0;
+    // P1-6: physical requests
+    uint32_t _physicalRequests = 0;
+    uint32_t _physicalCancels = 0;
 
     // Latency
     uint64_t _latencySumUs = 0;
@@ -190,11 +210,14 @@ public:
     QuoteStats& getOrCreate(const std::string& code);
     const QuoteStats* get(const std::string& code) const;
 
-    /// Order lifecycle events (routed from OQM callbacks)
+    /// Order lifecycle events (routed from OQM callbacks) — LEG granularity.
     void onOrderSent(const std::string& code);
     void onFill(const std::string& code);
     void onCancel(const std::string& code);
     void onReject(const std::string& code);
+    /// P1-6 (2026-12-20): PHYSICAL request events (send-side).
+    void onPhysicalRequest(const std::string& code);
+    void onPhysicalCancel(const std::string& code);
     void onQuoteLatency(const std::string& code, uint64_t latencyUs);
 
     /// Update posted market (from OQM callback, not hot path)
@@ -229,11 +252,13 @@ public:
         double avgCancelRatio = 0;
         double avgLatencyUs = 0;
         double avgTimeAtBestRatio = 0;
-        uint32_t totalOrders = 0;
+        uint32_t totalOrders = 0;          ///< legs
         uint32_t totalFills = 0;
-        uint32_t totalCancels = 0;
+        uint32_t totalCancels = 0;         ///< legs
         uint32_t totalRejects = 0;
         uint32_t totalSwitches = 0;
+        uint32_t totalPhysicalRequests = 0;   ///< P1-6: requests
+        uint32_t totalPhysicalCancels = 0;
     };
     SessionSummary getSessionSummary() const;
 

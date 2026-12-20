@@ -24,6 +24,10 @@ namespace wt_option {
 struct CancelSweepResult {
     std::vector<uint32_t> sentLocalIds;
     uint32_t requestCount = 0;
+    /// P1-6 (2026-12-20): ids whose pair attribution was unknown, so they
+    /// were counted one-by-one.  requestCount is then an UPPER BOUND for a
+    /// native quote pair whose registry record was missing.
+    uint32_t unpairedFallback = 0;
 };
 
 class OrderGateway {
@@ -78,6 +82,15 @@ public:
 
     void setStyleResolver(StyleFn fn) { m_styleFn = std::move(fn); }
 
+    /// P1-6 (2026-12-20): report PHYSICAL submit requests.  The gateway is the
+    /// only place that knows how many requests a call actually issued: a
+    /// native quote insert is ONE request that yields two legs, while a
+    /// BuySell split is one request per leg, and an action-rule split can turn
+    /// one submitOrder into several.  Cancels are counted by the OQM instead —
+    /// it owns the contract attribution for a localid.
+    using SubmitReporter = std::function<void(const std::string& code, uint32_t requests)>;
+    void setSubmitReporter(SubmitReporter fn) { m_submitFn = std::move(fn); }
+
     bool ready() const {
         return static_cast<bool>(m_handlers.submitQuote)
             && static_cast<bool>(m_handlers.submitOrder)
@@ -93,7 +106,10 @@ public:
         if (sendStyle(code) == SendStyle::Paired) {
             if (!m_handlers.submitQuote)
                 return {0, 0};
-            return m_handlers.submitQuote(code, bidP, bidQ, askP, askQ);
+            auto ids = m_handlers.submitQuote(code, bidP, bidQ, askP, askQ);
+            // ONE physical quote request, however many legs it produced.
+            if (ids.first != 0 || ids.second != 0) reportSubmit(code, 1);
+            return ids;
         }
 
         // Split into independent order legs.  A single-sided quote insert
@@ -103,11 +119,13 @@ public:
         if (bidQ > 0 && bidP > 0 && m_handlers.submitOrder) {
             auto ids = m_handlers.submitOrder(code, true, bidP, bidQ);
             reportIssued(code, true, bidP, bidQ, ids);   // T3.5: no ghost ids
+            reportSubmit(code, (uint32_t)ids.size());    // P1-6: one request per order
             bidId = ids.empty() ? 0 : ids[0];
         }
         if (askQ > 0 && askP > 0 && m_handlers.submitOrder) {
             auto ids = m_handlers.submitOrder(code, false, askP, askQ);
             reportIssued(code, false, askP, askQ, ids);  // T3.5
+            reportSubmit(code, (uint32_t)ids.size());
             askId = ids.empty() ? 0 : ids[0];
         }
         return {bidId, askId};
@@ -120,13 +138,16 @@ public:
         if (qty == 0 || price <= 0 || !m_handlers.submitOrder) return 0;
         auto ids = m_handlers.submitOrder(code, isBuy, price, qty);
         reportIssued(code, isBuy, price, qty, ids);   // T3.5: no ghost ids
+        reportSubmit(code, (uint32_t)ids.size());     // P1-6
         return ids.empty() ? 0 : ids[0];
     }
 
     std::vector<uint32_t> submitOrder(const std::string& code, bool isBuy,
                                       double price, uint32_t qty) const {
         if (!m_handlers.submitOrder) return {};
-        return m_handlers.submitOrder(code, isBuy, price, qty);
+        auto ids = m_handlers.submitOrder(code, isBuy, price, qty);
+        reportSubmit(code, (uint32_t)ids.size());   // P1-6
+        return ids;
     }
 
     bool cancelOrder(uint32_t localid) const {
@@ -160,8 +181,12 @@ private:
         // route a futures contract into the quote API.
         return m_styleFn ? m_styleFn(code) : SendStyle::BuySell;
     }
+    void reportSubmit(const std::string& code, uint32_t requests) const {
+        if (m_submitFn && requests > 0) m_submitFn(code, requests);
+    }
     Handlers m_handlers;
     StyleFn m_styleFn;
+    SubmitReporter m_submitFn;
 };
 
 using OrderGatewayPtr = std::shared_ptr<OrderGateway>;

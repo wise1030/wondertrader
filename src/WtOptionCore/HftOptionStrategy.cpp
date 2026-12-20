@@ -1499,6 +1499,14 @@ void HftOptionStrategy::setupPricer()
             ? wt_option::OrderGateway::SendStyle::Paired
             : wt_option::OrderGateway::SendStyle::BuySell;
     });
+    // P1-6 (2026-12-20): physical submit requests are counted where the
+    // routing decision is actually taken (native quote = 1 request for two
+    // legs; BuySell split = 1 per leg).  Cancels are counted by the OQM, which
+    // owns the contract attribution for a localid.
+    _orderGateway->setSubmitReporter([this](const std::string& code, uint32_t requests) {
+        for (uint32_t i = 0; i < requests; ++i)
+            _quoteStats.onPhysicalRequest(code);
+    });
     _otg->setOrderGateway(_orderGateway);
     _otg->setTimeFn([this]() {
         return _timeService.nowSeconds(_ctx);
@@ -5155,6 +5163,26 @@ bool HftOptionStrategy::executeCancelQuote(uint32_t localid)
     return _ctx->stra_cancel_quote(localid);
 }
 
+uint32_t HftOptionStrategy::countSweepRequests(
+    const std::vector<uint32_t>& ids,
+    const std::function<uint64_t(uint32_t)>& pairKeyOf,
+    uint32_t* fallbackCount)
+{
+    std::unordered_set<uint64_t> countedPairs;
+    uint32_t n = 0, fallback = 0;
+    for (uint32_t id : ids) {
+        const uint64_t pk = pairKeyOf ? pairKeyOf(id) : 0;
+        if (pk != 0) {
+            if (countedPairs.insert(pk).second) ++n;   // one request per pair
+        } else {
+            ++n;
+            ++fallback;   // unknown attribution — upper bound
+        }
+    }
+    if (fallbackCount) *fallbackCount = fallback;
+    return n;
+}
+
 wt_option::CancelSweepResult HftOptionStrategy::executeCancelSweep(
     const std::string& code)
 {
@@ -5165,15 +5193,25 @@ wt_option::CancelSweepResult HftOptionStrategy::executeCancelSweep(
     result.sentLocalIds = _ctx->stra_cancel_all(code.c_str());
     // Adapter returns legs only when their physical request was sent. A native
     // quote pair therefore contributes both legs for ONE physical request.
-    std::unordered_set<uint64_t> countedPairs;
-    for (uint32_t id : result.sentLocalIds) {
-        const auto* rec = _orderRegistry.get(id);
-        if (rec != nullptr && rec->pairKey != 0) {
-            if (countedPairs.insert(rec->pairKey).second)
-                ++result.requestCount;
-        } else {
-            ++result.requestCount;
-        }
+    // P1-6: the pair attribution comes from the Registry, which is NOT
+    // guaranteed to know every id (restart / late registration); those ids are
+    // counted individually and reported, so an inflated day-cancel mirror is at
+    // least visible.  The real fix is a requestCount returned by the adapter's
+    // cancelAll — framework side, out of scope here.
+    result.requestCount = countSweepRequests(result.sentLocalIds,
+        [this](uint32_t id) -> uint64_t {
+            const auto* rec = _orderRegistry.get(id);
+            return rec != nullptr ? rec->pairKey : 0;
+        }, &result.unpairedFallback);
+    if (result.unpairedFallback > 0) {
+        static std::atomic<uint64_t> s_fallbackWarns{0};
+        const uint64_t n = ++s_fallbackWarns;
+        if (n <= 20 || n % 100 == 0)
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "cancelAll sweep {}: {} of {} sent ids have no pair attribution — "
+                "requestCount={} is an UPPER bound (count={})",
+                code, result.unpairedFallback, result.sentLocalIds.size(),
+                result.requestCount, n);
     }
     return result;
 }

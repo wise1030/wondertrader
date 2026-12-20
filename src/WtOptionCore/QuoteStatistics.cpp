@@ -167,6 +167,8 @@ void QuoteStats::onOrderSent() { _ordersSent++; }
 void QuoteStats::onFill()      { _fills++; }
 void QuoteStats::onCancel()    { _cancels++; }
 void QuoteStats::onReject()    { _rejects++; }
+void QuoteStats::onPhysicalRequest() { _physicalRequests++; }
+void QuoteStats::onPhysicalCancel()  { _physicalCancels++; }
 
 void QuoteStats::onQuoteLatency(uint64_t latencyUs) {
     if (latencyUs == 0) return;
@@ -193,6 +195,8 @@ QuoteStatsResult QuoteStats::getResult() const {
     r.fills = _fills;
     r.cancels = _cancels;
     r.rejects = _rejects;
+    r.physicalRequests = _physicalRequests;
+    r.physicalCancels = _physicalCancels;
     r.fillRatio = (_ordersSent > 0) ? (double)_fills / _ordersSent : 0.0;
     r.cancelRatio = (_ordersSent > 0) ? (double)_cancels / _ordersSent : 0.0;
 
@@ -215,7 +219,8 @@ std::string QuoteStats::formatString() const {
     snprintf(buf, sizeof(buf),
         "bilateral=%lus/%lus ratio=%.1f%% switches=%u "
         "spread=%.2fticks(smpl=%lu) "
-        "orders=%u fills=%u cancels=%u rejects=%u "
+        "legs orders=%u fills=%u cancels=%u rejects=%u "
+        "physical req=%u cancels=%u "
         "fillRatio=%.1f%% cancelRatio=%.1f%% "
         "latency avg=%luus max=%luus "
         "atBest=%.1f%%",
@@ -226,6 +231,7 @@ std::string QuoteStats::formatString() const {
         r.avgSpreadTicks,
         (unsigned long)r.spreadSampleCount,
         r.ordersSent, r.fills, r.cancels, r.rejects,
+        r.physicalRequests, r.physicalCancels,
         r.fillRatio * 100.0, r.cancelRatio * 100.0,
         (unsigned long)r.avgLatencyUs,
         (unsigned long)r.maxLatencyUs,
@@ -271,12 +277,14 @@ void QuoteStatistics::onSessionEnd() {
     WTSLogger::log_by_cat("om_quote", LL_INFO,
         "QuoteStatistics session {} summary: codes={} bilateralRatio={:.1f}% "
         "spread={:.2f}ticks fillRatio={:.1f}% cancelRatio={:.1f}% "
-        "avgLatency={}us orders={} fills={} cancels={} rejects={} switches={}",
+        "avgLatency={}us legs(orders={} fills={} cancels={} rejects={}) "
+        "physical(req={} cancels={}) switches={}",
         summary.date, summary.totalCodes, summary.avgBilateralRatio * 100,
         summary.avgSpreadTicks, summary.avgFillRatio * 100,
         summary.avgCancelRatio * 100, (uint64_t)summary.avgLatencyUs,
         summary.totalOrders, summary.totalFills, summary.totalCancels,
-        summary.totalRejects, summary.totalSwitches);
+        summary.totalRejects, summary.totalPhysicalRequests,
+        summary.totalPhysicalCancels, summary.totalSwitches);
 }
 
 QuoteStats& QuoteStatistics::getOrCreate(const std::string& code) {
@@ -315,6 +323,18 @@ void QuoteStatistics::onReject(const std::string& code) {
     _countersDirty = true;   // P1 batch-3.3
     maybePersist();
     getOrCreate(code).onReject();
+}
+
+void QuoteStatistics::onPhysicalRequest(const std::string& code) {
+    _countersDirty = true;   // P1-6: persisted alongside the leg counters
+    maybePersist();
+    getOrCreate(code).onPhysicalRequest();
+}
+
+void QuoteStatistics::onPhysicalCancel(const std::string& code) {
+    _countersDirty = true;
+    maybePersist();
+    getOrCreate(code).onPhysicalCancel();
 }
 
 void QuoteStatistics::onQuoteLatency(const std::string& code, uint64_t latencyUs) {
@@ -362,6 +382,8 @@ QuoteStatsResult QuoteStatistics::getAggregate(const std::vector<std::string>& c
         agg.fills += s.fills;
         agg.cancels += s.cancels;
         agg.rejects += s.rejects;
+        agg.physicalRequests += s.physicalRequests;
+        agg.physicalCancels += s.physicalCancels;
 
         agg.avgLatencyUs += s.avgLatencyUs * s.latencySampleCount;
         agg.latencySampleCount += s.latencySampleCount;
@@ -404,6 +426,8 @@ QuoteStatistics::SessionSummary QuoteStatistics::getSessionSummary() const {
         summary.totalCancels += s.cancels;
         summary.totalRejects += s.rejects;
         summary.totalSwitches += s.bilateralSwitchCount;
+        summary.totalPhysicalRequests += s.physicalRequests;
+        summary.totalPhysicalCancels += s.physicalCancels;
 
         sumBilateralRatio += s.bilateralRatio;
         sumSpread += s.avgSpreadTicks;
@@ -447,7 +471,7 @@ bool QuoteStatistics::loadFromDisk(uint32_t date) {
     size_t restored = 0;
     while (std::getline(in, line)) {
         std::stringstream ss(line);
-        std::string code, o, f, c, r;
+        std::string code, o, f, c, r, pr, pc;
         if (!std::getline(ss, code, ',')) continue;
         if (!std::getline(ss, o, ',')) continue;
         if (!std::getline(ss, f, ',')) continue;
@@ -456,6 +480,15 @@ bool QuoteStatistics::loadFromDisk(uint32_t date) {
         auto& st = getOrCreate(code);
         st.restoreCounters((uint32_t)std::stoul(o), (uint32_t)std::stoul(f),
                            (uint32_t)std::stoul(c), (uint32_t)std::stoul(r));
+        // P1-6: physical counters are OPTIONAL trailing columns — files
+        // written before this change simply restore 0.  Parsed defensively:
+        // a torn trailing column must not throw out of the restore path.
+        if (std::getline(ss, pr, ',') && std::getline(ss, pc, ',')) {
+            uint32_t req = 0, canc = 0;
+            try { req = (uint32_t)std::stoul(pr); canc = (uint32_t)std::stoul(pc); }
+            catch (...) { req = 0; canc = 0; }
+            st.restorePhysicalCounters(req, canc);
+        }
         ++restored;
     }
     WTSLogger::log_by_cat("om_quote", LL_INFO,
@@ -471,7 +504,8 @@ void QuoteStatistics::persistToDisk() {
     for (const auto& [code, st] : m_stats) {
         auto r = st.getResult();
         out << code << ',' << r.ordersSent << ',' << r.fills << ','
-            << r.cancels << ',' << r.rejects << "\n";
+            << r.cancels << ',' << r.rejects << ','
+            << r.physicalRequests << ',' << r.physicalCancels << "\n";
     }
     _countersDirty = false;
     _lastPersistSec = qs_nowSec();

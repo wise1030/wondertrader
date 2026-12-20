@@ -3697,6 +3697,115 @@ void test_all_expiries_silent_watchdog() {
 }
 
 // ============================================================================
+// P1-6 (2026-12-20): leg vs PHYSICAL request accounting.
+//  - QuoteStatistics keeps leg counters (ack-driven) and adds physical
+//    request counters (send-driven).
+//  - OrderGateway reports how many requests a submit actually issued.
+//  - executeCancelSweep's pair dedup is a pure function that reports how many
+//    ids had no pair attribution (requestCount is then an upper bound).
+//  - The cancel watchdog's retry is a physical request and must count toward
+//    the day mirror (it used to be skipped).
+// ============================================================================
+void test_p16_physical_request_accounting() {
+    std::cout << "=== test_p16_physical_request_accounting ===" << std::endl;
+    using HOS = ::HftOptionStrategy;
+
+    // --- sweep pair dedup + fallback reporting ---
+    {
+        std::vector<uint32_t> ids = {10, 11, 20, 30};
+        uint32_t fallback = 0;
+        // 10/11 share pair 7 (one request), 20 has pair 8, 30 is unknown
+        auto n = HOS::countSweepRequests(ids, [](uint32_t id) -> uint64_t {
+            return id == 10 || id == 11 ? 7 : (id == 20 ? 8 : 0);
+        }, &fallback);
+        ASSERT_EQ(n, 3u);          // pair7 + pair8 + unpaired 30
+        ASSERT_EQ(fallback, 1u);
+        // no resolver at all -> every id is unpaired
+        n = HOS::countSweepRequests(ids, nullptr, &fallback);
+        ASSERT_EQ(n, 4u);
+        ASSERT_EQ(fallback, 4u);
+    }
+
+    // --- QuoteStatistics: legs and physical requests are separate ---
+    {
+        QuoteStatistics qs;
+        qs.onOrderSent("C1");
+        qs.onOrderSent("C1");        // two legs of ONE native quote
+        qs.onPhysicalRequest("C1");  // one physical request
+        qs.onCancel("C1");
+        qs.onCancel("C1");
+        qs.onPhysicalCancel("C1");
+        auto s = qs.getStats("C1");
+        ASSERT_EQ(s.ordersSent, 2u);
+        ASSERT_EQ(s.cancels, 2u);
+        ASSERT_EQ(s.physicalRequests, 1u);
+        ASSERT_EQ(s.physicalCancels, 1u);
+    }
+
+    // --- OrderGateway reports the physical request count ---
+    {
+        uint32_t reported = 0;
+        OrderGateway::SendStyle style = OrderGateway::SendStyle::Paired;
+        OrderGateway gw(OrderGateway::Handlers{
+            [](const std::string&, double, uint32_t, double, uint32_t) {
+                return std::make_pair(1u, 2u);
+            },
+            [](const std::string&, bool, double, uint32_t) -> std::vector<uint32_t> {
+                return {5, 6};     // one call, two orders (action-rule split)
+            },
+            [](uint32_t) { return true; },
+            [](uint32_t) { return true; },
+            [](const std::string&) { return CancelSweepResult{}; }
+        });
+        gw.setStyleResolver([&](const std::string&) { return style; });
+        gw.setSubmitReporter([&](const std::string&, uint32_t n) { reported += n; });
+
+        gw.submitQuote("X", 1.0, 1, 2.0, 1);      // native quote: ONE request
+        ASSERT_EQ(reported, 1u);
+        style = OrderGateway::SendStyle::BuySell;
+        gw.submitQuote("X", 1.0, 1, 2.0, 1);      // split: one request per order
+        ASSERT_EQ(reported, 5u);                   // 1 + 2 legs * 2 ids each
+        reported = 0;
+        gw.submitOrder("X", true, 1.0, 1);         // 2 ids -> 2 requests
+        ASSERT_EQ(reported, 2u);
+    }
+
+    // --- OQM: the watchdog retry counts toward the day cancel mirror ---
+    {
+        OptionQuoteManager::Config cfg;
+        cfg.wait_for_cancels = true;
+        cfg.cancel_ack_timeout_ms = 500;
+        cfg.cancel_max_retries = 3;
+        cfg.cancel_retry_backoff = 1.0;
+        cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+        OptionQuoteManager oqm("ct", cfg);
+        uint32_t nextId = 700;
+        oqm.setSendSingleFn([&](bool, double, uint32_t) { return nextId++; });
+        oqm.setCancelOrderFn([](uint32_t) { return true; });
+        oqm.setCancelRetryFn([](uint32_t) { return true; });
+        oqm.setCancelAllFn([]() { return CancelSweepResult{}; });
+        double now = 0.0;
+        oqm.setGetTimeFn([&] { return now; });
+        oqm.setActive(true);
+
+        MultiMarket mm;
+        mm.setBest(0, PriceSize(50.0, 1));
+        mm.setBest(1, PriceSize(51.0, 1));
+        oqm.updateOrders(mm, false);
+        oqm.onOrderStatusChange(700, true, 1, 1, 50.0, false);
+        oqm.onOrderStatusChange(701, false, 1, 1, 51.0, false);
+        MultiMarket empty;
+        oqm.updateOrders(empty, false);
+        ASSERT_EQ(oqm.getNumCancel(), 2);      // first attempts
+        now = 0.6;  oqm.scanCancelTimeouts(now);
+        now = 1.2;  oqm.scanCancelTimeouts(now);   // retry #1 on both legs
+        ASSERT_EQ(oqm.getNumCancel(), 4);      // retries are physical requests
+    }
+
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
 // P0/P1 fixes (audit 2026-11-18) — regression tests
 // ============================================================================
 
@@ -5257,6 +5366,7 @@ int main() {
     test_multi_expiry_underlying_isolation();
     test_expiry_intraday_fraction_sim_clock();
     test_session_quotable_zone();
+    test_p16_physical_request_accounting();
     test_all_expiries_silent_watchdog();
     test_position_sync_updates_option_risk();
     test_dynamic_otg_wiring();

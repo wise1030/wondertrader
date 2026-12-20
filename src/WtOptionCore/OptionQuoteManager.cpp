@@ -1342,16 +1342,21 @@ bool OptionQuoteManager::sendCancelById(uint32_t localid) {
         // requests. Confirm-time counting let in-flight acks jump past the
         // daily cap (P.86000 hit 684 vs the 470 gate on 11-30).
         m_numCancel++;
+        if (m_quoteStats) m_quoteStats->onPhysicalCancel(m_code);   // P1-6
     }
     return sent;
 }
 
 bool OptionQuoteManager::sendCancelRetry(uint32_t localid)
 {
-    if (m_cancelRetry)
-        return m_cancelRetry(localid);
-    // Test/legacy wiring fallback. Production wires the explicit retry seam.
-    return m_cancelOrder && m_cancelOrder(localid);
+    const bool sent = m_cancelRetry ? m_cancelRetry(localid)
+        // Test/legacy wiring fallback. Production wires the explicit retry seam.
+        : (m_cancelOrder && m_cancelOrder(localid));
+    // P1-6: a retry IS a new physical request (the Adapter's retry endpoint
+    // opens the next attempt explicitly).  m_numCancel stays owned by the
+    // callers — cancelQuotePair counts the pair attempt itself.
+    if (sent && m_quoteStats) m_quoteStats->onPhysicalCancel(m_code);
+    return sent;
 }
 
 int32_t OptionQuoteManager::cancelQuotePair(uint64_t pairKey, bool forceRetry)
@@ -1370,6 +1375,10 @@ int32_t OptionQuoteManager::cancelQuotePair(uint64_t pairKey, bool forceRetry)
     const uint32_t representative = !pair.bidTerminal ? pair.bidId : pair.askId;
     const bool sent = forceRetry ? sendCancelRetry(representative)
                                  : (m_cancelOrder && m_cancelOrder(representative));
+    // P1-6: the non-retry branch sends one quoteAction directly (sendCancelRetry
+    // already reported the retry branch).
+    if (sent && !forceRetry && m_quoteStats)
+        m_quoteStats->onPhysicalCancel(m_code);
     const double now = m_getTime ? m_getTime() : 0;
     if (!sent) {
         pair.cancelInFlight = false;
@@ -1522,6 +1531,11 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
                 ++o.cancelRetry;
                 o.cancelSentTime = now;
                 const bool sent = sendCancelRetry(o.localid);
+                // P1-6 (2026-12-20): the watchdog retry is a NEW physical
+                // request — the day mirror counted the first attempt in
+                // sendCancelById but never these, so the exchange cancel cap
+                // was under-counted by every retry.
+                if (sent) ++m_numCancel;
                 WTSLogger::log_by_cat("om_quote", LL_WARN,
                     "OQM: {} cancel ack timeout (base {:.0f}ms, wait {:.0f}ms), "
                     "retry #{}/{} id={} sent={}",
@@ -1616,6 +1630,10 @@ uint32_t OptionQuoteManager::sendCancelAll() {
     // sent IDs for one quoteAction; ordinary partial success is represented by
     // exactly the IDs returned by the gateway.
     m_numCancel += static_cast<int32_t>(result.requestCount);
+    // P1-6: one physical cancel per request the sweep actually issued.
+    if (m_quoteStats)
+        for (uint32_t i = 0; i < result.requestCount; ++i)
+            m_quoteStats->onPhysicalCancel(m_code);
     rebuildOrderMarketTracker();
     WTSLogger::log_by_cat("om_quote", LL_WARN,
         "OQM: {} cancelAll sweep issued, {} local legs presumed-dead, "

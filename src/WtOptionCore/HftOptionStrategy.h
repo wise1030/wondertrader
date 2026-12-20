@@ -152,6 +152,16 @@ public:
     /// P1-4: an empty chain is not "silent" (nothing to quote yet).
     static bool isChainSilent(size_t total, size_t live) { return total > 0 && live == 0; }
 
+    /// P1-6 (2026-12-20): physical-request count for a sweep id list.  A
+    /// native quote pair contributes ONE request for both legs; an id whose
+    /// pair attribution is unknown (missing registry record — restart, late
+    /// registration, foreign id) cannot be paired and is counted individually
+    /// (an UPPER BOUND), reported through fallbackCount so the estimate stays
+    /// observable.  Pure — unit tested.
+    static uint32_t countSweepRequests(const std::vector<uint32_t>& ids,
+                                       const std::function<uint64_t(uint32_t)>& pairKeyOf,
+                                       uint32_t* fallbackCount);
+
     // Expiry configs (public: unit-tested derive helper + per-expiry UI reads)
     struct ExpiryConfig {
         bool enable = true;
