@@ -4,7 +4,7 @@
 //   * unresolved records are skipped (never streak breakers) when counting newest-first;
 //   * adverse = post-fill mid moved against the fill (buy: mid < fillPx; sell: mid > fillPx);
 //   * one-way market prints executed AT mid are NOT cross-compared against each other.
-#include "../Signals/RiskSignals.h"
+#include "Signals/RiskSignals.h"
 #include <iostream>
 #include <cstdlib>
 

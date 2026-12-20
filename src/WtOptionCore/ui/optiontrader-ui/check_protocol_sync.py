@@ -16,9 +16,10 @@ import os
 import re
 import sys
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-BUILDER = os.path.join(_ROOT, "src/WtOptionCore/UiSnapshotBuilder.cpp")
-TYPES = os.path.join(_ROOT, "ui/optiontrader-ui/frontend/src/types.ts")
+_UI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_UI_APP = os.path.dirname(os.path.abspath(__file__))
+BUILDER = os.path.join(_UI_DIR, "UiSnapshotBuilder.cpp")
+TYPES = os.path.join(_UI_APP, "frontend", "src", "types.ts")
 
 # 后端帧里由 middleware/策略注入而非 builder 直写的字段(白名单)
 BACKEND_INJECTED = {"snapshotAgeMs", "type"}

@@ -1,5 +1,5 @@
 #include "SyntheticFutureScanner.h"
-#include "../ExpiryData.h"
+#include "ExpiryData.h"
 #include <cmath>
 
 namespace wt_option {

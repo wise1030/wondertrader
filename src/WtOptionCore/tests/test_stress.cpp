@@ -1,5 +1,5 @@
 // Phase 2: scenario stress analyzer acceptance.
-#include "../AsyncStress.h"
+#include "AsyncStress.h"
 #include <iostream>
 #include <cmath>
 #include <cstdlib>

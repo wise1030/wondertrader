@@ -1,6 +1,6 @@
 #include "ButterflyScanner.h"
-#include "../OptionGrid.h"
-#include "../StrikeData.h"
+#include "OptionGrid.h"
+#include "StrikeData.h"
 #include <cmath>
 
 namespace wt_option {

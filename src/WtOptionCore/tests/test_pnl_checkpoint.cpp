@@ -7,7 +7,7 @@
  *  3. Both corrupt → explicit loss (empty map), no crash.
  *  4. No leftover .tmp after a successful write; backup file exists.
  */
-#include "../PnlCheckpoint.h"
+#include "PnlCheckpoint.h"
 
 #include <cstdio>
 #include <iostream>

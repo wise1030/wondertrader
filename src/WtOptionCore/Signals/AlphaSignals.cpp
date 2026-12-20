@@ -1,10 +1,10 @@
 #include "AlphaSignals.h"
 #include "SignalFactory.h"
 #include "WTSVariant.hpp"
-#include "../OptionData.h"
-#include "../ExpiryData.h"
-#include "../OptionGrid.h"
-#include "../StrikeData.h"
+#include "OptionData.h"
+#include "ExpiryData.h"
+#include "OptionGrid.h"
+#include "StrikeData.h"
 #include <cmath>
 
 USING_NS_WTP;

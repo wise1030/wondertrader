@@ -4,9 +4,9 @@
  */
 #pragma once
 #include "IScanModule.h"
-#include "../OptionData.h"
-#include "../OptionValues.h"
-#include "../optioncoretypes.h"
+#include "OptionData.h"
+#include "OptionValues.h"
+#include "optioncoretypes.h"
 #include <string>
 #include <memory>
 

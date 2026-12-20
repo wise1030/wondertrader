@@ -1,7 +1,7 @@
 // Batch 3 (hot-params-alignment-plan-20261128.md §D-3/§E): hot_params.json
 // v2 encode/decode round-trip + v1 backward compatibility — pure functions
 // in hotparam:: (header-only), exercised without a strategy instance.
-#include "../HotParamStore.h"
+#include "HotParamStore.h"
 #include <iostream>
 #include <cstdlib>
 

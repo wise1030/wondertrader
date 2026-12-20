@@ -9,12 +9,12 @@
  *     created by config type with zero factory edits.
  *  3. SignalFactory loads AtmSigSignal with params from config.
  */
-#include "../Signals/DirectionPredictor.h"
-#include "../Signals/LinearComboDirectionPredictor.h"
-#include "../Signals/SignalFactory.h"
-#include "../Signals/AlphaSignals.h"
-#include "../SignalHost.h"
-#include "../Sha256.h"
+#include "Signals/DirectionPredictor.h"
+#include "Signals/LinearComboDirectionPredictor.h"
+#include "Signals/SignalFactory.h"
+#include "Signals/AlphaSignals.h"
+#include "SignalHost.h"
+#include "Sha256.h"
 #include "WTSVariant.hpp"
 #include <fstream>
 #include <iostream>

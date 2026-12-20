@@ -8,9 +8,9 @@
  *     stock defaults → explicit overrides, and find-only non-materializing).
  *  3. ParseDiagnostics surfaces unknown & deprecated keys.
  */
-#include "../PricerConfigLoader.h"
-#include "../OptionGrid.h"
-#include "../Signals/AlphaMode.h"
+#include "PricerConfigLoader.h"
+#include "OptionGrid.h"
+#include "Signals/AlphaMode.h"
 #include <iostream>
 #include <cstdlib>
 #include <cmath>

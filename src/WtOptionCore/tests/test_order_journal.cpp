@@ -2,7 +2,7 @@
  * \file test_order_journal.cpp
  * \brief P0-3: OrderJournal write/read round-trip + reconcile view.
  */
-#include "../OrderJournal.h"
+#include "OrderJournal.h"
 #include <cstdio>
 #include <iostream>
 #include <string>

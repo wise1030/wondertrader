@@ -12,76 +12,76 @@ set(OPTION_CORE_SOURCES
     HftOptionStrategy.cpp
     HftOptionStraFact.cpp
     AbiVersion.cpp
-    OptionAsyncEventProcessor.cpp
-    OptionScanCoordinator.cpp
-    OptionHedgeCoordinator.cpp
-    OptionConfigLoader.cpp
-    OptionExpiryLifecycle.cpp
-    OptionCommandHandlers.cpp
-    ParamRegistry.cpp
-    IHedgeExecuteUnit.cpp
+    core/OptionAsyncEventProcessor.cpp
+    core/OptionScanCoordinator.cpp
+    trading/OptionHedgeCoordinator.cpp
+    config/OptionConfigLoader.cpp
+    data/OptionExpiryLifecycle.cpp
+    core/OptionCommandHandlers.cpp
+    config/ParamRegistry.cpp
+    trading/IHedgeExecuteUnit.cpp
 
-    # Math
-    OptionGreeks.cpp
-    BlackCalc.cpp
-    StrikeData.cpp
-    BlackImpliedCalculator.cpp
+    # Greeks & Black pricing math
+    data/OptionGreeks.cpp
+    pricing/BlackCalc.cpp
+    data/StrikeData.cpp
+    pricing/BlackImpliedCalculator.cpp
 
     # Data
-    ExpiryData.cpp
-    OptionData.cpp
-    OptionRiskData.cpp
-    OptionExpiryGreeks.cpp
-    OptionGrid.cpp
-    OptionTradingGrid.cpp
+    data/ExpiryData.cpp
+    data/OptionData.cpp
+    data/OptionRiskData.cpp
+    data/OptionExpiryGreeks.cpp
+    data/OptionGrid.cpp
+    trading/OptionTradingGrid.cpp
 
     # Pricing
-    OptionPricer2.cpp
-    CompositeOptionPricer.cpp
-    PricerConfigLoader.cpp
-    OqmConfigLoader.cpp
-    StrategyComposer.cpp
+    pricing/OptionPricer2.cpp
+    pricing/CompositeOptionPricer.cpp
+    config/PricerConfigLoader.cpp
+    config/OqmConfigLoader.cpp
+    core/StrategyComposer.cpp
     Scanners/ScannerConfigLoader.cpp
-    GammaScalpOptionPricer.cpp
+    pricing/GammaScalpOptionPricer.cpp
 
     # Vol curves (GSL replaced by WLS3)
-    LinearVolCurve.cpp
-    GvvVolCurve.cpp
-    PeriodicCurveFitter.cpp
-    PowerVolCurve.cpp
+    vol/LinearVolCurve.cpp
+    vol/GvvVolCurve.cpp
+    pricing/PeriodicCurveFitter.cpp
+    vol/PowerVolCurve.cpp
 
-    # Strike grids (quantbox optioncore absorption, R3)
-    StrikeFinders.cpp
+    # Strike finders / grids (data)
+    data/StrikeFinders.cpp
 
     # Risk + Trading data
-    OptionRisk.cpp
-    StressAnalyzer.cpp
-    OptionTradingData.cpp
-    UnderlyingTradingData.cpp
+    risk/OptionRisk.cpp
+    pricing/StressAnalyzer.cpp
+    data/OptionTradingData.cpp
+    data/UnderlyingTradingData.cpp
 
-    # PnL
-    PnlTracker.cpp
+    # PnL (risk accounting)
+    risk/PnlTracker.cpp
 
     # Quote statistics
-    QuoteStatistics.cpp
+    quote/QuoteStatistics.cpp
 
     # B7: Attribute publishing for monitoring
-    AttributePublisher.cpp
+    quote/AttributePublisher.cpp
 
     # P1 UI bridge (JSON Lines over loopback TCP; design 2026-11-16 v2.1)
-    UiBridge.cpp
-    UiSnapshotBuilder.cpp
+    ui/UiBridge.cpp
+    ui/UiSnapshotBuilder.cpp
 
     # B9: Expiration simulator
-    ExpirationSimulator.cpp
+    pricing/ExpirationSimulator.cpp
 
     # B10: Option value writer
-    OptionValueWriter.cpp
+    data/OptionValueWriter.cpp
 
     # Execution scheduling
-    ControllableTradingGrid.cpp
-    OptionQuoteManager.cpp
-    check_markets.cpp
+    trading/ControllableTradingGrid.cpp
+    quote/OptionQuoteManager.cpp
+    core/check_markets.cpp
 
     # Scanners
     Scanners/MMScanner.cpp
@@ -98,9 +98,9 @@ set(OPTION_CORE_SOURCES
     Scanners/IScanModule.cpp
 
     # Combo order execution (multi-leg scanner orders)
-    ComboOrders.cpp
-    OptionOrder.cpp
-    BaseOrder.cpp
+    trading/ComboOrders.cpp
+    trading/OptionOrder.cpp
+    trading/BaseOrder.cpp
 
     # Signals
     Signals/SignalFactory.cpp
@@ -111,73 +111,73 @@ set(OPTION_CORE_SOURCES
     Signals/RiskSignals.cpp
 
     # Enhancement modules (borrowed from quantbox)
-    RiskFilterChain.cpp
-    PositionOffsetMgr.cpp
-    PositionGuard.cpp
-    FillPriceChecker.cpp
-    RiskLimitsEx.cpp
+    risk/RiskFilterChain.cpp
+    risk/PositionOffsetMgr.cpp
+    risk/PositionGuard.cpp
+    risk/FillPriceChecker.cpp
+    risk/RiskLimitsEx.cpp
 )
 
 set(OPTION_CORE_HEADERS
     HftOptionStrategy.h
     WtOptionCoreVersion.h
-    OptionScanCoordinator.h
-    OptionHedgeCoordinator.h
-    OptionExpiryLifecycle.h
-    OptionCommandHandlers.h
-    OptionPricerMode.h
-    OptionAsyncEventProcessor.h
-    OptionTimeService.h
-    OptionConfigLoader.h
-    LatencyHistogram.h
-    SingleFlightTaskRunner.h
-    AsyncVolFitter.h
-    AsyncStress.h
-    OrderGateway.h
-    PositionBook.h
+    core/OptionScanCoordinator.h
+    trading/OptionHedgeCoordinator.h
+    data/OptionExpiryLifecycle.h
+    core/OptionCommandHandlers.h
+    pricing/OptionPricerMode.h
+    core/OptionAsyncEventProcessor.h
+    core/OptionTimeService.h
+    config/OptionConfigLoader.h
+    quote/LatencyHistogram.h
+    core/SingleFlightTaskRunner.h
+    pricing/AsyncVolFitter.h
+    pricing/AsyncStress.h
+    trading/OrderGateway.h
+    trading/PositionBook.h
     optioncoretypes.h
-    OptionGreeks.h
-    BlackCalc.h
-    BlackImpliedCalculator.h
-    OptionValues.h
-    StrikeData.h
-    WLS3.h
-    ExpiryData.h
-    OptionData.h
-    OptionRiskData.h
-    OptionRiskDataListener.h
-    OptionExpiryGreeks.h
-    OptionGrid.h
-    OptionTradingGrid.h
-    OptionQuoteManager.h
-    IOptionGrid.h
-    IOptionGridListener.h
-    IOptionPricer.h
-    OptionPricer2.h
-    IVolCurve.h
-    LinearVolCurve.h
-    GvvVolCurve.h
-    PeriodicCurveFitter.h
-    PowerVolCurve.h
-    IStrikeFinder.h
-    CffexIOStrikeFinder.h
-    DceMOStrikeFinder.h
-    OptionRisk.h
-    StressAnalyzer.h
-    OptionTradingData.h
-    InstrumentTradingDataBase.h
-    UnderlyingTradingData.h
-    ExpiryTradingData.h
-    PnlTracker.h
-    QuoteStatistics.h
-    OptionList.h
-    CompositeOptionPricer.h
-    GammaScalpOptionPricer.h
-    ControllableTradingGrid.h
-    check_markets.h
+    data/OptionGreeks.h
+    pricing/BlackCalc.h
+    pricing/BlackImpliedCalculator.h
+    data/OptionValues.h
+    data/StrikeData.h
+    vol/WLS3.h
+    data/ExpiryData.h
+    data/OptionData.h
+    data/OptionRiskData.h
+    data/OptionRiskDataListener.h
+    data/OptionExpiryGreeks.h
+    data/OptionGrid.h
+    trading/OptionTradingGrid.h
+    quote/OptionQuoteManager.h
+    data/IOptionGrid.h
+    data/IOptionGridListener.h
+    pricing/IOptionPricer.h
+    pricing/OptionPricer2.h
+    vol/IVolCurve.h
+    vol/LinearVolCurve.h
+    vol/GvvVolCurve.h
+    pricing/PeriodicCurveFitter.h
+    vol/PowerVolCurve.h
+    data/IStrikeFinder.h
+    data/CffexIOStrikeFinder.h
+    data/DceMOStrikeFinder.h
+    risk/OptionRisk.h
+    pricing/StressAnalyzer.h
+    data/OptionTradingData.h
+    data/InstrumentTradingDataBase.h
+    data/UnderlyingTradingData.h
+    data/ExpiryTradingData.h
+    risk/PnlTracker.h
+    quote/QuoteStatistics.h
+    data/OptionList.h
+    pricing/CompositeOptionPricer.h
+    pricing/GammaScalpOptionPricer.h
+    trading/ControllableTradingGrid.h
+    core/check_markets.h
     Scanners/IScanModule.h
     Scanners/EdgeScannerBase.h
-    ComboOrders.h
+    trading/ComboOrders.h
     Scanners/MMScanner.h
     Scanners/ButterflyScanner.h
     Scanners/VolSpreadScanner.h
@@ -197,63 +197,71 @@ set(OPTION_CORE_HEADERS
     Signals/RiskSignals.h
 
     # Enhancement modules
-    RiskFilterChain.h
-    PositionOffsetMgr.h
-    PositionGuard.h
-    FillPriceChecker.h
-    RiskLimitsEx.h
-    IssuedOrderRegistry.h
-    CommandBus.h
+    risk/RiskFilterChain.h
+    risk/PositionOffsetMgr.h
+    risk/PositionGuard.h
+    risk/FillPriceChecker.h
+    risk/RiskLimitsEx.h
+    trading/IssuedOrderRegistry.h
+    core/CommandBus.h
 
     # P1 UI bridge
-    UiBridge.h
-    UiSnapshotBuilder.h
-    UiSnapshotView.h
+    ui/UiBridge.h
+    ui/UiSnapshotBuilder.h
+    ui/UiSnapshotView.h
 
     # T7.1 (remediation): public headers added by the 2026-12-10 refactor and
     # the remediation itself were absent from the ABI hash — a stale test
     # binary would not detect a changed .so. Included-by-HftOptionStrategy.h
     # composition headers are part of the ABI surface too.
-    IPricerCapabilities.h
-    StrategyComposer.h
-    ComponentCatalog.h
-    ComponentSchemas.h
-    ConfigValidator.h
-    ConfigDiagnostics.h
-    PricerConfigLoader.h
-    OqmConfigLoader.h
-    ChannelRecoveryController.h
-    QuotePipelineHost.h
-    SignalHost.h
-    PnlCheckpoint.h
-    HotParamStore.h
-    ParamRegistry.h
-    MmMetrics.h
-    Sha256.h
-    PredictionEvaluator.h
+    pricing/IPricerCapabilities.h
+    core/StrategyComposer.h
+    core/ComponentCatalog.h
+    config/ComponentSchemas.h
+    config/ConfigValidator.h
+    config/ConfigDiagnostics.h
+    config/PricerConfigLoader.h
+    config/OqmConfigLoader.h
+    trading/ChannelRecoveryController.h
+    quote/QuotePipelineHost.h
+    core/SignalHost.h
+    risk/PnlCheckpoint.h
+    config/HotParamStore.h
+    config/ParamRegistry.h
+    quote/MmMetrics.h
+    core/Sha256.h
+    pricing/PredictionEvaluator.h
     Signals/LinearComboDirectionPredictor.h
     Signals/LinearModelDirectionPredictor.h
 
     # T7.2 (remediation): transitive closure of the listed headers — every
     # one of these participates in the ABI surface (scripts/check_abi_headers.py
     # guards this list against future additions).
-    AnalysisRecorder.h
-    AttributePublisher.h
-    BaseOrder.h
-    BatchQuoteValidator.h
-    DeltaHedgeExecutor.h
-    ExpirationSimulator.h
-    GarchLiteEstimator.h
-    HedgeController.h
-    IHedgeExecuteUnit.h
-    OptionOrder.h
-    OptionValueWriter.h
-    OrderJournal.h
-    RiskSourceRegistry.h
+    risk/AnalysisRecorder.h
+    quote/AttributePublisher.h
+    trading/BaseOrder.h
+    quote/BatchQuoteValidator.h
+    trading/DeltaHedgeExecutor.h
+    pricing/ExpirationSimulator.h
+    vol/GarchLiteEstimator.h
+    trading/HedgeController.h
+    trading/IHedgeExecuteUnit.h
+    trading/OptionOrder.h
+    data/OptionValueWriter.h
+    trading/OrderJournal.h
+    risk/RiskSourceRegistry.h
     Scanners/ScannerConfigLoader.h
     Signals/TradingIntensity.h
-    TelemetryBus.h
-    TradingState.h
+    core/TelemetryBus.h
+    trading/TradingState.h
+
+    # T7.3 (reorg 2026-12-20): headers that were already part of the ABI
+    # surface (included by HftOptionStrategy.cpp / CompositeOptionPricer.cpp
+    # / ControllableTradingGrid.cpp and by tests) but were absent from this
+    # list, so a changed .so was not detected by a stale test binary.
+    data/ListedStrikeFinder.h
+    quote/QuoteRiskHelpers.h
+    trading/TradingStateArbiter.h
 )
 
 add_library(WtOptionCore SHARED ${OPTION_CORE_SOURCES} ${OPTION_CORE_HEADERS})
@@ -315,8 +323,15 @@ if(NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     target_link_options(WtOptionCore PRIVATE -flto)
 endif()
 
+# Phase-1 reorg (2026-12-20): category sub-directories join the module root on
+# the include path so existing bare-name includes keep resolving after the move.
+set(OPTION_CORE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR})
+foreach(_d config core data pricing quote risk trading ui vol)
+    list(APPEND OPTION_CORE_INCLUDE_DIRS ${CMAKE_CURRENT_SOURCE_DIR}/${_d})
+endforeach()
+
 target_include_directories(WtOptionCore PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${OPTION_CORE_INCLUDE_DIRS}
     ${CMAKE_CURRENT_SOURCE_DIR}/../build_all/compat_inc
     ${INCS}
 )
@@ -506,18 +521,6 @@ target_include_directories(test_uibridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_uibridge COMMAND test_uibridge)
 target_include_directories(test_replay_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-# ABI self-check (P2/§2.8): force-include the startup verifier into every
-# test binary so a stale test binary (public headers changed, .so rebuilt,
-# tests not) aborts at startup with a clear "rebuild tests" message instead
-# of a cryptic ABI failure.  See WtOptionCoreAbiCheck.h.
-get_property(_option_core_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-foreach(_t ${_option_core_targets})
-    if(_t MATCHES "^test_")
-        target_compile_options(${_t} PRIVATE
-            -include ${CMAKE_CURRENT_SOURCE_DIR}/WtOptionCoreAbiCheck.h)
-    endif()
-endforeach()
-
 # Tool: standalone ConfigValidator runner (remediation T0.3 evidence capture,
 # T1.10 golden config validation). Not a test — deliberately NOT add_test'd.
 add_executable(run_config_validator tools/run_config_validator.cpp)
@@ -554,3 +557,31 @@ add_executable(test_hedge_ctx_alloc tests/test_hedge_ctx_alloc.cpp)
 target_link_libraries(test_hedge_ctx_alloc PRIVATE WtOptionCore WTSTools WTSUtils)
 target_include_directories(test_hedge_ctx_alloc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_hedge_ctx_alloc COMMAND test_hedge_ctx_alloc)
+
+# Phase-1 reorg (2026-12-20): every target defined in this directory needs the
+# module root plus the category sub-directories on its include path.  This loop
+# is last on purpose: BUILDSYSTEM_TARGETS only lists targets created so far.
+get_property(_option_core_all_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t ${_option_core_all_targets})
+    if(_t MATCHES "^(test_|run_config_validator)")
+        target_include_directories(${_t} PRIVATE ${OPTION_CORE_INCLUDE_DIRS})
+    endif()
+endforeach()
+
+# ABI self-check (P2/§2.8): force-include the startup verifier into every
+# test binary so a stale test binary (public headers changed, .so rebuilt,
+# tests not) aborts at startup with a clear "rebuild tests" message instead
+# of a cryptic ABI failure.  See WtOptionCoreAbiCheck.h.
+#
+# 2026-12-20: this loop used to sit mid-file.  BUILDSYSTEM_TARGETS only lists
+# the targets created so far, so the five targets defined after it
+# (test_oqm_config_loader, test_quote_pair_lifecycle, test_pnl_checkpoint,
+# test_param_registry, test_hedge_ctx_alloc) silently never got the
+# force-include and were not protected against a stale .so.  Keep it LAST.
+get_property(_option_core_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t ${_option_core_targets})
+    if(_t MATCHES "^test_")
+        target_compile_options(${_t} PRIVATE
+            -include ${CMAKE_CURRENT_SOURCE_DIR}/WtOptionCoreAbiCheck.h)
+    endif()
+endforeach()

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../OptionValues.h"
+#include "OptionValues.h"
 #include "WTSMarcos.h"
 #include <string>
 #include <memory>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ISignal.h"
-#include "../OptionValues.h"
+#include "OptionValues.h"
 #include <string>
 #include <cmath>
 

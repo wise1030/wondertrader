@@ -7,9 +7,9 @@
 
 #pragma once
 
-#include "../optioncoretypes.h"
-#include "../OptionData.h"
-#include "../OptionGrid.h"
+#include "optioncoretypes.h"
+#include "OptionData.h"
+#include "OptionGrid.h"
 #include <memory>
 #include <string>
 #include <map>
