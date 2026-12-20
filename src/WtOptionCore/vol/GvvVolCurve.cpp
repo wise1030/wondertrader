@@ -18,8 +18,8 @@
  * to >= 0 before sqrt.
  */
 #include "GvvVolCurve.h"
-#include "BlackImpliedCalculator.h"  // wt_option::Brent
-#include "OptionData.h"
+#include "pricing/BlackImpliedCalculator.h"  // wt_option::Brent
+#include "data/OptionData.h"
 #include "WTSLogger.h"
 
 #include <iostream>

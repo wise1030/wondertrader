@@ -14,12 +14,12 @@
  * a documented no-op and can be set externally via the engine if needed.
  */
 #include "OptionRisk.h"
-#include "OptionData.h"
-#include "ExpiryData.h"
-#include "OptionExpiryGreeks.h"
-#include "OptionRiskData.h"
-#include "OptionTradingData.h"
-#include "OptionGrid.h"
+#include "data/OptionData.h"
+#include "data/ExpiryData.h"
+#include "data/OptionExpiryGreeks.h"
+#include "data/OptionRiskData.h"
+#include "data/OptionTradingData.h"
+#include "data/OptionGrid.h"
 #include "WTSLogger.h"
 
 #include <memory>

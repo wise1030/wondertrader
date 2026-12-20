@@ -4,8 +4,8 @@
  */
 #pragma once
 #include "IScanModule.h"
-#include "OptionData.h"
-#include "OptionValues.h"
+#include "data/OptionData.h"
+#include "data/OptionValues.h"
 #include "optioncoretypes.h"
 #include <string>
 #include <memory>

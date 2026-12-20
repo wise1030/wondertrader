@@ -1,7 +1,7 @@
 // Lightweight replay-style latency harness.
 // This is not an exchange feed simulator; it measures the local tick→quote
 // update loop over a synthetic option chain and reports latency percentiles.
-#include "LatencyHistogram.h"
+#include "quote/LatencyHistogram.h"
 
 #include <chrono>
 #include <cstdint>

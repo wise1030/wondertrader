@@ -11,8 +11,8 @@
  * defaults to LL_NONE, which would silently swallow ALL validator warnings
  * (the exact "告警不可见" defect tracked in checklist T1.1).
  */
-#include "ConfigValidator.h"
-#include "ComponentSchemas.h"
+#include "config/ConfigValidator.h"
+#include "config/ComponentSchemas.h"
 
 #include <cstdio>
 

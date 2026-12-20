@@ -7,7 +7,7 @@
  *  2. applyParamRange mutates only matching entries and reports misses.
  *  3. addEntry grows the registry; entries() stays read-only.
  */
-#include "ParamRegistry.h"
+#include "config/ParamRegistry.h"
 
 #include <iostream>
 #include <cstdlib>

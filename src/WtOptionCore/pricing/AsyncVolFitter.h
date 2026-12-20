@@ -1,11 +1,11 @@
 #pragma once
 
-#include "IVolCurve.h"
-#include "SingleFlightTaskRunner.h"
+#include "vol/IVolCurve.h"
+#include "core/SingleFlightTaskRunner.h"
 #include "OptionPricer2.h"
-#include "GvvVolCurve.h"
-#include "PowerVolCurve.h"
-#include "LinearVolCurve.h"
+#include "vol/GvvVolCurve.h"
+#include "vol/PowerVolCurve.h"
+#include "vol/LinearVolCurve.h"
 
 #include <algorithm>
 #include <atomic>

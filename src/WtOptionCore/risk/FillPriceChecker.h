@@ -11,7 +11,7 @@
  * explicitly cleared) is unchanged.
  */
 
-#include "IssuedOrderRegistry.h"
+#include "trading/IssuedOrderRegistry.h"
 
 #include <cstdint>
 #include <string>

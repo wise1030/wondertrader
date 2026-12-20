@@ -15,7 +15,7 @@
 #include <vector>
 
 #include "IOptionPricer.h"
-#include "IOptionGridListener.h"
+#include "data/IOptionGridListener.h"
 #include "Signals/AlphaMode.h"
 #include "Signals/ISignal.h"
 

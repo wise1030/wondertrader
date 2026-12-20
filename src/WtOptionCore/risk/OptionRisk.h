@@ -42,13 +42,13 @@
 #define WTOPTIONCORE_OPTIONRISK_H_INCLUDED
 
 #include "optioncoretypes.h"
-#include "OptionGreeks.h"
-#include "OptionValues.h"
-#include "OptionRiskData.h"
-#include "OptionExpiryGreeks.h"
-#include "OptionList.h"
-#include "IOptionGridListener.h"
-#include "IOptionPricer.h"
+#include "data/OptionGreeks.h"
+#include "data/OptionValues.h"
+#include "data/OptionRiskData.h"
+#include "data/OptionExpiryGreeks.h"
+#include "data/OptionList.h"
+#include "data/IOptionGridListener.h"
+#include "pricing/IOptionPricer.h"
 
 #include <map>
 #include <memory>

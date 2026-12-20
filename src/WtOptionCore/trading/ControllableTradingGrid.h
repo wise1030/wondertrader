@@ -10,10 +10,10 @@
  */
 #pragma once
 
-#include "BatchQuoteValidator.h"
+#include "quote/BatchQuoteValidator.h"
 #include "optioncoretypes.h"
-#include "IOptionGridListener.h"
-#include "check_markets.h"
+#include "data/IOptionGridListener.h"
+#include "core/check_markets.h"
 #include "Scanners/IScanModule.h"  // IScanModule, IScannerListener
 
 #include <string>

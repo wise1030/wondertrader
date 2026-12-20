@@ -1,6 +1,6 @@
 // Phase 2: DeltaHedgeCoordinator in-flight/cooldown acceptance.
-#include "OptionHedgeCoordinator.h"
-#include "IHedgeExecuteUnit.h"
+#include "trading/OptionHedgeCoordinator.h"
+#include "trading/IHedgeExecuteUnit.h"
 #include <iostream>
 #include <cstdlib>
 

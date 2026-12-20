@@ -1,6 +1,6 @@
 #include "LinearModelDirectionPredictor.h"
-#include "ComponentSchemas.h"
-#include "Sha256.h"
+#include "config/ComponentSchemas.h"
+#include "core/Sha256.h"
 #include "WTSVariant.hpp"
 #include "WTSCfgLoader.h"
 #include "WTSLogger.h"

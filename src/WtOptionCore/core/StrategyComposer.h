@@ -10,13 +10,13 @@
 #pragma once
 
 #include "ComponentCatalog.h"
-#include "PricerConfigLoader.h"
+#include "config/PricerConfigLoader.h"
 #include "Scanners/ScannerConfigLoader.h"
 #include "SignalHost.h"
-#include "ConfigDiagnostics.h"
-#include "IPricerCapabilities.h"
-#include "OptionGrid.h"
-#include "OptionRisk.h"
+#include "config/ConfigDiagnostics.h"
+#include "pricing/IPricerCapabilities.h"
+#include "data/OptionGrid.h"
+#include "risk/OptionRisk.h"
 #include "WTSVariant.hpp"
 
 #include <memory>

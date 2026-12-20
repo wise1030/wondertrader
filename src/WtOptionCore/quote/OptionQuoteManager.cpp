@@ -6,8 +6,8 @@
  * scale factor, wait-for-cancels, PositionGuard/PositionOffsetMgr integration.
  */
 #include "OptionQuoteManager.h"
-#include "PositionOffsetMgr.h"
-#include "PositionGuard.h"
+#include "risk/PositionOffsetMgr.h"
+#include "risk/PositionGuard.h"
 #include "WTSLogger.h"
 
 #include <algorithm>

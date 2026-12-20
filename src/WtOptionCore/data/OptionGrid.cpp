@@ -3,7 +3,7 @@
  * \brief 3-level option grid implementation (migrated from quantbox)
  */
 #include "OptionGrid.h"
-#include "IOptionPricer.h"
+#include "pricing/IOptionPricer.h"
 #include "IOptionGridListener.h"
 
 // WT headers — include standard FIRST to avoid namespace pollution

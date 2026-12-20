@@ -8,7 +8,7 @@
 #pragma once
 
 #include "optioncoretypes.h"
-#include "OptionGreeks.h"
+#include "data/OptionGreeks.h"
 #include <memory>
 #include <string>
 #include <functional>

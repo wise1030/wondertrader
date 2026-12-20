@@ -11,7 +11,7 @@
 #pragma once
 
 #include "IScanModule.h"
-#include "ConfigDiagnostics.h"
+#include "config/ConfigDiagnostics.h"
 #include "WTSVariant.hpp"
 
 namespace wt_option {

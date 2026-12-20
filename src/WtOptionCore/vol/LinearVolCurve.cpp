@@ -7,7 +7,7 @@
  * range-for, and std::fabs comparisons with a local epsilon.
  */
 #include "LinearVolCurve.h"
-#include "OptionData.h"
+#include "data/OptionData.h"
 
 #include <algorithm>
 #include <iostream>

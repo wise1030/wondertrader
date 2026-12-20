@@ -22,7 +22,7 @@
  */
 #pragma once
 
-#include "TradingState.h"
+#include "trading/TradingState.h"
 
 #include <algorithm>
 #include <cstdint>

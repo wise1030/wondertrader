@@ -8,58 +8,58 @@
 #pragma once
 
 #include "HftStrategyDefs.h"
-#include "HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
-#include "ParamRegistry.h"      // §3.1: hot-param registry component
-#include "PnlCheckpoint.h"         // §2.3: PnL state checkpoint
-#include "MmMetrics.h"              // §1.5: MM replay/live metrics (markout/fill quality)
-#include "ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
-#include "HedgeController.h"              // §3.1 step 3: delta-hedge orchestration
-#include "SignalHost.h"                   // §3.1 step 4: signal/predictor host
-#include "QuotePipelineHost.h"            // §3.1 step 5: quote-pipeline orchestration
+#include "config/HotParamStore.h"   // batch 3: hot_params.json v2 encode/decode
+#include "config/ParamRegistry.h"      // §3.1: hot-param registry component
+#include "risk/PnlCheckpoint.h"         // §2.3: PnL state checkpoint
+#include "quote/MmMetrics.h"              // §1.5: MM replay/live metrics (markout/fill quality)
+#include "trading/ChannelRecoveryController.h"   // §3.1 step 2: channel/session recovery
+#include "trading/HedgeController.h"              // §3.1 step 3: delta-hedge orchestration
+#include "core/SignalHost.h"                   // §3.1 step 4: signal/predictor host
+#include "quote/QuotePipelineHost.h"            // §3.1 step 5: quote-pipeline orchestration
 #include "IHftStraCtx.h"
 #include "WTSVariant.hpp"
 #include "WTSSessionInfo.hpp"
-#include "GarchLiteEstimator.h"
-#include "OptionAsyncEventProcessor.h"
-#include "OptionTimeService.h"
-#include "OptionConfigLoader.h"
-#include "ConfigValidator.h"   // T1.1: ValidationResult member for UI/startup
-#include "LatencyHistogram.h"
-#include "AsyncVolFitter.h"
-#include "OrderGateway.h"
-#include "PositionBook.h"
-#include "OptionQuoteManager.h"
+#include "vol/GarchLiteEstimator.h"
+#include "core/OptionAsyncEventProcessor.h"
+#include "core/OptionTimeService.h"
+#include "config/OptionConfigLoader.h"
+#include "config/ConfigValidator.h"   // T1.1: ValidationResult member for UI/startup
+#include "quote/LatencyHistogram.h"
+#include "pricing/AsyncVolFitter.h"
+#include "trading/OrderGateway.h"
+#include "trading/PositionBook.h"
+#include "quote/OptionQuoteManager.h"
 #include "Scanners/IScanModule.h"
 #include "Signals/DirectionPredictor.h"
-#include "OptionScanCoordinator.h"
-#include "OptionHedgeCoordinator.h"
-#include "OptionExpiryLifecycle.h"
-#include "OptionCommandHandlers.h"
-#include "OptionPricerMode.h"
-#include "AttributePublisher.h"
-#include "ExpirationSimulator.h"
-#include "OptionValueWriter.h"
-#include "ComboOrders.h"
-#include "RiskFilterChain.h"
-#include "PositionOffsetMgr.h"
-#include "PositionGuard.h"
-#include "FillPriceChecker.h"
-#include "RiskLimitsEx.h"
-#include "AnalysisRecorder.h"
-#include "QuoteStatistics.h"
+#include "core/OptionScanCoordinator.h"
+#include "trading/OptionHedgeCoordinator.h"
+#include "data/OptionExpiryLifecycle.h"
+#include "core/OptionCommandHandlers.h"
+#include "pricing/OptionPricerMode.h"
+#include "quote/AttributePublisher.h"
+#include "pricing/ExpirationSimulator.h"
+#include "data/OptionValueWriter.h"
+#include "trading/ComboOrders.h"
+#include "risk/RiskFilterChain.h"
+#include "risk/PositionOffsetMgr.h"
+#include "risk/PositionGuard.h"
+#include "risk/FillPriceChecker.h"
+#include "risk/RiskLimitsEx.h"
+#include "risk/AnalysisRecorder.h"
+#include "quote/QuoteStatistics.h"
 #include "Signals/TradingIntensity.h"
-#include "GammaScalpOptionPricer.h"
-#include "IssuedOrderRegistry.h"
-#include "OrderJournal.h"
-#include "TradingState.h"
-#include "CommandBus.h"
-#include "DeltaHedgeExecutor.h"
-#include "PredictionEvaluator.h"
-#include "ConfigValidator.h"
-#include "UiBridge.h"
-#include "RiskSourceRegistry.h"     // §1.3: IRiskSource 注册链(告警-only)
-#include "UiSnapshotView.h"
-#include "AsyncStress.h"
+#include "pricing/GammaScalpOptionPricer.h"
+#include "trading/IssuedOrderRegistry.h"
+#include "trading/OrderJournal.h"
+#include "trading/TradingState.h"
+#include "core/CommandBus.h"
+#include "trading/DeltaHedgeExecutor.h"
+#include "pricing/PredictionEvaluator.h"
+#include "config/ConfigValidator.h"
+#include "ui/UiBridge.h"
+#include "risk/RiskSourceRegistry.h"     // §1.3: IRiskSource 注册链(告警-only)
+#include "ui/UiSnapshotView.h"
+#include "pricing/AsyncStress.h"
 
 #include <string>
 #include <memory>

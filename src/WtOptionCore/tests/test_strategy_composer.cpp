@@ -10,10 +10,10 @@
  *     ComponentCatalog builds & drives it via the narrow interfaces without
  *     touching HftOptionStrategy.
  */
-#include "StrategyComposer.h"
+#include "core/StrategyComposer.h"
 #include "Scanners/MMScanner.h"
-#include "OptionGrid.h"
-#include "OptionRisk.h"
+#include "data/OptionGrid.h"
+#include "risk/OptionRisk.h"
 #include <iostream>
 #include <cstdlib>
 #include <cmath>

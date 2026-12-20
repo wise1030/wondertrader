@@ -15,7 +15,7 @@
 #include "OptionData.h"
 #include "ExpiryData.h"
 #include "StrikeData.h"
-#include "IOptionPricer.h"
+#include "pricing/IOptionPricer.h"
 #include "optioncoretypes.h"
 #include "IStrikeFinder.h"
 

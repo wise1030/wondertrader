@@ -20,14 +20,14 @@
 #pragma once
 
 #include "optioncoretypes.h"
-#include "OptionGrid.h"
-#include "OptionData.h"
-#include "OptionTradingData.h"
-#include "UnderlyingTradingData.h"
-#include "ExpiryTradingData.h"
-#include "IOptionGridListener.h"
-#include "IOptionPricer.h"
-#include "OptionQuoteManager.h"
+#include "data/OptionGrid.h"
+#include "data/OptionData.h"
+#include "data/OptionTradingData.h"
+#include "data/UnderlyingTradingData.h"
+#include "data/ExpiryTradingData.h"
+#include "data/IOptionGridListener.h"
+#include "pricing/IOptionPricer.h"
+#include "quote/OptionQuoteManager.h"
 #include "OrderGateway.h"
 
 // Forward declaration — IHftStraCtx defined in WT Includes

@@ -6,7 +6,7 @@
  * Business logic preserved; only dependency layer replaced.
  */
 #include "UnderlyingTradingData.h"
-#include "OptionQuoteManager.h"
+#include "quote/OptionQuoteManager.h"
 #include "ExpiryData.h"
 
 namespace wt_option {

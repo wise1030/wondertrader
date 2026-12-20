@@ -21,7 +21,7 @@
  */
 #pragma once
 
-#include "IVolCurve.h"
+#include "vol/IVolCurve.h"
 #include "optioncoretypes.h"
 
 #include <functional>

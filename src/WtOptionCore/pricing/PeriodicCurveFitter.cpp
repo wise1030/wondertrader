@@ -18,11 +18,11 @@
  *  - PROFILE / PerfCounter -> elapsed-time accumulation on local doubles
  *  - TRACE(std::cout, N) -> simple guarded fmt::print / std::cout
  */
-#include "GvvVolCurve.h"
+#include "vol/GvvVolCurve.h"
 #include "PeriodicCurveFitter.h"
 #include "OptionPricer2.h"
-#include "ExpiryData.h"
-#include "OptionData.h"
+#include "data/ExpiryData.h"
+#include "data/OptionData.h"
 #include "WTSLogger.h"
 
 #include <algorithm>

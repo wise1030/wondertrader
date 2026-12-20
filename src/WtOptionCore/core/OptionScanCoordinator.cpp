@@ -1,6 +1,6 @@
 #include "OptionScanCoordinator.h"
-#include "OptionData.h"
-#include "OptionGrid.h"
+#include "data/OptionData.h"
+#include "data/OptionGrid.h"
 
 namespace wt_option {
 

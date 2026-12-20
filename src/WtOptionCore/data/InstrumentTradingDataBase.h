@@ -20,8 +20,8 @@
 
 #include "optioncoretypes.h"
 #include "OptionValues.h"      // MultiMarket
-#include "OptionQuoteManager.h"
-#include "PnlTracker.h"
+#include "quote/OptionQuoteManager.h"
+#include "risk/PnlTracker.h"
 
 #include <cstdint>
 #include <string>

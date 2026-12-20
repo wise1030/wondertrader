@@ -6,7 +6,7 @@
  * Business logic preserved verbatim; only dependency layer replaced.
  */
 #include "OptionTradingData.h"
-#include "OptionQuoteManager.h"
+#include "quote/OptionQuoteManager.h"
 #include "OptionRiskData.h"
 #include "OptionData.h"
 

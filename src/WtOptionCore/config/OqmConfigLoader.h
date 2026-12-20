@@ -5,7 +5,7 @@
  */
 #pragma once
 
-#include "OptionQuoteManager.h"
+#include "quote/OptionQuoteManager.h"
 #include "ConfigDiagnostics.h"
 #include "WTSVariant.hpp"
 

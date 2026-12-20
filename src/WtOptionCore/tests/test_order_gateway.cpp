@@ -4,7 +4,7 @@
 // ordinary legs, for options and futures alike. Missing resolver remains the
 // safe buy_sell default.
 
-#include "OrderGateway.h"
+#include "trading/OrderGateway.h"
 
 #include <cstdio>
 #include <string>

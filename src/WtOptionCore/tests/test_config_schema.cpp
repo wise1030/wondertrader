@@ -9,15 +9,15 @@
  *  3. Injected typos are reported exactly once by each walker.
  *  4. Every built-in alpha/risk signal type has a params whitelist.
  */
-#include "ComponentSchemas.h"
-#include "ConfigValidator.h"
-#include "PricerConfigLoader.h"
+#include "config/ComponentSchemas.h"
+#include "config/ConfigValidator.h"
+#include "config/PricerConfigLoader.h"
 #include "Scanners/ScannerConfigLoader.h"
-#include "SignalHost.h"
+#include "core/SignalHost.h"
 #include "Signals/SignalFactory.h"
-#include "OptionGrid.h"
-#include "OptionRisk.h"
-#include "CompositeOptionPricer.h"
+#include "data/OptionGrid.h"
+#include "risk/OptionRisk.h"
+#include "pricing/CompositeOptionPricer.h"
 #include "WTSVariant.hpp"
 #include <iostream>
 #include <cstdlib>

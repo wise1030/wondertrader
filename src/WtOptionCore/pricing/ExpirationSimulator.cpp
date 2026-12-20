@@ -1,9 +1,9 @@
 #include "ExpirationSimulator.h"
-#include "OptionData.h"
-#include "ExpiryData.h"
-#include "OptionRisk.h"
-#include "OptionGrid.h"
-#include "IOptionGrid.h"
+#include "data/OptionData.h"
+#include "data/ExpiryData.h"
+#include "risk/OptionRisk.h"
+#include "data/OptionGrid.h"
+#include "data/IOptionGrid.h"
 #include "WTSLogger.h"
 
 #include <cmath>

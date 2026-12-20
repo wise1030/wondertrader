@@ -15,11 +15,11 @@
  */
 #pragma once
 
-#include "IPricerCapabilities.h"
-#include "ConfigDiagnostics.h"
-#include "ComponentSchemas.h"
-#include "OptionGrid.h"
-#include "PredictionEvaluator.h"
+#include "pricing/IPricerCapabilities.h"
+#include "config/ConfigDiagnostics.h"
+#include "config/ComponentSchemas.h"
+#include "data/OptionGrid.h"
+#include "pricing/PredictionEvaluator.h"
 #include "Signals/DirectionPredictor.h"
 #include "Signals/SignalFactory.h"
 

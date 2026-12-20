@@ -22,8 +22,8 @@
 #pragma once
 
 #include "optioncoretypes.h"
-#include "OptionGreeks.h"
-#include "IVolCurve.h"
+#include "data/OptionGreeks.h"
+#include "vol/IVolCurve.h"
 
 #include <cstdint>
 #include <string>

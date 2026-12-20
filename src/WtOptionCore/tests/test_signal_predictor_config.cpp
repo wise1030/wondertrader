@@ -13,8 +13,8 @@
 #include "Signals/LinearComboDirectionPredictor.h"
 #include "Signals/SignalFactory.h"
 #include "Signals/AlphaSignals.h"
-#include "SignalHost.h"
-#include "Sha256.h"
+#include "core/SignalHost.h"
+#include "core/Sha256.h"
 #include "WTSVariant.hpp"
 #include <fstream>
 #include <iostream>

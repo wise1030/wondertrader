@@ -14,7 +14,7 @@
  *   EMA_CALIB_CSV=/path/to/prices.csv ./test_ema_slope_calibration [out.csv]
  */
 #include "Signals/DirectionPredictor.h"
-#include "PredictionEvaluator.h"
+#include "pricing/PredictionEvaluator.h"
 
 #include "WTSVariant.hpp"
 

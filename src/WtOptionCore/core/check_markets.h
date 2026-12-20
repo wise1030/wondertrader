@@ -20,7 +20,7 @@
 #pragma once
 
 #include "optioncoretypes.h"
-#include "OptionValues.h"  // MultiMarket, PriceSize
+#include "data/OptionValues.h"  // MultiMarket, PriceSize
 
 namespace wt_option {
 

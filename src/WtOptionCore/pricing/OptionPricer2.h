@@ -39,10 +39,10 @@
 
 #include "IOptionPricer.h"
 #include "BlackCalc.h"
-#include "OptionGrid.h"
-#include "IVolCurve.h"
-#include "OptionValues.h"
-#include "ExpiryData.h"
+#include "data/OptionGrid.h"
+#include "vol/IVolCurve.h"
+#include "data/OptionValues.h"
+#include "data/ExpiryData.h"
 
 #include <map>
 #include <memory>

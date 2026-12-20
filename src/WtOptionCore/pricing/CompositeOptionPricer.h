@@ -55,10 +55,10 @@
 #pragma once
 
 #include "IOptionPricer.h"
-#include "IVolCurve.h"
-#include "OptionValues.h"
+#include "vol/IVolCurve.h"
+#include "data/OptionValues.h"
 #include "optioncoretypes.h"
-#include "IOptionGridListener.h"
+#include "data/IOptionGridListener.h"
 #include "OptionPricer2.h"
 #include "IPricerCapabilities.h"
 #include "Signals/ISignal.h"

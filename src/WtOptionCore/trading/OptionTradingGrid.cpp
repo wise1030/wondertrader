@@ -13,10 +13,10 @@
 #include <fstream>
 #include <map>
 #include <sstream>
-#include "OptionQuoteManager.h"
-#include "OptionRisk.h"
-#include "OptionRiskData.h"
-#include "OptionExpiryGreeks.h"
+#include "quote/OptionQuoteManager.h"
+#include "risk/OptionRisk.h"
+#include "data/OptionRiskData.h"
+#include "data/OptionExpiryGreeks.h"
 #include "IHftStraCtx.h"
 #include "WTSContractInfo.hpp"
 #include "CodeHelper.hpp"

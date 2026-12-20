@@ -23,7 +23,7 @@
 #include "optioncoretypes.h"
 #include "OptionValues.h"                 // MultiMarket, EMAFilter, PriceSize
 #include "InstrumentTradingDataBase.h"    // executor hooks, markets, OQM, counters
-#include "PnlTracker.h"
+#include "risk/PnlTracker.h"
 
 #include <cstdint>
 #include <cstring>

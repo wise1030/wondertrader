@@ -17,8 +17,8 @@
  *    batch p50/p95 budgets — the abstraction stays (no revert), but the
  *    hedgeLegs copy is the item to watch if batches grow.
  */
-#include "HedgeController.h"
-#include "OptionHedgeCoordinator.h"
+#include "trading/HedgeController.h"
+#include "trading/OptionHedgeCoordinator.h"
 
 #include <cstdio>
 #include <cstdlib>

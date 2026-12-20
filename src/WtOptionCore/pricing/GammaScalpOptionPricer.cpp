@@ -6,11 +6,11 @@
  * uses function callbacks instead of direct strategy dependency.
  */
 #include "GammaScalpOptionPricer.h"
-#include "OptionData.h"
-#include "OptionGrid.h"
-#include "OptionRisk.h"
-#include "ExpiryData.h"
-#include "UnderlyingTradingData.h"
+#include "data/OptionData.h"
+#include "data/OptionGrid.h"
+#include "risk/OptionRisk.h"
+#include "data/ExpiryData.h"
+#include "data/UnderlyingTradingData.h"
 #include "TimeUtils.hpp"
 #include "WTSLogger.h"
 #include <algorithm>

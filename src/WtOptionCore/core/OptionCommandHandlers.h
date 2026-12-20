@@ -8,7 +8,7 @@
 #pragma once
 
 #include "CommandBus.h"
-#include "TradingState.h"
+#include "trading/TradingState.h"
 
 #include <cstdint>
 #include <functional>

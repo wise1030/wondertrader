@@ -1,6 +1,6 @@
 #include "VolSpreadScanner.h"
-#include "OptionGrid.h"
-#include "StrikeData.h"
+#include "data/OptionGrid.h"
+#include "data/StrikeData.h"
 #include <cmath>
 
 namespace wt_option {

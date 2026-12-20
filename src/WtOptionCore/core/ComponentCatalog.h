@@ -14,12 +14,12 @@
 #include <memory>
 #include <string>
 
-#include "CompositeOptionPricer.h"
-#include "GammaScalpOptionPricer.h"
-#include "IPricerCapabilities.h"
+#include "pricing/CompositeOptionPricer.h"
+#include "pricing/GammaScalpOptionPricer.h"
+#include "pricing/IPricerCapabilities.h"
 #include "Scanners/IScanModule.h"
-#include "OptionGrid.h"
-#include "OptionRisk.h"
+#include "data/OptionGrid.h"
+#include "risk/OptionRisk.h"
 #include "WTSLogger.h"
 
 namespace wt_option {

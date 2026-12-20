@@ -21,8 +21,8 @@
  */
 
 #include "optioncoretypes.h"
-#include "ControllableTradingGrid.h"
-#include "check_markets.h"
+#include "trading/ControllableTradingGrid.h"
+#include "core/check_markets.h"
 #include <iostream>
 #include <cstdlib>
 

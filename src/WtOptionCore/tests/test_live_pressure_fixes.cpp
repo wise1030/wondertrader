@@ -10,8 +10,8 @@
 //     470 gate via the ungated TTL loop)
 //   L3 PnlLimit per-batch latch (idempotent onBatchEnd callable outside the
 //     pricer compute pass)
-#include "OptionQuoteManager.h"
-#include "OptionHedgeCoordinator.h"
+#include "quote/OptionQuoteManager.h"
+#include "trading/OptionHedgeCoordinator.h"
 #include "Signals/RiskSignals.h"
 #include <iostream>
 #include <cstdlib>

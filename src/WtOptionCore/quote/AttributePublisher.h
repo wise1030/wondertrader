@@ -1,8 +1,8 @@
 #pragma once
 
 #include "optioncoretypes.h"
-#include "OptionValues.h"
-#include "OptionGreeks.h"
+#include "data/OptionValues.h"
+#include "data/OptionGreeks.h"
 
 #include <string>
 #include <map>

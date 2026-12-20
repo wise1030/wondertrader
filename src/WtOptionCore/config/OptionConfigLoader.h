@@ -10,7 +10,7 @@
 #pragma once
 
 #include "WTSVariant.hpp"
-#include "PositionGuard.h"
+#include "risk/PositionGuard.h"
 
 #include <cstdint>
 #include <map>

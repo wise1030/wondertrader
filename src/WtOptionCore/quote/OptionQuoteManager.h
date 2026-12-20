@@ -11,10 +11,10 @@
  */
 #pragma once
 
-#include "OptionValues.h"    // MultiMarket, PriceSize
-#include "RiskFilterChain.h"
+#include "data/OptionValues.h"    // MultiMarket, PriceSize
+#include "risk/RiskFilterChain.h"
 #include "QuoteStatistics.h"
-#include "OrderGateway.h"
+#include "trading/OrderGateway.h"
 
 #include <string>
 #include <iosfwd>

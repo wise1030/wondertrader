@@ -3,15 +3,15 @@
 // events/refresh-ack/readonly gate/auth/FIFO backpressure).
 // P2 additions: CANCELO/SETPARAM command handlers and the write path
 // (JSON -> CommandBus wire translation -> worker dispatch -> ack).
-#include "UiBridge.h"
-#include "UiSnapshotBuilder.h"
-#include "UiSnapshotView.h"
-#include "OptionData.h"
-#include "ExpiryData.h"
-#include "StrikeData.h"
-#include "CommandBus.h"
-#include "OptionCommandHandlers.h"
-#include "TradingState.h"
+#include "ui/UiBridge.h"
+#include "ui/UiSnapshotBuilder.h"
+#include "ui/UiSnapshotView.h"
+#include "data/OptionData.h"
+#include "data/ExpiryData.h"
+#include "data/StrikeData.h"
+#include "core/CommandBus.h"
+#include "core/OptionCommandHandlers.h"
+#include "trading/TradingState.h"
 
 #include <atomic>
 #include <chrono>

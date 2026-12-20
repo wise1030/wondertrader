@@ -3,7 +3,7 @@
  * \brief Power-law vol curve implementation (quantbox absorption, domain-fixed)
  */
 #include "PowerVolCurve.h"
-#include "OptionData.h"
+#include "data/OptionData.h"
 #include "WTSLogger.h"
 
 #include <cmath>

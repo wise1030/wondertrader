@@ -1,9 +1,9 @@
 #pragma once
 
 #include "optioncoretypes.h"
-#include "OptionGreeks.h"
-#include "PnlTracker.h"
-#include "IOptionGrid.h"   // ExpiryTable (P2-4 per-expiry settlement prices)
+#include "data/OptionGreeks.h"
+#include "risk/PnlTracker.h"
+#include "data/IOptionGrid.h"   // ExpiryTable (P2-4 per-expiry settlement prices)
 
 #include <string>
 #include <vector>

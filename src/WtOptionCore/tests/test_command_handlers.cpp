@@ -1,6 +1,6 @@
 // Phase 2: OptionCommandHandlers shell seam.
-#include "OptionCommandHandlers.h"
-#include "OptionPricerMode.h"
+#include "core/OptionCommandHandlers.h"
+#include "pricing/OptionPricerMode.h"
 #include <iostream>
 #include <cstdlib>
 

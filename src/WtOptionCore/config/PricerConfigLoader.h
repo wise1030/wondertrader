@@ -5,8 +5,8 @@
  */
 #pragma once
 
-#include "CompositeOptionPricer.h"
-#include "GammaScalpOptionPricer.h"
+#include "pricing/CompositeOptionPricer.h"
+#include "pricing/GammaScalpOptionPricer.h"
 #include "OptionConfigLoader.h"
 #include "ConfigDiagnostics.h"
 #include "WTSVariant.hpp"

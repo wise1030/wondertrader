@@ -19,7 +19,7 @@
 #include <utility>
 #include <vector>
 
-#include "HotParamStore.h"   // batch 3: HotParamStamp for the params meta echo
+#include "config/HotParamStore.h"   // batch 3: HotParamStamp for the params meta echo
 
 namespace wt_option {
 

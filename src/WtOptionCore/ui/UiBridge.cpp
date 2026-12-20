@@ -3,7 +3,7 @@
  * \brief UiBridge implementation (see header for the threading contract).
  */
 #include "UiBridge.h"
-#include "TelemetryBus.h"
+#include "core/TelemetryBus.h"
 
 #include "UiSnapshotBuilder.h"
 #include "WTSLogger.h"

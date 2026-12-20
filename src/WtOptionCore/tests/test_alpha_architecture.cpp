@@ -17,13 +17,13 @@
  *      - off mode hard-zeros everything;
  *      - per-channel caps clamp runaway contributions.
  */
-#include "CompositeOptionPricer.h"
+#include "pricing/CompositeOptionPricer.h"
 #include "Signals/AlphaSignals.h"
 #include "Signals/AlphaMode.h"
 #include "Signals/DirectionPredictor.h"
-#include "OptionData.h"
-#include "OptionGrid.h"
-#include "OptionConfigLoader.h"   // transitive WTSVariant.hpp (test_enhancements parity)
+#include "data/OptionData.h"
+#include "data/OptionGrid.h"
+#include "config/OptionConfigLoader.h"   // transitive WTSVariant.hpp (test_enhancements parity)
 #include <iostream>
 #include <cstdlib>
 #include <cmath>

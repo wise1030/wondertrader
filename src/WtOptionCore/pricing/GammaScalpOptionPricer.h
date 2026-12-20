@@ -12,8 +12,8 @@
 #pragma once
 
 #include "IOptionPricer.h"
-#include "OptionGrid.h"
-#include "UnderlyingTradingData.h"
+#include "data/OptionGrid.h"
+#include "data/UnderlyingTradingData.h"
 #include <map>
 #include <string>
 #include <chrono>
