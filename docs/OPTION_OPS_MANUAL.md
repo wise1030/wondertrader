@@ -101,6 +101,9 @@ grep -hE "ConfigDiagnostics summary|Effective OQM cfg|Alpha mode:|session begin|
 | 订单异常 | 无 `ORDER ANOMALY ESCALATION` / `OVERFILL` / `order-not-found fill` | 任一出现立即按 §5 处置 |
 | 发送失败重试 | 偶发 `new-order send FAILED ... streak=k/5` | 同一合约持续重试至 `send-fail retries exhausted` |
 | PnL 可信度 | 重启后快照交叉校验一致 | `PnL UNRECONCILED` / `DEGRADED` / `SWEEP` |
+| 组合 delta | **看含期货腿的组合口径**（收盘 `HedgeSessionEnd: netDelta≈0`）；盘中 ±20~30 为 v3 分级+收盘 flatten 的正常带宽 | 误把期权裸 delta（+30，已由期货 -6 对冲）当未对冲敞口而收紧偏移参数 |
+| 双风控线 | 启动 `Risk limits effective` 的 `maxLossPerDay` 与 `signals.risk.PnlLimit.max_daily_loss` 成梯度（告警 ≤ 止损） | 只改一处（另一处静默走缺省 100000 或旧值） |
+| 节假日表 | 启动 `Holiday table loaded: ... latest 20271007`（覆盖当年+次年） | latest 年份早于当前+1 年（唯一节假日源，影响远期 T） |
 
 ---
 
@@ -228,6 +231,10 @@ $SSH "set -e
 | `expiries missing underlyingCode: YYYYMM` | 12-07 强校验：`future` 类型必须逐月显式指定定价标的 | 为该 expiry 补 `underlyingCode` 与 `hedgeCode` |
 | `aepInline=true REJECTED` | 生产误配回测内联开关 | 从生产配置删除 `aepInline`（代码已自动保持异步 worker，无需紧急处理） |
 | 页面 `disconnected` / HTTP 403 | 未种 token cookie / **URL 把占位符尖括号 `< >` 也复制进了 `?token=%3C...%3E`** / 旧标签页失效 / `:8002` 进程退出 | 按 [`USER-MANUAL.md` §1](../ui/optiontrader-ui/docs/USER-MANUAL.md) 带**不带尖括号**的 `?token=ws-...` 重开（对照 `middleware.env` 的 `WTOPTION_UI_TOKEN`）；检查 `ui_middleware_guard.sh` |
+| 收盘 `HedgeSessionEnd: close-flatten STILL ARMED ... flatten incomplete` | **时序误报**：disarm 在 close-passed 检测（session_end 之后）才执行，告警只看旗标 | 看同行 `netDelta≈0` 且 `hedgeOrdersLive=0` 即 flatten 成功（另 `non-zero gross position` 为按设计保留的期权腿，非 delta 未平） |
+| `RiskSource risk_limits_ex BREACH: max_loss_per_day` | **告警线**（alarm-only）越限——顶层 `riskLimits.maxLossPerDay` 未配或与止损线脱节 | 核对 §1.3 双风控线表；修改后重启并核对 `Risk limits effective` 日志行（勿只改 `PnlLimit.max_daily_loss`） |
+| `Auto-panic triggered by market risk signal` + `Toxicity <code> adverse_fills=6` | **毒性流保护**（60s 窗口单合约连续 6 笔不利成交，夜盘流动性差/单边行情易触发） | 属正常环境保护，约 300s（`recovery_sec`）自动恢复；**不要立即反复 RESUME**（状态未过期会立即再 Panic）；频繁误触发再评估上调 `panic_adverse_fills` |
+| debug 日志 `iv=-1.0000 / -2.0000 / -3.0000` | **IV 求解哨兵**（`OptionPricer2::computeImpliedValues`）：`-1`=无盘口/远期或期限无效/单边盘口；`-2`=双边盘口但买卖 IV 价差 ≥ `bid_offer_vol_spread_cap`；`-3`=IV 求解抛异常（价格越出无套利边界） | 非垃圾内存；未启用远月（流动性差、宽价差）大量出现属预期；启用月若出现 `-2/-3` 需检查盘口质量与求解输入 |
 
 ---
 
@@ -243,9 +250,11 @@ UI 命令面板或 CommandBus 支持（详见 UI 手册）：
 
 ---
 
-## 7. 当前线上状态备忘（2026-12-13 01:43 上线后）
+## 7. 当前线上状态备忘（2026-12-15 更新）
 
-- 运行版本：`43ae9587`（文档归档 `fc4793a5`），`.so` md5 `062fdbfebeeb45ba91aa09fa7a40d077`；
-- 期权进程 PID `1853918`，中间件 PID `1854093`；`WtRunnerFutu` PID `1365511` 独立运行；
+- 运行版本：`43ae9587`，`.so` md5 `062fdbfebeeb45ba91aa09fa7a40d077`；期权进程 PID `2661360`（12-14 22:06 重启），中间件独立运行；`WtRunnerFutu` 独立运行不触碰；
 - 线上 `config.yaml` 保留：`alpha.caps = 5/50/60`、5 个 alpha 暂全部 `enable: false`（`FrontFutSkew` 量纲修复前勿开）、`marketFreshTimeoutMs: 8000`、`sticky_base=0.5 / improve_retreat_ratio=3.0`；
+- **双日亏线现状**：`signals.risk.PnlLimit.max_daily_loss = 500000`（PANIC 线）+ `riskLimits.maxLossPerDay = 500000`（12-14 补齐，告警线；如需预警梯度可调 400000，见 §2.2/§5）；
+- **风控/标定冻结项**：`risk_prem_opt=1000`、`bail_pgn=0.8`、`Toxicity panic_adverse_fills=6` 维持不动（±20~30 盘中 delta 为设计稳态，勿收紧偏移参数）；
+- **holidays.json**：线上 302 条覆盖至 `20271007`；本地仓库 `dist/common/holidays.json` 与 `src/WtOptionCore/replay/replay_common/holidays.json` 已补齐 2026–2027 共 302 条（2026-12-15）；
 - 若后续开启 `riskLimits.maxStressLoss`：注意压力测试 vega 腿已修正 ×100，需按新量纲重新标定阈值。
