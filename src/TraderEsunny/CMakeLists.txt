@@ -14,6 +14,7 @@ SET(SRC
 	${PROJECT_SOURCE_DIR}/UdpClient.h
         ${PROJECT_SOURCE_DIR}/EsunnyQuoteState.cpp
         ${PROJECT_SOURCE_DIR}/EsunnyQuoteState.h
+        ${PROJECT_SOURCE_DIR}/EsunnyOrderTracker.h
 )
 
 SET(LIBRARY_OUTPUT_PATH ${CMAKE_BINARY_DIR}/build_${PLATFORM}/${CMAKE_BUILD_TYPE}/bin)
@@ -47,4 +48,11 @@ ADD_EXECUTABLE(test_esunny_quote_state
 	${PROJECT_SOURCE_DIR}/EsunnyQuoteState.cpp
 )
 ADD_TEST(NAME test_esunny_quote_state COMMAND test_esunny_quote_state)
+
+# SDK-independent per-order notification/dedup state machine regression.
+ADD_EXECUTABLE(test_esunny_order_tracker
+	${PROJECT_SOURCE_DIR}/tests/test_order_tracker.cpp
+)
+TARGET_LINK_LIBRARIES(test_esunny_order_tracker pthread)
+ADD_TEST(NAME test_esunny_order_tracker COMMAND test_esunny_order_tracker)
 

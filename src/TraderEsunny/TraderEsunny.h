@@ -13,9 +13,11 @@
 
 #include "UdpClient.h"
 #include "EsunnyQuoteState.h"
+#include "EsunnyOrderTracker.h"
 
 
 #include <unordered_map>
+#include <deque>
 #include <queue>
 #include <memory>
 #include <mutex>
@@ -239,7 +241,28 @@ private:
     WTSError* makeErrorInfo(WTSErroCode errCode, const char* msg);
     bool notifyQuoteLegReject(const esunny_quote::QuotePairSnapshot& snapshot,
                               char direct, const char* message);
-   
+
+    // 原始委托摘要: OnRspOrderInsert/OnRspOrderDelete 应答不含合约与方向字段,
+    // 下单时按 Reference 缓存, 应答/回报到达后绑定 OrderId, 用于还原 WTSEntrust 与补全 action。
+    struct PendingEntrust
+    {
+        std::string code;
+        std::string exchg;
+        std::string userTag;
+        std::string entrustID;
+        WTSDirectionType direction = WDT_LONG;
+        WTSOffsetType offsetType = WOT_OPEN;
+        double volume = 0;
+        double price = 0;
+        int64_t orderRef = 0;
+        int64_t orderId = 0;
+    };
+    void rememberPendingEntrust(const PendingEntrust& info);
+    void bindPendingOrderId(int64_t orderId, int64_t orderRef);
+    bool lookupPendingEntrust(int64_t orderRef, int64_t orderId, PendingEntrust& out);
+    WTSEntrust* makeEntrustFromPending(const PendingEntrust& info);
+    void reportCancelReject(WTSEntrustAction* action, uint32_t errCode, const char* channel, bool isQuoteLeg);
+
     WTSOrderInfo* makeOrderInfo(const DstarApiOrderField* orderField);
     WTSEntrust*		makeEntrust(const DstarApiOrderField* entrustField);
     WTSTradeInfo* makeTradeInfo(const DstarApiMatchField* tradeField);
@@ -257,7 +280,7 @@ private:
     void UdpAuth();
     //DstarApiAuthCodeType GetUdpAuthCode();
 
-    //交易所推导: 由合约快照(ExchangeId单字符)映射为CTP风格交易所代码, 未命中回退"CZCE"
+    //交易所推导: 由合约快照(ExchangeId单字符)映射为CTP风格交易所代码, 未命中返回空串(严禁回退CZCE)
     std::string getExchangeOf(const char* contractNo);
     //易盛合约代码(快照全大写AO2701) -> 框架代码(CZCE大写AP610/其余小写ao2701)
     std::string toFrameworkCode(const char* esunnyCode, const std::string& exchg);
@@ -314,7 +337,11 @@ protected:
     uint32_t					m_lDate;
     std::unordered_map<std::string, int>m_contractIndex;
     std::unordered_map<std::string, std::string>m_mapContractExchg;	//ContractNo->交易所代码(由OnRspContract建立)
-    std::unordered_map<long long, int>m_orderInfo;
+    EsunnyOrderTracker		m_orderTracker;	//报单失败通知与终态推送去重(SDK无关,有界FIFO)
+    std::mutex				m_pendingMtx;
+    std::unordered_map<int64_t, PendingEntrust>	m_pendingByRef;
+    std::unordered_map<int64_t, int64_t>	m_orderIdToRef;
+    std::deque<int64_t>			m_pendingFifo;
     std::unordered_map<std::string, DstarApiPrePositionField>m_mapPrePos;	//昨持仓快照(BOD权威源,U3.1日亏锚定可用)
 
     uint32_t				m_seatIndex = 1;	//席位索引(0=轮询,非0=指定; 配置seatindex)

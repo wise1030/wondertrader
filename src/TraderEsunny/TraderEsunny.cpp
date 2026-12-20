@@ -262,7 +262,9 @@ std::string TraderEsunny::getExchangeOf(const char* contractNo)
 	auto it = m_mapContractExchg.find(toEsunnyCode(contractNo));	//快照键为全大写
 	if (it != m_mapContractExchg.end() && !it->second.empty())
 		return it->second;
-	return "CZCE";	//合约快照未就绪前的回退(原硬编码行为)
+	// 2026-12-21: 严禁回退"CZCE"——未命中时返回空串, 避免把 INE/SHFE 合约误拼为
+	// CZCE 大写代码后在 getContract 处静默丢弃回报。
+	return "";
 }
 
 std::string TraderEsunny::toEsunnyCode(const char* frameworkCode)
@@ -291,13 +293,128 @@ int TraderEsunny::getContractIdx(std::string contractNo)
 	return it->second;
 }
 
+void TraderEsunny::rememberPendingEntrust(const PendingEntrust& info)
+{
+	if (info.orderRef <= 0)
+		return;
+	std::lock_guard<std::mutex> lock(m_pendingMtx);
+	if (m_pendingByRef.find(info.orderRef) == m_pendingByRef.end())
+	{
+		if (m_pendingFifo.size() >= EsunnyOrderTracker::CAPACITY)
+		{
+			int64_t oldest = m_pendingFifo.front();
+			m_pendingFifo.pop_front();
+			auto it = m_pendingByRef.find(oldest);
+			if (it != m_pendingByRef.end())
+			{
+				if (it->second.orderId > 0)
+					m_orderIdToRef.erase(it->second.orderId);
+				m_pendingByRef.erase(it);
+			}
+		}
+		m_pendingFifo.push_back(info.orderRef);
+	}
+	m_pendingByRef[info.orderRef] = info;
+	if (info.orderId > 0)
+		m_orderIdToRef[info.orderId] = info.orderRef;
+}
+
+void TraderEsunny::bindPendingOrderId(int64_t orderId, int64_t orderRef)
+{
+	if (orderId <= 0 || orderRef <= 0)
+		return;
+	std::lock_guard<std::mutex> lock(m_pendingMtx);
+	auto it = m_pendingByRef.find(orderRef);
+	if (it != m_pendingByRef.end())
+	{
+		it->second.orderId = orderId;
+		m_orderIdToRef[orderId] = orderRef;
+	}
+}
+
+bool TraderEsunny::lookupPendingEntrust(int64_t orderRef, int64_t orderId, PendingEntrust& out)
+{
+	std::lock_guard<std::mutex> lock(m_pendingMtx);
+	auto it = m_pendingByRef.end();
+	if (orderId > 0)
+	{
+		auto oit = m_orderIdToRef.find(orderId);
+		if (oit != m_orderIdToRef.end())
+			it = m_pendingByRef.find(oit->second);
+	}
+	if (it == m_pendingByRef.end() && orderRef > 0)
+		it = m_pendingByRef.find(orderRef);
+	if (it == m_pendingByRef.end())
+		return false;
+	out = it->second;
+	return true;
+}
+
+WTSEntrust* TraderEsunny::makeEntrustFromPending(const PendingEntrust& info)
+{
+	WTSContractInfo* ct = m_bdMgr ? m_bdMgr->getContract(info.code.c_str(), info.exchg.c_str()) : NULL;
+	if (ct == NULL)
+		return NULL;
+
+	WTSEntrust* pRet = WTSEntrust::create(info.code.c_str(), info.volume, info.price, ct->getExchg());
+	pRet->setContractInfo(ct);
+	pRet->setDirection(info.direction);
+	pRet->setOffsetType(info.offsetType);
+	pRet->setPriceType(WPT_LIMITPRICE);
+	pRet->setOrderFlag(WOF_NOR);
+	wt_strcpy(pRet->getEntrustID(), info.entrustID.c_str());
+	if (!info.userTag.empty())
+		pRet->setUserTag(info.userTag.c_str());
+	return pRet;
+}
+
+void TraderEsunny::reportCancelReject(WTSEntrustAction* action, uint32_t errCode, const char* channel, bool isQuoteLeg)
+{
+	if (action == NULL || m_Sink == NULL)
+		return;
+
+	// quote 腿走 EsunnyQuoteState 专用路径, 不进入普通报单撤单被拒契约
+	if (isQuoteLeg)
+	{
+		write_log(m_Sink, LL_DEBUG, "[TraderEsunny] Cancel rejected on quote leg, left to quote path: channel={}, OrderId={}",
+			channel, action->getOrderID());
+		return;
+	}
+
+	const char* usertag = action->getUserTag();
+	if (usertag == NULL || strlen(usertag) == 0)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Cancel rejected but usertag unresolved, not reported: channel={}, ErrCode={}, OrderId={}, Reference={}",
+			channel, errCode, action->getOrderID(), action->getEntrustID());
+		return;
+	}
+
+	write_log(m_Sink, LL_ERROR, "[TraderEsunny] Cancel rejected: channel={}, ErrCode={}, OrderId={}, usertag={}",
+		channel, errCode, action->getOrderID(), usertag);
+
+	char msg[128];
+	snprintf(msg, sizeof(msg), "OrderDelete rejected, ErrCode:%u, OrderId:%s",
+		(unsigned)errCode, action->getOrderID());
+	WTSError* err = makeErrorInfo(WEC_ORDERCANCEL, msg);
+	m_Sink->onTraderError(err, action);
+	err->release();
+}
+
 WTSEntrust* TraderEsunny::makeEntrust(const DstarApiOrderField* entrustField)
 {
 	const std::string exchg = getExchangeOf(entrustField->ContractNo1);
+	if (exchg.empty())
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] makeEntrust unknown exchange for contract {}, dropped", entrustField->ContractNo1);
+		return NULL;
+	}
 	const std::string fwCode = toFrameworkCode(entrustField->ContractNo1, exchg);
 	WTSContractInfo* ct = m_bdMgr->getContract(fwCode.c_str(), exchg.c_str());
 	if (ct == NULL)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] makeEntrust unknown contract {}.{}, dropped", exchg, fwCode);
 		return NULL;
+	}
 
 	WTSEntrust* pRet = WTSEntrust::create(
 		fwCode.c_str(),
@@ -358,8 +475,19 @@ bool TraderEsunny::notifyQuoteLegReject(const esunny_quote::QuotePairSnapshot& s
 WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
 {
 	const std::string orderExchg = getExchangeOf(orderField->ContractNo1);
+	if (orderExchg.empty())
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] makeOrderInfo unknown exchange for contract {}, OrderId={} dropped",
+			orderField->ContractNo1, orderField->OrderId);
+		return NULL;
+	}
 	WTSContractInfo* contract = m_bdMgr->getContract(toFrameworkCode(orderField->ContractNo1, orderExchg).c_str(), orderExchg.c_str());
-	if (contract == NULL) return NULL;
+	if (contract == NULL)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] makeOrderInfo unknown contract {}.{}, OrderId={} dropped",
+			orderExchg, orderField->ContractNo1, orderField->OrderId);
+		return NULL;
+	}
 	WTSOrderInfo* pRet = WTSOrderInfo::create();
 	pRet->setPrice(orderField->OrderPrice);
 	pRet->setVolume(orderField->OrderQty);
@@ -384,10 +512,11 @@ WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
 	char strID[64];
 	sprintf(strID, "%lld", val);
 	pRet->setOrderID(strID);
-	char ch = orderField->OrderState;
-	std::string str(1, ch);
-	const char* strStateMsg = str.c_str();
-	pRet->setStateMsg(strStateMsg);
+	// stateMsg 保留状态字符与柜台/交易所 ErrCode(原仅单字符, 无法定位 81004/85002 等拒单原因)
+	std::string strStateMsg(1, orderField->OrderState);
+	if (orderField->ErrCode != 0)
+		strStateMsg += fmtutil::format("({})", orderField->ErrCode);
+	pRet->setStateMsg(strStateMsg.c_str());
 
 	//generateEntrustID(pRet->getEntrustID(), atoi(orderField->Reference));
 	generateEntrustID(pRet->getEntrustID(), m_accountIndex, m_udpAuthCode, orderField->Reference);
@@ -407,7 +536,6 @@ WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
 		usertag = quoteLeg.userTag.c_str();
 		pRet->setOrderFlag(WOF_QUOTE);
 	}
-	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] userTag:{}", usertag);
 	if (strlen(usertag) == 0)
 	{
 		pRet->setUserTag(pRet->getEntrustID());
@@ -418,10 +546,13 @@ WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
 
 		if (strlen(pRet->getOrderID()) > 0)
 		{
-			write_log(m_Sink, LL_INFO, "[TraderEsunny] orderID:{},userTag:{}", pRet->getOrderID(), usertag);
-			m_oidCache.put(StrUtil::trim(pRet->getOrderID()).c_str(), usertag, 0, [this](const char* message) {
-				write_log(m_Sink, LL_ERROR, message);
-				});
+			// 仅在缓存尚未记录该 OrderId 时写入, 避免每次推送重复加锁覆写 mmap
+			if (strlen(m_oidCache.get(pRet->getOrderID())) == 0)
+			{
+				m_oidCache.put(StrUtil::trim(pRet->getOrderID()).c_str(), usertag, 0, [this](const char* message) {
+					write_log(m_Sink, LL_ERROR, message);
+					});
+			}
 		}
 	}
 	return pRet;
@@ -433,7 +564,11 @@ WTSTradeInfo* TraderEsunny::makeTradeInfo(const DstarApiMatchField* tradeField)
 	const std::string tradeFwCode = toFrameworkCode(tradeField->ContractNo, tradeExchg);
 	WTSContractInfo* contract = m_bdMgr->getContract(tradeFwCode.c_str(), tradeExchg.c_str());
 	if (contract == NULL)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] makeTradeInfo unknown contract {}.{}, OrderId={} MatchId={} dropped",
+			tradeExchg, tradeField->ContractNo, tradeField->OrderId, tradeField->MatchId);
 		return NULL;
+	}
 
 	WTSTradeInfo* pRet = WTSTradeInfo::create(tradeFwCode.c_str(), contract->getExchg());
 	pRet->setVolume(tradeField->MatchQty);
@@ -896,6 +1031,15 @@ void TraderEsunny::OnRspUserLogin(const DstarApiRspLoginField* pRspUserLogin)
 		m_accountIndex = pRspUserLogin->AccountIndex;
 		m_udpAuthCode = pRspUserLogin->UdpAuthCode;
 
+		// 新会话/新交易日重置订单通知去重与委托摘要缓存
+		m_orderTracker.clear();
+		{
+			std::lock_guard<std::mutex> lock(m_pendingMtx);
+			m_pendingByRef.clear();
+			m_orderIdToRef.clear();
+			m_pendingFifo.clear();
+		}
+
 		m_lDate = std::atoi(pRspUserLogin->TradeDate);
 		write_log(m_Sink, LL_INFO, "[TraderEsunny][{}] Login succeed...,TradeDate:{},AccountIndex:{},UdpAuthCode:{}", pRspUserLogin->AccountNo,m_lDate, m_accountIndex,m_udpAuthCode);
 		
@@ -1056,18 +1200,38 @@ int TraderEsunny::orderInsert(WTSEntrust* entrust)
 				reqOrder.Reference = m_orderRef.fetch_add(1) + 1;
 		}
 
-		write_log(m_Sink, LL_INFO, "[TraderEsunny] Order inserting,EntrustID:{},UserTag:{},OrderRef:{}", entrust->getEntrustID(), entrust->getUserTag(), reqOrder.Reference);
+		write_log(m_Sink, LL_DEBUG, "[TraderEsunny] Order inserting,EntrustID:{},UserTag:{},OrderRef:{}", entrust->getEntrustID(), entrust->getUserTag(), reqOrder.Reference);
 		// udp认证码
 		reqOrder.UdpAuthCode = m_LoginInfo.UdpAuthCode;
 		iResult = m_pUserAPI->ReqOrderInsert(&reqOrder);
+		if (iResult == 0)
+		{
+			PendingEntrust pe;
+			pe.code = entrust->getCode();
+			pe.exchg = entrust->getExchg();
+			if (pe.exchg.empty() && m_bdMgr)
+			{
+				WTSContractInfo* ct = m_bdMgr->getContract(entrust->getCode(), entrust->getExchg());
+				if (ct) pe.exchg = ct->getExchg();
+			}
+			if (pe.exchg.empty())
+				pe.exchg = getExchangeOf(entrust->getCode());
+			pe.userTag = entrust->getUserTag();
+			pe.entrustID = entrust->getEntrustID();
+			pe.direction = entrust->getDirection();
+			pe.offsetType = entrust->getOffsetType();
+			pe.volume = entrust->getVolume();
+			pe.price = entrust->getPrice();
+			pe.orderRef = reqOrder.Reference;
+			rememberPendingEntrust(pe);
+		}
 	}
 
 	if (iResult != 0)
 	{
-		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Order inserting failed: {}", iResult);
-	}
-	else {
-		write_log(m_Sink, LL_INFO, "[TraderEsunny] Order inserting success,clientReqId:{},reference:{}", client_reqid, m_orderRef);
+		// 2026-12-21: SDK 同步拒发必须返回 <0, 否则适配器误判已发出并空等回报
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Order inserting failed: {}, EntrustID:{}", iResult, entrust->getEntrustID());
+		return -1;
 	}
 	return 0;
 }
@@ -1136,7 +1300,9 @@ int TraderEsunny::orderAction(WTSEntrustAction* action)
 	}
 	if (iRet != 0)
 	{
+		// 2026-12-21: 撤单同步发送失败返回 <0, 交适配器既有重试/对账链处理
 		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Sending cancel request failed: errCode{},orderId:{}", iRet, action->getOrderID());
+		return -1;
 	}
 
 	return 0;
@@ -1378,8 +1544,8 @@ void TraderEsunny::OnRspContract(const DstarApiContractField* pContract)
 	//全量建立合约索引与交易所映射(删除原19个AP/PF硬编码白名单)
 	m_contractIndex[strCode] = pContract->ContractIndex;
 	m_mapContractExchg[strCode] = mapExchangeId(pContract->ExchangeId);
-	//合约快照INFO级输出(排障关键: 确认仿真环境品种覆盖与ContractNo格式), 稳定后可降DEBUG
-	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspContract ExchangeId:{} ContractIndex:{} ContractNo:{}", pContract->ExchangeId, pContract->ContractIndex, pContract->ContractNo);
+	//合约快照DEBUG级输出(全量数百合约, 避免启动刷屏)
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRspContract ExchangeId:{} ContractIndex:{} ContractNo:{}", pContract->ExchangeId, pContract->ContractIndex, pContract->ContractNo);
 }
 
 void TraderEsunny::OnRspCmbContract(const DstarApiCmbContractField* pCmbContract)
@@ -1551,24 +1717,44 @@ void TraderEsunny::OnRspCashInOut(const DstarApiCashInOutField* pCashInOut)
 ///报单应答
 void TraderEsunny::OnRspOrderInsert(const DstarApiRspOrderInsertField* pOrderInsert)
 {
-	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspOrderInsert AccountNo:{} ClientReqId:{} SeatIndex:{} OrderId:{} ErrCode:{} MaxClientReqId:{} InsertTime:{} Reference:{}",
-		pOrderInsert->AccountNo,
-		pOrderInsert->ClientReqId,
-		pOrderInsert->SeatIndex,
-		pOrderInsert->OrderId,
-		pOrderInsert->ErrCode,
-		pOrderInsert->MaxClientReqId,
-		pOrderInsert->InsertTime,
-		pOrderInsert->Reference);
+	if (pOrderInsert == NULL)
+		return;
 
-	//报单应答错误必须投递(UDP模式下这是唯一拒单通道, 策略侧on_entrust错误计数/熔断依赖)
+	write_log(m_Sink, pOrderInsert->ErrCode == 0 ? LL_DEBUG : LL_ERROR,
+		"[TraderEsunny] OnRspOrderInsert OrderId:{} ErrCode:{} Ref:{} ClientReqId:{} SeatIndex:{}",
+		pOrderInsert->OrderId, pOrderInsert->ErrCode, pOrderInsert->Reference,
+		pOrderInsert->ClientReqId, pOrderInsert->SeatIndex);
+
+	bindPendingOrderId(static_cast<int64_t>(pOrderInsert->OrderId),
+		static_cast<int64_t>(pOrderInsert->Reference));
+
+	// 报单应答拒单(如 20018 资金不足 / 20039 价格异常)必须送达策略 on_entrust(false)
 	if (pOrderInsert->ErrCode != 0 && m_Sink)
 	{
+		const int64_t oid = static_cast<int64_t>(pOrderInsert->OrderId);
+		const int64_t ref = static_cast<int64_t>(pOrderInsert->Reference);
+		if (!m_orderTracker.onInsertReject(oid))
+			return;		// 后续 OnRtnOrder(FAIL) 不再重复上报
+
 		char msg[128];
 		snprintf(msg, sizeof(msg), "OrderInsert rejected, ErrCode:%u, OrderId:%llu",
 			(unsigned)pOrderInsert->ErrCode, (unsigned long long)pOrderInsert->OrderId);
 		WTSError* err = makeErrorInfo(WEC_ORDERINSERT, msg);
-		m_Sink->onTraderError(err);
+
+		// 应答无合约/方向/数量字段: 用下单时缓存的 PendingEntrust 还原 WTSEntrust,
+		// 否则适配器 getContract(NULL) 提前返回, 策略永远收不到拒单。
+		PendingEntrust pe;
+		WTSEntrust* entrust = lookupPendingEntrust(ref, oid, pe) ? makeEntrustFromPending(pe) : nullptr;
+		if (entrust != nullptr)
+		{
+			m_Sink->onRspEntrust(entrust, err);
+			entrust->release();
+		}
+		else
+		{
+			write_log(m_Sink, LL_ERROR, "[TraderEsunny] OnRspOrderInsert reject without cached entrust: ErrCode={}, OrderId={}, Ref={}",
+				pOrderInsert->ErrCode, pOrderInsert->OrderId, pOrderInsert->Reference);
+		}
 		err->release();
 	}
 }
@@ -1598,17 +1784,17 @@ void TraderEsunny::OnRspOfferInsert(const DstarApiRspOfferInsertField* pOfferIns
 ///撤单应答
 void TraderEsunny::OnRspOrderDelete(const DstarApiRspOrderDeleteField* pOrderDelete)
 {
-	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspOrderDelte AccountNo:{} ClientReqId:{} SeatIndex:{} OrderId:{} ErrCode:{} MaxClientReqId:{} InsertTime:{} Reference:{}",
-		pOrderDelete->AccountNo,
-		pOrderDelete->ClientReqId,
-		pOrderDelete->SeatIndex,
-		pOrderDelete->OrderId,
-		pOrderDelete->ErrCode,
-		pOrderDelete->MaxClientReqId,
-		pOrderDelete->InsertTime,
-		pOrderDelete->Reference);
+	if (pOrderDelete == NULL)
+		return;
 
-	//撤单应答错误必须投递(撤单失败的唯一通道之一)
+	write_log(m_Sink, pOrderDelete->ErrCode == 0 ? LL_DEBUG : LL_ERROR,
+		"[TraderEsunny] OnRspOrderDelete OrderId:{} ErrCode:{} Ref:{} ClientReqId:{} SeatIndex:{}",
+		pOrderDelete->OrderId, pOrderDelete->ErrCode, pOrderDelete->Reference,
+		pOrderDelete->ClientReqId, pOrderDelete->SeatIndex);
+
+	bindPendingOrderId(static_cast<int64_t>(pOrderDelete->OrderId),
+		static_cast<int64_t>(pOrderDelete->Reference));
+
 	const auto deleteEvent = m_quoteState.onDeleteAck(
 		static_cast<int64_t>(pOrderDelete->Reference),
 		static_cast<uint64_t>(pOrderDelete->OrderId),
@@ -1632,56 +1818,32 @@ void TraderEsunny::OnRspOrderDelete(const DstarApiRspOrderDeleteField* pOrderDel
 		return;
 	}
 
-	// 阶段2（2026-12-20）：普通报单的撤单被拒统一走 onTraderError(WEC_ORDERCANCEL, action)。
-	// 原始码/文本/柜台单号止于本日志；action 必须带 WT 自己的 usertag。
+	// 普通报单的撤单被拒统一走 onTraderError(WEC_ORDERCANCEL, action)。
 	char oid[64] = { 0 };
 	snprintf(oid, sizeof(oid), "%lld", (long long)pOrderDelete->OrderId);
 
 	const char* usertag = m_oidCache.get(oid);
 	if (usertag == NULL || strlen(usertag) == 0)
 	{
-		// 兜底：用报单引用反查委托号缓存
 		char eid[64] = { 0 };
 		generateEntrustID(eid, m_accountIndex, m_udpAuthCode, (uint32_t)pOrderDelete->Reference);
 		usertag = m_eidCache.get(eid);
 	}
 
-	if (usertag == NULL || strlen(usertag) == 0)
-	{
-		// 适配器侧处置依赖 usertag，映射不出来宁可不报（只留本日志）
-		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Cancel rejected but usertag unresolved, not reported: ErrCode={}, OrderId={}, Reference={}",
-			pOrderDelete->ErrCode, pOrderDelete->OrderId, pOrderDelete->Reference);
-		return;
-	}
+	PendingEntrust pe;
+	const bool hasPending = lookupPendingEntrust(
+		static_cast<int64_t>(pOrderDelete->Reference), static_cast<int64_t>(pOrderDelete->OrderId), pe);
+	if ((usertag == NULL || strlen(usertag) == 0) && hasPending && !pe.userTag.empty())
+		usertag = pe.userTag.c_str();
 
-	// 柜台码表（src/API/API_V1.0.1.19/DstarTradeApiError.h）只作本网关日志的诊断提示，不上送：
-	//   20029 指定委托状态无法撤单 / 20024 撤单未找到原始委托 -> 疑似已终态
-	//   20035 系统号异常 -> 无法判定；其余未识别 -> 保守按「可能仍在场」
-	// 处置由适配器按自身订单缓存判定，适配器不解析柜台错误。
-	const char* hint = "live";
-	if (pOrderDelete->ErrCode == 20024 || pOrderDelete->ErrCode == 20029)
-		hint = "terminal?";
-	else if (pOrderDelete->ErrCode == 20035)
-		hint = "unknown";
-
-	write_log(m_Sink, LL_ERROR, "[TraderEsunny] Cancel rejected: ErrCode={}, OrderId={}, Reference={}, usertag={}, hint={}",
-		pOrderDelete->ErrCode, pOrderDelete->OrderId, pOrderDelete->Reference, usertag, hint);
-
-	// 撤单应答结构里没有合约字段，code/exchg 留空，由适配器按空 stdCode 上报
-	WTSEntrustAction* action = WTSEntrustAction::create("", "");
+	const char* code = hasPending ? pe.code.c_str() : "";
+	const char* exchg = hasPending ? pe.exchg.c_str() : "";
+	WTSEntrustAction* action = WTSEntrustAction::create(code, exchg);
 	action->setOrderID(oid);
-	action->setUserTag(usertag);
+	if (usertag != NULL && strlen(usertag) > 0)
+		action->setUserTag(usertag);
 
-	if (m_Sink)
-	{
-		char msg[128];
-		snprintf(msg, sizeof(msg), "OrderDelete rejected, ErrCode:%u, OrderId:%llu",
-			(unsigned)pOrderDelete->ErrCode, (unsigned long long)pOrderDelete->OrderId);
-		WTSError* err = makeErrorInfo(WEC_ORDERCANCEL, msg);
-		m_Sink->onTraderError(err, action);
-		err->release();
-	}
-
+	reportCancelReject(action, pOrderDelete->ErrCode, "OnRspOrderDelete", false);
 	action->release();
 }
 
@@ -1696,41 +1858,15 @@ void TraderEsunny::OnRtnPwdMod(const DstarApiPwdModField* pPwdModField)
 
 }
 
-///委托通知 (撤单失败时返回委托通知,委托状态不变,包含撤单失败的错误码)
+///委托通知 (撤单失败时返回委托通知,委托状态不变或终态,包含撤单失败的错误码)
 void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 {
-	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRtnOrder AccountNo:{} ContractNo1:{} ContractNo2:{} Direct:{} "
-		"ExchInsertTime:{} Fee:{} FrozenMargin:{} Hedge:{} Margin:{} MatchQty:{} "
-		"MinQty:{} Offset:{} OrderId:{} OrderLocalNo:{} OrderPrice:{} OrderQty:{} "
-		"OrderState:{} OrderType:{} UpSeatNo:{} SystemNo:{} UpdateTime:{} SeatIndex:{} "
-		"CmbId:{} ErrCode:{} Reference:{}", pOrder->AccountNo,
-		pOrder->ContractNo1,
-		pOrder->ContractNo2,
-		pOrder->Direct,
-		pOrder->ExchInsertTime,
-		pOrder->Fee,
-		pOrder->FrozenMargin,
-		pOrder->Hedge,
-		pOrder->Margin,
-		pOrder->MatchQty,
-		pOrder->MinQty,
-		pOrder->Offset,
-		pOrder->OrderId,
-		pOrder->OrderLocalNo,
-		pOrder->OrderPrice,
-		pOrder->OrderQty,
-		pOrder->OrderState,
-		pOrder->OrderType,
-		pOrder->UpSeatNo,
-		pOrder->SystemNo,
-		pOrder->UpdateTime,
-		pOrder->SeatIndex,
-		pOrder->CmbId,
-		pOrder->ErrCode,
-	    pOrder->Reference);
+	if (pOrder == NULL)
+		return;
 
 	// Native quote child attribution. Actual fills remain in Match callbacks.
 	esunny_quote::QuoteEventKind childEventKind = esunny_quote::QuoteEventKind::Unknown;
+	esunny_quote::QuoteLeg quoteLeg;
 	{
 		esunny_quote::OfferStatus childStatus = esunny_quote::OfferStatus::Live;
 		switch (pOrder->OrderState) {
@@ -1742,10 +1878,15 @@ void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 			childStatus = esunny_quote::OfferStatus::Canceled; break;
 		default: break;
 		}
+		esunny_quote::QuotePair quotePair;
 		const auto childEvent = m_quoteState.onOrderNotification(
 			static_cast<int64_t>(pOrder->Reference), pOrder->Direct,
 			static_cast<uint64_t>(pOrder->OrderId), pOrder->ErrCode, childStatus);
 		childEventKind = childEvent.kind;
+		if (childEventKind != esunny_quote::QuoteEventKind::Unknown)
+			m_quoteState.resolveLeg(static_cast<int64_t>(pOrder->Reference), pOrder->Direct,
+				static_cast<uint64_t>(pOrder->OrderId), quotePair, quoteLeg);
+
 		if (childEvent.kind == esunny_quote::QuoteEventKind::InsertRejected)
 		{
 			esunny_quote::QuotePairSnapshot snapshot;
@@ -1761,47 +1902,103 @@ void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 		}
 	}
 
-	if (!m_orderInfo[pOrder->OrderId] &&
-		childEventKind != esunny_quote::QuoteEventKind::InsertRejected)
+	// 2026-12-21: 报单失败通知与终态推送去重分离(原 m_orderInfo 终态即删导致
+	// B/81004 误报下单失败 261 次/日, 且 1/2 后到的 8/85002 拒单被吞 80 次/日)。
+	const auto decision = m_orderTracker.onRtnOrder(
+		static_cast<int64_t>(pOrder->OrderId), pOrder->OrderState, pOrder->ErrCode);
+
+	const std::string exchg = getExchangeOf(pOrder->ContractNo1);
+	const std::string fwCode = exchg.empty() ? std::string(pOrder->ContractNo1)
+		: toFrameworkCode(pOrder->ContractNo1, exchg);
+
+	char eid[64] = { 0 };
+	generateEntrustID(eid, m_accountIndex, m_udpAuthCode, (uint32_t)pOrder->Reference);
+	const char* usertag = (childEventKind != esunny_quote::QuoteEventKind::Unknown)
+		? quoteLeg.userTag.c_str() : m_eidCache.get(eid);
+	if (usertag == NULL || strlen(usertag) == 0)
+	{
+		char oidBuf[64];
+		snprintf(oidBuf, sizeof(oidBuf), "%lld", (long long)pOrder->OrderId);
+		usertag = m_oidCache.get(oidBuf);
+	}
+
+	// 单行精简日志(原 23 字段全量 + userTag + orderID + RspEntrust 共 4~5 行/推送, 日均 55MB)
+	write_log(m_Sink, LL_DEBUG,
+		"[TraderEsunny] OnRtnOrder id={} ref={} code={} dir={} off={} state={} err={} qty={} match={} price={} tag={}",
+		pOrder->OrderId, pOrder->Reference, pOrder->ContractNo1,
+		pOrder->Direct, pOrder->Offset, pOrder->OrderState, pOrder->ErrCode,
+		pOrder->OrderQty, pOrder->MatchQty, pOrder->OrderPrice,
+		(usertag && strlen(usertag) > 0) ? usertag : "-");
+
+	// 缓存委托摘要(若下单时未缓存, 例如会话恢复/手工单), 供撤单被拒补全合约与 usertag
+	if (!exchg.empty() && usertag != NULL && strlen(usertag) > 0)
+	{
+		PendingEntrust existing;
+		if (!lookupPendingEntrust(static_cast<int64_t>(pOrder->Reference),
+			static_cast<int64_t>(pOrder->OrderId), existing))
+		{
+			PendingEntrust pe;
+			pe.code = fwCode;
+			pe.exchg = exchg;
+			pe.userTag = usertag;
+			pe.entrustID = eid;
+			pe.direction = wrapDirectionType(pOrder->Direct, pOrder->Offset);
+			pe.offsetType = wrapOffsetType(pOrder->Offset);
+			pe.volume = pOrder->OrderQty;
+			pe.price = pOrder->OrderPrice;
+			pe.orderRef = static_cast<int64_t>(pOrder->Reference);
+			pe.orderId = static_cast<int64_t>(pOrder->OrderId);
+			rememberPendingEntrust(pe);
+		}
+		else
+		{
+			bindPendingOrderId(static_cast<int64_t>(pOrder->OrderId),
+				static_cast<int64_t>(pOrder->Reference));
+		}
+	}
+
+	// 1) 仅 OrderState == FAIL('8') 才是真正的下单被拒; B/C/D/7 带 ErrCode(如 81004) 绝不报下单失败
+	if (decision.notifyInsertFail && childEventKind != esunny_quote::QuoteEventKind::InsertRejected)
 	{
 		WTSEntrust* entrust = makeEntrust(pOrder);
-		WTSError* err = nullptr;
-		err = WTSError::create(pOrder->ErrCode != 0 ? WEC_ORDERINSERT : WEC_NONE,
-			pOrder->ErrCode != 0 ? "Order Insert Error." : "Order Insert Success.");
-
-		if (nullptr == entrust) {
+		if (entrust != nullptr)
+		{
+			std::string msg = fmtutil::format("Order Insert Error.(ErrCode={})", pOrder->ErrCode);
+			WTSError* err = WTSError::create(WEC_ORDERINSERT, msg.c_str());
+			if (m_Sink)
+				m_Sink->onRspEntrust(entrust, err);
 			err->release();
-			write_log(m_Sink, LL_ERROR, "[TraderEsunny] makeEntrust failed, contract:{}", pOrder->ContractNo1);
+			entrust->release();
 		}
-		if (m_Sink && entrust) {
-			m_Sink->onRspEntrust(entrust, err);
-			write_log(m_Sink, LL_INFO, "[TraderEsunny] Send RspEntrust Info Success, ContractNo:{}", pOrder->AccountNo);
-		}
-		if(entrust) entrust->release();
-		if(err) err->release();
-	}
-	//去重记录: 终态(FILL/FAIL/DELETE/LEFTDELETE/SYSDELETE)即清除, 防无界增长
-	switch (pOrder->OrderState)
-	{
-	case DSTAR_API_STATUS_FILL:
-	case DSTAR_API_STATUS_FAIL:
-	case DSTAR_API_STATUS_DELETE:
-	case DSTAR_API_STATUS_LEFTDELETE:
-	case DSTAR_API_STATUS_SYSDELETE:
-		m_orderInfo.erase(pOrder->OrderId);
-		break;
-	default:
-		m_orderInfo[pOrder->OrderId]++;
-		break;
 	}
 
-	WTSOrderInfo* orderInfo = makeOrderInfo(pOrder);
-	if (orderInfo)
+	// 2) 非 FAIL 状态携带 ErrCode != 0 -> 撤单被拒(含 OrderState:B/C/7 ErrCode:81004 重复撤单)
+	if (decision.reportCancelReject && m_Sink)
 	{
-		if (m_Sink) {
-			m_Sink->onPushOrder(orderInfo);
+		char oid[64];
+		snprintf(oid, sizeof(oid), "%lld", (long long)pOrder->OrderId);
+		WTSEntrustAction* action = WTSEntrustAction::create(fwCode.c_str(), exchg.c_str());
+		action->setOrderID(oid);
+		action->setEntrustID(eid);
+		if (usertag != NULL && strlen(usertag) > 0)
+			action->setUserTag(usertag);
+		reportCancelReject(action, pOrder->ErrCode, "OnRtnOrder",
+			childEventKind != esunny_quote::QuoteEventKind::Unknown);
+		action->release();
+	}
+
+	// 3) 订单状态推送(重复终态已去重)
+	if (decision.pushOrder)
+	{
+		WTSOrderInfo* orderInfo = makeOrderInfo(pOrder);
+		if (orderInfo)
+		{
+			if (pOrder->OrderState == DSTAR_API_STATUS_FAIL)
+				orderInfo->setError(true);	// FAIL 是拒单错单, 不是普通已撤单
+			if (m_Sink)
+				m_Sink->onPushOrder(orderInfo);
+			orderInfo->release();
 		}
-		orderInfo->release();
 	}
 }
 
