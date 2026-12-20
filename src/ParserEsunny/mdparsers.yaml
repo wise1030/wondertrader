@@ -1,0 +1,18 @@
+parsers:
+-   active: true
+    broker: '9999'
+    code: ''
+    # 易盛仿真行情前置（V10测试环境: 61.163.243.173 或 123.161.206.213）
+    host: 61.163.243.173
+    port: 6161
+    isFuture: true
+    commodity: AP|PF
+    module: ParserEsunny
+    # 注意: 易盛行情API为无认证直连模型(SetHostAddress+Start, 无登录回调),
+    # 以下 user/pass 当前代码不读取, 仅为与CTP配置schema对齐保留
+    user: 'Q1071972620'
+    pass: 'Hyzb@1234'
+    # API日志目录(留空则默认 ../../esunny/yslog/)
+    logpath:
+    # 行情模块名(默认 libdstarquoteapi; 注意拼写为 esunnymodule)
+    esunnymodule:
