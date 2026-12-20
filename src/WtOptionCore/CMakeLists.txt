@@ -521,18 +521,6 @@ target_include_directories(test_uibridge PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME test_uibridge COMMAND test_uibridge)
 target_include_directories(test_replay_benchmark PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-# ABI self-check (P2/§2.8): force-include the startup verifier into every
-# test binary so a stale test binary (public headers changed, .so rebuilt,
-# tests not) aborts at startup with a clear "rebuild tests" message instead
-# of a cryptic ABI failure.  See WtOptionCoreAbiCheck.h.
-get_property(_option_core_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
-foreach(_t ${_option_core_targets})
-    if(_t MATCHES "^test_")
-        target_compile_options(${_t} PRIVATE
-            -include ${CMAKE_CURRENT_SOURCE_DIR}/WtOptionCoreAbiCheck.h)
-    endif()
-endforeach()
-
 # Tool: standalone ConfigValidator runner (remediation T0.3 evidence capture,
 # T1.10 golden config validation). Not a test — deliberately NOT add_test'd.
 add_executable(run_config_validator tools/run_config_validator.cpp)
@@ -577,5 +565,23 @@ get_property(_option_core_all_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
 foreach(_t ${_option_core_all_targets})
     if(_t MATCHES "^(test_|run_config_validator)")
         target_include_directories(${_t} PRIVATE ${OPTION_CORE_INCLUDE_DIRS})
+    endif()
+endforeach()
+
+# ABI self-check (P2/§2.8): force-include the startup verifier into every
+# test binary so a stale test binary (public headers changed, .so rebuilt,
+# tests not) aborts at startup with a clear "rebuild tests" message instead
+# of a cryptic ABI failure.  See WtOptionCoreAbiCheck.h.
+#
+# 2026-12-20: this loop used to sit mid-file.  BUILDSYSTEM_TARGETS only lists
+# the targets created so far, so the five targets defined after it
+# (test_oqm_config_loader, test_quote_pair_lifecycle, test_pnl_checkpoint,
+# test_param_registry, test_hedge_ctx_alloc) silently never got the
+# force-include and were not protected against a stale .so.  Keep it LAST.
+get_property(_option_core_targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
+foreach(_t ${_option_core_targets})
+    if(_t MATCHES "^test_")
+        target_compile_options(${_t} PRIVATE
+            -include ${CMAKE_CURRENT_SOURCE_DIR}/WtOptionCoreAbiCheck.h)
     endif()
 endforeach()
