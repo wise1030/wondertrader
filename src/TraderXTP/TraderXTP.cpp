@@ -402,6 +402,13 @@ void TraderXTP::OnCancelOrderError(XTPOrderCancelInfo *cancel_info, XTPRI *error
 {
 	if (IsErrorInfo(error_info))
 	{
+		// 阶段0（2026-12-20）：网关自打日志 —— 原始码/文本/单号只落网关日志。
+		write_log(_sink, LL_ERROR, "[TraderXTP] Cancel rejected: error_id={}, msg={}, order_xtp_id={}, order_cancel_xtp_id={}, session={}",
+			error_info->error_id, error_info->error_msg,
+			cancel_info != NULL ? (uint64_t)cancel_info->order_xtp_id : 0,
+			cancel_info != NULL ? (uint64_t)cancel_info->order_cancel_xtp_id : 0,
+			session_id);
+
 		WTSError* error = WTSError::create(WEC_ORDERCANCEL, error_info->error_msg);
 		_sink->onTraderError(error);
 		error->release();
