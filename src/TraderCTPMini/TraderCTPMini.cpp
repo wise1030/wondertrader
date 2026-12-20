@@ -668,16 +668,27 @@ void TraderCTPMini::OnRspOrderInsert(CThostFtdcInputOrderField *pInputOrder, CTh
 
 void TraderCTPMini::OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrderAction, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
 {
-	if (IsErrorRspInfo(pRspInfo))
-	{
+	// 阶段0（2026-12-20）修复：原实现判定反了——真错误被丢弃，成功应答反而上报 WEC_ORDERCANCEL，
+	// 且在成功分支解引用 pRspInfo（可能为 NULL）并泄漏 WTSError。
+	if (!IsErrorRspInfo(pRspInfo))
+		return;
 
-	}
-	else
-	{
-		WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
-		if (m_sink)
-			m_sink->onTraderError(error);
-	}
+	// 网关自打日志：撤单被拒的原始码/文本/单号只落网关日志，不再依赖适配器打印。
+	write_log(m_sink, LL_ERROR, "[TraderCTPMini] Cancel rejected: ErrorID={}, msg={}, instrument={}, exchange={}, front={}, session={}, orderref={}, ordersysid={}",
+		pRspInfo->ErrorID, pRspInfo->ErrorMsg,
+		pInputOrderAction != NULL ? pInputOrderAction->InstrumentID : "",
+		pInputOrderAction != NULL ? pInputOrderAction->ExchangeID : "",
+		pInputOrderAction != NULL ? (int)pInputOrderAction->FrontID : 0,
+		pInputOrderAction != NULL ? (int)pInputOrderAction->SessionID : 0,
+		pInputOrderAction != NULL ? pInputOrderAction->OrderRef : "",
+		pInputOrderAction != NULL ? pInputOrderAction->OrderSysID : "");
+
+	WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
+	if (m_sink)
+		m_sink->onTraderError(error);
+
+	if (error)
+		error->release();
 }
 
 void TraderCTPMini::OnRspQryTradingAccount(CThostFtdcTradingAccountField *pTradingAccount, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
