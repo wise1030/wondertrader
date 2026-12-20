@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <utility>
+#include <deque>
 
 NS_WTP_BEGIN
 class WTSVariant;
@@ -295,6 +296,19 @@ private:
 
 	SpinMutex	_mtx_orders;
 	OrderMap*	_orders;
+
+	// 撤单被拒契约（2026-12-20）：本通道已见终态的 localid 有界记忆。
+	// 终态单在 onPushOrder 中会被移出 _orders（!isAlive() 即 remove），
+	// 若无此记忆，「已终态不能再撤」的撤单被拒在适配器侧会退化成 UNKNOWN。
+	mutable SpinMutex		_mtx_terminal;
+	std::deque<uint32_t>	_terminal_fifo;
+	wt_hashset<uint32_t>	_terminal_localids;
+
+	void	markTerminal(uint32_t localid);
+	bool	isTerminalSeen(uint32_t localid) const;
+
+	// 撤单被拒的统一处置（onTraderError 入口调用，柜台无关）
+	void	handleCancelReject(WTSEntrustAction* action);
 
 	// Broker-neutral quote pair state. SDK-specific Ref/SysID mappings stay in
 	// the trader plugin and are deliberately absent from this record.

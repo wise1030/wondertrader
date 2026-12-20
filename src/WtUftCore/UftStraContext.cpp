@@ -689,6 +689,15 @@ void UftStraContext::on_entrust(uint32_t localid, const char* stdCode, bool bSuc
 		_strategy->on_entrust(localid, bSuccess, message);
 }
 
+void UftStraContext::on_cancel_reject(uint32_t localid, const char* stdCode, WTSCancelRejectType type)
+{
+	if (!is_my_order(localid))
+		return;
+
+	if (_strategy)
+		_strategy->on_cancel_reject(localid, type);
+}
+
 void UftStraContext::on_position(const char* stdCode, bool isLong, double prevol, double preavail, double newvol, double newavail, uint32_t tradingday)
 {
 	//账户的持仓通知不给策略了

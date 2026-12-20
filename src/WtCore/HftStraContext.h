@@ -52,6 +52,8 @@ public:
 
 	virtual void on_entrust(uint32_t localid, const char* stdCode, bool bSuccess, const char* message) override;
 
+	virtual void on_cancel_reject(uint32_t localid, const char* stdCode, WTSCancelRejectType type) override;
+
 	virtual void on_position(const char* stdCode, bool isLong, double prevol, double preavail, double newvol, double newavail, uint32_t tradingday) override;
 
 

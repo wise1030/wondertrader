@@ -147,3 +147,9 @@ void HftStraContext::on_entrust(uint32_t localid, const char* stdCode, bool bSuc
 
 	HftStraBaseCtx::on_entrust(localid, get_inner_code(stdCode), bSuccess, message);
 }
+
+void HftStraContext::on_cancel_reject(uint32_t localid, const char* stdCode, WTSCancelRejectType type)
+{
+	if (_strategy)
+		_strategy->on_cancel_reject(localid, type, getOrderTag(localid));
+}

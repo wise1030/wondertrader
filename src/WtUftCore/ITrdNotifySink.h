@@ -10,6 +10,7 @@
 #pragma once
 #include <stdint.h>
 #include "../Includes/WTSMarcos.h"
+#include "../Includes/WTSTypes.h"
 
 NS_WTP_BEGIN
 
@@ -45,6 +46,14 @@ public:
 	 *	下单回报
 	 */
 	virtual void on_entrust(uint32_t localid, const char* stdCode, bool bSuccess, const char* message){}
+
+	/*
+	 *	撤单被拒
+	 *	@localid	本地单号
+	 *	@stdCode	标准合约代码
+	 *	@type		处置类别，由适配器按自身订单缓存判定（柜台无关）
+	 */
+	virtual void on_cancel_reject(uint32_t localid, const char* stdCode, WTSCancelRejectType type){}
 };
 
 NS_WTP_END

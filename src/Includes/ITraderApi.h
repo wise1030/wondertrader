@@ -176,6 +176,14 @@ public:
 
 	/*
 	 *	交易接口错误回报
+	 *	撤单被拒（cancel reject）统一走本回调，约定如下（2026-12-20）：
+	 *	@err		撤单被拒时错误码必须是 WEC_ORDERCANCEL
+	 *	@pData		撤单被拒时必须非空，且是 WTSEntrustAction*；其 getUserTag() 必须是
+	 *			WT 自己的 usertag（"otp.{channelId}.{localid}"），网关负责从自己的
+	 *			ref / orderID 映射回 usertag；映射不出来则只写网关日志、不要上报
+	 *	柜台原始错误码 / 错误文本 / 柜台单号由网关自己写日志；适配器不解析错误文本，
+	 *	处置只依据自身订单缓存（柜台无关）
+	 *	幂等：同一次撤单请求可能从多个柜台回调重复到达，允许重复上报，下游必须容忍
 	 */
 	virtual void onTraderError(WTSError* err, void* pData = NULL){}
 

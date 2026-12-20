@@ -12,6 +12,7 @@
 #include <stdint.h>
 
 #include "../Includes/WTSMarcos.h"
+#include "WTSTypes.h"
 
 NS_WTP_BEGIN
 class WTSVariant;
@@ -121,6 +122,14 @@ public:
 	 *	委托回报
 	 */
 	virtual void on_entrust(uint32_t localid, bool bSuccess, const char* message, const char* userTag) {}
+
+	/*
+	 *	撤单被拒回调
+	 *	@localid	本地单号
+	 *	@type		处置类别（柜台无关，由适配器判定）
+	 *	@userTag	下单时传入的 userTag
+	 */
+	virtual void on_cancel_reject(uint32_t localid, WTSCancelRejectType type, const char* userTag) {}
 
 	// P10: 热更新参数回调(从UFT移植)
 	virtual void on_params_updated() {}

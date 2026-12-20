@@ -287,6 +287,17 @@ typedef enum tagErrorCode
 } WTSErroCode;
 
 /*
+ *	撤单被拒的处置类别（框架自有词汇，与柜台无关）
+ *	由适配器根据自身订单缓存判定；网关给出的类别仅作诊断与日志
+ */
+typedef enum tagCancelRejectType
+{
+	WCRT_ALREADY_TERMINAL	= 0,	//柜台表示该单已终态/已不存在 -> 停止重试，等终态回报对账
+	WCRT_REJECTED_LIVE		= 1,	//撤单被拒但该单可能仍在场 -> 释放闩锁，允许新一次尝试
+	WCRT_UNKNOWN			= 2		//无法判定（无单号/缓存未命中）-> 只告警，不改任何状态
+} WTSCancelRejectType;
+
+/*
  *	比较字段
  */
 typedef enum tagCompareField

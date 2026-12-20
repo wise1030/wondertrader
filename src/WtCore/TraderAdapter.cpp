@@ -39,6 +39,9 @@
 
 namespace rj = rapidjson;
 
+// 撤单被拒契约（2026-12-20）：已见终态 localid 的有界记忆容量
+static const size_t TERMINAL_MEMO_CAPACITY = 8192;
+
 uint32_t makeLocalOrderID()
 {
 	static std::atomic<uint32_t> _auto_order_id{ 0 };
@@ -2578,6 +2581,15 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 		}
 	}
 
+	// 撤单被拒契约（2026-12-20）：记录本通道已见终态的单号（显式状态集合，
+	// 不用 isAlive()——它把撤单被拒也当成非活单）。
+	if (localid != 0)
+	{
+		WTSOrderState st = orderInfo->getOrderState();
+		if (st == WOS_AllTraded || st == WOS_Canceled)
+			markTerminal(localid);
+	}
+
 	//如果是wt发出去的单子则需要更新内部数据
 	if(localid != 0)
 	{
@@ -2750,8 +2762,139 @@ void TraderAdapter::onTraderError(WTSError* err, void* pData /* = NULL */)
 	if(err)
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,"[{}] Error of trading channel occured: {}", _id.c_str(), err->getMessage());
 
-	if (_notifier)
+	// 2026-12-20：原实现在 err 可能为 NULL 时仍解引用 err->getMessage()（既有空指针风险），
+	// 这里补判空，避免网关以 onTraderError(NULL, ...) 通知时崩溃。
+	if (_notifier && err)
 		_notifier->notify(id(), fmt::format("Trading channel error: {}", err->getMessage()).c_str());
+
+	// 撤单被拒（cancel reject）统一处置：柜台无关。
+	// 网关只需保证 err 码为 WEC_ORDERCANCEL、pData 是带 usertag 的 WTSEntrustAction；
+	// 适配器不解析柜台错误文本，处置只依据自身订单缓存与已见终态记忆。
+	if (err == NULL || err->getErrorCode() != WEC_ORDERCANCEL || pData == NULL)
+		return;
+
+	handleCancelReject((WTSEntrustAction*)pData);
+}
+
+void TraderAdapter::markTerminal(uint32_t localid)
+{
+	SpinLock lock(_mtx_terminal);
+	if (_terminal_localids.find(localid) != _terminal_localids.end())
+		return;
+
+	_terminal_localids.insert(localid);
+	_terminal_fifo.push_back(localid);
+	while (_terminal_fifo.size() > TERMINAL_MEMO_CAPACITY)
+	{
+		uint32_t oldest = _terminal_fifo.front();
+		_terminal_fifo.pop_front();
+		_terminal_localids.erase(oldest);
+	}
+}
+
+bool TraderAdapter::isTerminalSeen(uint32_t localid) const
+{
+	SpinLock lock(_mtx_terminal);
+	return _terminal_localids.find(localid) != _terminal_localids.end();
+}
+
+/*
+ *	撤单被拒（cancel reject）—— 柜台无关判定（由 onTraderError 统一入口调用）
+ *	处置只依据本适配器自己的订单缓存与已见终态记忆；适配器不解析柜台错误文本，
+ *	更不得据此把「可能仍在场」升级为「已终态」。
+ *	不做 onPushOrder 重推：onPushOrder 对 WOS_Canceled 会累加统计、对非首推撤单会
+ *	再次调整可平量，不是幂等操作；而终态记忆命中意味着下游已收到过那次终态推送。
+ */
+void TraderAdapter::handleCancelReject(WTSEntrustAction* action)
+{
+	if (action == NULL)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected without action payload, ignored", _id.c_str());
+		return;
+	}
+
+	const char* usertag = action->getUserTag();
+	if (usertag == NULL || !StrUtil::startsWith(usertag, _order_pattern.c_str(), true))
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected for an order not placed by this channel, ignored", _id.c_str());
+		return;
+	}
+
+	// usertag 必须是 pattern + "." + localid：长度与分隔符都要校验，
+	// 否则 usertag 恰好等于 pattern 时会读到 NUL 之后一位（越界读）。
+	if (strlen(usertag) <= _order_pattern.size() || usertag[_order_pattern.size()] != '.')
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with malformed usertag {}, ignored", _id.c_str(), usertag);
+		return;
+	}
+
+	uint32_t localid = strtoul(usertag + _order_pattern.size() + 1, NULL, 10);
+	if (localid == 0)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with unparsable usertag {}, ignored", _id.c_str(), usertag);
+		return;
+	}
+
+	// 网关可能给不出合约（例如 Esunny 的撤单应答结构里没有合约字段）：
+	// 不因此丢事件，stdCode 传空串，下游只依赖 localid + 处置类别。
+	std::string stdCode;
+	WTSContractInfo* cInfo = _bd_mgr->getContract(action->getCode(), action->getExchg());
+	if (cInfo == NULL)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
+			"[{}] Cancel rejected for localid {} but contract not found, reporting with empty stdCode",
+			_id.c_str(), localid);
+	}
+	else
+	{
+		WTSCommodityInfo* commInfo = cInfo->getCommInfo();
+		if (commInfo->getCategoty() == CC_FutOption || commInfo->getCategoty() == CC_SpotOption)
+			stdCode = CodeHelper::rawFutOptCodeToStdCode(cInfo->getCode(), cInfo->getExchg());
+		else if (CodeHelper::isMonthlyCode(cInfo->getCode()))
+			stdCode = CodeHelper::rawMonthCodeToStdCode(cInfo->getCode(), cInfo->getExchg());
+		else
+			stdCode = CodeHelper::rawFlatCodeToStdCode(cInfo->getCode(), cInfo->getExchg(), cInfo->getProduct());
+	}
+
+	// 短锁取引用计数，锁外处理（回调发生在网关回报线程，不得阻塞、不得递归取锁）
+	WTSOrderInfo* cached = NULL;
+	{
+		SpinLock lock(_mtx_orders);
+		if (_orders != NULL)
+			cached = (WTSOrderInfo*)_orders->grab(localid);
+	}
+
+	WTSCancelRejectType resolved = WCRT_UNKNOWN;
+	if (cached != NULL)
+	{
+		WTSOrderState st = cached->getOrderState();
+		if (st == WOS_AllTraded || st == WOS_Canceled)
+		{
+			resolved = WCRT_ALREADY_TERMINAL;
+		}
+		else
+		{
+			// 保守：本地未见终态，一律按「可能仍在场」
+			resolved = WCRT_REJECTED_LIVE;
+		}
+		cached->release();
+	}
+	else if (isTerminalSeen(localid))
+	{
+		resolved = WCRT_ALREADY_TERMINAL;
+	}
+	else
+	{
+		// 绝不合成终态，只告警
+		resolved = WCRT_UNKNOWN;
+	}
+
+	WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,
+		"[{}] Cancel rejected for {} ({}): resolved type {}",
+		_id.c_str(), usertag, stdCode.c_str(), (int)resolved);
+
+	for (auto sink : _sinks)
+		sink->on_cancel_reject(localid, stdCode.c_str(), resolved);
 }
 
 IBaseDataMgr* TraderAdapter::getBaseDataMgr()

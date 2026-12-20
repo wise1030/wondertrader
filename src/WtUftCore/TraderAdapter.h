@@ -18,6 +18,7 @@
 #include "CloseFreezeLedger.h"
 #include "TradeIdDedup.h"
 #include <mutex>
+#include <deque>
 
 NS_WTP_BEGIN
 class WTSVariant;
@@ -323,6 +324,19 @@ private:
 
 	SpinMutex	_mtx_orders;
 	OrderMap*	_orders;
+
+	// 撤单被拒契约（2026-12-20）：本通道已见终态的 localid 有界记忆。
+	// 终态单在 onPushOrder 中会被移出 _orders（!isAlive() 即 remove），
+	// 若无此记忆，「已终态不能再撤」的撤单被拒在适配器侧会退化成 UNKNOWN。
+	mutable SpinMutex		_mtx_terminal;
+	std::deque<uint32_t>	_terminal_fifo;
+	wt_hashset<uint32_t>	_terminal_localids;
+
+	void	markTerminal(uint32_t localid);
+	bool	isTerminalSeen(uint32_t localid) const;
+
+	// 撤单被拒的统一处置（onTraderError 入口调用，柜台无关；与 Z1 并存）
+	void	handleCancelReject(WTSEntrustAction* action);
 	wt_hashset<std::string> _orderids;	//主要用于标记有没有处理过该订单
 	// R15-c(2026-09-10): 本进程所下订单的 localid 集合 —— v3.2-P1 起仅 doEntrust/doQuoteEntrust 写入
 	// (孤儿成交告警判据: usertag 匹配本通道但不在册 = 幽灵/残留单成交;
