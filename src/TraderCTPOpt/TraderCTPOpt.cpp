@@ -1173,6 +1173,17 @@ void TraderCTPOpt::OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrder
 {
 	if (IsErrorRspInfo(pRspInfo))
 	{
+		// 阶段0（2026-12-20）：网关自打日志 —— 原始码/文本/单号只落网关日志，
+		// 不再依赖适配器打印（后续收窄上送内容后仍可排障）。
+		write_log(m_bscSink, LL_ERROR, "[TraderCTPOpt] Cancel rejected: ErrorID={}, msg={}, instrument={}, exchange={}, front={}, session={}, orderref={}, ordersysid={}",
+			pRspInfo->ErrorID, pRspInfo->ErrorMsg,
+			pInputOrderAction != NULL ? pInputOrderAction->InstrumentID : "",
+			pInputOrderAction != NULL ? pInputOrderAction->ExchangeID : "",
+			pInputOrderAction != NULL ? (int)pInputOrderAction->FrontID : 0,
+			pInputOrderAction != NULL ? (int)pInputOrderAction->SessionID : 0,
+			pInputOrderAction != NULL ? pInputOrderAction->OrderRef : "",
+			pInputOrderAction != NULL ? pInputOrderAction->OrderSysID : "");
+
 		WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
 		if (m_bscSink)
 			m_bscSink->onTraderError(error, NULL);
