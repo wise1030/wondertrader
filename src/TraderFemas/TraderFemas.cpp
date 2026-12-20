@@ -623,9 +623,19 @@ void TraderFemas::OnRspOrderAction(CUstpFtdcOrderActionField *pOrderAction, CUst
 	}
 	else
 	{
+		// 阶段0（2026-12-20）：网关自打日志 + 修复 WTSError 泄漏（原实现未 release）
+		write_log(m_sink, LL_ERROR, "[TraderFemas] Cancel rejected: ErrorID={}, msg={}, exchange={}, ordersysid={}, userorderlocalid={}",
+			pRspInfo->ErrorID, pRspInfo->ErrorMsg,
+			pOrderAction != NULL ? pOrderAction->ExchangeID : "",
+			pOrderAction != NULL ? pOrderAction->OrderSysID : "",
+			pOrderAction != NULL ? pOrderAction->UserOrderLocalID : "");
+
 		WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
 		if(m_sink)
 			m_sink->onTraderError(error);
+
+		if (error)
+			error->release();
 	}
 }
 
