@@ -20,9 +20,9 @@
  *    check_markets on an emptied market)
  */
 
-#include "../optioncoretypes.h"
-#include "../ControllableTradingGrid.h"
-#include "../check_markets.h"
+#include "optioncoretypes.h"
+#include "ControllableTradingGrid.h"
+#include "check_markets.h"
 #include <iostream>
 #include <cstdlib>
 

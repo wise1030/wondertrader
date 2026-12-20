@@ -1,7 +1,7 @@
 #include "OqmConfigLoader.h"
 #include "ComponentSchemas.h"
 #include "WTSLogger.h"
-#include "../Share/fmtlib.h"
+#include "fmtlib.h"
 
 namespace wt_option {
 

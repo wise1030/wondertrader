@@ -14,8 +14,8 @@
  * 组合单只依赖 ComboExecContext（ComboOrders.h:17-24），不需要 OptionGrid /
  * OrderGateway / IHftStraCtx，因此本文件是自包含的。
  */
-#include "../ComboOrders.h"
-#include "../OptionData.h"
+#include "ComboOrders.h"
+#include "OptionData.h"
 
 #include <iostream>
 #include <cstdlib>

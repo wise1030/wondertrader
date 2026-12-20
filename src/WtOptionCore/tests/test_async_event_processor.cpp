@@ -1,5 +1,5 @@
 // Phase-0 regressions for OptionAsyncEventProcessor event integrity.
-#include "../OptionAsyncEventProcessor.h"
+#include "OptionAsyncEventProcessor.h"
 #include "IHftStraCtx.h"
 
 #include <atomic>

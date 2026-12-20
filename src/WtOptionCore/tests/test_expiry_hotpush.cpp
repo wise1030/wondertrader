@@ -3,8 +3,8 @@
 // configured/operator values on re-enable (the 11-27 P0-1 bug), narrow
 // setters are find-only (never materialize an erc entry), and cold
 // expiries still get stock defaults.
-#include "../CompositeOptionPricer.h"
-#include "../OptionGrid.h"
+#include "CompositeOptionPricer.h"
+#include "OptionGrid.h"
 #include <iostream>
 #include <cstdlib>
 #include <memory>

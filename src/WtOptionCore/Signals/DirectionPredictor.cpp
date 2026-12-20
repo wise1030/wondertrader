@@ -2,7 +2,7 @@
 #include "LinearComboDirectionPredictor.h"
 #include "LinearModelDirectionPredictor.h"
 #include "WTSVariant.hpp"
-#include "../OptionValues.h"
+#include "OptionValues.h"
 #include <cmath>
 #include <map>
 

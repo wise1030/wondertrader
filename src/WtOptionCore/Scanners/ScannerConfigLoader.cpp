@@ -1,5 +1,5 @@
 #include "ScannerConfigLoader.h"
-#include "../ComponentSchemas.h"
+#include "ComponentSchemas.h"
 #include "WTSLogger.h"
 
 namespace wt_option {

@@ -3,8 +3,8 @@
  * \brief quoting_mode truth-table and legacy migration golden tests.
  */
 
-#include "../OqmConfigLoader.h"
-#include "../OptionQuoteManager.h"
+#include "OqmConfigLoader.h"
+#include "OptionQuoteManager.h"
 
 #include <cstdio>
 #include <cstdlib>

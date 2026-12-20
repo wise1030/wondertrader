@@ -1,7 +1,7 @@
 #pragma once
 #include "IScanModule.h"
-#include "../OptionData.h"
-#include "../optioncoretypes.h"
+#include "OptionData.h"
+#include "optioncoretypes.h"
 #include <string>
 #include <memory>
 #include <deque>

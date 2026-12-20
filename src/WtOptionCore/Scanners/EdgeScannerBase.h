@@ -9,8 +9,8 @@
  * alias so existing config "type" strings keep working unchanged.
  */
 #include "IScanModule.h"
-#include "../OptionData.h"
-#include "../optioncoretypes.h"
+#include "OptionData.h"
+#include "optioncoretypes.h"
 #include <string>
 #include <memory>
 #include <cmath>

@@ -2,7 +2,7 @@
 // guardrail for spread-like hot params — pure decision core in
 // quote_risk::sprdHotParamSanity, exercised here without a strategy
 // instance (header-only helper).
-#include "../QuoteRiskHelpers.h"
+#include "QuoteRiskHelpers.h"
 #include <iostream>
 #include <cstdlib>
 
