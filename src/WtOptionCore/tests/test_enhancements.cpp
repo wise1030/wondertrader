@@ -3671,6 +3671,31 @@ void test_session_quotable_zone() {
     std::cout << "  PASS" << std::endl;
 }
 
+// P1-4 (2026-12-20): all-expiries-silent watchdog timing (pure).
+void test_all_expiries_silent_watchdog() {
+    std::cout << "=== test_all_expiries_silent_watchdog ===" << std::endl;
+    using HOS = ::HftOptionStrategy;
+
+    ASSERT_TRUE(HOS::isChainSilent(3, 0));
+    ASSERT_TRUE(!HOS::isChainSilent(3, 1));
+    ASSERT_TRUE(!HOS::isChainSilent(0, 0));   // empty chain is not "silent"
+
+    double since = 0.0, last = 0.0;
+    ASSERT_TRUE(!HOS::silentAlertDue(100.0, since, last));   // arms the clock
+    ASSERT_TRUE(since == 100.0);
+    ASSERT_TRUE(!HOS::silentAlertDue(120.0, since, last));   // 20s < 30s
+    ASSERT_TRUE(HOS::silentAlertDue(131.0, since, last));    // 31s -> alert
+    ASSERT_TRUE(last == 131.0);
+    ASSERT_TRUE(!HOS::silentAlertDue(200.0, since, last));   // 69s < 300s repeat
+    ASSERT_TRUE(HOS::silentAlertDue(431.0, since, last));    // 300s later -> again
+    // reset (chain stopped being silent) re-arms from scratch
+    since = 0.0; last = 0.0;
+    ASSERT_TRUE(!HOS::silentAlertDue(500.0, since, last));
+    ASSERT_TRUE(!HOS::silentAlertDue(529.0, since, last));
+    ASSERT_TRUE(HOS::silentAlertDue(530.0, since, last));
+    std::cout << "  PASS" << std::endl;
+}
+
 // ============================================================================
 // P0/P1 fixes (audit 2026-11-18) — regression tests
 // ============================================================================
@@ -5232,6 +5257,7 @@ int main() {
     test_multi_expiry_underlying_isolation();
     test_expiry_intraday_fraction_sim_clock();
     test_session_quotable_zone();
+    test_all_expiries_silent_watchdog();
     test_position_sync_updates_option_risk();
     test_dynamic_otg_wiring();
     test_otg_gateway_senders();

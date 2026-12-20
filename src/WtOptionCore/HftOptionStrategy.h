@@ -136,6 +136,22 @@ public:
         const std::vector<std::pair<uint32_t, uint32_t>>& secSecs,
         int32_t stopLeadSec, int32_t resumeLagSec);
 
+    /// P1-4 (2026-12-20): pure timing rule of the all-expiries-silent
+    /// watchdog.  `since` is the first instant the whole chain was silent
+    /// (0 = not silent / reset), `lastAlert` the last alert time (0 = none).
+    /// Returns true when an alert must fire: silent for >= silentSecs and not
+    /// within repeatSecs of the previous alert.  Both state slots are updated.
+    static bool silentAlertDue(double now, double& since, double& lastAlert,
+                               double silentSecs = 30.0, double repeatSecs = 300.0) {
+        if (since <= 0.0) { since = now; return false; }
+        if (now - since < silentSecs) return false;
+        if (lastAlert > 0.0 && now - lastAlert < repeatSecs) return false;
+        lastAlert = now;
+        return true;
+    }
+    /// P1-4: an empty chain is not "silent" (nothing to quote yet).
+    static bool isChainSilent(size_t total, size_t live) { return total > 0 && live == 0; }
+
     // Expiry configs (public: unit-tested derive helper + per-expiry UI reads)
     struct ExpiryConfig {
         bool enable = true;
@@ -941,6 +957,15 @@ private:
     /// commodity).  0 = unknown (no ctx / unconfigured) — sanity passes.
     double futuresPriceTick(uint32_t exp) const;
 
+    /// P1-4 (2026-12-20): all-expiries-silent watchdog.  EXPIRYENABLE is a
+    /// HOT switch — it does not survive a restart, so a restart with no month
+    /// enabled (or every enabled month stuck behind the vol-fit gate) quotes
+    /// nothing all session with no alarm.  Fires a level-2 UI alert when NO
+    /// expiry is both config-enabled and curvesReady for >30s inside a
+    /// quotable zone while the trading state is Normal.
+    void checkAllExpiriesSilent(double now);
+    double _allSilentSince = 0.0;
+    double _allSilentAlertT = 0.0;
     /// P1 follow-up: runtime per-expiry quoting on/off (hot command
     /// EXPIRYENABLE,<expiry>,<on|off>).  Hot-off stages cancels for the
     /// expiry's live quotes; hot-on re-runs the initial per-expiry pricer

@@ -2393,6 +2393,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
         }
         if (!_grid || !_pricerBundle.compute) return;
         publishAsyncVolFit();
+        checkAllExpiriesSilent(_timeService.nowSeconds(_ctx));
 
         // 2026-11-27: periodic OQM counter dump.  The exchange counts cancels
         // per contract PER TRADING DAY; the session-end-only dump lost the
@@ -6520,6 +6521,46 @@ double HftOptionStrategy::resolveDeltaPerLot()
 // 86400 to early-morning seconds for cross-midnight sections) so open-lag and
 // close-lead compare correctly around midnight.
 // ============================================================================
+// ============================================================================
+// P1-4 (2026-12-20): all-expiries-silent watchdog
+// ============================================================================
+void HftOptionStrategy::checkAllExpiriesSilent(double now)
+{
+    // Outside a quotable zone "nobody quotes" is correct; a deliberate stop
+    // (Disabled / Panic / SessionStopped / Recovering) is not an incident.
+    if (!_grid || _secSecs.empty() || _curSessionDate == 0) return;
+    const uint32_t curSec = static_cast<uint32_t>(std::fmod(now, 86400.0));
+    if (!isInQuotableZone(curSec, _secSecs, _stopLeadSeconds, _resumeLagSeconds)
+        || _tstate.type != wt_option::TradingStateType::Normal) {
+        _allSilentSince = 0.0;
+        return;
+    }
+
+    size_t total = 0, live = 0;
+    for (const auto& [exp, ed] : _grid->expiries()) {
+        if (!ed) continue;
+        ++total;
+        auto ecIt = _expiryConfigs.find(exp);
+        const bool cfgEnabled = ecIt != _expiryConfigs.end() && ecIt->second.enable;
+        if (cfgEnabled && ed->isCurvesReady()) ++live;
+    }
+    if (!isChainSilent(total, live)) {
+        _allSilentSince = 0.0;
+        _allSilentAlertT = 0.0;
+        return;
+    }
+    if (!silentAlertDue(now, _allSilentSince, _allSilentAlertT)) return;
+
+    WTSLogger::log_by_cat("om_recovery", LL_WARN,
+        "ALL {} expiries silent for {:.0f}s (none config-enabled + curvesReady) "
+        "inside a quotable zone — EXPIRYENABLE is a HOT switch and does NOT "
+        "survive a restart; check the enabled months and the vol-fit gate",
+        total, now - _allSilentSince);
+    pushUiAlert(2, fmt::format(
+        "ALL {} expiries silent {:.0f}s — check EXPIRYENABLE (not persistent across "
+        "restart) and the vol-fit gate", total, now - _allSilentSince));
+}
+
 bool HftOptionStrategy::isInQuotableZone(uint32_t curSec,
     const std::vector<std::pair<uint32_t, uint32_t>>& secSecs,
     int32_t stopLeadSec, int32_t resumeLagSec)
