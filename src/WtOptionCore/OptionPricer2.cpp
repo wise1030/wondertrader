@@ -20,6 +20,7 @@
  *    -> inline local helpers
  */
 #include "OptionPricer2.h"
+#include <atomic>
 #include <numeric>
 #include <unordered_map>
 #include "BlackCalc.h"
@@ -152,9 +153,23 @@ void OptionPricer2::ExpiryInfo::setATMVReseed(double atmv)
         const double factor = old / atmv;
         if (m_spVolCurve)  m_spVolCurve->rescale(factor);
         if (m_spVolCurve2) m_spVolCurve2->rescale(factor);
-        WTSLogger::log_by_cat("om_fit", LL_INFO,
-            "ATM bootstrap reseed exp={} {:.4f} -> {:.4f} (curves re-based by {:.4f})",
-            m_expiry, old, atmv, factor);
+        // 2026-12-20 (P0-1): large corrections always log; small ones are
+        // throttled (first 20, then every 100) so a drifting anchor cannot
+        // flood om_fit.
+        const double rel = std::fabs(atmv - old) / old;
+        static std::atomic<uint64_t> s_smallReseed{0};
+        if (rel >= 0.05) {
+            WTSLogger::log_by_cat("om_fit", LL_INFO,
+                "ATM bootstrap reseed exp={} {:.4f} -> {:.4f} (curves re-based by {:.4f})",
+                m_expiry, old, atmv, factor);
+        } else {
+            const uint64_t n = ++s_smallReseed;
+            if (n <= 20 || n % 100 == 0)
+                WTSLogger::log_by_cat("om_fit", LL_INFO,
+                    "ATM bootstrap reseed exp={} {:.4f} -> {:.4f} (curves re-based by {:.4f}, "
+                    "small-move #{} — throttled)",
+                    m_expiry, old, atmv, factor, n);
+        }
     }
     setATMV(atmv);
 }
@@ -822,8 +837,15 @@ bool OptionPricer2::initValuesCompute(OptionGrid* grid)
         {
             // Seed the scale from the market before the first accepted fit.
             const double med = __bootstrapMedianIV(ed, grid);
-            if (!std::isnan(med) && med >= 0.03 && med <= 1.0
-                && std::fabs(med - ei->m_atmvol) > 1e-6)
+            // 2026-12-20 (P0-1): relative dead-band.  A 1e-4 wobble is not a
+            // scale correction — the old 1e-6 absolute test reseeded (and
+            // re-based every curve + logged) on EVERY compute pass: 253
+            // reseeds in the 12-18 night window with ~1e-4 deltas.  0.5%
+            // still lets the real bootstrap jump (0.1000 -> 0.2141) through.
+            const double curAnchor = ei->m_atmvol;
+            const double relMove = (curAnchor > 0.0)
+                ? std::fabs(med - curAnchor) / curAnchor : 1.0;
+            if (!std::isnan(med) && med >= 0.03 && med <= 1.0 && relMove > 0.005)
                 setATMVolReseed(ed->getExpiry(), med);
         }
         else if (getAnyCurveVersion(ed->getExpiry()) > 0 && ed->isForwardReady()

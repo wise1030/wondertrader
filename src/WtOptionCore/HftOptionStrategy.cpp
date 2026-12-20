@@ -4221,6 +4221,7 @@ wt_option::ChannelRecoveryController::SessionHooks HftOptionStrategy::buildSessi
         // Market-readiness: yesterday's curves are stale for today's market.
         if (_grid) {
             _expFitPublishT.clear();
+            _expFitGateProbeT.clear();
             disarmCloseFlatten();
             size_t n = 0;
             for (const auto& [exp, ed] : _grid->expiries())
@@ -5440,6 +5441,34 @@ bool HftOptionStrategy::submitAsyncVolFit()
         s.weight = _blackPricer->getGvvWeight(exp);
         s.timestamp = now;
 
+        // 2026-12-20 (P0-1 口径对齐): near-ATM reference median IV, sampled
+        // EXACTLY like OptionPricer2::__bootstrapMedianIV — +-3% log-moneyness
+        // around the forward, BOTH call and put legs, iv > 0, >= 3 samples,
+        // upper median — so the fitter's dataset gate compares like-for-like
+        // against the anchor instead of against a differently sampled
+        // (nearest-N / cheaper-leg) median that legitimately runs 1.3-1.5x
+        // the near-ATM level on high-skew short-dated chains.
+        // values(0) mirrors the pricer: m_valuesIndex is never moved off 0
+        // (no setValuesIndex caller in the module; COP uses 0).
+        {
+            std::vector<double> atmIvs;
+            for (const auto& sd : _grid->getStrikesByExpiry(exp)) {
+                if (!sd) continue;
+                const double K = sd->getStrikePrice();
+                if (std::fabs(std::log(K / fwd)) > 0.03) continue;
+                for (const wt_option::OptionData* leg : {sd->call().get(), sd->put().get()}) {
+                    if (!leg) continue;
+                    const double iv = leg->values(0).impliedVol();
+                    if (iv > 0) atmIvs.push_back(iv);
+                }
+            }
+            s.refAtmCount = static_cast<uint32_t>(atmIvs.size());
+            if (atmIvs.size() >= 3) {
+                std::sort(atmIvs.begin(), atmIvs.end());
+                s.refAtmMedianIv = atmIvs[atmIvs.size() / 2];
+            }
+        }
+
         // Fit-candidate selection (user-approved design): the candidates are
         // the N = vol_fitting_point_count VALID points NEAREST to the forward
         // — NOT a delta band.  A delta band derived from the fitted curve is
@@ -5523,6 +5552,52 @@ bool HftOptionStrategy::submitAsyncVolFit()
 
 void HftOptionStrategy::publishAsyncVolFit()
 {
+    // 2026-12-20 (P0-1): the fit thread only RECORDS sustained dataset-gate
+    // rejections; every side effect happens here on the strategy thread.
+    const double nowProbe = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+    for (const auto& n : _asyncVolFitter.drainRejectNotices()) {
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
+            "AsyncVolFitter exp={} sustained gate reject x{}: {} "
+            "(anchor={:.4f} ref={:.4f} refN={})",
+            n.expiry, n.consecutive, n.why, n.atmVol, n.refAtmMedianIv, n.refAtmCount);
+        pushUiAlert(2, fmt::format(
+            "VolFit gate rejected {}x exp={} anchor={:.4f} ref={:.4f} ({})",
+            n.consecutive, n.expiry, n.atmVol, n.refAtmMedianIv, n.why));
+
+        // Re-anchor probe: the gate compares the near-ATM reference against
+        // OUR anchor, so a sustained rejection means the anchor carries the
+        // wrong scale (the 12-18 night case: anchor stuck at a stale level,
+        // 202701 rejected all session while the reference itself was sane).
+        // setATMVolReseed re-bases the stored curve normalizations, so the
+        // ABSOLUTE vol the curves encode stays unchanged — only our scale
+        // estimate moves.  Guards:
+        //  * >= 3 reference samples (same floor as the pricer bootstrap);
+        //  * the pricer bootstrap's own [0.03, 1.0] sanity band;
+        //  * ratio already inside the gate band -> nothing to correct;
+        //  * ratio outside [0.25, 4.0] -> the feed looks broken, alert only;
+        //  * one probe per expiry per VOLFIT_GATE_PROBE_COOLDOWN.
+        if (!_blackPricer || n.refAtmCount < 3 || !(n.refAtmMedianIv > 0.0))
+            continue;
+        if (n.refAtmMedianIv < 0.03 || n.refAtmMedianIv > 1.0)
+            continue;
+        if (n.atmVol > 0.0) {
+            const double ratio = n.refAtmMedianIv / n.atmVol;
+            if (ratio >= 0.7 && ratio <= 1.3) continue;   // anchor already market-scale
+            if (ratio < 0.25 || ratio > 4.0)  continue;   // broken feed — do not re-anchor
+        }
+        auto probeIt = _expFitGateProbeT.find(n.expiry);
+        if (probeIt != _expFitGateProbeT.end()
+            && nowProbe - probeIt->second < VOLFIT_GATE_PROBE_COOLDOWN)
+            continue;
+        _expFitGateProbeT[n.expiry] = nowProbe;
+        _blackPricer->setATMVolReseed(n.expiry, n.refAtmMedianIv);
+        _needsRefresh = true;
+        WTSLogger::log_by_cat("om_fit", LL_WARN,
+            "AsyncVolFitter exp={} gate-reject re-anchor probe: anchor {:.4f} -> "
+            "ref {:.4f} (refN={})",
+            n.expiry, n.atmVol, n.refAtmMedianIv, n.refAtmCount);
+    }
+
     if (_blackPricer) {
         std::vector<uint32_t> published;
         if (_asyncVolFitter.tryPublish(*_blackPricer, &published)) {

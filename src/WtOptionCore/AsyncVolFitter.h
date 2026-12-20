@@ -37,6 +37,14 @@ struct VolFitExpirySnapshot {
     /// change between submit and publish can only ever make readiness MORE
     /// conservative, never less.
     double weight = 0.0;
+    /// 2026-12-20 (P0-1 口径对齐): near-ATM reference median IV — the SAME
+    /// ±3% log-moneyness window and call+put both legs as
+    /// OptionPricer2::__bootstrapMedianIV, so the dataset gate compares
+    /// like-for-like against the anchor instead of against a differently
+    /// sampled (nearest-N / cheaper-leg) median.  0 = unavailable, in which
+    /// case the gate falls back to the legacy selected-points band.
+    double refAtmMedianIv = 0.0;
+    uint32_t refAtmCount = 0;
 };
 
 class AsyncVolFitter {
@@ -80,6 +88,27 @@ public:
         if (dn >= 0.0) m_alphaDn = dn;
         if (up >= 0.0) m_alphaUp = up;
         if (m_alphaDn > m_alphaUp) std::swap(m_alphaDn, m_alphaUp);
+    }
+
+    /// 2026-12-20 (P0-1): sustained dataset-gate rejection observability.
+    /// The worker only RECORDS notices; the strategy thread drains them and
+    /// owns every side effect (UI alert + re-anchor probe), so no pricer or
+    /// UI state is touched from the fit thread.
+    struct RejectNotice {
+        uint32_t expiry = 0;
+        uint64_t consecutive = 0;
+        double   atmVol = 0.0;
+        double   refAtmMedianIv = 0.0;
+        uint32_t refAtmCount = 0;
+        std::string why;
+    };
+    void setSustainedRejectThreshold(uint64_t n) { m_sustainedRejectThreshold = n == 0 ? 1 : n; }
+    void setSustainedRejectRepeat(uint64_t n) { m_sustainedRejectRepeat = n == 0 ? 1 : n; }
+    std::vector<RejectNotice> drainRejectNotices() {
+        std::lock_guard<std::mutex> lock(m_rejectMtx);
+        std::vector<RejectNotice> out;
+        out.swap(m_rejectNotices);
+        return out;
     }
 
     /// Replace any queued snapshot set.  Single-flight: while a fit is running
@@ -215,6 +244,27 @@ private:
         }
         std::sort(ys.begin(), ys.end());
         const double med = ys[ys.size() / 2];
+        // 2026-12-20 (P0-1 口径对齐): when the snapshot carries the near-ATM
+        // reference median, gate on reference-vs-anchor — that IS the mismatch
+        // this gate exists to catch (default 0.1 anchor against a 0.24-0.30
+        // market still yields refRatio ~2.4 and is still rejected outright).
+        // The nearest-N / cheaper-leg median is a DIFFERENT sample and
+        // legitimately runs 1.3-1.5x the near-ATM level on high-skew
+        // short-dated chains (202701 on 12-18: 1.31-1.32 → rejected all night
+        // while the anchor itself was correct), so it is demoted to a GROSS
+        // sanity band.
+        if (s.refAtmMedianIv > 0.0 && s.atmVol > 0.0) {
+            const double refRatio = s.refAtmMedianIv / s.atmVol;
+            if (refRatio < 0.7 || refRatio > 1.3) {
+                if (why) *why = "near-ATM reference off-scale (atmVol mismatch)";
+                return false;
+            }
+            if (med < 0.4 || med > 2.5) {
+                if (why) *why = "normalized median grossly off-scale";
+                return false;
+            }
+            return true;
+        }
         if (med < 0.7 || med > 1.3) {
             if (why) *why = "normalized median off-scale (atmVol mismatch)";
             return false;
@@ -244,10 +294,13 @@ private:
                     if (n <= 20 || n % 100 == 0)
                         WTSLogger::log_by_cat("om_fit", LL_WARN,
                             "AsyncVolFitter exp={} fit rejected by dataset gate: {} "
-                            "(atmVol={:.4f} n={} count={})",
-                            s.expiry, why, s.atmVol, s.points.size(), n);
+                            "(atmVol={:.4f} ref={:.4f} n={} count={})",
+                            s.expiry, why, s.atmVol, s.refAtmMedianIv,
+                            s.points.size(), n);
+                    noteGateReject(s, why);
                     continue;
                 }
+                noteGateAccept(s.expiry);
             }
 
             const double w = std::max(0.0, std::min(1.0, s.weight));
@@ -338,6 +391,38 @@ private:
     double m_alphaDn = -1.0;   // <0 = GvvVolCurve::Config default
     double m_alphaUp = -1.0;
     mutable std::map<uint32_t, PrevFit> m_prev;   // decay-carry state (fit thread only)
+
+    // 2026-12-20 (P0-1): sustained-rejection bookkeeping (fit thread writes,
+    // strategy thread drains).
+    void noteGateReject(const VolFitExpirySnapshot& s, const std::string& why) const {
+        std::lock_guard<std::mutex> lock(m_rejectMtx);
+        uint64_t& c = m_consecutiveRejects[s.expiry];
+        ++c;
+        if (c >= m_sustainedRejectThreshold
+            && (c == m_sustainedRejectThreshold
+                || (c - m_sustainedRejectThreshold) % m_sustainedRejectRepeat == 0)) {
+            RejectNotice n;
+            n.expiry = s.expiry;
+            n.consecutive = c;
+            n.atmVol = s.atmVol;
+            n.refAtmMedianIv = s.refAtmMedianIv;
+            n.refAtmCount = s.refAtmCount;
+            n.why = why;
+            if (m_rejectNotices.size() >= 64)   // never grows unbounded if undrained
+                m_rejectNotices.erase(m_rejectNotices.begin());
+            m_rejectNotices.push_back(std::move(n));
+        }
+    }
+    void noteGateAccept(uint32_t expiry) const {
+        std::lock_guard<std::mutex> lock(m_rejectMtx);
+        m_consecutiveRejects.erase(expiry);
+    }
+
+    mutable std::mutex m_rejectMtx;
+    mutable std::map<uint32_t, uint64_t> m_consecutiveRejects;
+    mutable std::vector<RejectNotice> m_rejectNotices;
+    uint64_t m_sustainedRejectThreshold = 5;
+    uint64_t m_sustainedRejectRepeat = 20;
 };
 
 } // namespace wt_option

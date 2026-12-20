@@ -2658,6 +2658,151 @@ void test_volfit_l1_dataset_gate() {
     std::cout << "  PASS" << std::endl;
 }
 
+// ============================================================================
+// P0-1 (2026-12-20): near-ATM reference aligned gate + sustained-reject
+// notices.  The gate now judges the SAME sample the ATM anchor is built from
+// (±3% log-moneyness, call+put both legs) instead of the differently sampled
+// nearest-N / cheaper-leg median, and the fit thread records sustained
+// rejections for the strategy thread to drain.
+// ============================================================================
+namespace {
+/// submit (retrying while the single-flight runner is still winding down) ->
+/// wait for the worker -> return whether a result landed.
+bool submitAndWait(AsyncVolFitter& fitter, const wt_option::VolFitExpirySnapshot& s) {
+    for (int i = 0; i < 400 && !fitter.submit({s}); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    for (int i = 0; i < 2000 && !fitter.hasResult(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    return fitter.hasResult();
+}
+}   // namespace
+
+void test_volfit_l1_ref_aligned_gate() {
+    std::cout << "=== test_volfit_l1_ref_aligned_gate ===" << std::endl;
+    wt_option::OptionPricer2Config cfg;
+
+    // (a) anchor == reference, selected-points median 1.35 (the 202701 12-18
+    //     night shape: 1.31-1.32 rejected all session while the anchor itself
+    //     was correct).  Legacy [0.7,1.3] rejects it; the aligned gate passes.
+    {
+        auto f = VolFitFixture::make(cfg);
+        AsyncVolFitter fitter;
+        fitter.setSustainedRejectThreshold(1);
+        fitter.setSustainedRejectRepeat(1);
+        auto s = f.snap(0.22, 1, 0.0, 0.05);
+        for (auto& p : s.points) p.second *= 1.35;
+        s.refAtmMedianIv = 0.22;
+        s.refAtmCount = 6;
+        ASSERT_TRUE(submitAndWait(fitter, s));
+        fitter.tryPublish(*f.pricer);
+        ASSERT_TRUE(fitter.drainRejectNotices().empty());   // L1 did not reject
+    }
+
+    // (b) the default 0.1 anchor against a 0.24 market (refRatio 2.4) is
+    //     STILL rejected — now on the reference term.
+    {
+        auto f = VolFitFixture::make(cfg);
+        AsyncVolFitter fitter;
+        fitter.setSustainedRejectThreshold(1);
+        fitter.setSustainedRejectRepeat(1);
+        auto s = f.snap(0.1, 1, 0.0, 0.05);
+        for (auto& p : s.points) p.second *= 2.2;
+        s.refAtmMedianIv = 0.24;
+        s.refAtmCount = 6;
+        ASSERT_TRUE(submitAndWait(fitter, s));
+        fitter.tryPublish(*f.pricer);
+        auto n = fitter.drainRejectNotices();
+        ASSERT_EQ(n.size(), 1u);
+        ASSERT_TRUE(n[0].why.find("near-ATM") != std::string::npos);
+        ASSERT_EQ(n[0].refAtmCount, 6u);
+        ASSERT_TRUE(std::fabs(n[0].refAtmMedianIv - 0.24) < 1e-12);
+        ASSERT_EQ(f.pricer->getAnyCurveVersion(202606), 0u);   // nothing published
+    }
+
+    // (c) no reference in the snapshot (fewer than 3 near-ATM samples) keeps
+    //     the legacy band — the 0.1-anchor defence must not depend on the
+    //     new field being present.
+    {
+        auto f = VolFitFixture::make(cfg);
+        AsyncVolFitter fitter;
+        fitter.setSustainedRejectThreshold(1);
+        fitter.setSustainedRejectRepeat(1);
+        auto s = f.snap(0.1, 1, 0.0, 0.05);
+        for (auto& p : s.points) p.second *= 2.2;
+        s.refAtmMedianIv = 0.0;
+        s.refAtmCount = 2;
+        ASSERT_TRUE(submitAndWait(fitter, s));
+        fitter.tryPublish(*f.pricer);
+        auto n = fitter.drainRejectNotices();
+        ASSERT_EQ(n.size(), 1u);
+        ASSERT_TRUE(n[0].why.find("normalized median off-scale") != std::string::npos);
+    }
+
+    // (d) reference agrees with the anchor, but the selected-points median is
+    //     grossly off-scale (3.0) — the demoted band still catches it.
+    {
+        auto f = VolFitFixture::make(cfg);
+        AsyncVolFitter fitter;
+        fitter.setSustainedRejectThreshold(1);
+        fitter.setSustainedRejectRepeat(1);
+        auto s = f.snap(0.22, 1, 0.0, 0.05);
+        for (auto& p : s.points) p.second *= 3.0;
+        s.refAtmMedianIv = 0.22;
+        s.refAtmCount = 6;
+        ASSERT_TRUE(submitAndWait(fitter, s));
+        fitter.tryPublish(*f.pricer);
+        auto n = fitter.drainRejectNotices();
+        ASSERT_EQ(n.size(), 1u);
+        ASSERT_TRUE(n[0].why.find("grossly off-scale") != std::string::npos);
+    }
+
+    std::cout << "  PASS" << std::endl;
+}
+
+// --- 1c. sustained-reject cadence: threshold 5, repeat 20, accept resets
+void test_volfit_sustained_reject_notices() {
+    std::cout << "=== test_volfit_sustained_reject_notices ===" << std::endl;
+    wt_option::OptionPricer2Config cfg;
+    auto f = VolFitFixture::make(cfg);
+    AsyncVolFitter fitter;   // defaults: threshold 5, repeat 20
+
+    auto bad = f.snap(0.1, 1, 0.0, 0.05);
+    for (auto& p : bad.points) p.second *= 2.2;
+    bad.refAtmMedianIv = 0.24;
+    bad.refAtmCount = 6;
+
+    // notices land exactly at 5 / 25 / 45 consecutive rejections
+    for (int i = 1; i <= 45; ++i) {
+        ASSERT_TRUE(submitAndWait(fitter, bad));
+        fitter.tryPublish(*f.pricer);
+        auto n = fitter.drainRejectNotices();
+        const bool expect = (i == 5 || i == 25 || i == 45);
+        ASSERT_EQ(n.size(), expect ? 1u : 0u);
+        if (expect) ASSERT_EQ(n[0].consecutive, static_cast<uint64_t>(i));
+    }
+
+    // an accepted dataset resets the per-expiry counter
+    auto good = f.snap(0.22, 1, 0.0, 0.05);
+    good.refAtmMedianIv = 0.22;
+    good.refAtmCount = 6;
+    ASSERT_TRUE(submitAndWait(fitter, good));
+    fitter.tryPublish(*f.pricer);
+    ASSERT_TRUE(fitter.drainRejectNotices().empty());
+
+    for (int i = 1; i <= 4; ++i) {
+        ASSERT_TRUE(submitAndWait(fitter, bad));
+        fitter.tryPublish(*f.pricer);
+        ASSERT_TRUE(fitter.drainRejectNotices().empty());   // below threshold again
+    }
+    ASSERT_TRUE(submitAndWait(fitter, bad));
+    fitter.tryPublish(*f.pricer);
+    auto n = fitter.drainRejectNotices();
+    ASSERT_EQ(n.size(), 1u);
+    ASSERT_EQ(n[0].consecutive, 5u);
+
+    std::cout << "  PASS" << std::endl;
+}
+
 // --- 2. weight semantics: linear-only publish at weight=0; hot 0→1 drops readiness
 void test_volfit_weight_semantics() {
     std::cout << "=== test_volfit_weight_semantics ===" << std::endl;
@@ -4958,6 +5103,8 @@ int main() {
     test_async_vol_fitter_publish();
     test_market_readiness_gate();
     test_volfit_l1_dataset_gate();
+    test_volfit_l1_ref_aligned_gate();
+    test_volfit_sustained_reject_notices();
     test_volfit_weight_semantics();
     test_volfit_startup_confirm_and_max_age();
     test_atm_reseed_rescale();

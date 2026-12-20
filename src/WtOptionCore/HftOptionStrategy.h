@@ -496,6 +496,13 @@ private:
     /// without yanking resting orders.  Cleared at session open.
     std::unordered_map<uint32_t, double> _expFitPublishT;
     static constexpr double MIN_FIT_AGE_BEFORE_REBLOCK = 30.0;  // seconds
+    /// 2026-12-20 (P0-1): last gate-reject re-anchor probe per expiry.  A
+    /// sustained dataset-gate rejection means OUR anchor is off the market
+    /// scale, so the strategy re-seeds the anchor from the near-ATM reference
+    /// median — but at most once per cooldown so a rejecting expiry cannot
+    /// re-base its curves every fit period.  Cleared at session open.
+    std::unordered_map<uint32_t, double> _expFitGateProbeT;
+    static constexpr double VOLFIT_GATE_PROBE_COOLDOWN = 300.0;  // seconds
     /// Strategy-side re-block (session open / sustained drought).  The
     /// unblock side lives in OptionPricer2::publishFittedCurves.  Logs
     /// transitions only.
