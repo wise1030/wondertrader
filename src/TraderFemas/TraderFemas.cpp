@@ -1129,12 +1129,23 @@ bool TraderFemas::IsErrorRspInfo(CUstpFtdcRspInfoField *pRspInfo)
 
 void TraderFemas::OnErrRtnOrderInsert(CUstpFtdcInputOrderField *pInputOrder, CUstpFtdcRspInfoField *pRspInfo)
 {
-
+	// 阶段0（2026-12-20）：原为空实现，异步错误被静默丢弃；此处只补日志，
+	// 不改变上送行为（是否上送由后续契约阶段决定）。
+	if (IsErrorRspInfo(pRspInfo))
+		write_log(m_sink, LL_ERROR, "[TraderFemas] Order insert error (async): ErrorID={}, msg={}",
+			pRspInfo->ErrorID, pRspInfo->ErrorMsg);
 }
 
 void TraderFemas::OnErrRtnOrderAction(CUstpFtdcOrderActionField *pOrderAction, CUstpFtdcRspInfoField *pRspInfo)
 {
-
+	// 阶段0（2026-12-20）：原为空实现，异步撤单错误被静默丢弃；此处只补日志，
+	// 不改变上送行为（是否上送由后续契约阶段决定）。
+	if (IsErrorRspInfo(pRspInfo))
+		write_log(m_sink, LL_ERROR, "[TraderFemas] Cancel rejected (async): ErrorID={}, msg={}, exchange={}, ordersysid={}, userorderlocalid={}",
+			pRspInfo->ErrorID, pRspInfo->ErrorMsg,
+			pOrderAction != NULL ? pOrderAction->ExchangeID : "",
+			pOrderAction != NULL ? pOrderAction->OrderSysID : "",
+			pOrderAction != NULL ? pOrderAction->UserOrderLocalID : "");
 }
 
 void TraderFemas::OnRtnInstrumentStatus(CUstpFtdcInstrumentStatusField *pInstrumentStatus)
