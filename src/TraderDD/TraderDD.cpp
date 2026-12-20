@@ -899,7 +899,7 @@ int TraderDD::orderAction(WTSEntrustAction* action)
 
 	action->retain();
 	m_strandIO->post([this, action]() {
-		write_log(m_traderSink, LL_INFO, "[TraderDD] 调用撤单接口 ..."）;
+		write_log(m_traderSink, LL_INFO, "[TraderDD] 调用撤单接口 ...");
 
 		HANDLE_SESSION sess = Fix_AllocateSession(m_hConn);
 		Fix_SetNode(sess, m_strNode.c_str());
@@ -923,6 +923,7 @@ int TraderDD::orderAction(WTSEntrustAction* action)
 
 			WTSError* err = WTSError::create(WEC_ORDERCANCEL, buf);
 			m_traderSink->onTraderError(err);
+			err->release();	// 2026-12-20：修复 WTSError 泄漏（原实现未 release）
 		}
 		else
 			write_log(m_traderSink, LL_INFO, "[TraderDD] 撤单指令发送成功, 返回代码: {}", code);

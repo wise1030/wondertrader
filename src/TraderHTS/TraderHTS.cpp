@@ -944,6 +944,7 @@ int TraderHTS::orderAction(WTSEntrustAction* action)
 
 			WTSError* err = WTSError::create(WEC_ORDERCANCEL, msg.c_str());
 			m_traderSink->onTraderError(err);
+			err->release();	// 2026-12-20：修复 WTSError 泄漏（原实现未 release）
 		}
 		else
 		{

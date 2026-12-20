@@ -36,7 +36,9 @@ ADD_LIBRARY(TraderDD SHARED ${SRC})
 
 IF (WIN32)
 ELSE (UNIX)
-	TARGET_LINK_LIBRARIES(TraderDD ${PROJECT_SOURCE_DIR}/FixApi/libfixapi.so )
+	# 2026-12-20：原路径 ${PROJECT_SOURCE_DIR}/FixApi/libfixapi.so（= src/TraderDD/FixApi/）并不存在，
+	# 导致本目标可编译但无法链接；FIX API 实际位于 src/API/FixApi/linux/。
+	TARGET_LINK_LIBRARIES(TraderDD ${PROJECT_SOURCE_DIR}/../API/FixApi/linux/libfixapi.so )
 	SET_TARGET_PROPERTIES(TraderDD PROPERTIES
 		CXX_VISIBILITY_PRESET hidden
 		C_VISIBILITY_PRESET hidden

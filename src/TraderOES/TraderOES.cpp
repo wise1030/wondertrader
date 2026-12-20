@@ -773,9 +773,14 @@ void TraderOES::handle_rpt_message(SMsgHeadT *pMsgHead, void *pMsgItem)
 		}
 		else
 		{
+			// 2026-12-20：撤单被拒补网关自打日志 + 修复 WTSError 泄漏（原实现未 release）
+			write_log(_sink, LL_ERROR, "[TraderOES] Cancel rejected: reason={}, clSeqNo={}, origClOrdId={}",
+				pRptMsg->rptHead.ordRejReason, pRptMsg->rptBody.ordRejectRsp.clSeqNo, pRptMsg->rptBody.ordRejectRsp.origClOrdId);
+
 			WTSError* error = WTSError::create(WEC_ORDERCANCEL, fmt::format("Rejected: {}", pRptMsg->rptHead.ordRejReason).c_str());
 			if (_sink)
 				_sink->onTraderError(error);
+			error->release();
 		}
 		break;
 
