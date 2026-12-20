@@ -683,12 +683,45 @@ void TraderCTPMini::OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrde
 		pInputOrderAction != NULL ? pInputOrderAction->OrderRef : "",
 		pInputOrderAction != NULL ? pInputOrderAction->OrderSysID : "");
 
-	WTSError* error = WTSError::create(WEC_ORDERCANCEL, pRspInfo->ErrorMsg);
-	if (m_sink)
-		m_sink->onTraderError(error);
+	// 阶段5（2026-12-20）：撤单被拒统一走 onTraderError(WEC_ORDERCANCEL, action)；
+	// 原始细节只留上面的网关日志，适配器不解析柜台错误文本。
+	WTSEntrustAction* action = pInputOrderAction != NULL ? makeAction(pInputOrderAction) : NULL;
+	if (action != NULL)
+	{
+		reportCancelReject(action, pRspInfo->ErrorID, pRspInfo->ErrorMsg, "OnRspOrderAction");
+		action->release();
+	}
+	else
+	{
+		write_log(m_sink, LL_ERROR, "[TraderCTPMini] Cancel rejected without action payload: ErrorID={}, msg={}",
+			pRspInfo->ErrorID, pRspInfo->ErrorMsg);
+	}
+}
 
-	if (error)
-		error->release();
+void TraderCTPMini::OnErrRtnOrderAction(CThostFtdcOrderActionField *pOrderAction, CThostFtdcRspInfoField *pRspInfo)
+{
+	if (!IsErrorRspInfo(pRspInfo))
+		return;
+
+	// 网关自打日志：异步通道的原始码/文本/柜台单号只落网关日志
+	write_log(m_sink, LL_ERROR, "[TraderCTPMini] Cancel rejected (async): ErrorID={}, msg={}, instrument={}, exchange={}, front={}, session={}, orderref={}, ordersysid={}",
+		pRspInfo->ErrorID, pRspInfo->ErrorMsg,
+		pOrderAction != NULL ? pOrderAction->InstrumentID : "",
+		pOrderAction != NULL ? pOrderAction->ExchangeID : "",
+		pOrderAction != NULL ? (int)pOrderAction->FrontID : 0,
+		pOrderAction != NULL ? (int)pOrderAction->SessionID : 0,
+		pOrderAction != NULL ? pOrderAction->OrderRef : "",
+		pOrderAction != NULL ? pOrderAction->OrderSysID : "");
+
+	if (pOrderAction == NULL)
+		return;
+
+	WTSEntrustAction* action = makeAction(pOrderAction);
+	if (action != NULL)
+	{
+		reportCancelReject(action, pRspInfo->ErrorID, pRspInfo->ErrorMsg, "OnErrRtnOrderAction");
+		action->release();
+	}
 }
 
 void TraderCTPMini::OnRspQryTradingAccount(CThostFtdcTradingAccountField *pTradingAccount, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
@@ -1150,8 +1183,11 @@ WTSOrderInfo* TraderCTPMini::makeOrderInfo(CThostFtdcOrderField* orderField)
 	pRet->setOrderTime(TimeUtils::makeTime(pRet->getOrderDate(), strtoul(strTime.c_str(), NULL, 10) * 1000));
 
 	pRet->setOrderState(wrapOrderState(orderField->OrderStatus));
-	if (orderField->OrderSubmitStatus >= THOST_FTDC_OSS_InsertRejected)
-		pRet->setError(true);		
+	// 阶段5（2026-12-20）：撤单被拒（CancelRejected）不再标记为错单——
+	// 它表示「撤单请求被拒」，订单本身可能仍在场；只有下单/改单被拒才是错单。
+	if (orderField->OrderSubmitStatus == THOST_FTDC_OSS_InsertRejected ||
+		orderField->OrderSubmitStatus == THOST_FTDC_OSS_ModifyRejected)
+		pRet->setError(true);
 
 	generateEntrustID(pRet->getEntrustID(), orderField->FrontID, orderField->SessionID, atoi(orderField->OrderRef));
 	pRet->setOrderID(orderField->OrderSysID);
@@ -1217,6 +1253,66 @@ WTSEntrust* TraderCTPMini::makeEntrust(CThostFtdcInputOrderField *entrustField)
 		pRet->setUserTag(usertag);
 
 	return pRet;
+}
+
+WTSEntrustAction* TraderCTPMini::makeAction(CThostFtdcInputOrderActionField *actionField)
+{
+	WTSEntrustAction* pRet = WTSEntrustAction::create(actionField->InstrumentID, actionField->ExchangeID);
+	pRet->setOrderID(actionField->OrderSysID);
+
+	generateEntrustID(pRet->getEntrustID(), actionField->FrontID, actionField->SessionID, atoi(actionField->OrderRef));
+
+	const char* usertag = m_eidCache.get(pRet->getEntrustID());
+	if (strlen(usertag) == 0 && strlen(actionField->OrderSysID) > 0)
+		usertag = m_oidCache.get(StrUtil::trim(actionField->OrderSysID).c_str());
+	if (usertag != NULL && strlen(usertag) > 0)
+		pRet->setUserTag(usertag);
+
+	return pRet;
+}
+
+WTSEntrustAction* TraderCTPMini::makeAction(CThostFtdcOrderActionField *actionField)
+{
+	WTSEntrustAction* pRet = WTSEntrustAction::create(actionField->InstrumentID, actionField->ExchangeID);
+	pRet->setOrderID(actionField->OrderSysID);
+
+	generateEntrustID(pRet->getEntrustID(), actionField->FrontID, actionField->SessionID, atoi(actionField->OrderRef));
+
+	const char* usertag = m_eidCache.get(pRet->getEntrustID());
+	if (strlen(usertag) == 0 && strlen(actionField->OrderSysID) > 0)
+		usertag = m_oidCache.get(StrUtil::trim(actionField->OrderSysID).c_str());
+	if (usertag != NULL && strlen(usertag) > 0)
+		pRet->setUserTag(usertag);
+
+	return pRet;
+}
+
+/*
+ *	阶段5（2026-12-20）：撤单被拒统一上报
+ *	统一走 ITraderSpi::onTraderError(WEC_ORDERCANCEL, action)：
+ *	原始码/文本/柜台单号由本网关自己写日志；适配器不解析柜台错误文本，
+ *	处置由适配器按自身订单缓存判定（柜台无关）。
+ *	action 必须带 WT 自己的 usertag，映射不出来只写日志、不上报。
+ */
+void TraderCTPMini::reportCancelReject(WTSEntrustAction* action, int errorID, const char* errMsg, const char* channel)
+{
+	if (action == NULL || m_sink == NULL)
+		return;
+
+	const char* usertag = action->getUserTag();
+	if (usertag == NULL || strlen(usertag) == 0)
+	{
+		write_log(m_sink, LL_ERROR, "[TraderCTPMini] Cancel rejected but usertag unresolved, not reported: channel={}, ErrorID={}, msg={}, instrument={}, ordersysid={}",
+			channel, errorID, errMsg ? errMsg : "", action->getCode(), action->getOrderID());
+		return;
+	}
+
+	write_log(m_sink, LL_ERROR, "[TraderCTPMini] Cancel rejected reported: channel={}, ErrorID={}, msg={}, instrument={}, ordersysid={}, usertag={}",
+		channel, errorID, errMsg ? errMsg : "", action->getCode(), action->getOrderID(), usertag);
+
+	WTSError* error = WTSError::create(WEC_ORDERCANCEL, errMsg != NULL ? errMsg : "");
+	m_sink->onTraderError(error, action);
+	error->release();
 }
 
 WTSError* TraderCTPMini::makeError(CThostFtdcRspInfoField* rspInfo)

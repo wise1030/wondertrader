@@ -1613,15 +1613,76 @@ void TraderEsunny::OnRspOrderDelete(const DstarApiRspOrderDeleteField* pOrderDel
 		static_cast<int64_t>(pOrderDelete->Reference),
 		static_cast<uint64_t>(pOrderDelete->OrderId),
 		pOrderDelete->ClientReqId, pOrderDelete->ErrCode);
-	if (pOrderDelete->ErrCode != 0 && m_Sink)
+
+	if (pOrderDelete->ErrCode == 0)
+		return;
+
+	// quote 腿的撤单被拒：保持既有 onTraderError 行为不变（quote 路径本方案不动）
+	if (deleteEvent.kind != esunny_quote::QuoteEventKind::Unknown)
+	{
+		if (m_Sink)
+		{
+			char msg[128];
+			snprintf(msg, sizeof(msg), "OrderDelete rejected, ErrCode:%u, OrderId:%llu",
+				(unsigned)pOrderDelete->ErrCode, (unsigned long long)pOrderDelete->OrderId);
+			WTSError* err = makeErrorInfo(WEC_ORDERCANCEL, msg);
+			m_Sink->onTraderError(err);
+			err->release();
+		}
+		return;
+	}
+
+	// 阶段2（2026-12-20）：普通报单的撤单被拒统一走 onTraderError(WEC_ORDERCANCEL, action)。
+	// 原始码/文本/柜台单号止于本日志；action 必须带 WT 自己的 usertag。
+	char oid[64] = { 0 };
+	snprintf(oid, sizeof(oid), "%lld", (long long)pOrderDelete->OrderId);
+
+	const char* usertag = m_oidCache.get(oid);
+	if (usertag == NULL || strlen(usertag) == 0)
+	{
+		// 兜底：用报单引用反查委托号缓存
+		char eid[64] = { 0 };
+		generateEntrustID(eid, m_accountIndex, m_udpAuthCode, (uint32_t)pOrderDelete->Reference);
+		usertag = m_eidCache.get(eid);
+	}
+
+	if (usertag == NULL || strlen(usertag) == 0)
+	{
+		// 适配器侧处置依赖 usertag，映射不出来宁可不报（只留本日志）
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Cancel rejected but usertag unresolved, not reported: ErrCode={}, OrderId={}, Reference={}",
+			pOrderDelete->ErrCode, pOrderDelete->OrderId, pOrderDelete->Reference);
+		return;
+	}
+
+	// 柜台码表（src/API/API_V1.0.1.19/DstarTradeApiError.h）只作本网关日志的诊断提示，不上送：
+	//   20029 指定委托状态无法撤单 / 20024 撤单未找到原始委托 -> 疑似已终态
+	//   20035 系统号异常 -> 无法判定；其余未识别 -> 保守按「可能仍在场」
+	// 处置由适配器按自身订单缓存判定，适配器不解析柜台错误。
+	const char* hint = "live";
+	if (pOrderDelete->ErrCode == 20024 || pOrderDelete->ErrCode == 20029)
+		hint = "terminal?";
+	else if (pOrderDelete->ErrCode == 20035)
+		hint = "unknown";
+
+	write_log(m_Sink, LL_ERROR, "[TraderEsunny] Cancel rejected: ErrCode={}, OrderId={}, Reference={}, usertag={}, hint={}",
+		pOrderDelete->ErrCode, pOrderDelete->OrderId, pOrderDelete->Reference, usertag, hint);
+
+	// 撤单应答结构里没有合约字段，code/exchg 留空，由适配器按空 stdCode 上报
+	WTSEntrustAction* action = WTSEntrustAction::create("", "");
+	action->setOrderID(oid);
+	action->setUserTag(usertag);
+
+	if (m_Sink)
 	{
 		char msg[128];
 		snprintf(msg, sizeof(msg), "OrderDelete rejected, ErrCode:%u, OrderId:%llu",
 			(unsigned)pOrderDelete->ErrCode, (unsigned long long)pOrderDelete->OrderId);
 		WTSError* err = makeErrorInfo(WEC_ORDERCANCEL, msg);
-		m_Sink->onTraderError(err);
+		m_Sink->onTraderError(err, action);
 		err->release();
 	}
+
+	action->release();
 }
 
 ///最新请求号应答

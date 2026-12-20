@@ -122,6 +122,9 @@ public:
 
 	virtual void OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrderAction, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) override;
 
+	///阶段4（2026-12-20）：异步撤单错误回报（此前未覆写，基类空实现）
+	virtual void OnErrRtnOrderAction(CThostFtdcOrderActionField *pOrderAction, CThostFtdcRspInfoField *pRspInfo) override;
+
 	virtual void OnRspQryInvestorPosition(CThostFtdcInvestorPositionField *pInvestorPosition, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) override;
 
 	virtual void OnRspQrySettlementInfo(CThostFtdcSettlementInfoField *pSettlementInfo, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) override;
@@ -173,6 +176,8 @@ private:
 	WTSOrderInfo*	makeOrderInfo(CThostFtdcOrderField* orderField);
 	WTSEntrust*		makeEntrust(CThostFtdcInputOrderField *entrustField);
 	WTSEntrustAction*	makeAction(CThostFtdcInputOrderActionField *entrustField);
+	WTSEntrustAction*	makeAction(CThostFtdcOrderActionField *actionField);
+	void				reportCancelReject(WTSEntrustAction* action, int errorID, const char* errMsg, const char* channel);
 	WTSError*		makeError(CThostFtdcRspInfoField* rspInfo, WTSErroCode ec = WEC_NONE);
 	WTSTradeInfo*	makeTradeInfo(CThostFtdcTradeField *tradeField);
 
@@ -286,6 +291,7 @@ protected:
 	// WTSEntrust. A 0/0 child lookup is resolved ONLY when the OrderRef maps
 	// to exactly one live quote state; ambiguity is reported as unknown.
 	mutable std::mutex	m_mtxQuote;
+
 	std::unordered_map<std::string, QuoteState>	m_quoteStates;
 	std::unordered_map<uint32_t, std::vector<std::string>> m_quoteRefs;
 };

@@ -128,6 +128,9 @@ public:
 
 	virtual void OnRspOrderAction(CThostFtdcInputOrderActionField *pInputOrderAction, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) override;
 
+	///阶段5（2026-12-20）：异步撤单错误回报（此前未覆写，基类空实现）
+	virtual void OnErrRtnOrderAction(CThostFtdcOrderActionField *pOrderAction, CThostFtdcRspInfoField *pRspInfo) override;
+
 	virtual void OnRspQryInvestorPosition(CThostFtdcInvestorPositionField *pInvestorPosition, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) override;
 
 	virtual void OnRspQrySettlementInfo(CThostFtdcSettlementInfoField *pSettlementInfo, CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast) override;
@@ -183,6 +186,11 @@ protected:
 	WTSOrderInfo*	makeOrderInfo(CThostFtdcExecOrderField* orderField);
 	WTSEntrust*		makeEntrust(CThostFtdcInputOrderField *entrustField);
 	WTSError*		makeError(CThostFtdcRspInfoField* rspInfo);
+
+	// 阶段5（2026-12-20）：撤单被拒统一上报（必须带 WT 自己的 usertag）
+	WTSEntrustAction*	makeAction(CThostFtdcInputOrderActionField *actionField);
+	WTSEntrustAction*	makeAction(CThostFtdcOrderActionField *actionField);
+	void				reportCancelReject(WTSEntrustAction* action, int errorID, const char* errMsg, const char* channel);
 	WTSTradeInfo*	makeTradeRecord(CThostFtdcTradeField *tradeField);
 	WTSEntrust*		makeEntrust(CThostFtdcInputExecOrderField *entrustField);
 
