@@ -25,10 +25,9 @@ inline void write_log(IParserSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	static thread_local char buffer[512] = { 0 };
-	fmtutil::format_to(buffer, format, args...);
-
-	sink->handleParserLog(ll, buffer);
+	// 2026-12-21: 原 512B 固定缓冲区 + 无长度 format_to 存在溢出风险, 改用 std::string
+	std::string msg = fmt::format(format, args...);
+	sink->handleParserLog(ll, msg.c_str());
 }
 
 
@@ -74,8 +73,7 @@ ParserEsunny::ParserEsunny()
 
 ParserEsunny::~ParserEsunny()
 {
-	if (m_pUserAPI) m_funcDestroyer(m_pUserAPI);
-	m_pUserAPI = nullptr;
+	disconnect();
 }
 
 bool ParserEsunny::init(WTSVariant* config)
@@ -214,21 +212,32 @@ bool ParserEsunny::connect()
 
 void ParserEsunny::OnApiReady()
 {
-	//subscribe();
 	{
 	        std::unique_lock<std::mutex>lck(mtx);
+		m_bStopped = false;
 	        m_bReady = true;
 	        cv.notify_one();
 	}
 }
 
 void ParserEsunny::OnDisconnect(int ReasonCode)
-{ 
-	if (m_Sink)
-	{
-		m_Sink->handleParserLog(LL_ERROR, StrUtil::printf("[ParserEsunny] Market Sevice Disconnect,ErrorCode: %d...", ReasonCode).c_str());
+{
+	const bool wasReady = m_bReady.exchange(false);
+	cv.notify_all();
+	if (m_Sink == NULL)
+		return;
+
+	// 2026-12-21: SetAutoRelogin(true) 在休市/前置关闭期间每数秒回调一次(-1)。
+	// 仅在「已连接后掉线」或距上次告警 >=60s 时上抛 WPE_Close 与错误日志,
+	// 避免单日数千次无效断连事件冲刷引擎(12-18 实测 2979 次/日)。
+	const uint64_t nowMs = (uint64_t)TimeUtils::getLocalTimeNow();
+	if (!wasReady && m_lastDiscLogMs != 0 && nowMs >= m_lastDiscLogMs && nowMs - m_lastDiscLogMs < 60000ULL)
+		return;
+
+	m_lastDiscLogMs = nowMs;
+	m_Sink->handleParserLog(LL_ERROR, StrUtil::printf("[ParserEsunny] Market Service Disconnect,ErrorCode: %d...", ReasonCode).c_str());
+	if (wasReady)
 		m_Sink->handleEvent(WPE_Close, 0);
-	}
 }
 
 void ParserEsunny::OnError(int ErrorCode)
@@ -253,12 +262,21 @@ void ParserEsunny::OnRspContract(const char* buf, bool isLast)
    // }
 }
 
+bool ParserEsunny::splitContractCode(const std::string& rawCode, std::string& product, std::string& month)
+{
+	product.clear();
+	month.clear();
+	auto it = std::find_if(rawCode.begin(), rawCode.end(), [](unsigned char c) { return std::isdigit(c) != 0; });
+	if (it == rawCode.begin() || it == rawCode.end())
+		return false;
+	product.assign(rawCode.begin(), it);
+	month.assign(it, rawCode.end());
+	return true;
+}
+
 void ParserEsunny::OnRtnQuote(const DstarApiQuoteData* info)
 {
-	
-	//write_log(m_Sink, LL_INFO, "[ParserEsunny]Start Accept And Parser Dstar Data,ContractNo:{}", info->QContractNo);
-	//write_log(m_Sink, LL_INFO, "[ParserEsunny] ContractNo:{}",info->QContractNo);
-    if(m_pBaseDataMgr == NULL) return;
+    if(m_pBaseDataMgr == NULL || info == NULL) return;
     std::string strCode = std::string(info->QContractNo);
 	//易盛行情合约格式: SHF|F|AO|2701 / ZCE|F|AP|610 (交易所|品种类型|品种|合约月)
 	//框架代码惯例: CZCE大写(AP610), 其余小写(ao2701)
@@ -274,33 +292,42 @@ void ParserEsunny::OnRtnQuote(const DstarApiQuoteData* info)
 		}
 		else
 		{
-			//未知格式回退原解析(郑商所3位月)
+			//未知格式回退(需至少12字符, 防短串substr越界)
+			if (strCode.size() < 12)
+				return;
 			strContractCode = strCode.substr(6,2) + strCode.substr(9,3);
 		}
 	}
 
-	//WTSContractInfo* contract = m_pBaseDataMgr->getContract(info->QContractNo);
 	WTSContractInfo* contract = m_pBaseDataMgr->getContract(strContractCode.c_str());
 	if (contract == NULL)
 		return;
 	WTSCommodityInfo* pCommInfo = contract->getCommInfo();
 
-	//WTSTickData* tick = WTSTickData::create(info->QContractNo);
 	WTSTickData* tick = WTSTickData::create(strContractCode.c_str());
 	tick->setContractInfo(contract);
 
 	WTSTickStruct& quote = tick->getTickStruct();
 	strcpy(quote.exchg, pCommInfo->getExchg());
 
-	
+
 	uint32_t curDate, curTime;
 	TimeUtils::getDateTime(curDate, curTime);
 
 	//! 时间戳类型(格式 yyyy-MM-dd hh:nn:ss.xxx)
+	// 2026-12-21: 集合竞价/状态帧可能无空格或空时间戳, 原 vec[1] 未判长度存在越界UB
 	auto vec = StrUtil::split(info->QDateTimeStamp, " ");
-	StrUtil::replace(vec[0], "-", "");
-	quote.action_date = strtoul(vec[0].c_str(), NULL, 10);
-	quote.action_time = strToTime(vec[1].c_str());
+	if (vec.size() >= 2 && !vec[0].empty() && !vec[1].empty())
+	{
+		StrUtil::replace(vec[0], "-", "");
+		quote.action_date = strtoul(vec[0].c_str(), NULL, 10);
+		quote.action_time = strToTime(vec[1].c_str());
+	}
+	else
+	{
+		quote.action_date = curDate;
+		quote.action_time = curTime;	// 与 strToTime 同为 HHMMSSmmm
+	}
 
 	uint32_t hour = quote.action_time / 10000000;
 	uint32_t curHour = curTime / 10000000;
@@ -315,15 +342,12 @@ void ParserEsunny::OnRtnQuote(const DstarApiQuoteData* info)
 		quote.action_date = TimeUtils::getNextDate(curDate, 1);
 	}
 
-    if(m_uTradingDate == 0)
-    {
-	    //行情API无交易日接口(与CTP差异): 以自然日近似, 夜盘(>=20:00)启动归属下一自然日;
-	    //周五夜盘->周六的偏差由交易日历在策略侧修正(权威交易日以交易通道TradeDate为准)
-	    uint32_t curD = TimeUtils::getCurDate();
-	    m_uTradingDate = (curTime / 10000000 >= 20) ? TimeUtils::getNextDate(curD, 1) : curD;
-    }
+	// 2026-12-21: 优先使用框架 calcTradingDate(session + holidays.json 节假日表),
+	// 修正原「>=20点自然日+1」在周五夜盘算成周六、跨日不重启不更新的问题。
+	uint32_t calcDate = m_pBaseDataMgr->calcTradingDate(
+		pCommInfo->getFullPid(), curDate, curTime / 100000, false);
+	m_uTradingDate = (calcDate != 0) ? calcDate : curDate;
 
-	
 	quote.price = info->QLastPrice;
 	quote.open = info->QOpeningPrice;
 	quote.high = info->QHighPrice;
@@ -375,13 +399,20 @@ void ParserEsunny::OnRtnQuote(const DstarApiQuoteData* info)
 
 bool ParserEsunny::disconnect()
 {
+	{
+		std::lock_guard<std::mutex> lock(mtx);
+		m_bStopped = true;
+		m_bReady = false;
+	}
+	cv.notify_all();
+
+	std::lock_guard<std::mutex> apiLock(m_apiMtx);
 	if (m_pUserAPI)
 	{
 		m_pUserAPI->SetSpi(nullptr);
 		m_funcDestroyer(m_pUserAPI);	//修复释放链: 原置空不Free导致API对象泄漏
 		m_pUserAPI = nullptr;
 	}
-	m_bReady = false;
 	return true;
 }
 
@@ -401,84 +432,112 @@ static std::string mapExchgForQuote(const std::string& exchg)
 
 void ParserEsunny::DoSubscribeMD()
 {
-	std::unique_lock<std::mutex>lck(mtx);
-	//超时防护: OnApiReady未触发时60s后退出, 避免线程永久挂起
-	if (!cv.wait_for(lck, std::chrono::seconds(60), [this] {return m_bReady;}))
+	CodeSet codeFilter;
+	std::string commodity;
 	{
-		write_log(m_Sink, LL_ERROR, "[ParserEsunny] Subscribe aborted: OnApiReady not received in 60s.");
-		return;
+		std::unique_lock<std::mutex>lck(mtx);
+		//超时防护: OnApiReady未触发或disconnect时60s内退出, 避免线程永久挂起
+		if (!cv.wait_for(lck, std::chrono::seconds(60), [this] {return m_bReady.load() || m_bStopped;}))
+		{
+			m_subscribing = false;
+			write_log(m_Sink, LL_ERROR, "[ParserEsunny] Subscribe aborted: OnApiReady not received in 60s.");
+			return;
+		}
+		if (m_bStopped)
+		{
+			m_subscribing = false;
+			return;
+		}
+		codeFilter = m_filterSubs;
+		commodity = m_strCommodity;
 	}
-	CodeSet codeFilter = m_filterSubs;
+
+	struct SubFlagGuard {
+		std::mutex& m; bool& flag;
+		~SubFlagGuard() { std::lock_guard<std::mutex> l(m); flag = false; }
+	} guard{ mtx, m_subscribing };
+
 	if (codeFilter.empty())
-	{//如果订阅礼包只空的,则取出全部合约列表
+	{
 	    write_log(m_Sink, LL_INFO, "[ParserEsunny] Subscribe Contract is empty...");
 		return;
 	}
-	if (m_pUserAPI && codeFilter.size() > 0)
-	{      
-		write_log(m_Sink, LL_INFO, "[ParserEsunny] Subscribe one by one.");
-		auto vec = StrUtil::split(m_strCommodity, "|");
-		for (auto it : codeFilter)
+
+	write_log(m_Sink, LL_INFO, "[ParserEsunny] Subscribe one by one.");
+	auto commLow = StrUtil::split(commodity, "|");
+	for (auto& c : commLow)
+		std::transform(c.begin(), c.end(), c.begin(), ::tolower);
+
+	for (auto it : codeFilter)
+	{
+		std::string strCode = "";
+		std::string strExchange="";
+		size_t nPos=it.find('.');
+		if(nPos != std::string::npos)
 		{
-			std::string strCode = "";
-			std::string strExchange="";
-			size_t nPos=it.find('.');
-			if(nPos != std::string::npos)
-			{
-				strExchange=it.substr(0,nPos);
-				strCode=it.substr(nPos+1);
-			}
-			//交易所映射(原硬编码仅CZCE; ZCE格式经实盘验证, 其余交易所格式待易盛确认后补充)
-			std::string zceExch = mapExchgForQuote(strExchange);
-			if (zceExch.empty())
-			{
-				write_log(m_Sink, LL_WARN, "[ParserEsunny] Exchange {} not supported yet, skip {}", strExchange, it);
-				continue;
-			}
-			std::string subProduct = zceExch;
-			//期货合约: ZCE|F|; 期权: ZCE|O|
-			subProduct += (m_isFuture ? "|F|" : "|O|");
+			strExchange=it.substr(0,nPos);
+			strCode=it.substr(nPos+1);
+		}
+		std::string zceExch = mapExchgForQuote(strExchange);
+		if (zceExch.empty())
+		{
+			write_log(m_Sink, LL_WARN, "[ParserEsunny] Exchange {} not supported yet, skip {}", strExchange, it);
+			continue;
+		}
 
-			std::string sProduct = strCode.substr(0, 2);
-			std::string sCode = strCode.substr(2);
-			// M2-B 修复(2026-12-08): commodity 匹配大小写归一 —— CZCE 框架代码大写(MA701),
-			// INE/DCE 小写(ec2701), 配置键统一小写(ec|ma), 匹配前双方归一。
-			std::string sProductLow = sProduct;
-			std::transform(sProductLow.begin(), sProductLow.end(), sProductLow.begin(), ::tolower);
-			if (!std::count(vec.begin(), vec.end(), sProductLow)) continue;
-			//易盛合约代码全大写(AO2701/AP610), 框架SHFE/DCE/INE小写(ao2701)——订阅串统一大写化
-			std::string sProductUp = sProduct;
-			std::transform(sProductUp.begin(), sProductUp.end(), sProductUp.begin(), ::toupper);
-			write_log(m_Sink, LL_INFO, "[ParserEsunny] Contract Code:{}",strCode);
-            subProduct += sProductUp;
-			subProduct += "|";
-			subProduct += sCode;
-			int ret = m_pUserAPI->Subscribe(subProduct.c_str());
-			if (ret != 0)
-			{
-				if (m_Sink)
-					m_Sink->handleParserLog(LL_ERROR, StrUtil::printf("[ParserEsunny]Esunny Market Subsribe Failed，ContractCode:%s,errCode:%d",subProduct.c_str(), ret).c_str());
-			}
-			else {
-				if (m_Sink)
-					m_Sink->handleParserLog(LL_INFO, StrUtil::printf("[ParserEsunny]Esunny Market Subscribe Success,ContractCode:%s", subProduct.c_str()).c_str());
-			}
+		// 2026-12-21: 按首个数字拆分品种与月份, 兼容 DCE 单字母品种(a2701/m2705)
+		std::string sProduct, sCode;
+		if (!splitContractCode(strCode, sProduct, sCode))
+		{
+			write_log(m_Sink, LL_WARN, "[ParserEsunny] Invalid contract code {}, skip", it);
+			continue;
+		}
+		std::string sProductLow = sProduct;
+		std::transform(sProductLow.begin(), sProductLow.end(), sProductLow.begin(), ::tolower);
+		if (!std::count(commLow.begin(), commLow.end(), sProductLow)) continue;
 
+		std::string subProduct = zceExch + (m_isFuture ? "|F|" : "|O|");
+		std::string sProductUp = sProduct;
+		std::transform(sProductUp.begin(), sProductUp.end(), sProductUp.begin(), ::toupper);
+		subProduct += sProductUp + "|" + sCode;
+
+		write_log(m_Sink, LL_DEBUG, "[ParserEsunny] Contract Code:{}", strCode);
+		int ret = -1;
+		{
+			std::lock_guard<std::mutex> apiLock(m_apiMtx);
+			if (m_bStopped || m_pUserAPI == nullptr)
+				return;
+			ret = m_pUserAPI->Subscribe(subProduct.c_str());
+		}
+		if (ret != 0)
+		{
+			if (m_Sink)
+				m_Sink->handleParserLog(LL_ERROR, StrUtil::printf("[ParserEsunny]Esunny Market Subscribe Failed,ContractCode:%s,errCode:%d", subProduct.c_str(), ret).c_str());
+		}
+		else {
+			if (m_Sink)
+				m_Sink->handleParserLog(LL_INFO, StrUtil::printf("[ParserEsunny]Esunny Market Subscribe Success,ContractCode:%s", subProduct.c_str()).c_str());
 		}
 	}
-
 }
 
 void ParserEsunny::subscribe(const CodeSet& vecSymbols)
 {
-	m_filterSubs = vecSymbols;
-	//异步订阅: OnApiReady触发后DoSubscribeMD继续; 原join使subscribe阻塞失去异步意义
+	{
+		std::lock_guard<std::mutex> lock(mtx);
+		m_filterSubs.insert(vecSymbols.begin(), vecSymbols.end());
+		if (m_subscribing)
+			return;		// 已有订阅线程在等待/执行, 合并本次请求
+		m_subscribing = true;
+	}
+	//异步订阅: OnApiReady触发后DoSubscribeMD继续
 	std::thread thrd_(&ParserEsunny::DoSubscribeMD, this);
 	thrd_.detach();
 }
 
 void ParserEsunny::unsubscribe(const CodeSet& vecSymbols)
 {
+	std::lock_guard<std::mutex> apiLock(m_apiMtx);
 	if (!m_pUserAPI) return;
 	for (auto it : vecSymbols)
 	{
@@ -492,13 +551,12 @@ void ParserEsunny::unsubscribe(const CodeSet& vecSymbols)
 			write_log(m_Sink, LL_WARN, "[ParserEsunny] unsubscribe: exchange {} not supported yet, skip {}", strExchange, it);
 			continue;
 		}
-		//合约代码组合成ZCE|F|AP|610格式(同DoSubscribeMD, 品种大写化)
+		std::string sProd, sMonth;
+		if (!splitContractCode(strCode, sProd, sMonth))
+			continue;
 		std::string subProduct = zceExch + (m_isFuture ? "|F|" : "|O|");
-		std::string sProd = strCode.substr(0, 2);
 		std::transform(sProd.begin(), sProd.end(), sProd.begin(), ::toupper);
-		subProduct += sProd;
-		subProduct += "|";
-		subProduct += strCode.substr(2);
+		subProduct += sProd + "|" + sMonth;
 		int ret = m_pUserAPI->UnSubscribe(subProduct.c_str());
 		if (ret != 0)
 			m_Sink->handleParserLog(LL_ERROR, StrUtil::printf("[ParserEsunny] Market UnSubscribe Failed,ContractCode:%s,errCode:%d", subProduct.c_str(), ret).c_str());

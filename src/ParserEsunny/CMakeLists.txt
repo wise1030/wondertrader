@@ -4,6 +4,7 @@ CMAKE_MINIMUM_REQUIRED(VERSION 3.0.0)
 #2. 确定工程名
 PROJECT(ParserEsunny LANGUAGES CXX)
 SET(CMAKE_CXX_STANDARD 17)
+ENABLE_TESTING()
 
 SET(SRC  
 	${PROJECT_SOURCE_DIR}/ParserEsunny.cpp
@@ -47,4 +48,12 @@ ELSE (GNUCC)
 		VISIBILITY_INLINES_HIDDEN 1
         LINK_FLAGS_RELEASE -s)
 ENDIF ()
+
+# SDK-load-free regression (DstarQuoteApi is dlopen'ed at init, not link time).
+ADD_EXECUTABLE(test_parser_esunny
+	${PROJECT_SOURCE_DIR}/tests/test_parser_esunny.cpp
+	${PROJECT_SOURCE_DIR}/ParserEsunny.cpp
+)
+TARGET_LINK_LIBRARIES(test_parser_esunny boost_filesystem dl pthread)
+ADD_TEST(NAME test_parser_esunny COMMAND test_parser_esunny)
 

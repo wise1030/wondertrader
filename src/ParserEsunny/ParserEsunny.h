@@ -13,6 +13,7 @@
 #include <mutex>
 #include <condition_variable>
 #include <thread>
+#include <atomic>
 //using namespace std;
 
 
@@ -64,6 +65,8 @@ public:
     virtual void OnRspContract(const char* buf, bool isLast);
     virtual void OnRtnQuote(const DstarApiQuoteData* info);
 
+    // 将框架合约代码拆为品种与月份(按首个数字切分, 兼容 DCE 单字母品种 a2701/m2705 与双字母 ec2701/MA701)
+    static bool splitContractCode(const std::string& rawCode, std::string& product, std::string& month);
 
 
 private:
@@ -98,11 +101,14 @@ private:
     bool                m_isFuture;
     int                 m_cpuId = -1;	//绑核配置(<0不绑定)
 
-    bool                m_bReady;	//实例成员(原static跨实例共享, 多行情通道时互相干扰)
+    std::atomic<bool>   m_bReady;	//实例成员(原static跨实例共享, 多行情通道时互相干扰)
+    bool                m_subscribing = false;	//mtx保护: 合并OnApiReady等待期间的重复subscribe调用
+    uint64_t            m_lastDiscLogMs = 0;	//断连日志/WPE_Close节流(非交易时段自动重连防抖)
 
 private:
     std::mutex mtx;
     std::condition_variable cv;
+    std::mutex m_apiMtx;	//串行化 m_pUserAPI 的 Subscribe/UnSubscribe 与 disconnect 销毁, 防UAF
 
    
 private:
