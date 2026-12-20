@@ -28,11 +28,13 @@
 #include "rapidjson/writer.h"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <map>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -106,8 +108,55 @@ public:
     /// absent from it.  Contracts with an open position or live journal
     /// orders at restart cannot be proven fill-free during the gap — they are
     /// flagged downtime-suspect for explicit warning / manual verification.
-    static bool isDowntimeSuspect(const PnlTracker::Checkpoint& cp, bool hasLiveOrders) {
-        return cp.position != 0 || hasLiveOrders;
+    ///
+    /// P1-5 (2026-12-20): the flag additionally requires the downtime gap to
+    /// overlap a trading session.  The scheduled 08:40 restart produced
+    /// "PnL UNRECONCILED (downtime fills): 35 contract(s) ... 4331s" every
+    /// morning — a gap of 07:27->08:40 that lies entirely outside every
+    /// session, so no fill could possibly have happened while down.  The
+    /// default argument keeps the pre-P1-5 behaviour for existing callers.
+    static bool isDowntimeSuspect(const PnlTracker::Checkpoint& cp, bool hasLiveOrders,
+                                  bool gapOverlapsTrading = true) {
+        return (cp.position != 0 || hasLiveOrders) && gapOverlapsTrading;
+    }
+
+    /// P1-5 (2026-12-20): a trading-session window in seconds-of-day.
+    /// end < start marks a window that wraps past midnight (night session).
+    struct SessionWindow { double start = 0.0; double end = 0.0; };
+
+    /// Does the downtime arc that STARTS at gapStartSod and lasts gapSeconds
+    /// (both in seconds; the start is seconds-of-day and the arc runs forward
+    /// across midnight) overlap any session window?  A gap of a full day or
+    /// more always overlaps; a negative gap (unknown age) and an empty window
+    /// list both return true (conservative: keep flagging).
+    static bool gapOverlapsSession(double gapStartSod, double gapSeconds,
+                                   const std::vector<SessionWindow>& windows) {
+        if (windows.empty() || !(gapSeconds >= 0.0)) return true;
+        if (gapSeconds >= 86400.0) return true;
+        auto norm = [](double t) {
+            double r = std::fmod(t, 86400.0);
+            if (r < 0) r += 86400.0;
+            return r;
+        };
+        auto fwd = [](double from, double to) {   // forward distance on a 24h clock
+            double d = to - from;
+            while (d < 0) d += 86400.0;
+            while (d >= 86400.0) d -= 86400.0;
+            return d;
+        };
+        const double a = norm(gapStartSod);
+        const double b = norm(gapStartSod + gapSeconds);
+        const double arc = gapSeconds;
+        auto inWindow = [](double t, const SessionWindow& w) {
+            return w.start <= w.end ? (t >= w.start && t <= w.end)
+                                    : (t >= w.start || t <= w.end);
+        };
+        for (const auto& w : windows) {
+            if (inWindow(a, w) || inWindow(b, w)) return true;
+            // a window whose START lies inside the arc overlaps it too
+            if (fwd(a, norm(w.start)) <= arc) return true;
+        }
+        return false;
     }
 
     /// Age (seconds) of an existing checkpoint file; -1 on stat failure.

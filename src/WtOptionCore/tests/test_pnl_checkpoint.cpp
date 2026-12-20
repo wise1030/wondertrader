@@ -159,6 +159,33 @@ int main() {
         std::cout << "  PASS" << std::endl;
     }
 
+    // P1-5 (2026-12-20): a restart downtime gap that cannot overlap a trading
+    // session cannot contain fills — the 08:40 scheduled restart (gap
+    // 07:27:49 -> 08:40:06, 4331s) flagged 35 contracts every morning.
+    std::cout << "=== P1-5 downtime gap vs trading session ===" << std::endl;
+    {
+        const std::vector<PnlCheckpoint::SessionWindow> w = {
+            {9.0 * 3600.0, 15.25 * 3600.0},     // 09:00-15:15 day session
+            {21.0 * 3600.0, 2.5 * 3600.0},      // 21:00-02:30 night session (wraps)
+        };
+        auto at = [](int h, int m) { return h * 3600.0 + m * 60.0; };
+
+        ASSERT_TRUE(!PnlCheckpoint::gapOverlapsSession(at(8, 40) - 4331.0, 4331.0, w));
+        ASSERT_TRUE(PnlCheckpoint::gapOverlapsSession(at(10, 30) - 600.0, 600.0, w));
+        ASSERT_TRUE(PnlCheckpoint::gapOverlapsSession(at(23, 0) - 1800.0, 1800.0, w));
+        ASSERT_TRUE(PnlCheckpoint::gapOverlapsSession(at(1, 0), 7 * 3600.0, w));   // inside night tail
+        ASSERT_TRUE(!PnlCheckpoint::gapOverlapsSession(at(3, 0), 5 * 3600.0, w));  // night close -> day open
+        ASSERT_TRUE(PnlCheckpoint::gapOverlapsSession(at(8, 30), 3600.0, w));      // spans 09:00 open
+        ASSERT_TRUE(PnlCheckpoint::gapOverlapsSession(at(8, 0), 86400.0, w));      // full day
+        ASSERT_TRUE(PnlCheckpoint::gapOverlapsSession(at(8, 40) - 4331.0, 4331.0, {}));  // unknown windows
+        ASSERT_TRUE(PnlCheckpoint::gapOverlapsSession(at(8, 40), -1.0, w));        // unknown age
+
+        ASSERT_TRUE(!PnlCheckpoint::isDowntimeSuspect(mk(10.0, 2, 100.0, 1e4, 5), false, false));
+        ASSERT_TRUE(PnlCheckpoint::isDowntimeSuspect(mk(10.0, 2, 100.0, 1e4, 5), false, true));
+        ASSERT_TRUE(!PnlCheckpoint::isDowntimeSuspect(mk(10.0, 0, 0.0, 1e4, 3), false, true));
+        std::cout << "  PASS" << std::endl;
+    }
+
     std::cout << "All PnL checkpoint tests passed\n";
     return 0;
 }

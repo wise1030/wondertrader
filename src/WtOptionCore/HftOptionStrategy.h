@@ -886,8 +886,23 @@ private:
     void checkpointPnlState();
     void restorePnlCheckpoint();
     // Ch.19 #5: flag contracts whose downtime fills are unverified.
+    // P1-5 (2026-12-20): gapOverlapsTrading=false suppresses the flag when the
+    // restart downtime provably could not contain a fill.
     void markDowntimeIfSuspect(const std::string& code,
-                               const wt_option::PnlTracker::Checkpoint& cp);
+                               const wt_option::PnlTracker::Checkpoint& cp,
+                               bool gapOverlapsTrading = true);
+    /// P1-5 (2026-12-20): trading-session windows (seconds-of-day; end<start
+    /// wraps past midnight) used to decide whether a restart downtime gap could
+    /// have contained fills.  Defaults cover the Chinese futures/options day
+    /// and night sessions; override for other venues / replay harnesses.
+    std::vector<wt_option::PnlCheckpoint::SessionWindow> _downtimeSessionWindows = {
+        {9.0 * 3600.0, 15.0 * 3600.0 + 15.0 * 60.0},   // 09:00-15:15 day session
+        {21.0 * 3600.0, 2.0 * 3600.0 + 30.0 * 60.0},   // 21:00-02:30 night session
+    };
+    void setDowntimeSessionWindows(
+        std::vector<wt_option::PnlCheckpoint::SessionWindow> w) {
+        _downtimeSessionWindows = std::move(w);
+    }
     void checkpointGarchState();
     void restoreGarchCheckpoint();
 

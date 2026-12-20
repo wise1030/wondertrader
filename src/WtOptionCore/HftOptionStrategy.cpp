@@ -3787,14 +3787,16 @@ void HftOptionStrategy::checkpointPnlState()
 }
 
 void HftOptionStrategy::markDowntimeIfSuspect(const std::string& code,
-                                               const wt_option::PnlTracker::Checkpoint& cp)
+                                               const wt_option::PnlTracker::Checkpoint& cp,
+                                               bool gapOverlapsTrading)
 {
     // _journalLiveExpected is keyed by localid; check whether any live order
     // belongs to this contract.
     const bool hasLiveOrders = std::any_of(
         _journalLiveExpected.begin(), _journalLiveExpected.end(),
         [&](const auto& kv) { return kv.second.code == code; });
-    if (!wt_option::PnlCheckpoint::isDowntimeSuspect(cp, hasLiveOrders)) return;
+    if (!wt_option::PnlCheckpoint::isDowntimeSuspect(cp, hasLiveOrders, gapOverlapsTrading))
+        return;
     _pnlDowntimeSuspect.insert(code);
     _pnlUnreconciled.insert(code);
 }
@@ -3810,10 +3812,27 @@ void HftOptionStrategy::restorePnlCheckpoint()
     // open position or live journal orders may have filled while the process
     // was DOWN. Mark downtime-suspect up front (covers both already-created
     // and lazily-created trackers) and warn explicitly.
+    // P1-5 (2026-12-20): a scheduled restart outside every trading session
+    // (the 08:40 restart: gap 07:27->08:40, 4331s) cannot have produced fills,
+    // so the downtime-suspect flag would be pure noise.  Unknown gap (stat
+    // failure / no context clock) stays conservative and keeps flagging.
+    const double gapAgeSec = wt_option::PnlCheckpoint::fileAgeSeconds(cpPath);
+    const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+    const bool gapOverlapsTrading =
+        (gapAgeSec < 0.0 || !(nowSec > 0.0))
+            ? true
+            : wt_option::PnlCheckpoint::gapOverlapsSession(
+                  std::fmod(nowSec, 86400.0) - gapAgeSec, gapAgeSec,
+                  _downtimeSessionWindows);
+    if (!gapOverlapsTrading)
+        WTSLogger::log_by_cat("om_recovery", LL_INFO,
+            "PnL checkpoint restored (age {:.0f}s) but the downtime gap does not "
+            "overlap any trading session — no contract flagged downtime-suspect",
+            gapAgeSec);
     for (const auto& [code, cp] : states)
-        markDowntimeIfSuspect(code, cp);
+        markDowntimeIfSuspect(code, cp, gapOverlapsTrading);
     if (!_pnlDowntimeSuspect.empty()) {
-        const double ageSec = wt_option::PnlCheckpoint::fileAgeSeconds(cpPath);
+        const double ageSec = gapAgeSec;
         WTSLogger::log_by_cat("om_recovery", LL_WARN,
             "PnL UNRECONCILED (downtime fills): {} contract(s) restored after restart "
             "(checkpoint age {:.0f}s) — fills during downtime are UNVERIFIED; "
