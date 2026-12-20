@@ -2452,9 +2452,14 @@ void test_otg_gateway_senders() {
 
     MultiMarket empty;
     qm->updateOrders(empty, true);
-    ASSERT_EQ(cancelSent.size(), (size_t)2);
+    // P1-7 (2026-12-20): EVERY split id is tracked and must be cancelled.  The
+    // old behaviour cancelled only the first id per side (701 / 702) and left
+    // 801 / 802 resting at the venue — a real order leak.
+    ASSERT_EQ(cancelSent.size(), (size_t)4);
     ASSERT_EQ(cancelSent[0], 701u);
-    ASSERT_EQ(cancelSent[1], 702u);
+    ASSERT_EQ(cancelSent[1], 801u);
+    ASSERT_EQ(cancelSent[2], 702u);
+    ASSERT_EQ(cancelSent[3], 802u);
 
     std::cout << "  PASS" << std::endl;
 }
@@ -3801,6 +3806,52 @@ void test_p16_physical_request_accounting() {
         now = 1.2;  oqm.scanCancelTimeouts(now);   // retry #1 on both legs
         ASSERT_EQ(oqm.getNumCancel(), 4);      // retries are physical requests
     }
+
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// P1-7 (2026-12-20): one request can be split into several orders — the OQM
+// must track EVERY localid.  Tracking only ids[0] left the extra legs
+// invisible: never cancelled, never counted in live size.
+// ============================================================================
+void test_p17_split_order_tracks_all_ids() {
+    std::cout << "=== test_p17_split_order_tracks_all_ids ===" << std::endl;
+
+    OptionQuoteManager::Config cfg;
+    cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+    cfg.enable_quote_api = false;
+    OptionQuoteManager oqm("ct", cfg);
+
+    int calls = 0, cancels = 0;
+    oqm.setSendSingleIdsFn([&](bool, double, uint32_t) {
+        ++calls;
+        return std::vector<uint32_t>{900, 901, 902};   // ONE request, THREE orders
+    });
+    oqm.setCancelOrderFn([&](uint32_t) { ++cancels; return true; });
+    oqm.setCancelAllFn([]() { return CancelSweepResult{}; });
+    double now = 0.0;
+    oqm.setGetTimeFn([&] { return now; });
+    oqm.setActive(true);
+
+    MultiMarket mm;
+    mm.setBest(0, PriceSize(50.0, 5));
+    oqm.updateOrders(mm, false);
+    ASSERT_EQ(calls, 1);                      // one physical request
+    ASSERT_EQ(oqm.getNumNewOrders(), 3);      // every leg tracked
+    // live size covers all three legs (5 lots split 3 / 1 / 1)
+    ASSERT_EQ(oqm.getMissingPriceLevelSize(50.0, 5, true), 0);
+
+    // exchange acks for all three legs (the OQM only pulls acknowledged
+    // generations through the diff path)
+    oqm.onOrderStatusChange(900, true, 3, 3, 50.0, false);
+    oqm.onOrderStatusChange(901, true, 1, 1, 50.0, false);
+    oqm.onOrderStatusChange(902, true, 1, 1, 50.0, false);
+
+    // pulling the quote must cancel EVERY leg, not just the first
+    MultiMarket empty;
+    oqm.updateOrders(empty, false);
+    ASSERT_EQ(cancels, 3);
 
     std::cout << "  PASS" << std::endl;
 }
@@ -5367,6 +5418,7 @@ int main() {
     test_expiry_intraday_fraction_sim_clock();
     test_session_quotable_zone();
     test_p16_physical_request_accounting();
+    test_p17_split_order_tracks_all_ids();
     test_all_expiries_silent_watchdog();
     test_position_sync_updates_option_risk();
     test_dynamic_otg_wiring();

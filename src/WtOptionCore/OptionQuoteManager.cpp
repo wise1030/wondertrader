@@ -1117,18 +1117,47 @@ void OptionQuoteManager::noteSendFailure(SendKind kind) {
 }
 
 uint32_t OptionQuoteManager::sendTracked(bool isBuy, double price, uint32_t qty) {
-    const uint32_t id = sendSingle(isBuy, price, qty);
-    if (id != 0) {
-        trackOrder(isBuy, price, qty, id);
+    std::vector<uint32_t> ids;
+    if (m_sendSingleIds) {
+        // P1-7: full-id seam.  Keep sendSingle's guards (native quote mode
+        // blocks single-leg sends; qty/price short-circuit is not a failure).
+        if (m_cfg.quote_style == OptionQuoteManager::Config::QS_PAIRED) {
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                "OQM: {} single-leg send attempted in native quote mode — blocked", m_code);
+        } else if (qty != 0 && price > 0) {
+            ids = m_sendSingleIds(isBuy, price, qty);
+            ids.erase(std::remove(ids.begin(), ids.end(), 0u), ids.end());
+        }
+    } else {
+        const uint32_t id = sendSingle(isBuy, price, qty);
+        if (id != 0) ids.push_back(id);
+    }
+
+    if (!ids.empty()) {
+        const uint32_t n = static_cast<uint32_t>(ids.size());
+        if (n > 1)
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "OQM: {} one request split into {} localids — tracking ALL of them "
+                "(qty {} divided evenly, remainder on the first)", m_code, n, qty);
+        // Track EVERY id: an untracked leg is never cancelled and never
+        // counted in live size.  The framework's own split rule is not visible
+        // here, so the qty is divided evenly — an approximation that is
+        // strictly better than dropping the legs.
+        const uint32_t base = qty / n;
+        const uint32_t rem = qty % n;
+        for (uint32_t i = 0; i < n; ++i)
+            trackOrder(isBuy, price, base + (i == 0 ? rem : 0), ids[i]);
         m_sendFailPending = false;
         m_sendFailStreak = 0;
         m_sendFailExhausted = false;
-    } else if (qty > 0 && price > 0) {
-        // qty == 0 / price <= 0 is a local short-circuit in sendSingle, not a
-        // gateway failure — do not arm the retry latch for it.
+        return ids[0];
+    }
+    if (qty > 0 && price > 0) {
+        // qty == 0 / price <= 0 is a local short-circuit, not a gateway
+        // failure — do not arm the retry latch for it.
         noteSendFailure(SendKind::Ordinary);
     }
-    return id;
+    return 0;
 }
 
 // ============================================================================

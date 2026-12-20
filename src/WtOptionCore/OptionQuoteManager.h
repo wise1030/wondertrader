@@ -169,6 +169,15 @@ public:
     using SendSingleFn = std::function<uint32_t(bool isBuy, double price, uint32_t qty)>;
     void setSendSingleFn(SendSingleFn fn) { m_sendSingle = std::move(fn); }
 
+    /// P1-7 (2026-12-20): full-id single-leg sender.  The framework can split
+    /// ONE request into several orders (action-rule / per-order-unit clip), so
+    /// the OQM must track EVERY localid — tracking only the first left the
+    /// rest invisible: never cancelled, never counted in live size.  When set,
+    /// sendTracked uses this seam instead of SendSingleFn.
+    using SendSingleIdsFn = std::function<std::vector<uint32_t>(
+        bool isBuy, double price, uint32_t qty)>;
+    void setSendSingleIdsFn(SendSingleIdsFn fn) { m_sendSingleIds = std::move(fn); }
+
     /// Injectable paired-quote sender.  Production supplies the strategy
     /// gateway; tests may supply a deterministic sender.
     using SendQuoteFn = std::function<std::pair<uint32_t, uint32_t>(
@@ -349,6 +358,7 @@ private:
 
     PreTradeCheckFn m_preTradeCheck;   // A2
     SendSingleFn m_sendSingle;         // A4 test seam
+    SendSingleIdsFn m_sendSingleIds;   // P1-7: full-id seam (preferred by sendTracked)
     SendQuoteFn m_sendQuote;           // gateway seam
     SendCloseFn m_sendClose;           // CloseOnly ordinary seam
     CancelOrderFn m_cancelOrder;       // gateway seam

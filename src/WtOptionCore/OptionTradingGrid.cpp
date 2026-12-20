@@ -150,6 +150,20 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
             }
             return ids.empty() ? 0 : ids[0];
         });
+        // P1-7 (2026-12-20): full-id seam.  The gateway can split ONE request
+        // into several orders (action-rule / per-order-unit clip); the OQM must
+        // track every localid or the extra legs are never cancelled and never
+        // counted in live size.
+        om->setSendSingleIdsFn([this, code](bool isBuy, double px, uint32_t qty) {
+            auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(code, isBuy, px, qty, id);
+                }
+            }
+            return ids;
+        });
         // CloseOnly is always an ordinary order. submitLeg reports the full
         // localid vector through orderIssued and never enters the quote path.
         om->setSendCloseFn([this, code](bool isBuy, double px,
@@ -488,6 +502,17 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
             }
             return ids.empty() ? 0 : ids[0];
         });
+        // P1-7 (2026-12-20): full-id seam (see the option wiring above).
+        futOm->setSendSingleIdsFn([this, hedgeCode](bool isBuy, double px, uint32_t qty) {
+            auto ids = m_orderGateway->submitOrder(hedgeCode, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(hedgeCode, isBuy, px, qty, id);
+                }
+            }
+            return ids;
+        });
         // CloseOnly is always an ordinary order. submitLeg reports the full
         // localid vector through orderIssued and never enters the quote path.
         futOm->setSendCloseFn([this, hedgeCode](bool isBuy, double px,
@@ -591,6 +616,20 @@ void OptionTradingGrid::rewireOqmSenders()
             }
             return ids.empty() ? 0 : ids[0];
         });
+        // P1-7 (2026-12-20): full-id seam.  The gateway can split ONE request
+        // into several orders (action-rule / per-order-unit clip); the OQM must
+        // track every localid or the extra legs are never cancelled and never
+        // counted in live size.
+        om->setSendSingleIdsFn([this, code](bool isBuy, double px, uint32_t qty) {
+            auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(code, isBuy, px, qty, id);
+                }
+            }
+            return ids;
+        });
         // CloseOnly is always an ordinary order. submitLeg reports the full
         // localid vector through orderIssued and never enters the quote path.
         om->setSendCloseFn([this, code](bool isBuy, double px,
@@ -635,6 +674,20 @@ void OptionTradingGrid::rewireOqmSenders()
                 }
             }
             return ids.empty() ? 0 : ids[0];
+        });
+        // P1-7 (2026-12-20): full-id seam.  The gateway can split ONE request
+        // into several orders (action-rule / per-order-unit clip); the OQM must
+        // track every localid or the extra legs are never cancelled and never
+        // counted in live size.
+        om->setSendSingleIdsFn([this, code](bool isBuy, double px, uint32_t qty) {
+            auto ids = m_orderGateway->submitOrder(code, isBuy, px, qty);
+            if (m_orderIssuedFn) {
+                for (uint32_t id : ids) {
+                    if (id != 0)
+                        m_orderIssuedFn(code, isBuy, px, qty, id);
+                }
+            }
+            return ids;
         });
         // CloseOnly is always an ordinary order. submitLeg reports the full
         // localid vector through orderIssued and never enters the quote path.
