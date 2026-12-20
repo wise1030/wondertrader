@@ -115,6 +115,8 @@ public:
     virtual void on_channel_ready(IHftStraCtx* ctx) override;
     virtual void on_channel_lost(IHftStraCtx* ctx) override;
     virtual void on_entrust(uint32_t localid, bool bSuccess, const char* message, const char* userTag) override;
+    /// 阶段3（2026-12-20）：撤单被拒（适配器已按自身订单缓存判定类别）。
+    virtual void on_cancel_reject(uint32_t localid, WTSCancelRejectType type, const char* userTag) override;
     virtual void on_params_updated() override;
     virtual void on_session_begin(IHftStraCtx* ctx, uint32_t uTDate) override;
     virtual void on_session_end(IHftStraCtx* ctx, uint32_t uTDate) override;

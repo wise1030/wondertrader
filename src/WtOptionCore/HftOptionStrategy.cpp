@@ -3291,6 +3291,49 @@ void HftOptionStrategy::setupAsyncCallbacks()
         }
     };
 
+    // 阶段3（2026-12-20）：撤单被拒契约接线（worker 线程）。
+    //   0=ALREADY_TERMINAL -> OQM 停重试 + presumed-dead，等终态回报
+    //   1=REJECTED_LIVE    -> 释放 in-flight 闩锁，允许看门狗开新一次尝试
+    //   2=UNKNOWN          -> 只告警，不改任何状态（绝不合成终态）
+    cbs.on_cancel_reject = [this](uint32_t localid, int32_t rejectType) {
+        if (rejectType == static_cast<int32_t>(WCRT_UNKNOWN)) {
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "cancel reject UNKNOWN for id={} — no state change (await exchange push/retry)",
+                localid);
+            pushUiAlert(1, fmt::format("cancel reject UNKNOWN id={}", localid));
+            return;
+        }
+
+        const bool alreadyTerminal = (rejectType == static_cast<int32_t>(WCRT_ALREADY_TERMINAL));
+        bool known = false;
+        if (_grid) {
+            for (const auto& od : _grid->getAllOptions()) {
+                if (!od) continue;
+                auto otd = od->getTradingData();
+                if (otd && otd->getQuoteManager() &&
+                    otd->getQuoteManager()->onCancelRejected(localid, alreadyTerminal)) {
+                    known = true;
+                    break;
+                }
+            }
+        }
+        if (!known && _otg) {
+            for (const auto& pair : _otg->getAllUnderlyingTradingData()) {
+                auto utd = pair.second;
+                if (utd && utd->getQuoteManager() &&
+                    utd->getQuoteManager()->onCancelRejected(localid, alreadyTerminal)) {
+                    known = true;
+                    break;
+                }
+            }
+        }
+        if (!known) {
+            WTSLogger::log_by_cat("om_quote", LL_DEBUG,
+                "cancel reject for unowned localid={} (manual/hot order?)", localid);
+        }
+        _needsRefresh = true;
+    };
+
     // Timer callback - trigger SLOW compute + session scheduling
     cbs.on_timer = [this](uint32_t curDate, uint32_t curSecOfDay) {
         // P2: quoting-duty metric — accumulate ENQUEUE-side payload seconds
@@ -4765,6 +4808,17 @@ void HftOptionStrategy::on_entrust(uint32_t localid, bool bSuccess, const char* 
             WTSLogger::log_by_cat("om_quote", LL_ERROR,
                 "entrust-reject event LOST (async processor not running): id={}", localid);
     }
+}
+
+void HftOptionStrategy::on_cancel_reject(uint32_t localid, WTSCancelRejectType type, const char* userTag)
+{
+    // 阶段3（2026-12-20）：适配器已在自身订单缓存上判定类别（柜台无关），
+    // 这里只做线程切换——OQM 状态由 worker 独占，不得在网关回报线程直接改。
+    if (!_initialized) return;
+
+    if (_async && !_async->enqueue_cancel_reject(localid, static_cast<int32_t>(type)))
+        WTSLogger::log_by_cat("om_quote", LL_ERROR,
+            "cancel-reject event LOST (async processor not running): id={}", localid);
 }
 
 // ============================================================================

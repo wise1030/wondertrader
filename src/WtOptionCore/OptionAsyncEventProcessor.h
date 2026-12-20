@@ -85,6 +85,10 @@ struct AsyncCallbacks {
     // P1-1: entrust failure has no terminal on_order — worker must clear the
     // OQM order state (and hedge/combo latches) on its own thread.
     std::function<void(uint32_t localid, bool success, bool permanent)> on_entrust;
+    /// 阶段3（2026-12-20）：撤单被拒（cancel reject）。
+    /// rejectType 取 wtp::WTSCancelRejectType 的值（0=ALREADY_TERMINAL /
+    /// 1=REJECTED_LIVE / 2=UNKNOWN），由适配器按自身订单缓存判定，柜台无关。
+    std::function<void(uint32_t localid, int32_t rejectType)> on_cancel_reject;
     std::function<void()> on_batch_complete;
 };
 
@@ -139,6 +143,8 @@ public:
     bool enqueue_channel(bool isReady);
     // P1-1: entrust failure (trader thread) — worker clears OQM phantom order.
     bool enqueue_entrust(uint32_t localid, bool success, bool permanent = false);
+    /// 阶段3（2026-12-20）：撤单被拒（trader 线程）。控制类事件，永不丢弃。
+    bool enqueue_cancel_reject(uint32_t localid, int32_t rejectType);
     /// Reliable worker wakeup for hot control commands.  Unlike MD ticks this
     /// event must not be coalesced or dropped; it only drives on_batch_complete.
     void enqueue_control();
@@ -160,7 +166,7 @@ public:
 public:
     // AsyncEvent is public so factory methods can be defined in .cpp
     struct AsyncEvent {
-        enum Type { Tick, Timer, Trade, Order, Session, Position, Channel, Entrust, Custom } type;
+        enum Type { Tick, Timer, Trade, Order, Session, Position, Channel, Entrust, CancelReject, Custom } type;
         uint32_t optId;
 
         TickData tick;
@@ -171,6 +177,7 @@ public:
         struct { bool isLong; double prevol; double preavail; double newvol; double newavail; } position;
         struct { bool isReady; } channel;
         struct { uint32_t localid; bool success; bool permanent; } entrust;
+        struct { uint32_t localid; int32_t type; } cancelReject;
         char code[32];
 
         AsyncEvent() : type(Custom), optId(UINT32_MAX) { code[0] = '\0'; }
@@ -192,6 +199,7 @@ public:
                                     double newvol, double newavail);
     static AsyncEvent make_channel(bool isReady);
         static AsyncEvent make_entrust(uint32_t localid, bool success, bool permanent);
+        static AsyncEvent make_cancel_reject(uint32_t localid, int32_t rejectType);
         static AsyncEvent make_control();
     };
 

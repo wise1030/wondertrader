@@ -369,6 +369,51 @@ void test_inline_context_guard_and_multi_producer() {
     std::cout << "  PASS" << std::endl;
 }
 
+// 阶段3（2026-12-20）：撤单被拒是控制类事件——必须原样投递到 worker，
+// 不得因队列满而丢弃（丢了会让 OQM 的 in-flight 闩锁永远等不到处置）。
+void test_cancel_reject_delivered_as_control_event() {
+    std::cout << "=== test_cancel_reject_delivered_as_control_event ===" << std::endl;
+
+    OptionAsyncEventProcessor proc;
+    std::mutex mtx;
+    std::vector<std::pair<uint32_t, int32_t>> seen;
+
+    AsyncCallbacks cbs;
+    cbs.on_cancel_reject = [&](uint32_t localid, int32_t rejectType) {
+        std::lock_guard<std::mutex> lock(mtx);
+        seen.emplace_back(localid, rejectType);
+    };
+    proc.setCallbacks(cbs);
+    proc.start();
+
+    // 三种类别都要原样送达（0=ALREADY_TERMINAL / 1=REJECTED_LIVE / 2=UNKNOWN）
+    ASSERT_TRUE(proc.enqueue_cancel_reject(700, 0));
+    ASSERT_TRUE(proc.enqueue_cancel_reject(701, 1));
+    ASSERT_TRUE(proc.enqueue_cancel_reject(702, 2));
+
+    for (int i = 0; i < 500; ++i) {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            if (seen.size() >= 3) break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        ASSERT_EQ(seen.size(), 3u);
+        ASSERT_EQ(seen[0].first, 700u);
+        ASSERT_EQ(seen[0].second, 0);
+        ASSERT_EQ(seen[1].first, 701u);
+        ASSERT_EQ(seen[1].second, 1);
+        ASSERT_EQ(seen[2].first, 702u);
+        ASSERT_EQ(seen[2].second, 2);
+    }
+
+    proc.stop();
+    std::cout << "  PASS" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "WtOptionCore Async Event Processor Tests" << std::endl;
@@ -381,6 +426,7 @@ int main() {
     test_control_events_survive_full_queue();
     test_shutdown_drains_trader_queue();
     test_inline_context_guard_and_multi_producer();
+    test_cancel_reject_delivered_as_control_event();
 
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

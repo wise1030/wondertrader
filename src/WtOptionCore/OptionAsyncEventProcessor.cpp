@@ -140,6 +140,14 @@ OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::mak
     return ev;
 }
 
+OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::make_cancel_reject(uint32_t localid, int32_t rejectType) {
+    AsyncEvent ev;
+    ev.type = CancelReject;
+    ev.cancelReject.localid = localid;
+    ev.cancelReject.type = rejectType;
+    return ev;
+}
+
 OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::make_control() {
     AsyncEvent ev;
     ev.type = Custom;
@@ -303,7 +311,8 @@ bool OptionAsyncEventProcessor::push_trader(AsyncEvent&& ev)
     // session-stop window or a close flatten.
     const bool isControl = ev.type == AsyncEvent::Session || ev.type == AsyncEvent::Channel
                            || ev.type == AsyncEvent::Entrust  || ev.type == AsyncEvent::Custom
-                           || ev.type == AsyncEvent::Timer;
+                           || ev.type == AsyncEvent::Timer
+                           || ev.type == AsyncEvent::CancelReject;
 
     std::unique_lock<std::mutex> lock(_trader_mtx);
 
@@ -371,6 +380,11 @@ void OptionAsyncEventProcessor::enqueue_position(const char* stdCode, bool isLon
 bool OptionAsyncEventProcessor::enqueue_entrust(uint32_t localid, bool success, bool permanent)
 {
     return enqueue_trader_event(AsyncEvent::make_entrust(localid, success, permanent));
+}
+
+bool OptionAsyncEventProcessor::enqueue_cancel_reject(uint32_t localid, int32_t rejectType)
+{
+    return enqueue_trader_event(AsyncEvent::make_cancel_reject(localid, rejectType));
 }
 
 bool OptionAsyncEventProcessor::enqueue_channel(bool isReady)
@@ -576,6 +590,7 @@ void OptionAsyncEventProcessor::dispatchEvents(std::vector<AsyncEvent>& events)
                 case AsyncEvent::Trade:
                 case AsyncEvent::Order:
                 case AsyncEvent::Entrust:
+                case AsyncEvent::CancelReject:
                     bk_trader.push_back(&ev);
                     break;
                 case AsyncEvent::Timer:
@@ -610,6 +625,9 @@ void OptionAsyncEventProcessor::dispatchEvents(std::vector<AsyncEvent>& events)
                     break;
                 case AsyncEvent::Entrust:
                     if (_cbs.on_entrust) _cbs.on_entrust(ev->entrust.localid, ev->entrust.success, ev->entrust.permanent);
+                    break;
+                case AsyncEvent::CancelReject:
+                    if (_cbs.on_cancel_reject) _cbs.on_cancel_reject(ev->cancelReject.localid, ev->cancelReject.type);
                     break;
                 default: break;
             }
