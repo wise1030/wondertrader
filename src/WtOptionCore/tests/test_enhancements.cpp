@@ -58,6 +58,8 @@
 #include <iostream>
 #include <cassert>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 #include <atomic>
 #include <cmath>
@@ -4464,6 +4466,174 @@ void test_oqm_counter_restore() {
 }
 
 // ============================================================================
+// 2026-12-19: UI metric — intentional zero-fill cancels in buy_sell mode
+// (reprice / TTL / pair-cancel / cancelAll sweep) must NOT count as rejects.
+// ============================================================================
+void test_oqm_buysell_cancel_not_counted_as_reject() {
+    std::cout << "=== test_oqm_buysell_cancel_not_counted_as_reject ===" << std::endl;
+    using namespace wt_option;
+
+    QuoteStatistics qs;
+    OptionQuoteManager::Config cfg;
+    cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+    OptionQuoteManager oqm("TEST.C100", cfg);
+    oqm.setQuoteStatistics(&qs);
+
+    uint32_t nextId = 500;
+    double now = 1000.0;
+    oqm.setSendSingleFn([&](bool, double, uint32_t) { return nextId++; });
+    oqm.setCancelOrderFn([&](uint32_t) { return true; });
+    oqm.setCancelAllFn([&]() {
+        CancelSweepResult r;
+        r.sentLocalIds = {502, 503};
+        r.requestCount = 1;
+        return r;
+    });
+    oqm.setGetTimeFn([&] { return now; });
+    oqm.setActive(true);
+
+    MultiMarket mm;
+    mm.setBest(0, PriceSize(50.0, 1));
+    mm.setBest(1, PriceSize(51.0, 1));
+    oqm.updateOrders(mm, false);   // sends 500 (bid), 501 (ask)
+    oqm.onOrderStatusChange(500, true, 1, 1, 50.0, false);
+    oqm.onOrderStatusChange(501, false, 1, 1, 51.0, false);
+    ASSERT_EQ(qs.getStats("TEST.C100").ordersSent, 2u);
+
+    // 1) Reprice: OQM-initiated cancel (cancelPending=true), zero fill.
+    MultiMarket mm2;
+    mm2.setBest(0, PriceSize(49.0, 1));
+    mm2.setBest(1, PriceSize(52.0, 1));
+    oqm.updateOrders(mm2, false);
+    oqm.onOrderStatusChange(500, true, 1, 1, 50.0, true);
+    oqm.onOrderStatusChange(501, false, 1, 1, 51.0, true);
+    ASSERT_EQ(qs.getStats("TEST.C100").cancels, 2u);
+    ASSERT_EQ(qs.getStats("TEST.C100").rejects, 0u);
+    ASSERT_EQ(oqm.getNumReject(), 0);
+    ASSERT_TRUE(!oqm.isRetryPending());
+
+    // 2) Contract-wide cancelAll sweep (presumedDead=true, cancelPending=false).
+    now += 1.0;
+    oqm.updateOrders(mm, false);   // sends 502, 503
+    oqm.onOrderStatusChange(502, true, 1, 1, 50.0, false);
+    oqm.onOrderStatusChange(503, false, 1, 1, 51.0, false);
+    oqm.sendCancelAll();
+    oqm.onOrderStatusChange(502, true, 1, 1, 50.0, true);
+    oqm.onOrderStatusChange(503, false, 1, 1, 51.0, true);
+    ASSERT_EQ(qs.getStats("TEST.C100").cancels, 4u);
+    ASSERT_EQ(qs.getStats("TEST.C100").rejects, 0u);
+    ASSERT_EQ(oqm.getNumReject(), 0);
+
+    // 3) Genuine unsolicited zero-fill cancel (no cancelPending / presumedDead)
+    //    IS counted as a reject and arms the reject-retry latch.
+    now += 1.0;
+    oqm.updateOrders(mm2, false);   // sends 504, 505
+    oqm.onOrderStatusChange(504, true, 1, 1, 49.0, false);
+    oqm.onOrderStatusChange(505, false, 1, 1, 52.0, false);
+    oqm.onOrderStatusChange(504, true, 1, 1, 49.0, true);
+    ASSERT_EQ(qs.getStats("TEST.C100").cancels, 5u);
+    ASSERT_EQ(qs.getStats("TEST.C100").rejects, 1u);
+    ASSERT_EQ(oqm.getNumReject(), 0);   // m_numReject only counts entrust rejects
+    ASSERT_TRUE(oqm.isRetryPending());
+
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// 2026-12-19: oqm_counters_*.csv — atomic snapshot overwrite (no duplicate
+// rows across 300s dumps), plus backward-compatible legacy append restore.
+// ============================================================================
+void test_oqm_counter_dump_atomic_overwrite() {
+    std::cout << "=== test_oqm_counter_dump_atomic_overwrite ===" << std::endl;
+    using namespace wt_option;
+    namespace fs = std::filesystem;
+
+    auto grid = std::make_shared<OptionGrid>("cu", "SHFE.cu.2612", nullptr, nullptr);
+    grid->setExpiryOwnUnderlying(202612, "SHFE.cu.2612");
+    auto od = grid->createOption("SHFE.cu2612.C.100000");
+    ASSERT_TRUE(od != nullptr);
+    auto ed = grid->getExpiryData(202612);
+    ASSERT_TRUE(ed != nullptr);
+    ed->setHedgeCode("SHFE.cu.2612");
+    auto otg = std::make_shared<OptionTradingGrid>(grid);
+    otg->onAddExpiry(ed);
+    otg->onAddOption(od);
+
+    auto utdQom = otg->getUnderlyingTradingData("SHFE.cu.2612")->getQuoteManager();
+    auto optQom = otg->getTradingData("SHFE.cu2612.C.100000")->getQuoteManager();
+    ASSERT_TRUE(utdQom != nullptr && optQom != nullptr);
+
+    utdQom->restoreCounters(10, 12, 1, 0, 0);
+    optQom->restoreCounters(20, 22, 3, 1, 2);
+
+    const fs::path dir = fs::temp_directory_path() / "wt_oqm_counter_test";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    const std::string path = (dir / "oqm_counters_20261219.csv").string();
+
+    // 1st dump: creates parent dir + snapshot (1 header + 2 rows).
+    otg->dumpCountersCsv(path);
+    {
+        std::ifstream in(path);
+        ASSERT_TRUE(in.is_open());
+        std::vector<std::string> lines;
+        std::string l;
+        while (std::getline(in, l)) if (!l.empty()) lines.push_back(l);
+        ASSERT_EQ(lines.size(), 3u);
+        ASSERT_EQ(lines[0], std::string("#code,cancels,newOrders,fills,rejects,lateFills,position"));
+    }
+
+    // 2nd dump after counter changes: atomically REPLACES (still 3 lines, no .tmp).
+    utdQom->restoreCounters(15, 18, 2, 0, 1);
+    optQom->restoreCounters(25, 28, 4, 1, 3);
+    otg->dumpCountersCsv(path);
+    {
+        std::ifstream in(path);
+        std::vector<std::string> lines;
+        std::string l;
+        while (std::getline(in, l)) if (!l.empty()) lines.push_back(l);
+        ASSERT_EQ(lines.size(), 3u);
+        ASSERT_TRUE(!fs::exists(path + ".tmp"));
+        bool sawUtd = false, sawOpt = false;
+        for (const auto& row : lines) {
+            if (row.rfind("SHFE.cu.2612,", 0) == 0) {
+                sawUtd = true;
+                ASSERT_EQ(row, std::string("SHFE.cu.2612,15,18,2,0,1,0"));
+            } else if (row.rfind("SHFE.cu2612.C.100000,", 0) == 0) {
+                sawOpt = true;
+                ASSERT_EQ(row, std::string("SHFE.cu2612.C.100000,25,28,4,1,3,0"));
+            }
+        }
+        ASSERT_TRUE(sawUtd && sawOpt);
+    }
+
+    // Restore from the new single-snapshot file.
+    utdQom->resetCounters();
+    optQom->resetCounters();
+    ASSERT_EQ(otg->restoreCountersFrom(path), 2u);
+    ASSERT_EQ(utdQom->getNumCancel(), 15);
+    ASSERT_EQ(optQom->getNumCancel(), 25);
+    ASSERT_EQ(optQom->getNumLateFills(), 3);
+
+    // Backward compatibility: legacy append-only dump (repeated header + dup rows).
+    const std::string legacy = (dir / "legacy_append.csv").string();
+    {
+        std::ofstream out(legacy);
+        out << "#code,cancels,newOrders,fills,rejects,lateFills,position\n";
+        out << "SHFE.cu2612.C.100000,20,22,3,1,2,0\n";
+        out << "#code,cancels,newOrders,fills,rejects,lateFills,position\n";
+        out << "SHFE.cu2612.C.100000,25,28,4,1,3,0\n";
+    }
+    optQom->resetCounters();
+    ASSERT_EQ(otg->restoreCountersFrom(legacy), 1u);
+    ASSERT_EQ(optQom->getNumCancel(), 25);
+    ASSERT_EQ(optQom->getNumNewOrders(), 28);
+
+    fs::remove_all(dir, ec);
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
 // D1 regression (2026-12-07): session-begin hook order — archive sees the OLD
 // date, but setSessionDate must precede resetPnlTrackers so that
 // restorePnlCheckpoint/restoreGarchCheckpoint (which read
@@ -4822,6 +4992,8 @@ int main() {
     test_max_open_offset_filter();
     test_analysis_recorder();
     test_oqm_counter_restore();
+    test_oqm_buysell_cancel_not_counted_as_reject();
+    test_oqm_counter_dump_atomic_overwrite();
     test_quote_risk_helpers();
     test_garch_lite_estimator();
     test_garch_checkpoint();

@@ -17,6 +17,7 @@
 #include "OrderGateway.h"
 
 #include <string>
+#include <iosfwd>
 #include <vector>
 #include <cstdint>
 #include <functional>
@@ -209,9 +210,10 @@ public:
     /// same quote only feeds the reject storm.
     void notePermanentReject();
 
-    /// C5: append one CSV line with this contract's lifetime counters.
-    /// Called at session end for exchange-report reconciliation.
-    void dumpCountersCsv(const std::string& path) const;
+    /// C5: write one CSV row with this contract's lifetime counters to an
+    /// open snapshot stream (atomic file replacement is owned by
+    /// OptionTradingGrid::dumpCountersCsv).
+    void dumpCountersCsv(std::ostream& os) const;
 
     // --- Active state ---
     bool isActive() const { return m_active; }

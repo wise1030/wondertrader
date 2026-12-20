@@ -8,6 +8,8 @@
 #include "OptionTradingGrid.h"
 
 #include <array>
+#include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <sstream>
@@ -693,33 +695,73 @@ void OptionTradingGrid::onChannelReady()
 }
 
 // ============================================================================
-// dumpCountersCsv - C5: append every OQM's lifetime counters to path
+// dumpCountersCsv - C5: atomically replace path with a full OQM counter snapshot
 // ============================================================================
 void OptionTradingGrid::dumpCountersCsv(const std::string& path) const
 {
-    std::ofstream ofs(path, std::ios::app);
-    if (!ofs.is_open()) return;
-    ofs << "#code,cancels,newOrders,fills,rejects,lateFills,position\n";
-    ofs.close();
-    for (auto& pair : m_tblUnderlyingTradingData) {
-        auto utd = pair.second;
-        if (utd && utd->getQuoteManager())
-            utd->getQuoteManager()->dumpCountersCsv(path);
+    std::error_code ec;
+    const auto parent = std::filesystem::path(path).parent_path();
+    if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+
+    // Periodic (300s) and session-end dumps write a complete snapshot to a
+    // sibling .tmp file and atomically rename over `path`.  Readers (same-day
+    // restart restore / reconcile_oqm_counters.py) never see a half-written
+    // file, and repeated dumps replace the snapshot instead of appending
+    // duplicate rows per contract.
+    const std::string tmpPath = path + ".tmp";
+    {
+        std::ofstream ofs(tmpPath, std::ios::trunc);
+        if (!ofs.is_open()) {
+            // 2026-11-27: this used to fail silently — surface open failures.
+            static std::atomic<uint64_t> s_dumpFail{0};
+            const uint64_t n = ++s_dumpFail;
+            if (n <= 20 || n % 100 == 0)
+                WTSLogger::log_by_cat("om_quote", LL_WARN,
+                    "OQM: counter dump FAILED to open {} (count={}) — per-day "
+                    "cancel/order statistics are NOT being persisted", tmpPath, n);
+            return;
+        }
+        ofs << "#code,cancels,newOrders,fills,rejects,lateFills,position\n";
+        for (const auto& pair : m_tblUnderlyingTradingData) {
+            auto utd = pair.second;
+            if (utd && utd->getQuoteManager())
+                utd->getQuoteManager()->dumpCountersCsv(ofs);
+        }
+        for (const auto& od : m_spGrid->getAllOptions()) {
+            if (!od) continue;
+            auto otd = od->getTradingData();
+            if (otd && otd->getQuoteManager())
+                otd->getQuoteManager()->dumpCountersCsv(ofs);
+        }
+        ofs.flush();
+        if (!ofs.good()) {
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "OQM: counter dump write failed for {} — previous snapshot kept", tmpPath);
+            return;
+        }
     }
-    for (const auto& od : m_spGrid->getAllOptions()) {
-        if (!od) continue;
-        auto otd = od->getTradingData();
-        if (otd && otd->getQuoteManager())
-            otd->getQuoteManager()->dumpCountersCsv(path);
+
+    std::filesystem::rename(tmpPath, path, ec);
+#ifdef _WIN32
+    if (ec) {   // Windows rename does not replace existing targets
+        std::error_code ec2;
+        std::filesystem::remove(path, ec2);
+        std::filesystem::rename(tmpPath, path, ec);
+    }
+#endif
+    if (ec) {
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
+            "OQM: counter dump rename {} -> {} failed ({}) — previous snapshot kept",
+            tmpPath, path, ec.message());
     }
 }
 
 // ============================================================================
-// P1 follow-up (audit #4): restoreCountersFrom — read a session-end counter
-// dump (code,cancels,newOrders,fills,rejects,lateFills,position) and feed
-// every known OQM.  Later rows overwrite earlier ones (dump is append-only;
-// the last dump of the day carries the highest counts).  Codes absent from
-// the grid (e.g. contracts not yet re-discovered) are skipped.
+// P1 follow-up (audit #4): restoreCountersFrom — read an OQM counter snapshot
+// (code,cancels,newOrders,fills,rejects,lateFills,position) and feed every
+// known OQM.  Later rows overwrite earlier ones so legacy append-only dumps
+// (and single-snapshot atomic dumps alike) restore the latest counts.
+// Codes absent from the grid (e.g. contracts not yet re-discovered) are skipped.
 // ============================================================================
 size_t OptionTradingGrid::restoreCountersFrom(const std::string& path)
 {

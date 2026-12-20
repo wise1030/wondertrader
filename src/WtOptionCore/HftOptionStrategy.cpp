@@ -2399,7 +2399,8 @@ void HftOptionStrategy::setupAsyncCallbacks()
         // whole day's per-contract statistics on any intraday restart (and
         // production silently lacked the output directory for days — the dump
         // now warns on open failure).  Every 300s keeps the same-day restore
-        // source fresh; restore is "last row wins" so append is safe.
+        // source fresh; dumpCountersCsv atomically replaces the snapshot, and
+        // restore still accepts legacy append-only files ("last row wins").
         if (_otg && _curSessionDate != 0) {
             const double nowDump = _timeService.nowSeconds(_ctx);
             if (nowDump - _lastOqmDumpT >= 300.0) {

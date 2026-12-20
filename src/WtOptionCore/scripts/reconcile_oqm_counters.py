@@ -16,7 +16,7 @@
 
 2. OQM 计数  outputs_option/oqm_counters_<tdate>.csv
    code,cancels,newOrders,fills,rejects,lateFills,position
-   （append-only，同日多次 dump —— 每 code 取【最后一行】= 最新累计）
+   （原子覆盖快照；解析仍兼容旧 append-only 文件 —— 每 code 取【最后一行】）
 
 用途
 ----
@@ -37,7 +37,7 @@ from collections import defaultdict
 
 
 def load_counter_csv(path):
-    """OQM counters: append-only，last row wins。"""
+    """OQM counters: atomic snapshot (legacy append-only compatible), last row wins."""
     last = {}
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f:

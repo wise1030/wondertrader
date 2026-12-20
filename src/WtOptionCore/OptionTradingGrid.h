@@ -127,13 +127,13 @@ public:
     /// mid-session reconnect must not grant a fresh allowance (10:16 reset
     /// let P.86000 reach 684 vs the 470 gate on 11-30).
     void onChannelReady();
-    /// C5: dump all OQM lifetime counters to CSV (call on session end)
+    /// C5: atomically replace path with a full OQM lifetime-counter CSV
+    /// snapshot (periodic 300s dump + session end).
     void dumpCountersCsv(const std::string& path) const;
 
     /// P1 follow-up (audit #4): inverse of dumpCountersCsv — restore every
-    /// OQM's counters from the session-end dump of the SAME trading day
-    /// (later rows win; the dump appends, so a restarted day's file can
-    /// hold more than one row per code).  Returns restored codes.
+    /// OQM's counters from the snapshot of the SAME trading day (later rows
+    /// win, keeping legacy append-only dumps readable).  Returns restored codes.
     size_t restoreCountersFrom(const std::string& path);
 
     // --- OptionRisk ---

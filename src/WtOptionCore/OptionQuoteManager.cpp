@@ -758,6 +758,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
     bool found = false;
     bool wasNewOrder = false;
     bool wasCancelPending = false;
+    bool wasPresumedDead = false;
     uint64_t pairKey = 0;
 
     for (auto& o : orders) {
@@ -772,6 +773,7 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
 
             if (isCanceled || leftQty == 0) {
                 wasCancelPending = o.cancelPending;
+                wasPresumedDead = o.presumedDead;
                 o.active = false;
                 o.cancelPending = false;
                 o.cancelRetry = 0;
@@ -834,8 +836,13 @@ void OptionQuoteManager::onOrderStatusChange(uint32_t localid, bool isLong,
                 m_quoteStats->onCancel(m_code);
             }
 
-            // Reject: canceled with no fill at all
-            if (isCanceled && leftQty == totalQty && pairKey == 0) {
+            // Reject: canceled with no fill and NOT initiated by OQM itself
+            // (repricing / TTL / pair-cancel / cancelAll sweep).  Mirrors the
+            // 2026-12-16 retry gate below: intentional zero-fill cancels are
+            // normal buy_sell maintenance, not exchange/broker rejects.
+            // Pair rejects are counted once per pair in finalizePairReject().
+            if (isCanceled && leftQty == totalQty && !wasCancelPending
+                && !wasPresumedDead && pairKey == 0) {
                 m_quoteStats->onReject(m_code);
             }
         }
@@ -1239,26 +1246,15 @@ void OptionQuoteManager::applyOffsetGuard(uint32_t& qty, bool isBuy)
     qty = capped;
 }
 
-// C5: session-end counter dump for exchange-report reconciliation
-void OptionQuoteManager::dumpCountersCsv(const std::string& path) const
+// C5: write this contract's counter row to an open snapshot stream for
+// exchange-report reconciliation.  File creation / atomic replacement is
+// owned by OptionTradingGrid::dumpCountersCsv.
+void OptionQuoteManager::dumpCountersCsv(std::ostream& os) const
 {
-    std::ofstream ofs(path, std::ios::app);
-    if (!ofs.is_open()) {
-        // 2026-11-27: this used to fail silently — the production directory
-        // did not exist, so every "OQM counters dumped" log line for days
-        // corresponded to NO file on disk.  Surface the failure.
-        static std::atomic<uint64_t> s_dumpFail{0};
-        const uint64_t n = ++s_dumpFail;
-        if (n <= 20 || n % 100 == 0)
-            WTSLogger::log_by_cat("om_quote", LL_WARN,
-                "OQM: counter dump FAILED to open {} (count={}) — per-day "
-                "cancel/order statistics are NOT being persisted", path, n);
-        return;
-    }
     // code,cancels,newOrders,fills,rejects,lateFills,position
-    ofs << m_code << ',' << m_numCancel << ',' << m_numNewOrders << ','
-        << m_numFill << ',' << m_numReject << ',' << m_numLateFills << ','
-        << m_position << '\n';
+    os << m_code << ',' << m_numCancel << ',' << m_numNewOrders << ','
+       << m_numFill << ',' << m_numReject << ',' << m_numLateFills << ','
+       << m_position << '\n';
 }
 
 uint32_t OptionQuoteManager::cancelPendingCount() const {
