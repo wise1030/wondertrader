@@ -153,6 +153,8 @@ inline const KeySet& oqmCommon() {
         "enable_quote_api", "avoid_trade", "check_potential_position",
         "quote_style", "quoting_mode", "enable_offset_guard", "wait_for_cancels",
         "cancel_ack_timeout_ms", "cancel_max_retries",
+        // 2026-12-20 (P0-2): retry spacing multiplier (1.0 = legacy fixed interval)
+        "cancel_retry_backoff",
         // T1.5 D3 (remediation): order_delay_ms removed from the schema — the
         // loader reads it but zeroes it (delayed ordering not implemented);
         // OqmConfigLoader still emits an explicit warn when it is set, so the

@@ -30,8 +30,11 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.check_potential_position = node->has("check_potential_position")
         ? node->getBoolean("check_potential_position") : isFuture;
     cfg.wait_for_cancels = node->has("wait_for_cancels") ? node->getBoolean("wait_for_cancels") : false;
-    cfg.cancel_ack_timeout_ms = node->has("cancel_ack_timeout_ms") ? node->getDouble("cancel_ack_timeout_ms") : 2000;
+    // 2026-12-20 (P0-2): default 2000 -> 5000 (aligned with the futures OQM
+    // production already configures) + retry spacing multiplier.
+    cfg.cancel_ack_timeout_ms = node->has("cancel_ack_timeout_ms") ? node->getDouble("cancel_ack_timeout_ms") : 5000;
     cfg.cancel_max_retries = node->has("cancel_max_retries") ? node->getUInt32("cancel_max_retries") : 3;
+    cfg.cancel_retry_backoff = node->has("cancel_retry_backoff") ? node->getDouble("cancel_retry_backoff") : 2.0;
     cfg.presumed_dead_ttl_sec = node->has("presumed_dead_ttl_sec") ? node->getDouble("presumed_dead_ttl_sec") : 10.0;
     cfg.max_cancels_allowed = node->has("max_cancels_allowed") ? node->getInt32("max_cancels_allowed") : 0;
     cfg.hard_flat_after_n_fills = node->has("hard_flat_after_n_fills") ? node->getInt32("hard_flat_after_n_fills") : 0;

@@ -949,6 +949,7 @@ void test_oqm_cancel_timeout() {
     cfg.wait_for_cancels = true;
     cfg.cancel_ack_timeout_ms = 500;
     cfg.cancel_max_retries = 2;
+    cfg.cancel_retry_backoff = 1.0;   // legacy fixed interval (see backoff test)
     // 2026-12-09: single-leg issuer semantics (sendSingleFn) — buy_sell.
     cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
     OptionQuoteManager oqm("ct", cfg);
@@ -990,6 +991,143 @@ void test_oqm_cancel_timeout() {
     ASSERT_TRUE(!oqm.isCancelStuck());
     ASSERT_EQ(oqm.getCancelStuckSince(), 0.0);
     ASSERT_EQ(oqm.cancelPendingCount(), 0u);
+
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// P0-2 (2026-12-20): cancel retries are SPACED (base / 2x / 4x) instead of
+// firing back-to-back.  The 12-18 night session saw SimNow cancel acks 24-36s
+// late; the fixed 2s watchdog burned all three retries inside 6s and every one
+// of them hit an already canceled/filled order (672 errors).  The retry COUNT
+// is unchanged, and the stuck/sweep safety net still fires on the BASE
+// interval once the budget is spent.
+// ============================================================================
+void test_oqm_cancel_retry_backoff() {
+    std::cout << "=== test_oqm_cancel_retry_backoff ===" << std::endl;
+
+    OptionQuoteManager::Config cfg;
+    cfg.wait_for_cancels = true;
+    cfg.cancel_ack_timeout_ms = 500;
+    cfg.cancel_max_retries = 3;
+    cfg.cancel_retry_backoff = 2.0;
+    cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+    OptionQuoteManager oqm("ct", cfg);
+
+    uint32_t nextId = 700;
+    int sends = 0, cancels = 0, retries = 0;
+    oqm.setSendSingleFn([&](bool, double, uint32_t) { ++sends; return nextId++; });
+    oqm.setCancelOrderFn([&](uint32_t) { ++cancels; return true; });
+    oqm.setCancelRetryFn([&](uint32_t) { ++retries; return true; });
+    oqm.setCancelAllFn([]() { return CancelSweepResult{}; });
+    double now = 0.0;
+    oqm.setGetTimeFn([&] { return now; });
+    oqm.setActive(true);
+
+    MultiMarket mm;
+    mm.setBest(0, PriceSize(50.0, 1));
+    mm.setBest(1, PriceSize(51.0, 1));
+    oqm.updateOrders(mm, false);
+    ASSERT_EQ(sends, 2);
+    oqm.onOrderStatusChange(700, true, 1, 1, 50.0, false);
+    oqm.onOrderStatusChange(701, false, 1, 1, 51.0, false);
+
+    MultiMarket empty;
+    oqm.updateOrders(empty, false);          // 2 physical cancels sent
+    ASSERT_EQ(cancels, 2);
+
+    now = 0.6;  oqm.scanCancelTimeouts(now);   // bootstrap cancelSentTime
+    ASSERT_EQ(retries, 0);
+    now = 1.0;  oqm.scanCancelTimeouts(now);   // 0.4s < 0.5s base
+    ASSERT_EQ(retries, 0);
+    now = 1.2;  oqm.scanCancelTimeouts(now);   // 0.6s >= 0.5s -> retry #1
+    ASSERT_EQ(retries, 2);
+    now = 1.9;  oqm.scanCancelTimeouts(now);   // 0.7s < 1.0s (2x)
+    ASSERT_EQ(retries, 2);
+    now = 2.3;  oqm.scanCancelTimeouts(now);   // 1.1s >= 1.0s -> retry #2
+    ASSERT_EQ(retries, 4);
+    now = 3.5;  oqm.scanCancelTimeouts(now);   // 1.2s < 2.0s (4x)
+    ASSERT_EQ(retries, 4);
+    now = 4.4;  oqm.scanCancelTimeouts(now);   // 2.1s >= 2.0s -> retry #3
+    ASSERT_EQ(retries, 6);
+    ASSERT_TRUE(!oqm.isCancelStuck());
+    now = 4.8;  oqm.scanCancelTimeouts(now);   // budget spent: BASE wait again
+    ASSERT_TRUE(!oqm.isCancelStuck());
+    now = 5.0;  oqm.scanCancelTimeouts(now);   // 0.6s >= 0.5s -> stuck + sweep
+    ASSERT_TRUE(oqm.isCancelStuck());
+
+    std::cout << "  PASS" << std::endl;
+}
+
+// ============================================================================
+// P0-2 (2026-12-20): cancel-reject seam.  No cancel reject reaches WtOptionCore
+// today (WtCore/TraderAdapter drops the action payload; TraderCTP does not
+// override OnErrRtnOrderAction), so this exercises the WtOptionCore half of
+// the closure.
+// ============================================================================
+void test_oqm_cancel_reject_seam() {
+    std::cout << "=== test_oqm_cancel_reject_seam ===" << std::endl;
+
+    auto makeOqm = [](int& cancels, int& retries, double& now) {
+        OptionQuoteManager::Config cfg;
+        cfg.wait_for_cancels = true;
+        cfg.cancel_ack_timeout_ms = 500;
+        cfg.cancel_max_retries = 3;
+        cfg.cancel_retry_backoff = 1.0;
+        cfg.quote_style = OptionQuoteManager::Config::QS_BUYSELL;
+        auto oqm = std::make_unique<OptionQuoteManager>("ct", cfg);
+        uint32_t nextId = 700;
+        oqm->setSendSingleFn([&nextId](bool, double, uint32_t) { return nextId++; });
+        oqm->setCancelOrderFn([&cancels](uint32_t) { ++cancels; return true; });
+        oqm->setCancelRetryFn([&retries](uint32_t) { ++retries; return true; });
+        oqm->setCancelAllFn([]() { return CancelSweepResult{}; });
+        oqm->setGetTimeFn([&now] { return now; });
+        oqm->setActive(true);
+        MultiMarket mm;
+        mm.setBest(0, PriceSize(50.0, 1));
+        mm.setBest(1, PriceSize(51.0, 1));
+        oqm->updateOrders(mm, false);
+        oqm->onOrderStatusChange(700, true, 1, 1, 50.0, false);
+        oqm->onOrderStatusChange(701, false, 1, 1, 51.0, false);
+        MultiMarket empty;
+        oqm->updateOrders(empty, false);   // cancels sent for both legs
+        return oqm;
+    };
+
+    // --- alreadyTerminal: stop retrying, keep the leg presumed-dead ---
+    {
+        int cancels = 0, retries = 0;
+        double now = 0.0;
+        auto oqm = makeOqm(cancels, retries, now);
+        ASSERT_EQ(cancels, 2);
+        ASSERT_TRUE(oqm->onCancelRejected(700, true));
+        ASSERT_EQ(oqm->presumedDeadCount(), 1);
+        ASSERT_EQ(oqm->cancelPendingCount(), 1);      // 701 still watched
+        ASSERT_TRUE(!oqm->onCancelRejected(999, true));   // unknown id
+
+        now = 0.6;  oqm->scanCancelTimeouts(now);
+        now = 1.2;  oqm->scanCancelTimeouts(now);
+        ASSERT_EQ(retries, 1);                          // only 701 retried
+
+        // The terminal push resolves the leg and is NOT counted as a reject.
+        oqm->onOrderStatusChange(700, true, 1, 1, 50.0, true);
+        ASSERT_EQ(oqm->presumedDeadCount(), 0);
+    }
+
+    // --- genuine cancel reject: the watchdog may open a NEW attempt ---
+    {
+        int cancels = 0, retries = 0;
+        double now = 0.0;
+        auto oqm = makeOqm(cancels, retries, now);
+        now = 0.6;  oqm->scanCancelTimeouts(now);      // bootstrap both windows
+        now = 1.0;  oqm->scanCancelTimeouts(now);      // 0.4s < 0.5s base
+        ASSERT_EQ(retries, 0);
+        ASSERT_TRUE(oqm->onCancelRejected(700, false));   // restarts 700's window ONLY
+        now = 1.2;  oqm->scanCancelTimeouts(now);      // 701: 0.6s -> retry; 700: 0.2s -> wait
+        ASSERT_EQ(retries, 1);
+        now = 1.6;  oqm->scanCancelTimeouts(now);      // 700: 0.6s -> NEW attempt
+        ASSERT_EQ(retries, 2);
+    }
 
     std::cout << "  PASS" << std::endl;
 }
@@ -5067,6 +5205,8 @@ int main() {
     test_oqm_quote_style_and_guard();
     test_oqm_pretrade_and_retry();
     test_oqm_cancel_timeout();
+    test_oqm_cancel_retry_backoff();
+    test_oqm_cancel_reject_seam();
     test_pnl_tracker_fifo();
     test_position_guard_staleness();
     test_power_vol_curve();

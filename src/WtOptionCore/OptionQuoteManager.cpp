@@ -1257,6 +1257,76 @@ void OptionQuoteManager::dumpCountersCsv(std::ostream& os) const
        << m_position << '\n';
 }
 
+// ============================================================================
+// onCancelRejected - 2026-12-20 (P0-2) cancel-reject seam
+// ============================================================================
+bool OptionQuoteManager::onCancelRejected(uint32_t localid, bool alreadyTerminal)
+{
+    const double now = m_getTime ? m_getTime() : 0;
+    bool known = false;
+
+    for (auto* orders : {&m_bidOrders, &m_askOrders}) {
+        for (auto& o : *orders) {
+            if (o.localid != localid) continue;
+            known = true;
+            if (!o.active) continue;   // already terminal here — nothing to release
+            if (alreadyTerminal) {
+                // The exchange refused because the order is ALREADY gone
+                // (fully filled or already canceled).  Re-sending only
+                // reproduces the same error, so stop the retry loop and keep
+                // the leg presumed-dead: we do NOT know whether it filled, so
+                // the side stays blocked until the terminal status push (or a
+                // reconcile) resolves it, and the unknown-live TTL alert still
+                // fires if that push never arrives.
+                o.cancelPending = false;
+                o.cancelRetry = 0;
+                o.cancelSentTime = 0;
+                o.presumedDead = true;
+                o.presumedDeadTime = now;
+                o.unknownLiveAlerted = false;
+            } else {
+                // Genuine cancel reject: the previous attempt failed.  Restart
+                // the wait window so the watchdog opens a NEW attempt (its own
+                // retry budget still bounds the loop).
+                o.cancelSentTime = now;
+            }
+        }
+    }
+
+    auto mapping = m_orderPairs.find(localid);
+    if (mapping != m_orderPairs.end()) {
+        auto it = m_pairs.find(mapping->second);
+        if (it != m_pairs.end()) {
+            known = true;
+            PairState& pair = it->second;
+            if (!(pair.bidTerminal && pair.askTerminal)) {
+                if (alreadyTerminal) {
+                    // Stop duplicate quoteActions for this pair; the legs stay
+                    // unresolved until their own terminal pushes arrive.
+                    pair.cancelInFlight = false;
+                    pair.cancelRetryPending = false;
+                    pair.cancelSentTime = 0;
+                } else {
+                    // Release the in-flight latch so the watchdog may open a
+                    // new attempt (design §4.6: CancelRejected 走撤单恢复).
+                    pair.cancelInFlight = false;
+                    pair.cancelRetryPending = true;
+                    pair.cancelSentTime = now;
+                }
+            }
+        }
+    }
+
+    if (known)
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
+            "OQM: {} cancel reject id={} alreadyTerminal={} — {}",
+            m_code, localid, alreadyTerminal,
+            alreadyTerminal
+                ? "retries stopped, leg presumed-dead awaiting terminal push"
+                : "in-flight latch released for a new attempt");
+    return known;
+}
+
 uint32_t OptionQuoteManager::cancelPendingCount() const {
     uint32_t n = 0;
     for (const auto& o : m_bidOrders) if (o.active && o.cancelPending) ++n;
@@ -1392,6 +1462,20 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
 
     if (m_cfg.cancel_ack_timeout_ms <= 0) return;
     const double timeout = m_cfg.cancel_ack_timeout_ms / 1000.0;
+    // 2026-12-20 (P0-2): exponential retry spacing.  A fixed 2s watchdog fired
+    // all three retries inside 6s while SimNow acks were 24-36s late, so every
+    // retry landed on an already canceled/filled order.  The retry COUNT is
+    // unchanged; only their spacing grows (1x / 2x / 4x of the base timeout).
+    const double backoff = m_cfg.cancel_retry_backoff > 1.0
+        ? m_cfg.cancel_retry_backoff : 1.0;
+    auto retryWait = [&](uint32_t retriesSent) {
+        // Budget spent: fall back to the base interval so the stuck/sweep
+        // safety net is not delayed by the backoff on top of the last retry.
+        if (retriesSent >= m_cfg.cancel_max_retries) return timeout;
+        double w = timeout;
+        for (uint32_t i = 0; i < retriesSent && i < 8; ++i) w *= backoff;
+        return w;
+    };
     bool any_pending = false;
     bool sweep_needed = false;
 
@@ -1406,7 +1490,8 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
             pair.cancelSentTime = now;
             continue;
         }
-        if (now - pair.cancelSentTime < timeout) continue;
+        if (now - pair.cancelSentTime < retryWait(pair.cancelAttempts > 0
+                                                       ? pair.cancelAttempts - 1 : 0)) continue;
 
         if (pair.cancelAttempts < m_cfg.cancel_max_retries && canCancel()) {
             const int32_t sent = cancelQuotePair(pair.key, true);
@@ -1431,15 +1516,17 @@ void OptionQuoteManager::scanCancelTimeouts(double now)
                 o.cancelSentTime = now;
                 continue;
             }
-            if (now - o.cancelSentTime < timeout) continue;
+            if (now - o.cancelSentTime < retryWait(o.cancelRetry)) continue;
 
             if (o.cancelRetry < m_cfg.cancel_max_retries && canCancel()) {
                 ++o.cancelRetry;
                 o.cancelSentTime = now;
                 const bool sent = sendCancelRetry(o.localid);
                 WTSLogger::log_by_cat("om_quote", LL_WARN,
-                    "OQM: {} cancel ack timeout ({:.0f}ms), retry #{}/{} id={} sent={}",
-                    m_code, m_cfg.cancel_ack_timeout_ms, o.cancelRetry,
+                    "OQM: {} cancel ack timeout (base {:.0f}ms, wait {:.0f}ms), "
+                    "retry #{}/{} id={} sent={}",
+                    m_code, m_cfg.cancel_ack_timeout_ms,
+                    retryWait(o.cancelRetry - 1) * 1000.0, o.cancelRetry,
                     m_cfg.cancel_max_retries, o.localid, sent);
             } else if (!m_cancelStuck) {
                 m_cancelStuck = true;

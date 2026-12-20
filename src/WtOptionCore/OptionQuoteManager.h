@@ -52,8 +52,17 @@ public:
         bool wait_for_cancels = false;
         double order_delay_ms = 0;
         // Cancel-ack watchdog: a lost cancel callback must not freeze a side forever.
-        double cancel_ack_timeout_ms = 2000;   // 0 = disabled
+        // 2026-12-20 (P0-2): 2000 -> 5000, aligned with the futures OQM that
+        // production already configures.  SimNow returned cancel acks 24-36s
+        // late on 12-18; a 2s watchdog burned all three retries inside 6s and
+        // every one of them hit an already canceled/filled order (672
+        // "报单已全成交或已撤销，不能再撤" errors in one night).
+        double cancel_ack_timeout_ms = 5000;   // 0 = disabled
         uint32_t cancel_max_retries = 3;       // re-sends before declaring stuck
+        // 2026-12-20 (P0-2): retry spacing multiplier — the k-th retry waits
+        // base * backoff^k (1x / 2x / 4x by default).  1.0 restores the legacy
+        // fixed interval.  The retry COUNT is unchanged; only their spacing.
+        double cancel_retry_backoff = 2.0;
         // ③ (live-pressure-test): swept orders are kept presumed-dead for fill
         // attribution instead of being forgotten; purge them after this TTL.
         // 0 = keep until a terminal callback arrives.
@@ -214,6 +223,22 @@ public:
     /// open snapshot stream (atomic file replacement is owned by
     /// OptionTradingGrid::dumpCountersCsv).
     void dumpCountersCsv(std::ostream& os) const;
+
+    /// 2026-12-20 (P0-2): cancel-reject entry.  Today NO cancel reject reaches
+    /// this module — WtCore/TraderAdapter::onTraderError drops the action
+    /// payload and TraderCTP does not override OnErrRtnOrderAction — so this
+    /// seam is the WtOptionCore half of the closure; wiring the framework side
+    /// is a one-line change per gateway and is deliberately out of scope here.
+    ///  * alreadyTerminal = true ("报单已全成交或已撤销，不能再撤"): the exchange
+    ///    refused because the order is ALREADY gone.  Stop the retry loop (a
+    ///    re-send only produces the same error), keep the leg presumed-dead so
+    ///    fill attribution and the unknown-live TTL alert survive, and wait for
+    ///    the terminal status push.
+    ///  * alreadyTerminal = false: a genuine cancel reject — release the
+    ///    in-flight latch so the watchdog may open a NEW attempt (design §4.6:
+    ///    CancelRejected 走撤单恢复，不走 insert reject).
+    /// Returns true when the id was known to this OQM.
+    bool onCancelRejected(uint32_t localid, bool alreadyTerminal);
 
     // --- Active state ---
     bool isActive() const { return m_active; }
