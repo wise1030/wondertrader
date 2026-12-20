@@ -239,8 +239,46 @@ static void test_unknown_key_reported()
     rf->release();
 }
 
+static void test_future_legacy_never_quote()
+{
+    std::printf("=== P1-2: futures legacy paired+true stays buy_sell ===\n");
+    {
+        WTSVariant* n = WTSVariant::createObject();
+        n->append("quote_style", "paired");
+        n->append("enable_quote_api", true);
+        ParseDiagnostics d;
+        auto cfg = parseOqmConfig(n, true, d);
+        check(!isQuote(cfg), "future paired+true legacy -> buy_sell");
+        check(!cfg.enable_quote_api, "future legacy mirror off");
+        check(!d.warnings.empty(), "future legacy quote downgrade warns");
+        n->release();
+    }
+    {
+        // The explicit new key still wins — futures CAN quote when declared.
+        WTSVariant* n = WTSVariant::createObject();
+        n->append("quoting_mode", "quote");
+        n->append("quote_style", "paired");
+        n->append("enable_quote_api", true);
+        ParseDiagnostics d;
+        auto cfg = parseOqmConfig(n, true, d);
+        check(isQuote(cfg), "future quoting_mode=quote still enables quote");
+        n->release();
+    }
+    {
+        // Option side is unchanged.
+        WTSVariant* n = WTSVariant::createObject();
+        n->append("quote_style", "paired");
+        n->append("enable_quote_api", true);
+        ParseDiagnostics d;
+        auto cfg = parseOqmConfig(n, false, d);
+        check(isQuote(cfg), "option paired+true legacy still -> quote");
+        n->release();
+    }
+}
+
 int main() {
     test_no_keys_safe_default();
+    test_future_legacy_never_quote();
     test_explicit_new_mode();
     test_invalid_and_conflict();
     test_legacy_explicit_mapping();

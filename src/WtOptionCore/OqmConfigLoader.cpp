@@ -59,6 +59,23 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     }
     const bool legacyQuote = legacyPaired && legacyApi;
 
+    // P1-2 (2026-12-20): futures legacy keys must never silently enter the
+    // native quote path.  Before deb6abee the capability gate
+    // (CodeHelper::isStdChnFutOptCode) forced futures onto ordinary legs; a
+    // config carrying ONLY the legacy pair (quote_style: paired +
+    // enable_quote_api: true) would now route futures into quoteInsert without
+    // the operator ever declaring quoting_mode: quote — exactly the routing
+    // change the design doc forbids for undeclared configurations.  Keep the
+    // pre-deb6abee behaviour and require the explicit new key.
+    bool legacyFutureQuoteBlocked = false;
+    if (isFuture && legacyQuote && !node->has("quoting_mode")) {
+        legacyFutureQuoteBlocked = true;
+        diag.warn(fmt::format(
+            "{} legacy quote_style=paired + enable_quote_api=true no longer routes futures "
+            "into the native quote API — mapped to buy_sell; declare quoting_mode: quote "
+            "explicitly after broker/exchange verification", path));
+    }
+
     bool effectiveQuote = false;
     if (node->has("quoting_mode")) {
         const std::string mode = node->getCString("quoting_mode");
@@ -75,7 +92,7 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
                                   legacyQuote ? "quote" : "buy_sell"));
         }
     } else if (hasLegacy) {
-        effectiveQuote = legacyQuote;
+        effectiveQuote = legacyQuote && !legacyFutureQuoteBlocked;
     }
 
     // Single runtime authority. enable_quote_api remains a compatibility
