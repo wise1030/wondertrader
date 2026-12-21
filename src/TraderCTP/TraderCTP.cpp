@@ -478,6 +478,22 @@ int TraderCTP::orderAction(WTSEntrustAction* action)
 
 int TraderCTP::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 {
+	return quoteInsertImpl(bidEntrust, askEntrust, nullptr);
+}
+
+int TraderCTP::quoteInsertRfq(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId)
+{
+	// P3: RFQ 回应必须携带合法 ForQuoteSysID（TThostFtdcOrderSysIDType[21]），严禁退化为普通报价
+	if (rfqId == NULL || rfqId[0] == '\0' || strnlen(rfqId, sizeof(CThostFtdcInputQuoteField::ForQuoteSysID)) >= sizeof(CThostFtdcInputQuoteField::ForQuoteSysID))
+	{
+		write_log(m_sink, LL_ERROR, "[TraderCTP] RFQ quote rejected: empty or oversized ForQuoteSysID");
+		return -1;
+	}
+	return quoteInsertImpl(bidEntrust, askEntrust, rfqId);
+}
+
+int TraderCTP::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId)
+{
 	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY)
 	{
 		write_log(m_sink, LL_ERROR, "[TraderCTP] Trading channel not ready");
@@ -485,6 +501,17 @@ int TraderCTP::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 	}
 	if (bidEntrust == NULL || askEntrust == NULL)
 		return -1;
+
+	// P2: 本地边界校验，拒绝非法价量与买卖倒挂，避免无效请求占用 QuoteRef/柜台流控
+	if (!(bidEntrust->getPrice() > 0) || !(askEntrust->getPrice() > 0)
+		|| !(bidEntrust->getPrice() < askEntrust->getPrice())
+		|| !(bidEntrust->getVolume() >= 1) || !(askEntrust->getVolume() >= 1)
+		|| bidEntrust->getVolume() > 100000000 || askEntrust->getVolume() > 100000000)
+	{
+		write_log(m_sink, LL_ERROR, "[TraderCTP] Quote rejected: invalid price/qty bid={}x{} ask={}x{}",
+			bidEntrust->getPrice(), bidEntrust->getVolume(), askEntrust->getPrice(), askEntrust->getVolume());
+		return -1;
+	}
 
 	CThostFtdcInputQuoteField req;
 	memset(&req, 0, sizeof(req));
@@ -545,6 +572,8 @@ int TraderCTP::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 	req.AskVolume = (int)askEntrust->getVolume();
 	req.AskOffsetFlag = wrapOffsetType(askEntrust->getOffsetType());
 	req.AskHedgeFlag = THOST_FTDC_HF_Speculation;
+	if (rfqId != NULL && rfqId[0] != '\0')
+		wt_strcpy(req.ForQuoteSysID, rfqId, sizeof(req.ForQuoteSysID) - 1);	// P3: 询价回应标识
 
 	QuoteState state;
 	state.quoteRef = quoteRef;
@@ -629,6 +658,7 @@ int TraderCTP::quoteAction(WTSEntrustAction* action)
 		std::lock_guard<std::mutex> lock(m_mtxQuote);
 		if (QuoteState* state = findQuoteState(frontid, sessionid, orderref))
 		{
+			state->cancelRejectNotified = false;	// P2: 新一次物理撤单尝试，重置拒单去重
 			if (!state->quoteSysID.empty())
 				wt_strcpy(req.QuoteSysID, state->quoteSysID.c_str());
 			if (state->bid.contract != NULL)
@@ -1639,6 +1669,8 @@ WTSEntrust* TraderCTP::makeQuoteLegEntrust(const QuoteState& state, const QuoteL
 
 void TraderCTP::notifyQuoteReject(uint32_t quoteRef, CThostFtdcRspInfoField* rspInfo)
 {
+	if (!IsErrorRspInfo(rspInfo))
+		return;
 	QuoteState snapshot;
 	{
 		std::lock_guard<std::mutex> lock(m_mtxQuote);
@@ -1650,13 +1682,13 @@ void TraderCTP::notifyQuoteReject(uint32_t quoteRef, CThostFtdcRspInfoField* rsp
 				"[TraderCTP] Quote reject for unknown/ambiguous QuoteRef={}", quoteRef);
 			return;
 		}
+		// P2: 先判错误再置位，且 OnRsp/OnErrRtn/OnRtn 三通道仅通知一次
+		if (state->bid.rejectNotified && state->ask.rejectNotified)
+			return;
 		snapshot = *state;
-		// Idempotent across OnRsp/OnErrRtn/OnRtn triple callbacks.
 		state->bid.rejectNotified = true;
 		state->ask.rejectNotified = true;
 	}
-	if (!IsErrorRspInfo(rspInfo))
-		return;
 	WTSError* err = makeError(rspInfo, WEC_ORDERINSERT);
 	for (QuoteLegState* leg : {&snapshot.bid, &snapshot.ask}) {
 		WTSEntrust* entrust = makeQuoteLegEntrust(snapshot, *leg);
@@ -1671,17 +1703,21 @@ void TraderCTP::notifyQuoteReject(uint32_t quoteRef, CThostFtdcRspInfoField* rsp
 void TraderCTP::notifyQuoteCancelError(uint32_t frontID, uint32_t sessionID, uint32_t quoteRef,
 	CThostFtdcRspInfoField* rspInfo)
 {
+	if (!IsErrorRspInfo(rspInfo))
+		return;
 	QuoteState snapshot;
 	{
 		std::lock_guard<std::mutex> lock(m_mtxQuote);
 		QuoteState* state = findQuoteState(frontID, sessionID, quoteRef);
 		if (state == NULL)
 			state = findQuoteStateByRef(quoteRef);
-		if (state != NULL)
-			snapshot = *state;
+		if (state == NULL || state->cancelRejectNotified)
+			return;
+		state->cancelRejectNotified = true;
+		snapshot = *state;
 	}
 	QuoteState* state = snapshot.key.empty() ? NULL : &snapshot;
-	if (state == NULL || !IsErrorRspInfo(rspInfo))
+	if (state == NULL)
 		return;
 	WTSError* err = makeError(rspInfo, WEC_ORDERCANCEL);
 	WTSEntrust* entrust = makeQuoteLegEntrust(*state, state->bid);

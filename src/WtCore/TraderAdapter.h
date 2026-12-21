@@ -319,10 +319,16 @@ private:
 	std::deque<uint32_t>	_terminal_fifo;
 	wt_hashset<uint32_t>	_terminal_localids;
 
-	// 询价通知（RFQ，2026-12-21 P1）：有界去重记忆与收件箱（容量 4096）
+	// 询价通知（RFQ，2026-12-21 P1）：有界去重记忆（容量 4096，跨交易日清理）
 	mutable SpinMutex		_mtx_rfq;
 	std::deque<std::string>	_rfq_fifo;
 	wt_hashset<std::string>	_rfq_seen;
+
+	// 实时成交去重（2026-12-21 P2）：(tradingDay|exchg|tradeID) 有界 FIFO（容量 8192），
+	// 仅作用于 onPushTrade，不影响 onRspTrades 登录快照补账。
+	mutable SpinMutex		_mtx_trade_dedup;
+	std::deque<std::string>	_trade_fifo;
+	wt_hashset<std::string>	_trade_seen;
 
 	void	markTerminal(uint32_t localid);
 	bool	isTerminalSeen(uint32_t localid) const;

@@ -32,6 +32,20 @@ namespace esunny_quote
 		QuoteLeg	sell;
 	};
 
+	enum class OfferStatus
+	{
+		Live,
+		Filled,
+		Failed,
+		Canceled
+	};
+
+	enum class OfferEventSource
+	{
+		Snapshot,
+		Realtime
+	};
+
 	struct QuotePairSnapshot
 	{
 		QuotePair	definition;
@@ -47,14 +61,8 @@ namespace esunny_quote
 		double		sellMatchQty = 0.0;
 		bool		buyNormalTerminal = false;
 		bool		sellNormalTerminal = false;
-	};
-
-	enum class OfferStatus
-	{
-		Live,
-		Filled,
-		Failed,
-		Canceled
+		OfferStatus	buyStatus = OfferStatus::Live;
+		OfferStatus	sellStatus = OfferStatus::Live;
 	};
 
 	enum class QuoteEventKind
@@ -73,6 +81,11 @@ namespace esunny_quote
 		QuoteEventKind	kind = QuoteEventKind::Unknown;
 		int64_t			reference = NO_REFERENCE;
 		uint64_t		orderId = 0;
+		bool			pushTerminal = false;
+		bool			pushUpdate = false;
+		bool			reportCancelReject = false;
+		bool			cancelRejectAlreadyTerminal = false;
+		bool			abnormalTerminal = false;
 	};
 
 	enum class CancelBeginKind
@@ -95,6 +108,8 @@ namespace esunny_quote
 	};
 
 	bool requiresEqualQuoteQuantity(const std::string& exchange);
+	bool validateQuoteQuantityU16(double qty);
+	bool validateQuotePrices(double bid, double ask);
 	bool validateQuoteQuantities(const std::string& exchange, double bidQty, double askQty);
 
 	// Broker-private native quote state. It deliberately knows nothing about
@@ -108,11 +123,12 @@ namespace esunny_quote
 		QuoteEvent onInsertAck(int64_t reference, uint32_t clientReqId,
 			uint64_t orderId, uint32_t errorCode);
 		QuoteEvent onOffer(int64_t reference, uint64_t orderId, uint32_t errorCode,
-			OfferStatus status, double buyMatchQty, double sellMatchQty);
+			OfferStatus status, double buyMatchQty, double sellMatchQty,
+			OfferEventSource source = OfferEventSource::Realtime);
 		QuoteEvent onDeleteAck(int64_t reference, uint64_t orderId,
 			uint32_t clientReqId, uint32_t errorCode);
 		QuoteEvent onOrderNotification(int64_t reference, char direct, uint64_t orderId,
-			uint32_t errorCode, OfferStatus status);
+			uint32_t errorCode, OfferStatus status, double matchQty = 0.0);
 
 		CancelRequest beginCancel(const std::string& entrustId, uint32_t clientReqId,
 			bool forceNewAttempt = false);
@@ -133,6 +149,7 @@ namespace esunny_quote
 			bool		hasOrderId = false;
 			bool		insertAccepted = false;
 			bool		terminal = false;
+			bool		terminalPushed = false;
 			bool		cancelRequested = false;
 			bool		awaitingOrderId = false;
 			bool		cancelInFlight = false;
@@ -144,8 +161,18 @@ namespace esunny_quote
 			double		sellMatchQty = 0.0;
 			bool		buyNormalTerminal = false;
 			bool		sellNormalTerminal = false;
+			OfferStatus	buyStatus = OfferStatus::Live;
+			OfferStatus	sellStatus = OfferStatus::Live;
 			bool		buyRejectNotified = false;
 			bool		sellRejectNotified = false;
+			bool		hasRealtimeNotify = false;
+			OfferStatus	lastNotifyBuyStatus = OfferStatus::Live;
+			OfferStatus	lastNotifySellStatus = OfferStatus::Live;
+			uint32_t	lastNotifyErrCode = 0;
+			double		lastNotifyBuyMatch = 0.0;
+			double		lastNotifySellMatch = 0.0;
+			bool		lastNotifyBuyTerminal = false;
+			bool		lastNotifySellTerminal = false;
 		};
 
 		PairState* findPair(int64_t reference, uint64_t orderId = 0,
@@ -155,7 +182,8 @@ namespace esunny_quote
 		static bool isTerminal(OfferStatus status);
 		static void clearCancel(PairState& pair);
 		void cacheOrderId(PairState& pair, uint64_t orderId);
-		QuoteEvent finishTerminal(PairState& pair, OfferStatus status);
+		QuoteEvent makeRealtimeEvent(PairState& pair, OfferStatus status,
+			uint32_t errorCode, char direct);
 		QuoteEvent rejectCancel(PairState& pair);
 
 		mutable std::mutex _mutex;

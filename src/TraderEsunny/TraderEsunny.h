@@ -17,6 +17,7 @@
 
 
 #include <unordered_map>
+#include <unordered_set>
 #include <deque>
 #include <queue>
 #include <memory>
@@ -241,6 +242,18 @@ private:
     WTSError* makeErrorInfo(WTSErroCode errCode, const char* msg);
     bool notifyQuoteLegReject(const esunny_quote::QuotePairSnapshot& snapshot,
                               char direct, const char* message);
+    void handleQuoteOffer(const DstarApiOfferField* pOffer, esunny_quote::OfferEventSource source);
+    void dispatchQuoteEvent(const esunny_quote::QuoteEvent& event,
+                            const esunny_quote::QuotePairSnapshot& snapshot,
+                            char orderState, uint32_t errCode,
+                            const DstarApiOfferField* pOffer = nullptr);
+    void pushQuoteLegOrders(const esunny_quote::QuoteEvent& event,
+                            const esunny_quote::QuotePairSnapshot& snapshot,
+                            char orderState, uint32_t errCode,
+                            const DstarApiOfferField* pOffer);
+    void reportQuoteCancelReject(const esunny_quote::QuotePairSnapshot& snapshot,
+                                 uint64_t orderId, uint32_t errCode, const char* channel);
+    bool isDuplicateTrade(uint32_t tradeDate, const std::string& exchg, uint64_t matchId);
 
     // 原始委托摘要: OnRspOrderInsert/OnRspOrderDelete 应答不含合约与方向字段,
     // 下单时按 Reference 缓存, 应答/回报到达后绑定 OrderId, 用于还原 WTSEntrust 与补全 action。
@@ -384,6 +397,12 @@ protected:
     // SDK-private native quote state. Reference is int64 (-1 means none), the
     // report OrderId and child Direct/OrderId mappings never leave the plugin.
     esunny_quote::State m_quoteState;
+
+    // Bounded FIFO dedup for realtime OnRtnMatch (TradingDay, Exchange, MatchId).
+    static constexpr size_t TRADE_DEDUP_CAPACITY = 8192;
+    std::mutex				m_tradeDedupMtx;
+    std::unordered_set<std::string>	m_tradeSeen;
+    std::deque<std::string>		m_tradeFifo;
 
 
 private:

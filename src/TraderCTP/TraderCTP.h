@@ -84,6 +84,8 @@ public:
 
 	virtual int quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust) override;
 
+	virtual int quoteInsertRfq(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId) override;
+
 	virtual int quoteAction(WTSEntrustAction* action) override;
 
 	virtual int queryAccount() override;
@@ -205,6 +207,7 @@ private:
 		std::string		askSysID;
 		QuoteLegState	bid;
 		QuoteLegState	ask;
+		bool			cancelRejectNotified = false;	// P2: 同一撤单尝试的三通道拒单去重
 	};
 
 	bool			resolveQuoteLeg(uint32_t frontID, uint32_t sessionID, uint32_t orderRef,
@@ -214,6 +217,7 @@ private:
 	QuoteState*		findQuoteState(uint32_t frontID, uint32_t sessionID, uint32_t quoteRef);
 	QuoteState*		findQuoteStateByRef(uint32_t quoteRef);
 	WTSEntrust*		makeQuoteLegEntrust(const QuoteState& state, const QuoteLegState& leg);
+	int				quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId);
 	void			notifyQuoteReject(uint32_t quoteRef, CThostFtdcRspInfoField* rspInfo);
 	void			notifyQuoteCancelError(uint32_t frontID, uint32_t sessionID, uint32_t quoteRef,
 										  CThostFtdcRspInfoField* rspInfo);

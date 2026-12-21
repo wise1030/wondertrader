@@ -1950,9 +1950,16 @@ void TraderAdapter::onLoginResult(bool bSucc, const char* msg, uint32_t tradingd
 		// P1.1: 跨交易日清理 RFQ 去重记忆，防止交易所/柜台次日重置询价号导致静默丢单。
 		if (_trading_day != tradingdate)
 		{
-			SpinLock lock(_mtx_rfq);
-			_rfq_seen.clear();
-			_rfq_fifo.clear();
+			{
+				SpinLock lock(_mtx_rfq);
+				_rfq_seen.clear();
+				_rfq_fifo.clear();
+			}
+			{
+				SpinLock lock(_mtx_trade_dedup);
+				_trade_seen.clear();
+				_trade_fifo.clear();
+			}
 		}
 		_trading_day = tradingdate;
 		_trader_api->queryPositions();	//查持仓
@@ -2421,6 +2428,15 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 		stdCode = CodeHelper::rawFlatCodeToStdCode(cInfo->getCode(), cInfo->getExchg(), cInfo->getProduct());
 
 	bool isBuy = (orderInfo->getDirection() == WDT_LONG && orderInfo->getOffsetType() == WOT_OPEN) || (orderInfo->getDirection() == WDT_SHORT && orderInfo->getOffsetType() != WOT_OPEN);
+
+	// P2: 提前解析 localid，供报价腿首开去重键隔离使用
+	uint32_t localid = 0;
+	if (StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), true))
+	{
+		char* userTag = (char*)orderInfo->getUserTag();
+		userTag += _order_pattern.size() + 1;
+		localid = strtoul(userTag, NULL, 10);
+	}
 	
 	//撤销的话, 要更新统计数据
 	if (orderInfo->getOrderState() == WOS_Canceled)
@@ -2484,11 +2500,16 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 	//如果是第一次推送过来, 则要根据开平更新可平
 	if (strlen(orderInfo->getOrderID()) > 0)
 	{
-		auto it = _orderids.find(orderInfo->getOrderID());
+		// P2: 报价腿按 localid 隔离首开去重键，防止 Esunny 合成双腿共享 Offer.OrderId 时
+		// 第二腿被误判为重复推送而漏计买卖统计或平仓冻结；普通单保持按 OrderID 去重。
+		const std::string dedupKey = (orderInfo->getOrderFlag() == WOF_QUOTE && localid != 0)
+			? (std::string(orderInfo->getOrderID()) + "@Q" + std::to_string(localid))
+			: std::string(orderInfo->getOrderID());
+		auto it = _orderids.find(dedupKey);
 		if (it == _orderids.end())
 		{
 			//先把订单号缓存起来, 防止重复处理
-			_orderids.insert(orderInfo->getOrderID());
+			_orderids.insert(dedupKey);
 
 			WTSTradeStateInfo* statInfo = (WTSTradeStateInfo*)_stat_map->get(stdCode.c_str());
 			if (statInfo == NULL)
@@ -2650,15 +2671,9 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 
 	
 
-	uint32_t localid = 0;
-
 	//先看看是不是wt发出去的单子
-	if (StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), true))
+	if (localid != 0)
 	{
-		char* userTag = (char*)orderInfo->getUserTag();
-		userTag += _order_pattern.size() + 1;
-		localid = strtoul(userTag, NULL, 10);
-
 		//如果订单撤销, 并且是wt的订单, 则要先更新未完成数量
 		if (orderInfo->getOrderState() == WOS_Canceled )
 		{
@@ -2740,9 +2755,36 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 
 void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 {
+	if (tradeRecord == NULL)
+		return;
 	WTSContractInfo* cInfo = tradeRecord->getContractInfo();
 	if (cInfo == NULL)
 		return;
+
+	// P2: 实时成交按 (TradingDay, Exchange, TradeID) 有界去重，防止柜台重复推送双记持仓/PnL。
+	// 空 TradeID 跳过去重；登录快照 onRspTrades 不经过本入口，不受影响。
+	const char* tradeId = tradeRecord->getTradeID();
+	if (tradeId != NULL && tradeId[0] != '\0')
+	{
+		const uint32_t tdate = tradeRecord->getTradeDate() ? tradeRecord->getTradeDate() : _trading_day;
+		const std::string key = std::to_string(tdate) + "|" + cInfo->getExchg() + "|" + tradeId;
+		{
+			SpinLock lock(_mtx_trade_dedup);
+			if (_trade_seen.find(key) != _trade_seen.end())
+			{
+				WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
+					"[{}] Duplicate realtime trade ignored: {} {}", _id.c_str(), cInfo->getExchg(), tradeId);
+				return;
+			}
+			if (_trade_fifo.size() >= 8192)
+			{
+				_trade_seen.erase(_trade_fifo.front());
+				_trade_fifo.pop_front();
+			}
+			_trade_seen.insert(key);
+			_trade_fifo.push_back(key);
+		}
+	}
 
 	bool isLong = (tradeRecord->getDirection() == WDT_LONG);
 	bool isOpen = (tradeRecord->getOffsetType() == WOT_OPEN);

@@ -7,12 +7,27 @@ namespace esunny_quote
 {
 	bool requiresEqualQuoteQuantity(const std::string& exchange)
 	{
-		return exchange == "CZCE" || exchange == "SHFE";
+		// DstarTradeApiError.h 10040060: CZCE/SHFE/DCE/GFEX require equal leg quantities.
+		return exchange == "CZCE" || exchange == "SHFE"
+			|| exchange == "DCE" || exchange == "GFEX";
+	}
+
+	bool validateQuoteQuantityU16(double qty)
+	{
+		// ReqOfferInsertNew uses DstarApiU16QuantityType (uint16_t); reject truncation.
+		return std::isfinite(qty) && qty >= 1.0 && qty <= 65535.0
+			&& std::floor(qty) == qty;
+	}
+
+	bool validateQuotePrices(double bid, double ask)
+	{
+		return std::isfinite(bid) && std::isfinite(ask)
+			&& bid > 0.0 && ask > 0.0 && bid < ask;
 	}
 
 	bool validateQuoteQuantities(const std::string& exchange, double bidQty, double askQty)
 	{
-		if (!(bidQty > 0.0) || !(askQty > 0.0))
+		if (!validateQuoteQuantityU16(bidQty) || !validateQuoteQuantityU16(askQty))
 			return false;
 		if (!requiresEqualQuoteQuantity(exchange))
 			return true;
@@ -155,17 +170,161 @@ namespace esunny_quote
 			_byQuoteOrderId[orderId] = pair.definition.reference;
 	}
 
-	QuoteEvent State::finishTerminal(PairState& pair, OfferStatus status)
+	QuoteEvent State::makeRealtimeEvent(PairState& pair, OfferStatus status,
+		uint32_t errorCode, char direct)
 	{
-		const bool wasCancelling = pair.cancelInFlight;
-		pair.terminal = true;
-		clearCancel(pair);
-		if (status == OfferStatus::Failed && !wasCancelling)
-			return { QuoteEventKind::InsertRejected, pair.definition.reference, pair.orderId };
+		QuoteEvent event{ QuoteEventKind::Normal, pair.definition.reference, pair.orderId };
 
-		pair.buyNormalTerminal = true;
-		pair.sellNormalTerminal = true;
-		return { QuoteEventKind::Terminal, pair.definition.reference, pair.orderId };
+		// De-duplicate identical merged Offer / child Order notifications (ErrCode
+		// included so a new cancel error is never swallowed). beginCancel() resets
+		// this memory so a new physical cancel attempt's reject is always reported.
+		if (pair.hasRealtimeNotify
+			&& pair.lastNotifyBuyStatus == pair.buyStatus
+			&& pair.lastNotifySellStatus == pair.sellStatus
+			&& pair.lastNotifyErrCode == errorCode
+			&& pair.lastNotifyBuyMatch == pair.buyMatchQty
+			&& pair.lastNotifySellMatch == pair.sellMatchQty
+			&& pair.lastNotifyBuyTerminal == pair.buyNormalTerminal
+			&& pair.lastNotifySellTerminal == pair.sellNormalTerminal)
+		{
+			event.kind = pair.terminal ? QuoteEventKind::Terminal : QuoteEventKind::Normal;
+			return event;
+		}
+
+		auto rememberNotify = [&]()
+		{
+			pair.hasRealtimeNotify = true;
+			pair.lastNotifyBuyStatus = pair.buyStatus;
+			pair.lastNotifySellStatus = pair.sellStatus;
+			pair.lastNotifyErrCode = errorCode;
+			pair.lastNotifyBuyMatch = pair.buyMatchQty;
+			pair.lastNotifySellMatch = pair.sellMatchQty;
+			pair.lastNotifyBuyTerminal = pair.buyNormalTerminal;
+			pair.lastNotifySellTerminal = pair.sellNormalTerminal;
+		};
+
+		auto markTerminalLegs = [&]()
+		{
+			if (direct == 0 || direct == DIRECT_BUY)
+				pair.buyNormalTerminal = true;
+			if (direct == 0 || direct == DIRECT_SELL)
+				pair.sellNormalTerminal = true;
+		};
+
+		if (status == OfferStatus::Failed)
+		{
+			// HFT native pair: only an unaccepted FAIL is an insert rejection.
+			// Keep buy/sellNormalTerminal false so consumeInsertReject() notifies both legs.
+			if (!pair.insertAccepted && !pair.terminal)
+			{
+				pair.terminal = true;
+				clearCancel(pair);
+				event.kind = QuoteEventKind::InsertRejected;
+				rememberNotify();
+				return event;
+			}
+			if (pair.buyRejectNotified || pair.sellRejectNotified)
+			{
+				// Insert rejection was already delivered via onRspEntrust.
+				pair.terminal = true;
+				clearCancel(pair);
+				event.kind = QuoteEventKind::Terminal;
+				rememberNotify();
+				return event;
+			}
+
+			// Accepted FAIL is an abnormal terminal, never a second insert reject.
+			markTerminalLegs();
+			if (direct == 0 || (pair.buyNormalTerminal && pair.sellNormalTerminal))
+			{
+				pair.terminal = true;
+				clearCancel(pair);
+				if (!pair.terminalPushed)
+				{
+					pair.terminalPushed = true;
+					event.pushTerminal = true;
+				}
+			}
+			event.pushUpdate = true;
+			event.abnormalTerminal = true;
+			event.kind = QuoteEventKind::Terminal;
+			rememberNotify();
+			return event;
+		}
+
+		if (errorCode != 0)
+		{
+			if (pair.terminal || isTerminal(status))
+			{
+				// Terminal status is authoritative even with ErrCode (e.g. B/7 + 81004):
+				// push the terminal once AND surface CancelRejected(ALREADY_TERMINAL).
+				markTerminalLegs();
+				if (isTerminal(status) && !pair.terminalPushed)
+				{
+					pair.terminalPushed = true;
+					event.pushTerminal = true;
+				}
+				pair.terminal = true;
+				clearCancel(pair);
+				event.kind = QuoteEventKind::CancelRejected;
+				event.reportCancelReject = true;
+				event.cancelRejectAlreadyTerminal = true;
+				rememberNotify();
+				return event;
+			}
+
+			if (pair.insertAccepted || pair.cancelInFlight || pair.cancelRequested)
+			{
+				// Live pair with ErrCode is a cancel reject; keep pair alive.
+				rejectCancel(pair);
+				event.kind = QuoteEventKind::CancelRejected;
+				event.reportCancelReject = true;
+				event.cancelRejectAlreadyTerminal = false;
+				event.pushUpdate = true;
+				rememberNotify();
+				return event;
+			}
+
+			pair.terminal = true;
+			pair.terminalPushed = true;
+			clearCancel(pair);
+			event.kind = QuoteEventKind::InsertRejected;
+			rememberNotify();
+			return event;
+		}
+
+		pair.insertAccepted = true;
+		if (isTerminal(status))
+		{
+			markTerminalLegs();
+			if (pair.buyNormalTerminal && pair.sellNormalTerminal)
+			{
+				pair.terminal = true;
+				clearCancel(pair);
+				if (!pair.terminalPushed)
+				{
+					pair.terminalPushed = true;
+					event.pushTerminal = true;
+				}
+			}
+			event.pushUpdate = true;
+			event.kind = QuoteEventKind::Terminal;
+			rememberNotify();
+			return event;
+		}
+
+		if (pair.terminal)
+		{
+			// Stale live update after a terminal state must not resurrect the pair.
+			event.kind = QuoteEventKind::Terminal;
+			rememberNotify();
+			return event;
+		}
+
+		event.kind = QuoteEventKind::Normal;
+		event.pushUpdate = true;
+		rememberNotify();
+		return event;
 	}
 
 	QuoteEvent State::rejectCancel(PairState& pair)
@@ -175,7 +334,10 @@ namespace esunny_quote
 		pair.cancelInFlight = false;
 		pair.activeCancelToken = 0;
 		pair.activeCancelClientReqId = 0;
-		return { QuoteEventKind::CancelRejected, pair.definition.reference, pair.orderId };
+		QuoteEvent event{ QuoteEventKind::CancelRejected, pair.definition.reference, pair.orderId };
+		event.reportCancelReject = true;
+		event.cancelRejectAlreadyTerminal = false;
+		return event;
 	}
 
 	QuoteEvent State::onInsertAck(int64_t reference, uint32_t clientReqId,
@@ -203,7 +365,7 @@ namespace esunny_quote
 	}
 
 	QuoteEvent State::onOffer(int64_t reference, uint64_t orderId, uint32_t errorCode,
-		OfferStatus status, double buyMatchQty, double sellMatchQty)
+		OfferStatus status, double buyMatchQty, double sellMatchQty, OfferEventSource source)
 	{
 		std::lock_guard<std::mutex> lock(_mutex);
 		PairState* pair = findPair(reference, orderId, 0, 0);
@@ -213,23 +375,41 @@ namespace esunny_quote
 		cacheOrderId(*pair, orderId);
 		pair->buyMatchQty = buyMatchQty;
 		pair->sellMatchQty = sellMatchQty;
-		if (pair->terminal)
-			return { QuoteEventKind::Terminal, pair->definition.reference, pair->orderId };
-		if (isTerminal(status))
-			return finishTerminal(*pair, status);
+		if (!pair->buyNormalTerminal)
+			pair->buyStatus = status;
+		if (!pair->sellNormalTerminal)
+			pair->sellStatus = status;
 
-		if (errorCode != 0)
+		if (source == OfferEventSource::Snapshot)
 		{
-			if (pair->cancelInFlight)
-				return rejectCancel(*pair);
-
-			pair->terminal = true;
-			clearCancel(*pair);
-			return { QuoteEventKind::InsertRejected, pair->definition.reference, pair->orderId };
+			// Snapshots may carry historical ErrCode: cache IDs/matches and push an
+			// unseen terminal state, but never emit new insert/cancel rejects.
+			QuoteEvent event{ QuoteEventKind::Normal, pair->definition.reference, pair->orderId };
+			if (pair->terminal || isTerminal(status))
+			{
+				if (isTerminal(status))
+				{
+					pair->buyNormalTerminal = true;
+					pair->sellNormalTerminal = true;
+				}
+				pair->terminal = true;
+				clearCancel(*pair);
+				event.kind = QuoteEventKind::Terminal;
+				if (!pair->terminalPushed)
+				{
+					pair->terminalPushed = true;
+					event.pushTerminal = true;
+					event.abnormalTerminal = (status == OfferStatus::Failed);
+				}
+			}
+			else if (errorCode == 0)
+			{
+				pair->insertAccepted = true;
+			}
+			return event;
 		}
 
-		pair->insertAccepted = true;
-		return { QuoteEventKind::Normal, pair->definition.reference, pair->orderId };
+		return makeRealtimeEvent(*pair, status, errorCode, 0);
 	}
 
 	QuoteEvent State::onDeleteAck(int64_t reference, uint64_t orderId,
@@ -240,7 +420,15 @@ namespace esunny_quote
 		if (pair == nullptr)
 			return { QuoteEventKind::Unknown, reference, orderId };
 		if (pair->terminal)
-			return { QuoteEventKind::Terminal, pair->definition.reference, pair->orderId };
+		{
+			QuoteEvent event{ QuoteEventKind::Terminal, pair->definition.reference, pair->orderId };
+			if (errorCode != 0)
+			{
+				event.reportCancelReject = true;
+				event.cancelRejectAlreadyTerminal = true;
+			}
+			return event;
+		}
 
 		if (clientReqId != 0 && pair->activeCancelClientReqId != 0
 			&& clientReqId != pair->activeCancelClientReqId)
@@ -258,7 +446,7 @@ namespace esunny_quote
 	}
 
 	QuoteEvent State::onOrderNotification(int64_t reference, char direct, uint64_t orderId,
-		uint32_t errorCode, OfferStatus status)
+		uint32_t errorCode, OfferStatus status, double matchQty)
 	{
 		std::lock_guard<std::mutex> lock(_mutex);
 		PairState* pair = findPair(reference, orderId, 0, 0);
@@ -269,37 +457,20 @@ namespace esunny_quote
 
 		if (orderId != 0)
 			_childOrderLegs[orderId] = { pair->definition.reference, direct };
-		if (isTerminal(status))
+		if (direct == DIRECT_BUY)
 		{
-			if (status == OfferStatus::Failed && !pair->cancelInFlight)
-			{
-				pair->terminal = true;
-				clearCancel(*pair);
-				return { QuoteEventKind::InsertRejected, pair->definition.reference, pair->orderId };
-			}
-
-			bool& normalTerminal = direct == DIRECT_BUY
-				? pair->buyNormalTerminal : pair->sellNormalTerminal;
-			normalTerminal = true;
-			if (pair->buyNormalTerminal && pair->sellNormalTerminal)
-			{
-				pair->terminal = true;
-				clearCancel(*pair);
-			}
-			return { QuoteEventKind::Terminal, pair->definition.reference, pair->orderId };
+			pair->buyMatchQty = std::max(pair->buyMatchQty, matchQty);
+			if (!pair->buyNormalTerminal)
+				pair->buyStatus = status;
+		}
+		else
+		{
+			pair->sellMatchQty = std::max(pair->sellMatchQty, matchQty);
+			if (!pair->sellNormalTerminal)
+				pair->sellStatus = status;
 		}
 
-		if (errorCode != 0)
-		{
-			if (pair->cancelInFlight)
-				return rejectCancel(*pair);
-			pair->terminal = true;
-			clearCancel(*pair);
-			return { QuoteEventKind::InsertRejected, pair->definition.reference, pair->orderId };
-		}
-
-		pair->insertAccepted = true;
-		return { QuoteEventKind::Normal, pair->definition.reference, pair->orderId };
+		return makeRealtimeEvent(*pair, status, errorCode, direct);
 	}
 
 	CancelRequest State::beginCancel(const std::string& entrustId, uint32_t clientReqId,
@@ -329,6 +500,9 @@ namespace esunny_quote
 		}
 
 		pair.cancelRequested = true;
+		// A new physical cancel attempt must not have its reject deduplicated
+		// against the previous attempt's identical ErrCode/status notification.
+		pair.hasRealtimeNotify = false;
 		if (!pair.hasOrderId || pair.orderId == 0)
 		{
 			pair.awaitingOrderId = true;
@@ -418,6 +592,8 @@ namespace esunny_quote
 		out.sellMatchQty = pair.sellMatchQty;
 		out.buyNormalTerminal = pair.buyNormalTerminal;
 		out.sellNormalTerminal = pair.sellNormalTerminal;
+		out.buyStatus = pair.buyStatus;
+		out.sellStatus = pair.sellStatus;
 		return true;
 	}
 

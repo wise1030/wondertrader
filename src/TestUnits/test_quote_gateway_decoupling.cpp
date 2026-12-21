@@ -782,6 +782,35 @@ TEST_P(QuoteGatewayDecouplingTest, RealEsunnyStateAlreadyPendingKeepsAdapterLatc
 	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(stdCode().c_str()), 0.0);
 }
 
+TEST_P(QuoteGatewayDecouplingTest, RealtimeTradeDedupPreventsDoublePosition)
+{
+	const auto ids = sendPair(10, 10);
+	const std::string sc = stdCode();
+	// 框架既有 rawMonthCodeToStdCode 持仓键格式为 EXCHG.PID.MONTH（不在 P2 改动）
+	const std::string posKey = "CFFEX.IF.2612";
+
+	_api->emitTrade(_api->_bidTag, true, 4, "DUP-T001");
+	EXPECT_DOUBLE_EQ(_adapter->getPosition(posKey.c_str(), false, 1), 4.0);
+	ASSERT_EQ(_sink->trades.size(), 1u);
+
+	_api->emitTrade(_api->_bidTag, true, 4, "DUP-T001");	// 重复实时成交回报必须忽略
+	EXPECT_DOUBLE_EQ(_adapter->getPosition(posKey.c_str(), false, 1), 4.0);
+	EXPECT_EQ(_sink->trades.size(), 1u);
+
+	_api->emitTrade(_api->_bidTag, true, 2, "DUP-T002");	// 新 TradeID 正常入账
+	EXPECT_DOUBLE_EQ(_adapter->getPosition(posKey.c_str(), false, 1), 6.0);
+	EXPECT_EQ(_sink->trades.size(), 2u);
+
+	_adapter->onLoginResult(true, "ok", 20261222);			// 跨交易日清理去重记忆
+	_api->emitTrade(_api->_bidTag, true, 1, "DUP-T001");
+	EXPECT_DOUBLE_EQ(_adapter->getPosition(posKey.c_str(), false, 1), 7.0);
+	EXPECT_EQ(_sink->trades.size(), 3u);
+
+	_api->emitTerminalLeg(_api->_bidTag, true, 10, 7, WOS_Canceled);
+	_api->emitTerminalLeg(_api->_askTag, false, 10, 0, WOS_Canceled);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(sc.c_str()), 0.0);
+}
+
 INSTANTIATE_TEST_CASE_P(
 	CtpAndEsunny,
 	QuoteGatewayDecouplingTest,

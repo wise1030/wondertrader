@@ -107,6 +107,8 @@ TraderEsunny::TraderEsunny()
 
 	m_accountIndex = 0;
 	m_udpAuthCode = 0;
+	m_uDate = 0;
+	m_lDate = 0;
 
 	m_contractIndex.clear();
 	client_Ptr = std::make_unique<TUdpClient>();
@@ -456,10 +458,8 @@ bool TraderEsunny::notifyQuoteLegReject(const esunny_quote::QuotePairSnapshot& s
 	WTSEntrust* entrust = WTSEntrust::create(contract->getCode(), leg.quantity,
 		leg.price, contract->getExchg());
 	entrust->setContractInfo(contract);
-	entrust->setDirection(wrapDirectionType(
-		direct == esunny_quote::DIRECT_BUY ? DSTAR_API_DIRECT_BUY : DSTAR_API_DIRECT_SELL,
-		leg.offset));
-	entrust->setOffsetType(wrapOffsetType(leg.offset));
+	entrust->setDirection(static_cast<WTSDirectionType>(leg.direction));
+	entrust->setOffsetType(static_cast<WTSOffsetType>(leg.offset));
 	entrust->setPriceType(WPT_LIMITPRICE);
 	entrust->setOrderFlag(WOF_QUOTE);
 	entrust->setUserTag(leg.userTag.c_str());
@@ -470,6 +470,181 @@ bool TraderEsunny::notifyQuoteLegReject(const esunny_quote::QuotePairSnapshot& s
 		err->release();
 	entrust->release();
 	return true;
+}
+
+void TraderEsunny::handleQuoteOffer(const DstarApiOfferField* pOffer, esunny_quote::OfferEventSource source)
+{
+	if (pOffer == NULL)
+		return;
+
+	const int64_t reference = static_cast<int64_t>(pOffer->Reference);
+	const uint64_t orderId = static_cast<uint64_t>(pOffer->OrderId);
+	esunny_quote::OfferStatus status = esunny_quote::OfferStatus::Live;
+	switch (pOffer->OrderState) {
+	case DSTAR_API_STATUS_FILL: status = esunny_quote::OfferStatus::Filled; break;
+	case DSTAR_API_STATUS_FAIL: status = esunny_quote::OfferStatus::Failed; break;
+	case DSTAR_API_STATUS_DELETE:
+	case DSTAR_API_STATUS_LEFTDELETE:
+	case DSTAR_API_STATUS_SYSDELETE:
+		status = esunny_quote::OfferStatus::Canceled; break;
+	default: break;
+	}
+
+	const auto event = m_quoteState.onOffer(reference, orderId, pOffer->ErrCode,
+		status, pOffer->BuyMatchQty, pOffer->SellMatchQty, source);
+	if (event.kind == esunny_quote::QuoteEventKind::Unknown)
+	{
+		write_log(m_Sink, LL_DEBUG, "[TraderEsunny] Offer ignored (unknown quote): ref={} orderId={} state={} err={}",
+			pOffer->Reference, pOffer->OrderId, pOffer->OrderState, pOffer->ErrCode);
+		return;
+	}
+
+	esunny_quote::QuotePairSnapshot snapshot;
+	if (!m_quoteState.snapshot(event.reference, snapshot))
+		return;
+
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] Offer ref={} orderId={} state={} err={} buyMatch={} sellMatch={} src={}",
+		pOffer->Reference, pOffer->OrderId, pOffer->OrderState, pOffer->ErrCode,
+		pOffer->BuyMatchQty, pOffer->SellMatchQty, static_cast<int>(source));
+	dispatchQuoteEvent(event, snapshot, pOffer->OrderState, pOffer->ErrCode, pOffer);
+}
+
+void TraderEsunny::dispatchQuoteEvent(const esunny_quote::QuoteEvent& event,
+	const esunny_quote::QuotePairSnapshot& snapshot, char orderState, uint32_t errCode,
+	const DstarApiOfferField* pOffer)
+{
+	if (event.reportCancelReject)
+		reportQuoteCancelReject(snapshot, event.orderId, errCode, "Offer/Order");
+
+	if (event.kind == esunny_quote::QuoteEventKind::InsertRejected)
+	{
+		const std::string message = fmtutil::format(
+			"Esunny quote insert rejected: state={} ErrCode={}", orderState, errCode);
+		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
+		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
+	}
+
+	if (event.pushTerminal || event.pushUpdate)
+		pushQuoteLegOrders(event, snapshot, orderState, errCode, pOffer);
+}
+
+void TraderEsunny::reportQuoteCancelReject(const esunny_quote::QuotePairSnapshot& snapshot,
+	uint64_t orderId, uint32_t errCode, const char* channel)
+{
+	if (m_Sink == NULL)
+		return;
+
+	const esunny_quote::QuotePair& def = snapshot.definition;
+	WTSEntrustAction* action = WTSEntrustAction::create(def.code.c_str(), def.exchange.c_str());
+	if (action == NULL)
+		return;
+	if (orderId != 0)
+	{
+		const std::string oid = fmtUInt64(orderId);
+		action->setOrderID(oid.c_str());
+	}
+	action->setEntrustID(def.entrustId.c_str());
+	// Representative leg tag: TraderAdapter resolves the QuotePairRecord from it.
+	action->setUserTag(def.buy.userTag.c_str());
+	if (m_bdMgr != NULL)
+		action->setContractInfo(m_bdMgr->getContract(def.code.c_str(), def.exchange.c_str()));
+
+	write_log(m_Sink, LL_WARN, "[TraderEsunny] Quote cancel rejected: channel={} ref={} orderId={} ErrCode={} alreadyTerminal={} tag={}",
+		channel, def.reference, orderId, errCode, snapshot.terminal, def.buy.userTag);
+	const std::string msg = fmtutil::format("Quote cancel rejected, ErrCode:{}, OrderId:{}", errCode, orderId);
+	WTSError* err = makeErrorInfo(WEC_ORDERCANCEL, msg.c_str());
+	m_Sink->onTraderError(err, action);
+	if (err != NULL)
+		err->release();
+	action->release();
+}
+
+void TraderEsunny::pushQuoteLegOrders(const esunny_quote::QuoteEvent& event,
+	const esunny_quote::QuotePairSnapshot& snapshot, char orderState, uint32_t errCode,
+	const DstarApiOfferField* pOffer)
+{
+	if (m_Sink == NULL || m_bdMgr == NULL)
+		return;
+
+	const esunny_quote::QuotePair& def = snapshot.definition;
+	WTSContractInfo* contract = m_bdMgr->getContract(def.code.c_str(), def.exchange.c_str());
+	if (contract == NULL)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] pushQuoteLegOrders unknown contract {}.{}, dropped",
+			def.exchange, def.code);
+		return;
+	}
+
+	const uint64_t orderId = event.orderId != 0 ? event.orderId : snapshot.orderId;
+	const bool sharedQty = (def.exchange == "CZCE" || def.exchange == "SHFE");
+	std::string stateMsg(1, orderState != 0 ? orderState : ' ');
+	if (errCode != 0)
+		stateMsg += fmtutil::format("({})", errCode);
+
+	const esunny_quote::QuoteLeg legs[2] = { def.buy, def.sell };
+	for (int i = 0; i < 2; ++i)
+	{
+		const bool isBuy = (i == 0);
+		const esunny_quote::QuoteLeg& leg = legs[i];
+		const esunny_quote::OfferStatus legStatus = isBuy ? snapshot.buyStatus : snapshot.sellStatus;
+		const bool legTerminal = snapshot.terminal
+			|| (isBuy ? snapshot.buyNormalTerminal : snapshot.sellNormalTerminal);
+		const double price = (pOffer != NULL && (isBuy ? pOffer->BuyPrice : pOffer->SellPrice) > 0.0)
+			? (isBuy ? pOffer->BuyPrice : pOffer->SellPrice) : leg.price;
+		const double rawVol = pOffer != NULL
+			? (sharedQty ? static_cast<double>(pOffer->OrderQty)
+				: static_cast<double>(isBuy ? pOffer->BuyOrderQty : pOffer->SellOrderQty))
+			: 0.0;
+		const double volume = rawVol > 0.0 ? rawVol : leg.quantity;
+		const double volTraded = isBuy ? snapshot.buyMatchQty : snapshot.sellMatchQty;
+		const double volLeft = legTerminal ? 0.0 : std::max(0.0, volume - volTraded);
+
+		WTSOrderInfo* orderInfo = WTSOrderInfo::create();
+		orderInfo->setContractInfo(contract);
+		orderInfo->setCode(contract->getCode());
+		orderInfo->setExchange(contract->getExchg());
+		orderInfo->setOrderFlag(WOF_QUOTE);
+		orderInfo->setUserTag(leg.userTag.c_str());
+		orderInfo->setDirection(static_cast<WTSDirectionType>(leg.direction));
+		orderInfo->setOffsetType(static_cast<WTSOffsetType>(leg.offset));
+		orderInfo->setPriceType(WPT_LIMITPRICE);
+		orderInfo->setPrice(price);
+		orderInfo->setVolume(volume);
+		orderInfo->setVolTraded(volTraded);
+		orderInfo->setVolLeft(volLeft);
+		orderInfo->setEntrustID(def.entrustId.c_str());
+		if (orderId != 0)
+		{
+			// Unique per-leg OrderID so TraderAdapter::_orderids never treats the
+			// sell leg sharing Offer.OrderId as a duplicate of the buy leg.
+			const std::string legOid = fmtUInt64(orderId) + (isBuy ? "#B" : "#S");
+			orderInfo->setOrderID(legOid.c_str());
+		}
+
+		// 逐腿状态必须由该腿自身 legStatus 决定：单腿子单 OnRtnOrder 终态时，
+		// 不得把另一仍在场（Live）的兄弟腿误标为 WOS_Canceled。
+		WTSOrderState wos = WOS_NotTraded_Queuing;
+		if (legStatus == esunny_quote::OfferStatus::Filled)
+			wos = WOS_AllTraded;
+		else if (legStatus == esunny_quote::OfferStatus::Failed
+			|| legStatus == esunny_quote::OfferStatus::Canceled)
+			wos = WOS_Canceled;
+		else if (volTraded > 0.0)
+			wos = WOS_PartTraded_Queuing;
+		orderInfo->setOrderState(wos);
+
+		uint32_t curDate = m_uDate != 0 ? m_uDate : m_lDate;
+		if (pOffer != NULL && strlen(pOffer->ExchInsertTime) > 0)
+			orderInfo->setOrderTime(extractOrdTime(pOffer->ExchInsertTime, curDate));
+		orderInfo->setOrderDate(curDate);
+		orderInfo->setStateMsg(stateMsg.c_str());
+		if (legStatus == esunny_quote::OfferStatus::Failed
+			|| (event.abnormalTerminal && legTerminal))
+			orderInfo->setError(true);
+
+		m_Sink->onPushOrder(orderInfo);
+		orderInfo->release();
+	}
 }
 
 WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
@@ -500,7 +675,7 @@ WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
 	pRet->setExchange(contract->getExchg());
 	pRet->setOrderFlag(WOF_NOR);
 
-	uint32_t curDate = m_uDate;
+	uint32_t curDate = m_uDate != 0 ? m_uDate : m_lDate;
 	if (strlen(orderField->ExchInsertTime))
 		pRet->setOrderTime(extractOrdTime(orderField->ExchInsertTime, curDate));
 	pRet->setOrderDate(curDate);
@@ -535,6 +710,12 @@ WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
 	{
 		usertag = quoteLeg.userTag.c_str();
 		pRet->setOrderFlag(WOF_QUOTE);
+		if (orderField->OrderId != 0)
+		{
+			const std::string legOid = fmtUInt64(orderField->OrderId)
+				+ (orderField->Direct == DSTAR_API_DIRECT_BUY ? "#B" : "#S");
+			pRet->setOrderID(legOid.c_str());
+		}
 	}
 	if (strlen(usertag) == 0)
 	{
@@ -558,8 +739,30 @@ WTSOrderInfo* TraderEsunny::makeOrderInfo(const DstarApiOrderField* orderField)
 	return pRet;
 }
 
+bool TraderEsunny::isDuplicateTrade(uint32_t tradeDate, const std::string& exchg, uint64_t matchId)
+{
+	if (matchId == 0)
+		return false;	// Cannot dedup without a valid exchange match id.
+
+	const std::string key = std::to_string(tradeDate) + "|" + exchg + "|" + fmtUInt64(matchId);
+	std::lock_guard<std::mutex> lock(m_tradeDedupMtx);
+	if (m_tradeSeen.find(key) != m_tradeSeen.end())
+		return true;
+	if (m_tradeFifo.size() >= TRADE_DEDUP_CAPACITY)
+	{
+		m_tradeSeen.erase(m_tradeFifo.front());
+		m_tradeFifo.pop_front();
+	}
+	m_tradeSeen.insert(key);
+	m_tradeFifo.push_back(key);
+	return false;
+}
+
 WTSTradeInfo* TraderEsunny::makeTradeInfo(const DstarApiMatchField* tradeField)
 {
+	if (tradeField == NULL)
+		return NULL;
+
 	const std::string tradeExchg = getExchangeOf(tradeField->ContractNo);
 	const std::string tradeFwCode = toFrameworkCode(tradeField->ContractNo, tradeExchg);
 	WTSContractInfo* contract = m_bdMgr->getContract(tradeFwCode.c_str(), tradeExchg.c_str());
@@ -574,10 +777,8 @@ WTSTradeInfo* TraderEsunny::makeTradeInfo(const DstarApiMatchField* tradeField)
 	pRet->setVolume(tradeField->MatchQty);
 	pRet->setPrice(tradeField->MatchPrice);
 
-	long long vall = tradeField->MatchId;
-	char strIDD[64];
-	sprintf(strIDD, "%lld", vall);
-	pRet->setTradeID(strIDD);
+	const std::string matchIdStr = fmtUInt64(tradeField->MatchId);
+	pRet->setTradeID(matchIdStr.c_str());
 	pRet->setContractInfo(contract);
 
 	//MatchTime格式: yyyymmddhhmmss(14字符), 显式清零保证终止
@@ -587,14 +788,29 @@ WTSTradeInfo* TraderEsunny::makeTradeInfo(const DstarApiMatchField* tradeField)
 	char* cTime = buffer;
 
 	std::string strTime = (std::string)cTime;
-	uint32_t uTime = strtoul((strTime.substr(8)).c_str(), NULL, 10);
-	uint32_t uDate = strtoul((strTime.substr(0, 8)).c_str(), NULL, 10);
-	//如果是夜盘时间，并且成交日期等于交易日，说明成交日期是需要修正
-	//因为夜盘是提前的，成交日期必然小于交易日
-	//但是这里只能做一个简单修正了
-	if (uTime >= 210000 && uDate == m_lDate)
+	uint32_t uTime = 0;
+	uint32_t uDate = m_uDate != 0 ? m_uDate : m_lDate;
+	if (strTime.size() >= 14)
 	{
-		uDate = TimeUtils::getNextDate(uDate, -1);
+		uTime = strtoul((strTime.substr(8)).c_str(), NULL, 10);
+		uDate = strtoul((strTime.substr(0, 8)).c_str(), NULL, 10);
+		//如果是夜盘时间，并且成交日期等于交易日，说明成交日期是需要修正
+		//因为夜盘是提前的，成交日期必然小于交易日
+		//但是这里只能做一个简单修正了
+		if (uTime >= 210000 && uDate == m_lDate)
+		{
+			uDate = TimeUtils::getNextDate(uDate, -1);
+		}
+	}
+
+	// Dedup repeated realtime matches by (TradingDay, Exchange, MatchId).
+	const uint32_t dedupDate = m_uDate != 0 ? m_uDate : (uDate != 0 ? uDate : m_lDate);
+	if (isDuplicateTrade(dedupDate, tradeExchg, tradeField->MatchId))
+	{
+		write_log(m_Sink, LL_WARN, "[TraderEsunny] Duplicate match ignored: date={} exchg={} MatchId={} OrderId={}",
+			dedupDate, tradeExchg, matchIdStr, tradeField->OrderId);
+		pRet->release();
+		return NULL;
 	}
 
 	pRet->setTradeDate(uDate);
@@ -604,26 +820,52 @@ WTSTradeInfo* TraderEsunny::makeTradeInfo(const DstarApiMatchField* tradeField)
 
 	pRet->setDirection(dType);
 	pRet->setOffsetType(wrapOffsetType(tradeField->Offset));
-	//OrderId为unsigned long long, 必须%lld(Windows下long=32位会截断)
-	long long val = tradeField->OrderId;
-	char strID[64];
-	sprintf(strID, "%lld", val);
-	pRet->setRefOrder(strID);
-	pRet->setTradeType((WTSTradeType)tradeField->OrderType);
+
+	// Resolve native quote leg FIRST: shared Offer.OrderId may already exist in
+	// m_oidCache for the bid leg, which must never misattribute the sell leg's fill.
+	esunny_quote::QuotePair quotePair;
+	esunny_quote::QuoteLeg quoteLeg;
+	const bool isQuoteLeg = m_quoteState.resolveLeg(
+		static_cast<int64_t>(tradeField->Reference), tradeField->Direct,
+		static_cast<uint64_t>(tradeField->OrderId), quotePair, quoteLeg);
+	if (isQuoteLeg && tradeField->OrderId != 0)
+	{
+		const std::string legOid = fmtUInt64(tradeField->OrderId)
+			+ (tradeField->Direct == DSTAR_API_DIRECT_BUY ? "#B" : "#S");
+		pRet->setRefOrder(legOid.c_str());
+	}
+	else
+	{
+		const std::string oid = fmtUInt64(tradeField->OrderId);
+		pRet->setRefOrder(oid.c_str());
+	}
+
+	// DstarApiOrderTypeType is an ASCII order-type char ('1'..'8'), NOT a WTSTradeType.
+	switch (tradeField->OrderType)
+	{
+	case DSTAR_API_ORDERTYPE_EXECUTE:
+	case DSTAR_API_ORDERTYPE_ABANDON:
+		pRet->setTradeType(WTT_OptionExecution);
+		break;
+	case DSTAR_API_ORDERTYPE_EFP:
+		pRet->setTradeType(WTT_EFPDerived);
+		break;
+	case DSTAR_API_ORDERTYPE_SWAP:
+		pRet->setTradeType(WTT_OTC);
+		break;
+	default:
+		pRet->setTradeType(WTT_Common);
+		break;
+	}
+	// Note: WTSTradeInfo (WTSTradeDef.hpp) has no setPremium field; Premium is not stored.
+
 	double amount = contract->getCommInfo()->getVolScale() * tradeField->MatchQty * pRet->getPrice();
 	pRet->setAmount(amount);
 
-	const char* usertag = m_oidCache.get(StrUtil::trim(pRet->getRefOrder()).c_str());
-	if (strlen(usertag) == 0)
-	{
-		esunny_quote::QuotePair quotePair;
-		esunny_quote::QuoteLeg quoteLeg;
-		if (m_quoteState.resolveLeg(
-			static_cast<int64_t>(tradeField->Reference), tradeField->Direct,
-			static_cast<uint64_t>(tradeField->OrderId), quotePair, quoteLeg))
-			usertag = quoteLeg.userTag.c_str();
-	}
-	if (strlen(usertag))
+	const char* usertag = isQuoteLeg
+		? quoteLeg.userTag.c_str()
+		: m_oidCache.get(StrUtil::trim(pRet->getRefOrder()).c_str());
+	if (usertag != NULL && strlen(usertag) > 0)
 		pRet->setUserTag(usertag);
 
 	return pRet;
@@ -1034,6 +1276,11 @@ void TraderEsunny::OnRspUserLogin(const DstarApiRspLoginField* pRspUserLogin)
 		// 新会话/新交易日重置订单通知去重与委托摘要缓存
 		m_orderTracker.clear();
 		{
+			std::lock_guard<std::mutex> lock(m_tradeDedupMtx);
+			m_tradeSeen.clear();
+			m_tradeFifo.clear();
+		}
+		{
 			std::lock_guard<std::mutex> lock(m_pendingMtx);
 			m_pendingByRef.clear();
 			m_orderIdToRef.clear();
@@ -1344,15 +1591,22 @@ int TraderEsunny::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 	if (quoteContractIdx < 0)
 		return -1;
 
-	// SDK contract for CZCE/SHFE requires equal buy/sell quantities. Reject
-	// locally; quote mode never silently modifies or falls back to orders.
+	// CZCE/SHFE/DCE/GFEX require equal quantities; all venues require integer
+	// U16 quantities (1..65535). Reject locally before registering the pair.
+	const std::string quoteExchange = getExchangeOf(contractCode.c_str());
 	if (!esunny_quote::validateQuoteQuantities(
-		getExchangeOf(contractCode.c_str()),
-		bidEntrust->getVolume(), askEntrust->getVolume()))
+		quoteExchange, bidEntrust->getVolume(), askEntrust->getVolume()))
 	{
 		write_log(m_Sink, LL_ERROR,
-			"[TraderEsunny] Quote rejected: unequal/invalid quantities {} bid={} ask={}",
+			"[TraderEsunny] Quote rejected: invalid/unequal/U16 quantities {} bid={} ask={}",
 			contractCode, bidEntrust->getVolume(), askEntrust->getVolume());
+		return -1;
+	}
+	if (!esunny_quote::validateQuotePrices(bidEntrust->getPrice(), askEntrust->getPrice()))
+	{
+		write_log(m_Sink, LL_ERROR,
+			"[TraderEsunny] Quote rejected: invalid prices {} bid={} ask={}",
+			contractCode, bidEntrust->getPrice(), askEntrust->getPrice());
 		return -1;
 	}
 
@@ -1369,7 +1623,7 @@ int TraderEsunny::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 	pair.clientReqId = client_reqid + 1;
 	pair.entrustId = bidEntrust->getEntrustID();
 	pair.code = contractCode;
-	pair.exchange = getExchangeOf(contractCode.c_str());
+	pair.exchange = quoteExchange;
 	pair.buy.direct = esunny_quote::DIRECT_BUY;
 	pair.buy.direction = bidEntrust->getDirection();
 	pair.buy.offset = bidEntrust->getOffsetType();
@@ -1658,52 +1912,8 @@ void TraderEsunny::OnRspPosition(const DstarApiPositionField* pPosition)
 
 void TraderEsunny::OnRspOffer(const DstarApiOfferField* pOffer)
 {
-	// Query/snapshot reports share the same classification as OnRtnOffer. State
-	// deduplicates insert/cancel errors across both channels.
-	if (pOffer == NULL)
-		return;
-
-	const int64_t reference = static_cast<int64_t>(pOffer->Reference);
-	const uint64_t orderId = static_cast<uint64_t>(pOffer->OrderId);
-	esunny_quote::OfferStatus status = esunny_quote::OfferStatus::Live;
-	switch (pOffer->OrderState) {
-	case DSTAR_API_STATUS_FILL: status = esunny_quote::OfferStatus::Filled; break;
-	case DSTAR_API_STATUS_FAIL: status = esunny_quote::OfferStatus::Failed; break;
-	case DSTAR_API_STATUS_DELETE:
-	case DSTAR_API_STATUS_LEFTDELETE:
-	case DSTAR_API_STATUS_SYSDELETE:
-		status = esunny_quote::OfferStatus::Canceled; break;
-	default: break;
-	}
-
-	const auto event = m_quoteState.onOffer(reference, orderId, pOffer->ErrCode,
-		status, pOffer->BuyMatchQty, pOffer->SellMatchQty);
-	esunny_quote::QuotePairSnapshot snapshot;
-	if (!m_quoteState.snapshot(reference, snapshot))
-		return;
-
-	if (event.kind == esunny_quote::QuoteEventKind::InsertRejected)
-	{
-		const std::string message = "Esunny quote insert rejected: ErrCode=" +
-			std::to_string(pOffer->ErrCode);
-		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
-		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
-	}
-
-	WTSContractInfo* contract = m_bdMgr->getContract(
-		snapshot.definition.code.c_str(), snapshot.definition.exchange.c_str());
-	if (contract != NULL && m_Sink != NULL)
-	{
-		WTSEntrust* quote = WTSEntrust::create(contract->getCode(),
-			pOffer->BuyMatchQty + pOffer->SellMatchQty, pOffer->BuyPrice,
-			contract->getExchg());
-		quote->setContractInfo(contract);
-		quote->setOrderFlag(WOF_QUOTE);
-		quote->setUserTag(snapshot.definition.buy.userTag.c_str());
-		quote->setEntrustID(snapshot.definition.entrustId.c_str());
-		m_Sink->onPushQuote(quote);
-		quote->release();
-	}
+	// Snapshot reports cache IDs/matches and unseen terminals, never new rejects.
+	handleQuoteOffer(pOffer, esunny_quote::OfferEventSource::Snapshot);
 }
 
 ///成交响应
@@ -1778,7 +1988,7 @@ void TraderEsunny::OnRspOfferInsert(const DstarApiRspOfferInsertField* pOfferIns
 		return;
 
 	esunny_quote::QuotePairSnapshot snapshot;
-	if (!m_quoteState.snapshot(reference, snapshot))
+	if (!m_quoteState.snapshot(event.reference, snapshot))
 		return;
 	const std::string message = "Esunny quote insert rejected: ErrCode=" +
 		std::to_string(pOfferInsert->ErrCode);
@@ -1808,17 +2018,16 @@ void TraderEsunny::OnRspOrderDelete(const DstarApiRspOrderDeleteField* pOrderDel
 	if (pOrderDelete->ErrCode == 0)
 		return;
 
-	// quote 腿的撤单被拒：保持既有 onTraderError 行为不变（quote 路径本方案不动）
+	// quote 腿的撤单被拒：补传带代表腿 userTag / entrustId / orderId 的 action。
+	// 过期 ClientReqId 的迟到应答(kind == Normal)不上抛，避免误清新在途撤单闩锁。
 	if (deleteEvent.kind != esunny_quote::QuoteEventKind::Unknown)
 	{
-		if (m_Sink)
+		esunny_quote::QuotePairSnapshot snapshot;
+		if (deleteEvent.reportCancelReject && m_Sink
+			&& m_quoteState.snapshot(deleteEvent.reference, snapshot))
 		{
-			char msg[128];
-			snprintf(msg, sizeof(msg), "OrderDelete rejected, ErrCode:%u, OrderId:%llu",
-				(unsigned)pOrderDelete->ErrCode, (unsigned long long)pOrderDelete->OrderId);
-			WTSError* err = makeErrorInfo(WEC_ORDERCANCEL, msg);
-			m_Sink->onTraderError(err);
-			err->release();
+			reportQuoteCancelReject(snapshot, static_cast<uint64_t>(pOrderDelete->OrderId),
+				pOrderDelete->ErrCode, "OnRspOrderDelete");
 		}
 		return;
 	}
@@ -1869,9 +2078,9 @@ void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 	if (pOrder == NULL)
 		return;
 
-	// Native quote child attribution. Actual fills remain in Match callbacks.
-	esunny_quote::QuoteEventKind childEventKind = esunny_quote::QuoteEventKind::Unknown;
-	esunny_quote::QuoteLeg quoteLeg;
+	// Native quote child attribution. Quote children are classified by
+	// EsunnyQuoteState (never m_orderTracker, which is keyed by shared OrderId)
+	// and normalized into synthesized per-leg WTSOrderInfo via dispatchQuoteEvent.
 	{
 		esunny_quote::OfferStatus childStatus = esunny_quote::OfferStatus::Live;
 		switch (pOrder->OrderState) {
@@ -1883,27 +2092,20 @@ void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 			childStatus = esunny_quote::OfferStatus::Canceled; break;
 		default: break;
 		}
-		esunny_quote::QuotePair quotePair;
 		const auto childEvent = m_quoteState.onOrderNotification(
 			static_cast<int64_t>(pOrder->Reference), pOrder->Direct,
-			static_cast<uint64_t>(pOrder->OrderId), pOrder->ErrCode, childStatus);
-		childEventKind = childEvent.kind;
-		if (childEventKind != esunny_quote::QuoteEventKind::Unknown)
-			m_quoteState.resolveLeg(static_cast<int64_t>(pOrder->Reference), pOrder->Direct,
-				static_cast<uint64_t>(pOrder->OrderId), quotePair, quoteLeg);
-
-		if (childEvent.kind == esunny_quote::QuoteEventKind::InsertRejected)
+			static_cast<uint64_t>(pOrder->OrderId), pOrder->ErrCode, childStatus,
+			static_cast<double>(pOrder->MatchQty));
+		if (childEvent.kind != esunny_quote::QuoteEventKind::Unknown)
 		{
+			write_log(m_Sink, LL_DEBUG,
+				"[TraderEsunny] OnRtnOrder quote child id={} ref={} dir={} state={} err={} match={}",
+				pOrder->OrderId, pOrder->Reference, pOrder->Direct,
+				pOrder->OrderState, pOrder->ErrCode, pOrder->MatchQty);
 			esunny_quote::QuotePairSnapshot snapshot;
 			if (m_quoteState.snapshot(childEvent.reference, snapshot))
-			{
-				const std::string message = "Esunny quote child rejected: ErrCode=" +
-					std::to_string(pOrder->ErrCode);
-				// One child FAIL confirms the pair insert failed. Notify BOTH
-				// legs exactly once; otherwise OQM could freeze on a sibling.
-				notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
-				notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
-			}
+				dispatchQuoteEvent(childEvent, snapshot, pOrder->OrderState, pOrder->ErrCode);
+			return;
 		}
 	}
 
@@ -1918,8 +2120,7 @@ void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 
 	char eid[64] = { 0 };
 	generateEntrustID(eid, m_accountIndex, m_udpAuthCode, (uint32_t)pOrder->Reference);
-	const char* usertag = (childEventKind != esunny_quote::QuoteEventKind::Unknown)
-		? quoteLeg.userTag.c_str() : m_eidCache.get(eid);
+	const char* usertag = m_eidCache.get(eid);
 	if (usertag == NULL || strlen(usertag) == 0)
 	{
 		char oidBuf[64];
@@ -1963,7 +2164,7 @@ void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 	}
 
 	// 1) 仅 OrderState == FAIL('8') 才是真正的下单被拒; B/C/D/7 带 ErrCode(如 81004) 绝不报下单失败
-	if (decision.notifyInsertFail && childEventKind != esunny_quote::QuoteEventKind::InsertRejected)
+	if (decision.notifyInsertFail)
 	{
 		WTSEntrust* entrust = makeEntrust(pOrder);
 		if (entrust != nullptr)
@@ -1987,8 +2188,7 @@ void TraderEsunny::OnRtnOrder(const DstarApiOrderField* pOrder)
 		action->setEntrustID(eid);
 		if (usertag != NULL && strlen(usertag) > 0)
 			action->setUserTag(usertag);
-		reportCancelReject(action, pOrder->ErrCode, "OnRtnOrder",
-			childEventKind != esunny_quote::QuoteEventKind::Unknown);
+		reportCancelReject(action, pOrder->ErrCode, "OnRtnOrder", false);
 		action->release();
 	}
 
@@ -2028,58 +2228,8 @@ void TraderEsunny::OnRtnCashInOut(const DstarApiCashInOutField* pCashInOut)
 ///报价通知 (撤单失败时返回报价通知,报价状态不变,包含撤单失败的错误码)
 void TraderEsunny::OnRtnOffer(const DstarApiOfferField* pOffer)
 {
-	if (pOffer == NULL)
-		return;
-
-	const int64_t reference = static_cast<int64_t>(pOffer->Reference);
-	const uint64_t orderId = static_cast<uint64_t>(pOffer->OrderId);
-	esunny_quote::OfferStatus status = esunny_quote::OfferStatus::Live;
-	switch (pOffer->OrderState) {
-	case DSTAR_API_STATUS_FILL: status = esunny_quote::OfferStatus::Filled; break;
-	case DSTAR_API_STATUS_FAIL: status = esunny_quote::OfferStatus::Failed; break;
-	case DSTAR_API_STATUS_DELETE:
-	case DSTAR_API_STATUS_LEFTDELETE:
-	case DSTAR_API_STATUS_SYSDELETE:
-		status = esunny_quote::OfferStatus::Canceled; break;
-	default: break;
-	}
-
-	const auto event = m_quoteState.onOffer(reference, orderId, pOffer->ErrCode,
-		status, pOffer->BuyMatchQty, pOffer->SellMatchQty);
-
-	esunny_quote::QuotePairSnapshot snapshot;
-	const bool known = m_quoteState.snapshot(reference, snapshot);
-	if (!known)
-		return;
-
-	// Cancel failure is reported on a Live/Offer with an error code. It must
-	// preserve the quote and never become an insert rejection.
-	if (event.kind == esunny_quote::QuoteEventKind::InsertRejected)
-	{
-		const std::string message = "Esunny quote insert rejected: ErrCode=" +
-			std::to_string(pOffer->ErrCode);
-		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_BUY, message.c_str());
-		notifyQuoteLegReject(snapshot, esunny_quote::DIRECT_SELL, message.c_str());
-		return;
-	}
-
-	// Status/diagnostic push only. BuyMatchQty/SellMatchQty are cumulative
-	// pair state and are NOT synthesized into fills; actual fills stay in
-	// OnRspMatch/OnRtnMatch.
-	WTSContractInfo* contract = m_bdMgr->getContract(
-		snapshot.definition.code.c_str(), snapshot.definition.exchange.c_str());
-	if (contract != NULL && m_Sink != NULL)
-	{
-		WTSEntrust* quote = WTSEntrust::create(contract->getCode(),
-			pOffer->BuyMatchQty + pOffer->SellMatchQty, pOffer->BuyPrice,
-			contract->getExchg());
-		quote->setContractInfo(contract);
-		quote->setOrderFlag(WOF_QUOTE);
-		quote->setUserTag(snapshot.definition.buy.userTag.c_str());
-		quote->setEntrustID(snapshot.definition.entrustId.c_str());
-		m_Sink->onPushQuote(quote);
-		quote->release();
-	}
+	// Realtime merged quote notification: synthesizes per-leg WTSOrderInfo.
+	handleQuoteOffer(pOffer, esunny_quote::OfferEventSource::Realtime);
 }
 
 ///询价通知
