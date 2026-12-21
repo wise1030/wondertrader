@@ -915,6 +915,28 @@ bool HftMocker::stra_cancel_quote(uint32_t localid)
 	return stra_cancel(localid);
 }
 
+std::pair<uint32_t, uint32_t> HftMocker::stra_quote_rfq(const char* stdCode, double bidPrice, double bidQty,
+	double askPrice, double askQty, const char* rfqId, const char* userTag)
+{
+	// P3: 原生 RFQ pair Mock——校验询价号与双边价量，记录 pairKey→rfqId 关联；
+	// 任一腿失败整对回滚，不退化为无关联单腿。既有 stra_quote 回放路径保持不变。
+	if (rfqId == NULL || rfqId[0] == '\0' || strlen(rfqId) >= 64)
+		return {0, 0};
+	if (!(bidPrice > 0) || !(askPrice > 0) || !(bidPrice < askPrice) || !(bidQty > 0) || !(askQty > 0))
+		return {0, 0};
+
+	const auto ids = stra_quote(stdCode, bidPrice, bidQty, askPrice, askQty, userTag);
+	if (ids.first == 0 || ids.second == 0)
+	{
+		if (ids.first != 0) stra_cancel(ids.first);
+		if (ids.second != 0) stra_cancel(ids.second);
+		return {0, 0};
+	}
+	_rfq_pair_ids[ids.first] = rfqId;
+	_rfq_pair_ids[ids.second] = rfqId;
+	return ids;
+}
+
 WTSCommodityInfo* HftMocker::stra_get_comminfo(const char* stdCode)
 {
 	return _replayer->get_commodity_info(stdCode);

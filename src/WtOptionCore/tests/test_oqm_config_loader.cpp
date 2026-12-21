@@ -276,6 +276,40 @@ static void test_future_legacy_never_quote()
     }
 }
 
+static void test_rfq_config_gate()
+{
+    std::printf("=== P3: RFQ config gate ===\n");
+    {
+        WTSVariant* n = WTSVariant::createObject();
+        n->append("quoting_mode", "buy_sell");
+        n->append("enable_rfq_response", true);
+        ParseDiagnostics d;
+        auto cfg = parseOqmConfig(n, false, d);
+        check(d.unknownKeys == 0, "RFQ keys registered in schema");
+        check(!cfg.enable_rfq_response, "buy_sell forces enable_rfq_response OFF");
+        check(!d.warnings.empty(), "buy_sell + enable_rfq_response=true warns");
+        n->release();
+    }
+    {
+        WTSVariant* n = WTSVariant::createObject();
+        n->append("quoting_mode", "quote");
+        n->append("enable_rfq_response", true);
+        n->append("rfq_pair_counts_as_continuous", true);
+        n->append("rfq_max_inflight_replaces", 6u);
+        n->append("rfq_max_responses_per_sec", 5u);
+        n->append("rfq_response_window_ms", 4000.0);
+        n->append("rfq_warn_ms", 1500.0);
+        ParseDiagnostics d;
+        auto cfg = parseOqmConfig(n, false, d);
+        check(d.unknownKeys == 0 && cfg.enable_rfq_response && cfg.rfq_pair_counts_as_continuous,
+              "quote mode enables RFQ response and pair reuse flag");
+        check(cfg.rfq_max_inflight_replaces == 6 && cfg.rfq_max_responses_per_sec == 5
+              && cfg.rfq_response_window_ms == 4000.0 && cfg.rfq_warn_ms == 1500.0,
+              "RFQ rate/window fields parsed");
+        n->release();
+    }
+}
+
 int main() {
     test_no_keys_safe_default();
     test_future_legacy_never_quote();
@@ -285,6 +319,7 @@ int main() {
     test_quote_pair_constraint();
     test_full_field_golden();
     test_unknown_key_reported();
+    test_rfq_config_gate();
     if (g_failures == 0) {
         std::printf("ALL OQM CONFIG LOADER TESTS PASSED\n");
         return 0;

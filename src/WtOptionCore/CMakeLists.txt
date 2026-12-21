@@ -150,6 +150,7 @@ set(OPTION_CORE_HEADERS
     data/OptionGrid.h
     trading/OptionTradingGrid.h
     quote/OptionQuoteManager.h
+    quote/OptionRfqLedger.h
     data/IOptionGrid.h
     data/IOptionGridListener.h
     pricing/IOptionPricer.h

@@ -148,6 +148,14 @@ OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::mak
     return ev;
 }
 
+OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::make_rfq(const wtp::WTSRfqInfo& r) {
+    AsyncEvent ev;
+    ev.type = Rfq;
+    ev.rfq = std::make_shared<wtp::WTSRfqInfo>(r);
+    ev.setCode(r.stdCode);
+    return ev;
+}
+
 OptionAsyncEventProcessor::AsyncEvent OptionAsyncEventProcessor::AsyncEvent::make_control() {
     AsyncEvent ev;
     ev.type = Custom;
@@ -207,6 +215,13 @@ void OptionAsyncEventProcessor::stop()
         std::lock_guard<std::mutex> lock(_trader_mtx);
         remaining.swap(_trader_queue);
         _trader_count.store(0, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lock(_rfq_mtx);
+        remaining.insert(remaining.end(), std::make_move_iterator(_rfq_queue.begin()),
+                         std::make_move_iterator(_rfq_queue.end()));
+        _rfq_queue.clear();
+        _rfq_count.store(0, std::memory_order_release);
     }
     {
         std::lock_guard<std::mutex> lock(_md_overflow_mtx);
@@ -392,6 +407,33 @@ bool OptionAsyncEventProcessor::enqueue_channel(bool isReady)
     return enqueue_trader_event(AsyncEvent::make_channel(isReady));
 }
 
+bool OptionAsyncEventProcessor::enqueue_rfq(const wtp::WTSRfqInfo& rfq)
+{
+    if (!_worker_running.load(std::memory_order_acquire)) return false;
+    {
+        std::lock_guard<std::mutex> lock(_rfq_mtx);
+        if (_rfq_queue.size() >= kMaxRfqQueue) {
+            _rfq_drops.fetch_add(1, std::memory_order_relaxed);
+            static std::atomic<uint64_t> s_lastWarnMs{0};
+            const uint64_t now = TimeUtils::getLocalTimeNow();
+            uint64_t prev = s_lastWarnMs.load(std::memory_order_relaxed);
+            if ((now > prev + 5000 || now < prev) &&
+                s_lastWarnMs.compare_exchange_strong(prev, now)) {
+                WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                    "AEP RFQ queue full ({}), RFQ dropped and audited (total drops={})",
+                    kMaxRfqQueue, _rfq_drops.load(std::memory_order_relaxed));
+            }
+            return false;
+        }
+        _rfq_queue.push_back(AsyncEvent::make_rfq(rfq));
+        _rfq_count.fetch_add(1, std::memory_order_release);
+    }
+    _total_events.fetch_add(1, std::memory_order_relaxed);
+    _worker_cv.notify_one();
+    if (_inline) drainInline();
+    return true;
+}
+
 void OptionAsyncEventProcessor::enqueue_control()
 {
     enqueue_trader_event(AsyncEvent::make_control());
@@ -432,7 +474,8 @@ void OptionAsyncEventProcessor::worker_loop()
             _worker_cv.wait_for(lock, std::chrono::microseconds(100), [this]() {
                 return !_worker_running.load(std::memory_order_acquire)
                     || !_md_queue.empty()
-                    || _trader_count.load(std::memory_order_acquire) > 0;
+                    || _trader_count.load(std::memory_order_acquire) > 0
+                    || _rfq_count.load(std::memory_order_acquire) > 0;
             });
         }
         if (!_worker_running) break;
@@ -459,6 +502,20 @@ void OptionAsyncEventProcessor::worker_loop()
                     break;
                 }
                 events.push_back(std::move(trader_batch[firstUnprocessed]));
+            }
+        }
+
+        // 1b. Drain bounded RFQ queue with its own small quota (FIFO preserved).
+        if (events.size() < kTraderBatchQuota && _rfq_count.load(std::memory_order_acquire) > 0) {
+            std::lock_guard<std::mutex> lock(_rfq_mtx);
+            size_t consumed = 0;
+            for (; consumed < _rfq_queue.size() && events.size() < kTraderBatchQuota; ++consumed) {
+                if (consumed >= kRfqBatchQuota) break;
+                events.push_back(std::move(_rfq_queue[consumed]));
+            }
+            if (consumed > 0) {
+                _rfq_queue.erase(_rfq_queue.begin(), _rfq_queue.begin() + consumed);
+                _rfq_count.store(_rfq_queue.size(), std::memory_order_release);
             }
         }
 
@@ -503,6 +560,10 @@ void OptionAsyncEventProcessor::worker_loop()
         {
             std::lock_guard<std::mutex> lock(_trader_mtx);
             queue_size += _trader_queue.size();
+        }
+        {
+            std::lock_guard<std::mutex> lock(_rfq_mtx);
+            queue_size += _rfq_queue.size();
         }
         if (queue_size > 3200) {
             uint64_t now = TimeUtils::getLocalTimeNow();
@@ -554,6 +615,13 @@ void OptionAsyncEventProcessor::drainInline()
             _trader_count.store(0, std::memory_order_release);
         }
         {
+            std::lock_guard<std::mutex> lock(_rfq_mtx);
+            events.insert(events.end(), std::make_move_iterator(_rfq_queue.begin()),
+                          std::make_move_iterator(_rfq_queue.end()));
+            _rfq_queue.clear();
+            _rfq_count.store(0, std::memory_order_release);
+        }
+        {
             std::lock_guard<std::mutex> lock(_md_overflow_mtx);
             for (auto& ev : _md_overflow) events.push_back(std::move(ev));
             _md_overflow.clear();
@@ -591,6 +659,7 @@ void OptionAsyncEventProcessor::dispatchEvents(std::vector<AsyncEvent>& events)
                 case AsyncEvent::Order:
                 case AsyncEvent::Entrust:
                 case AsyncEvent::CancelReject:
+                case AsyncEvent::Rfq:
                     bk_trader.push_back(&ev);
                     break;
                 case AsyncEvent::Timer:
@@ -628,6 +697,9 @@ void OptionAsyncEventProcessor::dispatchEvents(std::vector<AsyncEvent>& events)
                     break;
                 case AsyncEvent::CancelReject:
                     if (_cbs.on_cancel_reject) _cbs.on_cancel_reject(ev->cancelReject.localid, ev->cancelReject.type);
+                    break;
+                case AsyncEvent::Rfq:
+                    if (_cbs.on_rfq && ev->rfq) _cbs.on_rfq(*ev->rfq);
                     break;
                 default: break;
             }

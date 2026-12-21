@@ -107,6 +107,8 @@ public:
 														double askPrice, double askQty, const char* userTag = "") override;
 
 	virtual bool stra_cancel_quote(uint32_t localid) override;
+	virtual std::pair<uint32_t, uint32_t> stra_quote_rfq(const char* stdCode, double bidPrice, double bidQty,
+		double askPrice, double askQty, const char* rfqId, const char* userTag = "") override;
 
 	virtual WTSCommodityInfo* stra_get_comminfo(const char* stdCode) override;
 
@@ -203,6 +205,7 @@ private:
 
 	typedef wt_hashmap<std::string, double> PriceMap;
 	PriceMap		_price_map;
+	wt_hashmap<uint32_t, std::string>	_rfq_pair_ids;	// P3: RFQ 回应腿 localid → rfqId 关联
 
 
 	typedef struct _StraFactInfo

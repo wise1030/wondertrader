@@ -24,10 +24,12 @@
 #include <string>
 #include <string_view>
 #include <functional>
+#include <memory>
 
 #include <boost/lockfree/spsc_queue.hpp>
 
 #include "WTSMarcos.h"
+#include "WTSRfqDef.hpp"
 
 namespace wtp { class WTSTickData; class IHftStraCtx; }
 using wtp::WTSTickData;
@@ -89,6 +91,8 @@ struct AsyncCallbacks {
     /// rejectType 取 wtp::WTSCancelRejectType 的值（0=ALREADY_TERMINAL /
     /// 1=REJECTED_LIVE / 2=UNKNOWN），由适配器按自身订单缓存判定，柜台无关。
     std::function<void(uint32_t localid, int32_t rejectType)> on_cancel_reject;
+    /// P3: RFQ 询价（独立有界队列，worker 线程消费）
+    std::function<void(const wtp::WTSRfqInfo&)> on_rfq;
     std::function<void()> on_batch_complete;
 };
 
@@ -145,6 +149,10 @@ public:
     bool enqueue_entrust(uint32_t localid, bool success, bool permanent = false);
     /// 阶段3（2026-12-20）：撤单被拒（trader 线程）。控制类事件，永不丢弃。
     bool enqueue_cancel_reject(uint32_t localid, int32_t rejectType);
+    /// P3: RFQ 独立有界队列（容量 4096，每批配额 64）。队列满时计数并节流告警，返回 false，
+    /// 绝不复用无界绕过的 isControl 通道导致内存无界增长。
+    bool enqueue_rfq(const wtp::WTSRfqInfo& rfq);
+    uint64_t rfqDrops() const { return _rfq_drops.load(std::memory_order_relaxed); }
     /// Reliable worker wakeup for hot control commands.  Unlike MD ticks this
     /// event must not be coalesced or dropped; it only drives on_batch_complete.
     void enqueue_control();
@@ -166,7 +174,7 @@ public:
 public:
     // AsyncEvent is public so factory methods can be defined in .cpp
     struct AsyncEvent {
-        enum Type { Tick, Timer, Trade, Order, Session, Position, Channel, Entrust, CancelReject, Custom } type;
+        enum Type { Tick, Timer, Trade, Order, Session, Position, Channel, Entrust, CancelReject, Rfq, Custom } type;
         uint32_t optId;
 
         TickData tick;
@@ -178,6 +186,8 @@ public:
         struct { bool isReady; } channel;
         struct { uint32_t localid; bool success; bool permanent; } entrust;
         struct { uint32_t localid; int32_t type; } cancelReject;
+        // P3: shared_ptr 避免 184B 载荷膨胀所有 Tick/Trade 事件（worker 超限重排为 O(N²) 搬移）
+        std::shared_ptr<wtp::WTSRfqInfo> rfq;
         char code[32];
 
         AsyncEvent() : type(Custom), optId(UINT32_MAX) { code[0] = '\0'; }
@@ -200,6 +210,7 @@ public:
     static AsyncEvent make_channel(bool isReady);
         static AsyncEvent make_entrust(uint32_t localid, bool success, bool permanent);
         static AsyncEvent make_cancel_reject(uint32_t localid, int32_t rejectType);
+        static AsyncEvent make_rfq(const wtp::WTSRfqInfo& r);
         static AsyncEvent make_control();
     };
 
@@ -231,6 +242,14 @@ public:
     // Atomic mirror of _trader_queue.size(), updated while holding _trader_mtx.
     // The CV predicate reads this counter instead of touching the vector.
     std::atomic<size_t> _trader_count{0};
+
+    // P3: RFQ 独立有界队列（多生产者安全；不复用 isControl 无界绕过）
+    static constexpr size_t kMaxRfqQueue = 4096;
+    static constexpr size_t kRfqBatchQuota = 64;
+    std::mutex _rfq_mtx;
+    std::vector<AsyncEvent> _rfq_queue;
+    std::atomic<size_t> _rfq_count{0};
+    std::atomic<uint64_t> _rfq_drops{0};
 
     // Inline (backtest) mode — no worker thread, synchronous drain.
     bool _inline = false;

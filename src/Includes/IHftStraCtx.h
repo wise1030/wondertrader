@@ -213,6 +213,14 @@ public:
 	 */
 	virtual bool	stra_is_quote_cancel_in_flight(uint32_t localid) { return false; }
 
+	/*
+	 *	询价回应双边报价（2026-12-21 P3，尾置 additive）
+	 *	@rfqId		柜台原始询价号（CTP ForQuoteSysID / Esunny EnquiryNo）
+	 *	@return		std::pair<bidOrderId, askOrderId>；不支持或失败返回 {0, 0}
+	 */
+	virtual std::pair<uint32_t, uint32_t> stra_quote_rfq(const char* stdCode, double bidPrice, double bidQty,
+		double askPrice, double askQty, const char* rfqId, const char* userTag = "") { return {0, 0}; }
+
 protected:
 	std::string _name;
 };

@@ -35,7 +35,8 @@ struct Harness {
     CancelSweepResult sweep;
     std::vector<std::pair<double, uint32_t>> closes;
 
-    explicit Harness(bool quoteMode = true) : om("SHFE.cu2701.C.94000", makeCfg(quoteMode)) {
+    explicit Harness(bool quoteMode = true, bool rfqEnabled = false)
+        : om("SHFE.cu2701.C.94000", makeCfg(quoteMode, rfqEnabled)) {
         om.setGetTimeFn([this]() { return now; });
         om.setActive(true);
         om.setSendQuoteFn([this](double, uint32_t, double, uint32_t) {
@@ -55,11 +56,12 @@ struct Harness {
         om.setCancelAllFn([this]() { return sweep; });
     }
 
-    static OptionQuoteManager::Config makeCfg(bool quoteMode) {
+    static OptionQuoteManager::Config makeCfg(bool quoteMode, bool rfqEnabled = false) {
         OptionQuoteManager::Config cfg;
         cfg.quote_style = quoteMode ? OptionQuoteManager::Config::QS_PAIRED
                                     : OptionQuoteManager::Config::QS_BUYSELL;
         cfg.enable_quote_api = quoteMode;
+        cfg.enable_rfq_response = rfqEnabled;
         cfg.max_side_orders = 1;
         cfg.avoid_trade = false;
         cfg.wait_for_cancels = false;
@@ -255,6 +257,106 @@ void testAlreadyPendingConvergesToCancelStuck()
     CHECK(!h.om.isCancelStuck());
 }
 
+void testRfqResponseArbitration()
+{
+    std::printf("=== P3: OQM embedded RFQ arbitration ===\n");
+    const std::string key1 = "20261221|SHFE.cu2701.C.94000|RFQ-1";
+    {
+        // buy_sell 模式职责隔离：即使误开开关也不接受 RFQ 入队
+        Harness bs(false, true);
+        CHECK(!bs.om.submitRfq(key1, "RFQ-1", 100.0));
+    }
+    {
+        Harness h(true, true);
+        int rfqCalls = 0;
+        std::string lastRfqId;
+        std::vector<std::pair<std::string, RfqState>> states;
+        h.om.setSendRfqQuoteFn([&](double, uint32_t, double, uint32_t, const std::string& id) {
+            ++rfqCalls;
+            lastRfqId = id;
+            return std::make_pair(2000u, 2001u);
+        });
+        h.om.setRfqStateNotifyFn([&](const std::string& k, RfqState st, uint32_t, uint32_t, const char*) {
+            states.emplace_back(k, st);
+        });
+
+        // 先挂连续 pair（1000/1001）
+        const auto mkt = Harness::market(1900, 2, 1910, 2);
+        CHECK(h.om.updateOrders(mkt) == 1);
+        CHECK(h.quoteCalls == 1);
+        CHECK(h.om.submitRfq(key1, "RFQ-1", h.now));
+        CHECK(!h.om.submitRfq(key1, "RFQ-1", h.now));   // 同合约同键幂等
+
+        // 旧连续 pair 未终态前只撤不叠
+        h.sweep.requestCount = 1;
+        h.sweep.sentLocalIds = {1000, 1001};
+        h.om.updateOrders(mkt);
+        CHECK(rfqCalls == 0);
+        h.om.onOrderStatusChange(1000, true, 2, 2, 1900, true);
+        h.om.onOrderStatusChange(1001, false, 2, 2, 1910, true);
+
+        // 安全终态后发出带 RFQ-1 的回应 pair，且不走连续 sendQuote
+        h.om.updateOrders(mkt);
+        CHECK(rfqCalls == 1);
+        CHECK(lastRfqId == "RFQ-1");
+        CHECK(h.quoteCalls == 1);
+        CHECK(h.om.hasActiveRfqPair());
+        CHECK(!states.empty() && states.back().second == RfqState::Quoted);
+
+        // 回应窗口内目标偏离：撤旧 RFQ pair，终态后回落连续报价
+        h.sweep.requestCount = 1;
+        h.sweep.sentLocalIds = {2000, 2001};
+        h.now += 1.0;
+        h.om.updateOrders(Harness::market(1905, 2, 1915, 2));
+        CHECK(h.om.hasActiveRfqPair());   // 仅发撤单，未收真实终态前仍保守视为活跃阻塞
+        h.om.onOrderStatusChange(2000, true, 2, 2, 1900, true);
+        h.om.onOrderStatusChange(2001, false, 2, 2, 1910, true);
+        CHECK(!h.om.hasActiveRfqPair());  // 双腿真实终态后才清除活跃 RFQ pair
+        bool sawCanceled = false;
+        for (const auto& s : states) if (s.first == key1 && s.second == RfqState::Canceled) sawCanceled = true;
+        CHECK(sawCanceled);
+        h.om.updateOrders(Harness::market(1905, 2, 1915, 2));
+        CHECK(h.quoteCalls == 2);
+    }
+    {
+        // 过期禁发 + 风控拦截禁发 + 连续义务复用
+        Harness h(true, true);
+        int rfqCalls = 0;
+        std::vector<RfqState> states;
+        h.om.setSendRfqQuoteFn([&](double, uint32_t, double, uint32_t, const std::string&) {
+            ++rfqCalls;
+            return std::make_pair(2000u, 2001u);
+        });
+        h.om.setRfqStateNotifyFn([&](const std::string&, RfqState st, uint32_t, uint32_t, const char*) {
+            states.push_back(st);
+        });
+        CHECK(h.om.submitRfq(key1, "RFQ-1", h.now));
+        h.now += 6.0;   // > 5s 默认回应窗口
+        h.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(rfqCalls == 0);
+        CHECK(!states.empty() && states.back() == RfqState::Expired);
+
+        // 风控拦截（cautious_flipping：持多 2，卖 2 不翻转；max_position=2 时 potentialPos 超限）
+        Harness risk(true, true);
+        risk.om.setSendRfqQuoteFn([&](double, uint32_t, double, uint32_t, const std::string&) {
+            ++rfqCalls;
+            return std::make_pair(2000u, 2001u);
+        });
+        risk.om.setRfqStateNotifyFn([&](const std::string&, RfqState st, uint32_t, uint32_t, const char*) {
+            states.push_back(st);
+        });
+        risk.om.setPosition(2);
+        // max_position 默认 50，通过 preTradeCheck 拒绝卖腿触发 blockAsk
+        risk.om.setPreTradeCheckFn([](const std::string&, bool isBuy, double, uint32_t, int32_t, std::string&) {
+            return isBuy;
+        });
+        CHECK(risk.om.submitRfq("k-risk", "RFQ-R", risk.now));
+        risk.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(rfqCalls == 0);
+        CHECK(states.back() == RfqState::BlockedByRisk);
+    }
+}
+
 void testLateFillAlwaysAccounted()
 {
     std::printf("=== late fill on a terminal old leg remains accounted ===\n");
@@ -290,6 +392,7 @@ int main()
     testCloseOnlyWaitsForAllState();
     testCancelAttemptRetry();
     testAlreadyPendingConvergesToCancelStuck();
+    testRfqResponseArbitration();
     testLateFillAlwaysAccounted();
     testQuoteSendFailureNoFallback();
 

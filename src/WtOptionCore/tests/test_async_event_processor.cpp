@@ -414,6 +414,85 @@ void test_cancel_reject_delivered_as_control_event() {
     std::cout << "  PASS" << std::endl;
 }
 
+#include "quote/OptionRfqLedger.h"
+
+void test_rfq_bounded_queue_and_ledger() {
+    std::cout << "=== test_rfq_bounded_queue_and_ledger ===" << std::endl;
+    {
+        OptionAsyncEventProcessor proc;
+        std::atomic<uint64_t> received{0};
+        std::atomic<bool> blockWorker{true};
+        AsyncCallbacks cbs;
+        cbs.on_rfq = [&](const wtp::WTSRfqInfo&) {
+            while (blockWorker.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            received.fetch_add(1);
+        };
+        proc.setCallbacks(cbs);
+        proc.start();
+
+        // 首条事件占住 worker，确保后续 4096 条确定性地填满有界队列
+        wtp::WTSRfqInfo first{};
+        std::snprintf(first.rfqId, sizeof(first.rfqId), "RFQ-FIRST");
+        std::snprintf(first.stdCode, sizeof(first.stdCode), "SHFE.cu2701C70000");
+        ASSERT_TRUE(proc.enqueue_rfq(first));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        int accepted = 0;
+        for (int i = 0; i < 4100; ++i) {
+            wtp::WTSRfqInfo r{};
+            std::snprintf(r.rfqId, sizeof(r.rfqId), "RFQ-%d", i);
+            std::snprintf(r.stdCode, sizeof(r.stdCode), "SHFE.cu2701C70000");
+            if (proc.enqueue_rfq(r)) ++accepted;
+        }
+        ASSERT_EQ(accepted, 4096);
+        ASSERT_EQ(proc.rfqDrops(), 4u);   // 超出 4096 部分显式计数，绝不进入无界队列
+        blockWorker = false;
+        proc.stop();                      // stop 排空剩余 RFQ
+        ASSERT_EQ(received.load(), 4097u);
+    }
+    {
+        OptionRfqLedger ledger;
+        wtp::WTSRfqInfo r{};
+        std::snprintf(r.rfqId, sizeof(r.rfqId), "RFQ-SAME");
+        std::snprintf(r.stdCode, sizeof(r.stdCode), "SHFE.cu2701C70000");
+        std::string key;
+        bool overflow = false;
+        ASSERT_TRUE(ledger.onReceived(r, 20261221, 1000, &key, &overflow));
+        ASSERT_TRUE(!ledger.onReceived(r, 20261221, 1001, &key, &overflow));   // 同键幂等
+        ASSERT_TRUE(ledger.onReceived(r, 20261222, 1002, &key, &overflow));    // 跨日同号不丢
+        std::snprintf(r.stdCode, sizeof(r.stdCode), "SHFE.cu2702C70000");
+        ASSERT_TRUE(ledger.onReceived(r, 20261221, 1003, &key, &overflow));    // 跨合约同号不丢
+
+        // 单合约 64 条上限
+        OptionRfqLedger capLedger;
+        for (int i = 0; i < 64; ++i) {
+            wtp::WTSRfqInfo x{};
+            std::snprintf(x.rfqId, sizeof(x.rfqId), "R-%d", i);
+            std::snprintf(x.stdCode, sizeof(x.stdCode), "SHFE.cu2701C70000");
+            ASSERT_TRUE(capLedger.onReceived(x, 20261221, 1000 + i));
+        }
+        wtp::WTSRfqInfo extra{};
+        std::snprintf(extra.rfqId, sizeof(extra.rfqId), "R-OVER");
+        std::snprintf(extra.stdCode, sizeof(extra.stdCode), "SHFE.cu2701C70000");
+        ASSERT_TRUE(!capLedger.onReceived(extra, 20261221, 2000, &key, &overflow));
+        ASSERT_TRUE(overflow);
+        ASSERT_EQ(capLedger.overflowCount(), 1u);
+
+        // 状态迁移：Quoted 保持活跃并关联 pairKey，Canceled 移入完成表并出队
+        ASSERT_TRUE(ledger.find("20261221|SHFE.cu2701C70000|RFQ-SAME") != nullptr);
+        ledger.find("20261221|SHFE.cu2701C70000|RFQ-SAME")->pairKey = 12345;
+        ASSERT_EQ(ledger.keyByPair(12345), "20261221|SHFE.cu2701C70000|RFQ-SAME");
+        ledger.transition("20261221|SHFE.cu2701C70000|RFQ-SAME", RfqState::Quoted, 1500);
+        ASSERT_EQ(ledger.activeCount(), 3u);
+        ledger.transition("20261221|SHFE.cu2701C70000|RFQ-SAME", RfqState::Canceled, 1600, "done");
+        ASSERT_EQ(ledger.activeCount(), 2u);
+        ASSERT_EQ(ledger.completedCount(), 1u);
+        ASSERT_EQ(ledger.queueFor("SHFE.cu2701C70000")->size(), 1u);   // 仅移除已终态的 20261221 键，20261222 仍在队
+        ASSERT_TRUE(!ledger.snapshot(200).empty());
+    }
+    std::cout << "  PASS" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "WtOptionCore Async Event Processor Tests" << std::endl;
@@ -427,6 +506,7 @@ int main() {
     test_shutdown_drains_trader_queue();
     test_inline_context_guard_and_multi_producer();
     test_cancel_reject_delivered_as_control_event();
+    test_rfq_bounded_queue_and_ledger();
 
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

@@ -11,6 +11,9 @@
  */
 #pragma once
 
+#include <deque>
+#include "quote/OptionRfqLedger.h"
+
 #include "data/OptionValues.h"    // MultiMarket, PriceSize
 #include "risk/RiskFilterChain.h"
 #include "QuoteStatistics.h"
@@ -63,6 +66,14 @@ public:
         // base * backoff^k (1x / 2x / 4x by default).  1.0 restores the legacy
         // fixed interval.  The retry COUNT is unchanged; only their spacing.
         double cancel_retry_backoff = 2.0;
+
+        // --- RFQ 回应（2026-12-21 P3，默认关闭；仅 quoting_mode == quote 有效） ---
+        bool enable_rfq_response = false;
+        bool rfq_pair_counts_as_continuous = false;
+        uint32_t rfq_max_inflight_replaces = 4;    // 策略级并发切换上限（由策略层共享预算执行）
+        uint32_t rfq_max_responses_per_sec = 2;    // 策略级每秒回应预算（由策略层共享预算执行）
+        double rfq_response_window_ms = 5000.0;    // 回应截止窗口
+        double rfq_warn_ms = 2000.0;               // 待回应预警阈值
         // ③ (live-pressure-test): swept orders are kept presumed-dead for fill
         // attribution instead of being forgotten; purge them after this TTL.
         // 0 = keep until a terminal callback arrives.
@@ -125,6 +136,7 @@ public:
     using SendBlockedFn = std::function<bool(const std::string&, SendKind)>;
 
     OptionQuoteManager(const std::string& code, const Config& cfg);
+    const std::string& code() const { return m_code; }
     ~OptionQuoteManager() = default;
 
     // --- Core: update desired market -> send orders ---
@@ -208,6 +220,18 @@ public:
     void setCancelRetryFn(CancelRetryFn fn) { m_cancelRetry = std::move(fn); }
     void setCancelAllFn(CancelAllFn fn) { m_cancelAll = std::move(fn); }
     void setCancelInFlightFn(CancelInFlightFn fn) { m_cancelInFlight = std::move(fn); }
+
+    // --- P3: RFQ 回应（仅 quoting_mode == quote 且 enable_rfq_response=true 时生效） ---
+    using SendRfqQuoteFn = std::function<std::pair<uint32_t, uint32_t>(
+        double bidP, uint32_t bidQ, double askP, uint32_t askQ, const std::string& rfqId)>;
+    using RfqStateNotifyFn = std::function<void(
+        const std::string& rfqKey, RfqState state, uint32_t bidId, uint32_t askId, const char* reason)>;
+    void setSendRfqQuoteFn(SendRfqQuoteFn fn) { m_sendRfqQuote = std::move(fn); }
+    void setRfqStateNotifyFn(RfqStateNotifyFn fn) { m_rfqStateNotify = std::move(fn); }
+    /// worker 线程入队一笔待回应询价（单合约上限 64）；返回是否接受入队。
+    bool submitRfq(const std::string& rfqKey, const std::string& rfqId, double recvTimeSec);
+    size_t pendingRfqCount() const { return m_rfqQueue.size(); }
+    bool hasActiveRfqPair() const { return m_activeRfqPairKey != 0; }
 
     /// Called for every localid that enters OQM tracking.  The strategy uses
     /// this to mirror production OQM orders into the single
@@ -357,6 +381,19 @@ private:
     void clearCancelStuck() { m_cancelStuck = false; m_cancelStuckSince = 0; }
     void applyOffsetGuard(uint32_t& qty, bool isBuy);             // A1 guard
 
+    // --- P3: 单合约 RFQ 意图仲裁（复用 PairState / sendCancelAll / 终态回调，不建第三套状态机） ---
+    struct RfqIntent {
+        std::string rfqKey;
+        std::string rfqId;
+        double      recvTimeSec = 0.0;
+    };
+    int32_t processRfqArbitration(const MultiMarket& desired,
+                                  double bidPx, uint32_t bidQty, bool blockBid,
+                                  double askPx, uint32_t askQty, bool blockAsk,
+                                  int32_t ttlTxns);
+    void checkActiveRfqCompletion();
+    void notifyRfq(const std::string& key, RfqState st, uint32_t bidId, uint32_t askId, const char* reason);
+
     // --- Cancel helpers ---
     void cancelByPrice(bool isBuy, double price);
     void rebuildOrderMarketTracker();
@@ -370,6 +407,13 @@ private:
     CancelRetryFn m_cancelRetry;       // explicit new cancel attempt
     CancelAllFn m_cancelAll;           // gateway seam
     CancelInFlightFn m_cancelInFlight; // P1.1: AlreadyPending / in-flight query
+    SendRfqQuoteFn m_sendRfqQuote;     // P3: RFQ 回应发单出口
+    RfqStateNotifyFn m_rfqStateNotify; // P3: RFQ 账本状态通知
+    std::deque<RfqIntent> m_rfqQueue;
+    std::string m_activeRfqKey;
+    uint64_t m_activeRfqPairKey = 0;
+    double m_activeRfqSentTime = 0.0;
+    bool m_activeRfqFilled = false;
     bool isCancelPhysicallyInFlight(uint32_t localid) const {
         return m_cancelInFlight && m_cancelInFlight(localid);
     }

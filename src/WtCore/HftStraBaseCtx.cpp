@@ -1033,6 +1033,27 @@ bool HftStraBaseCtx::stra_is_quote_cancel_in_flight(uint32_t localid)
     return _trader->isQuoteCancelInFlight(localid);
 }
 
+std::pair<uint32_t, uint32_t> HftStraBaseCtx::stra_quote_rfq(const char* stdCode, double bidPrice, double bidQty,
+    double askPrice, double askQty, const char* rfqId, const char* userTag)
+{
+    if (!_trader || rfqId == NULL || rfqId[0] == '\0')
+        return {0, 0};
+
+    const auto ids = _trader->quoteRfq(stdCode, bidPrice, bidQty, askPrice, askQty, rfqId);
+    if (ids.first == 0 || ids.second == 0)
+    {
+        log_error("RFQ Quote failed: {} id={} BID {}@{} ASK {}@{}",
+            stdCode, rfqId, bidQty, bidPrice, askQty, askPrice);
+        return {0, 0};
+    }
+
+    setUserTag(ids.first, userTag);
+    setUserTag(ids.second, userTag);
+    log_info("RFQ Quote placed: {} id={} BID {}@{} ASK {}@{} (local_ids={},{})",
+        stdCode, rfqId, bidQty, bidPrice, askQty, askPrice, ids.first, ids.second);
+    return ids;
+}
+
 OrderIDs HftStraBaseCtx::stra_cancel_all(const char* stdCode)
 {
     if (!_trader)

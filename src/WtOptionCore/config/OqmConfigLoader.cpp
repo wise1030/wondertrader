@@ -103,6 +103,27 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.quote_style = effectiveQuote ? OptionQuoteManager::Config::QS_PAIRED
                                      : OptionQuoteManager::Config::QS_BUYSELL;
     cfg.enable_quote_api = effectiveQuote;
+
+    // 2026-12-21 P3: RFQ 配置键；quoting_mode 为唯一模式真源，buy_sell 下强制关闭自动回应。
+    cfg.enable_rfq_response = node->has("enable_rfq_response") ? node->getBoolean("enable_rfq_response") : false;
+    cfg.rfq_pair_counts_as_continuous = node->has("rfq_pair_counts_as_continuous")
+        ? node->getBoolean("rfq_pair_counts_as_continuous") : false;
+    cfg.rfq_max_inflight_replaces = node->has("rfq_max_inflight_replaces")
+        ? node->getUInt32("rfq_max_inflight_replaces") : 4;
+    cfg.rfq_max_responses_per_sec = node->has("rfq_max_responses_per_sec")
+        ? node->getUInt32("rfq_max_responses_per_sec") : 2;
+    cfg.rfq_response_window_ms = node->has("rfq_response_window_ms")
+        ? node->getDouble("rfq_response_window_ms") : 5000.0;
+    cfg.rfq_warn_ms = node->has("rfq_warn_ms") ? node->getDouble("rfq_warn_ms") : 2000.0;
+    if (!effectiveQuote && cfg.enable_rfq_response) {
+        diag.warn(fmt::format("{} enable_rfq_response=true requires quoting_mode=quote — "
+                              "forced OFF under buy_sell (RFQ observe/audit only)", path));
+        cfg.enable_rfq_response = false;
+    }
+    if (cfg.rfq_response_window_ms <= 0) cfg.rfq_response_window_ms = 5000.0;
+    if (cfg.rfq_warn_ms < 0 || cfg.rfq_warn_ms >= cfg.rfq_response_window_ms)
+        cfg.rfq_warn_ms = cfg.rfq_response_window_ms * 0.4;
+
     if (effectiveQuote && cfg.max_side_orders != 1) {
         cfg.quoting_config_valid = false;
         diag.warn(fmt::format("{} quoting_mode=quote requires max_side_orders == 1 "

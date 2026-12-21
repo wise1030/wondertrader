@@ -173,7 +173,11 @@ inline const KeySet& oqmCommon() {
         "max_cancels_allowed", "hard_flat_after_n_fills",
         "hard_flat_after_n_new_orders",   // T1.4 D2: real consumer OqmConfigLoader.cpp
         // 2026-12-13 S0-9 hardening: raw send-fail retry switch / cap / base backoff
-        "enable_send_fail_retry", "send_fail_max_retries", "send_fail_retry_delay_ms"
+        "enable_send_fail_retry", "send_fail_max_retries", "send_fail_retry_delay_ms",
+        // 2026-12-21 P3: RFQ 回应门禁、连续义务复用开关、策略级限流与回应窗口
+        "enable_rfq_response", "rfq_pair_counts_as_continuous",
+        "rfq_max_inflight_replaces", "rfq_max_responses_per_sec",
+        "rfq_response_window_ms", "rfq_warn_ms"
     };
     return k;
 }

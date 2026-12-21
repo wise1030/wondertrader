@@ -117,6 +117,8 @@ public:
     virtual void on_entrust(uint32_t localid, bool bSuccess, const char* message, const char* userTag) override;
     /// 阶段3（2026-12-20）：撤单被拒（适配器已按自身订单缓存判定类别）。
     virtual void on_cancel_reject(uint32_t localid, WTSCancelRejectType type, const char* userTag) override;
+    /// P3：询价通知（柜台回报线程仅拷贝入队，worker 线程独占消费）
+    virtual void on_rfq(const WTSRfqInfo* rfq) override;
     virtual void on_params_updated() override;
     virtual void on_session_begin(IHftStraCtx* ctx, uint32_t uTDate) override;
     virtual void on_session_end(IHftStraCtx* ctx, uint32_t uTDate) override;
@@ -303,6 +305,11 @@ private:
     // OQM configs (per instrument type)
     wt_option::OptionQuoteManager::Config _optionOqmCfg;
     wt_option::OptionQuoteManager::Config _futureOqmCfg;
+
+    // P3: RFQ 逐笔账本与策略级共享限流预算（仅 AEP worker 线程读写）
+    wt_option::OptionRfqLedger _rfqLedger;
+    std::deque<double> _rfqResponseTimes;
+    uint32_t _rfqInflightSwitches = 0;
 
     // RiskFilterChain configs (per instrument type)
     struct RiskFilterConfig {
@@ -990,4 +997,11 @@ private:
     wt_option::CancelSweepResult executeCancelSweep(const std::string& code);
     /// Legacy count contract for CTG/UI callers.
     int32_t executeCancel(const std::string& code);
+
+    // P3: RFQ worker 消费、策略级全局限流与 OQM 绑定
+    void handleRfqOnWorker(const WTSRfqInfo& rfq);
+    bool consumeRfqGlobalBudget(double nowSec, const wt_option::OptionQuoteManager::Config& cfg);
+    void wireOqmRfq(const std::shared_ptr<wt_option::OptionQuoteManager>& om);
+    void onOqmRfqState(const std::string& rfqKey, wt_option::RfqState st,
+                       uint32_t bidId, uint32_t askId, const char* reason);
 };
