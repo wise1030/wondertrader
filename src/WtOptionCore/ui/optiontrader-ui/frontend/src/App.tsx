@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { DataProvider, useData } from './context/DataContext';
 import { StatusBanner } from './components/StatusBanner';
 import { GreeksPnlBar } from './components/GreeksPnlBar';
@@ -8,8 +8,10 @@ import { UnderlierCard } from './components/UnderlierCard';
 import { OptionGridView } from './components/OptionGridView';
 import { TradesTab } from './components/TradesTab';
 import { AnalysisTab } from './components/AnalysisTab';
+import { RfqPanel } from './components/RfqPanel';
 import { CommandPanel } from './components/CommandPanel';
 import { SetParamPanel } from './components/SetParamPanel';
+import { summarizePendingRfqs } from './components/rfqShared';
 import { Toast } from './components/Toast';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
@@ -18,8 +20,10 @@ interface ToastItem { id: number; message: string; type: 'info' | 'success' | 'e
 const Shell: React.FC = () => {
   const { snapshot, lastAlert, lastAckError } = useData();
   const [selectedExpiry, setSelectedExpiry] = useState<number | null>(null);
-  const [tab, setTab] = useState<'grid' | 'trades' | 'analysis'>('grid');
+  const [tab, setTab] = useState<'grid' | 'trades' | 'analysis' | 'rfq'>('grid');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+  // P4: RFQ 待回应角标（Tab 按钮 + 告警灯共用同一快照字段推导）。
+  const rfqPendingCount = useMemo(() => summarizePendingRfqs(snapshot?.rfqs).count, [snapshot?.rfqs]);
 
   const notify = useCallback((message: string, type: 'info' | 'error') => {
     const id = Date.now() + Math.random();
@@ -64,7 +68,7 @@ const Shell: React.FC = () => {
   return (
     <div className="h-screen flex flex-col bg-gray-100 text-gray-900">
       <div className="flex flex-col gap-1 p-1">
-        <StatusBanner />
+        <StatusBanner onRfqClick={() => setTab('rfq')} />
         <div className="flex gap-1">
           <div className="flex-1"><GreeksPnlBar /></div>
         </div>
@@ -79,9 +83,15 @@ const Shell: React.FC = () => {
         <button className={`px-3 py-1 ${tab === 'grid' ? 'border-b-2 border-blue-600 font-bold' : 'text-gray-500'}`} onClick={() => setTab('grid')}>Grid</button>
         <button className={`px-3 py-1 ${tab === 'trades' ? 'border-b-2 border-blue-600 font-bold' : 'text-gray-500'}`} onClick={() => setTab('trades')}>Trades</button>
         <button className={`px-3 py-1 ${tab === 'analysis' ? 'border-b-2 border-blue-600 font-bold' : 'text-gray-500'}`} onClick={() => setTab('analysis')}>Analysis</button>
+        <button className={`px-3 py-1 flex items-center ${tab === 'rfq' ? 'border-b-2 border-blue-600 font-bold' : 'text-gray-500'}`} onClick={() => setTab('rfq')}>
+          RFQ
+          {rfqPendingCount > 0 && (
+            <span className="ml-1 px-1 rounded bg-red-600 text-white text-[9px] font-bold">{rfqPendingCount}</span>
+          )}
+        </button>
       </div>
 
-      {/* Audit 11-22: keep the three tab bodies MOUNTED and hide the
+      {/* Audit 11-22: keep the tab bodies MOUNTED and hide the
           inactive ones.  Before this, switching tabs unmounted the Grid
           (losing row selection/scroll and its keyboard context), the Trades
           filter and the Analysis PnL/latency rings (which restart from zero
@@ -104,6 +114,9 @@ const Shell: React.FC = () => {
         </div>
         <div className={tab === 'analysis' ? 'h-full' : 'hidden'}>
           <AnalysisTab selectedExpiry={selectedExpiry} />
+        </div>
+        <div className={tab === 'rfq' ? 'h-full' : 'hidden'}>
+          <RfqPanel onNotify={notify} />
         </div>
       </div>
 

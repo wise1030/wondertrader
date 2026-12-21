@@ -233,6 +233,43 @@ export interface OrderView {
   tag?: number;   // 0/undefined=Unknown 1=MM 2=Hedge 3=Scanner (batch-4.3)
 }
 
+// P4 (2026-12-21): RFQ 逐笔可观测 — mirrors UiSnapshotView::UiRfqView.
+// direct: 0=双边询价, 66('B')=买方向询价, 83('S')=卖方向询价 (WTSRfqInfo.direct).
+// state: rfqStateName() 字符串 (Received/Queued/Sending/Quoted/Acked/Filled/...).
+export interface RfqView {
+  rfqKey: string;          // 唯一键 tradingDay|stdCode|rfqId — 人工命令只传它
+  rfqId: string;           // 柜台询价号 (展示短码)
+  stdCode: string;
+  state: string;
+  reason: string;
+  direct: number;
+  recvMs: number;          // 接收墙钟毫秒 (epoch ms)
+  waitMs: number;          // 已等待 ms (终态=完成耗时)
+  remainMs: number;        // 回应窗口剩余 ms — 过期后为负值
+  bidLocalId: number;      // 回应 pair 本地单号 (0=未出)
+  askLocalId: number;
+  bidPrice: number | null;   // numOrNull — 未出单时发 0, 展示层把 <=0 视为 '-'
+  askPrice: number | null;
+  bidQty: number | null;
+  askQty: number | null;
+}
+
+// P4: 做市义务聚合 — 后端按账本全量计算 (received=0 或无样本时
+// responseRate/p50Ms/p95Ms 为 null)。
+export interface RfqObligationView {
+  received: number;
+  answered: number;
+  onTime: number;
+  expired: number;
+  rejected: number;
+  blocked: number;
+  responseRate: number | null;
+  p50Ms: number | null;
+  p95Ms: number | null;
+  continuousPairs: number;    // 双边在场连续报价 pair 数
+  rfqActivePairs: number;     // 有活跃 RFQ 回应 pair 的 OQM 数
+}
+
 export interface Snapshot {
   type: 'snapshot';
   proto: number;
@@ -250,6 +287,9 @@ export interface Snapshot {
   perf: PerfView;
   expiries: ExpiryView[];
   orders: OrderView[];
+  // P4: RFQ 逐笔列表 (上限 200, 活跃优先、接收时间倒序) 与做市义务聚合
+  rfqs: RfqView[];
+  rfqObligation: RfqObligationView;
   hedgeDeltaThreshold?: number;   // batch-5.1 hedge-panel signal threshold
   meta: { contracts: Record<string, { mult: number | null; priceTick: number | null }> };
   // P1 (audit 11-23): registry-driven params — values for global keys,
@@ -323,6 +363,18 @@ export interface AlertEvent {
   msg: string;
 }
 
+export interface RfqEvent {
+  type: 'rfq';          // P4: RFQ 生命周期迁移 (encodeEvent, UiEventType::Rfq)
+  eventSeq: number;     // §2.10 monotonic event sequence (gap = dropped events)
+  seq: number;
+  busSeq: number;       // §2.10 落点 A: 全局 TelemetryBus 水印 (关联用)
+  ts: number;           // 墙钟毫秒
+  rfqKey: string;
+  rfqStatus: string;    // rfqStateName() 新状态
+  code: string;         // stdCode
+  msg: string;          // 迁移原因 (可空串)
+}
+
 export interface FillsMessage {
   type: 'fills';
   sid: string;
@@ -369,6 +421,7 @@ export type Frame =
   | TradeEvent
   | RejectEvent
   | AckEvent
+  | RfqEvent
   | FillsMessage
   | AlertEvent
   | ConnStateMessage

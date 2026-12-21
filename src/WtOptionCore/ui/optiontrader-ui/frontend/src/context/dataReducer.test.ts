@@ -6,15 +6,17 @@
 import { describe, it, expect } from 'vitest';
 import { reducer, initialState } from './dataReducer';
 import type { DataState } from './dataReducer';
-import type { Snapshot, FillView } from '../types';
+import type { Snapshot, FillView, RfqEvent, RfqObligationView, RfqView } from '../types';
 
 // Minimal snapshot fixture — the reducer only reads seq/orders/state.tdate/
-// state.panicked/snapshotAgeMs, so a partial cast is sufficient.
-function snap(seq: number, tdate: number, orders: any[] = []): Snapshot {
+// state.panicked/snapshotAgeMs (+ rfqs/rfqObligation for the P4 tests), so a
+// partial cast is sufficient.
+function snap(seq: number, tdate: number, orders: any[] = [], extra: Partial<Snapshot> = {}): Snapshot {
     return {
         type: 'snapshot', proto: 1, seq, ts: 0, sid: 's',
         state: { tdate, panicked: false },
         orders,
+        ...extra,
     } as unknown as Snapshot;
 }
 
@@ -102,5 +104,86 @@ describe('event-domain gap detection (§2.10 TelemetryBus)', () => {
         s = reducer(s, { type: 'TRADE', ev: { seq: 102, eventSeq: 5, code: 'X', buy: true, px: 10, qty: 1, ts: 0, tag: 0 } });
         expect(s.eventGapCount).toBe(0);   // duplicate, no false gap
         expect(s.lastEventSeq).toBe(5);
+    });
+});
+
+describe('P4: RFQ snapshot fields + rfq event reduction', () => {
+    const RFQ_ROW = (key: string, state: string, over: Partial<RfqView> = {}): RfqView => ({
+        rfqKey: key, rfqId: key.split('|').pop() ?? key, stdCode: 'SHFE.cu2701C70000',
+        state, reason: '', direct: 0, recvMs: 1000, waitMs: 100, remainMs: 4900,
+        bidLocalId: 0, askLocalId: 0, bidPrice: null, askPrice: null,
+        bidQty: null, askQty: null,
+        ...over,
+    });
+    const OBL: RfqObligationView = {
+        received: 3, answered: 2, onTime: 2, expired: 0, rejected: 1, blocked: 0,
+        responseRate: 2 / 3, p50Ms: 120, p95Ms: 350, continuousPairs: 4, rfqActivePairs: 1,
+    };
+    const rfqEv = (seq: number, eventSeq: number, key: string, status: string, msg = ''): { type: 'RFQ'; ev: RfqEvent } =>
+        ({ type: 'RFQ', ev: { type: 'rfq', seq, eventSeq, busSeq: eventSeq, ts: 5, rfqKey: key, rfqStatus: status, code: 'SHFE.cu2701C70000', msg } });
+
+    it('SNAPSHOT carries rfqs and rfqObligation through to state', () => {
+        const s = reducer(initialState, {
+            type: 'SNAPSHOT',
+            snap: snap(100, 20261221, [], {
+                rfqs: [RFQ_ROW('K1', 'Queued'), RFQ_ROW('K2', 'Filled')],
+                rfqObligation: OBL,
+            }),
+            arrivalMs: 1000,
+        });
+        expect(s.snapshot?.rfqs).toHaveLength(2);
+        expect(s.snapshot?.rfqObligation.received).toBe(3);
+        expect(s.snapshot?.rfqObligation.responseRate).toBeCloseTo(2 / 3);
+        expect(s.snapshot?.rfqObligation.p50Ms).toBe(120);
+        expect(s.snapshot?.rfqObligation.p95Ms).toBe(350);
+        expect(s.snapshot?.rfqObligation.continuousPairs).toBe(4);
+        expect(s.snapshot?.rfqObligation.rfqActivePairs).toBe(1);
+    });
+
+    it('RFQ event updates the matching row state/reason in place (immutable)', () => {
+        let s = reducer(initialState, {
+            type: 'SNAPSHOT',
+            snap: snap(100, 20261221, [], {
+                rfqs: [RFQ_ROW('K1', 'Queued'), RFQ_ROW('K2', 'Quoted')],
+                rfqObligation: OBL,
+            }),
+            arrivalMs: 1000,
+        });
+        const before = s.snapshot!;
+        s = reducer(s, rfqEv(101, 11, 'K1', 'Sending', 'manual RFQRESPOND prioritized'));
+        expect(s.snapshot?.rfqs[0].state).toBe('Sending');
+        expect(s.snapshot?.rfqs[0].reason).toBe('manual RFQRESPOND prioritized');
+        expect(s.snapshot?.rfqs[1]).toBe(before.rfqs[1]);   // untouched row keeps identity
+        expect(s.snapshot?.rfqs).not.toBe(before.rfqs);     // row array replaced, not mutated
+        expect(before.rfqs[0].state).toBe('Queued');        // original snapshot object unmutated
+        expect(s.lastEventSeq).toBe(11);
+    });
+
+    it('RFQ event for an unknown rfqKey still tracks eventSeq without touching rows', () => {
+        let s = stateWith(100, 20261221);
+        s = reducer(s, rfqEv(101, 21, 'NOPE', 'Expired'));
+        expect(s.lastEventSeq).toBe(21);
+        expect(s.eventGapCount).toBe(0);
+    });
+
+    it('stale RFQ event (seq older than the snapshot watermark) is dropped entirely', () => {
+        let s = stateWith(100, 20261221);
+        const before = s;
+        s = reducer(s, rfqEv(99, 31, 'K1', 'Expired'));
+        expect(s).toBe(before);            // same identity — not even eventSeq tracked (ORDER/TRADE discipline)
+        expect(s.lastEventSeq).toBe(0);
+    });
+
+    it('RFQ eventSeq participates in gap detection across event types (no regression)', () => {
+        let s = stateWith(100, 20261221);
+        s = reducer(s, { type: 'TRADE', ev: { seq: 101, eventSeq: 40, code: 'X', buy: true, px: 10, qty: 1, ts: 0, tag: 0 } });
+        expect(s.lastEventSeq).toBe(40);
+        // rfq event 41 dropped (FIFO overflow); next is 42 -> exactly one gap
+        s = reducer(s, rfqEv(102, 42, 'K1', 'Expired'));
+        expect(s.eventGapCount).toBe(1);
+        expect(s.lastEventSeq).toBe(42);
+        // duplicate eventSeq must not raise a false gap
+        s = reducer(s, rfqEv(103, 42, 'K1', 'Expired'));
+        expect(s.eventGapCount).toBe(1);
     });
 });

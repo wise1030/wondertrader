@@ -6,7 +6,7 @@
  * reducer (seq watermark, fills dedup key, day rollover, ack surfacing).
  */
 import { sound } from '../services/sound';
-import type { Snapshot, OrderView, FillView, AckEvent } from '../types';
+import type { Snapshot, OrderView, FillView, AckEvent, RfqEvent } from '../types';
 
 export interface MsgLog {
     time: string;
@@ -93,6 +93,7 @@ export type Action =
     | { type: 'ACK'; ev: AckEvent }
     | { type: 'FILLS'; items: FillView[] }
     | { type: 'ALERT'; level: number; msg: string; ms: number; eventSeq?: number }
+    | { type: 'RFQ'; ev: RfqEvent }   // P4: RFQ 生命周期迁移
     | { type: 'CONN_STATE'; status: string };
 
 export function reducer(state: DataState, a: Action): DataState {
@@ -194,6 +195,26 @@ export function reducer(state: DataState, a: Action): DataState {
             return { ...state, lastAlert: { level: a.level, msg: a.msg, ms: a.ms },
                      ...log(state, a.level >= 2 ? 'error' : 'info', `alert[${a.level}]: ${a.msg}`),
                      ...trackEventSeq(state, a.eventSeq) };
+        }
+        case 'RFQ': {
+            // P4: RFQ 生命周期迁移事件。与 ORDER/TRADE 同一 seq 水位线纪律 —
+            // 比最近快照更旧的事件是回放积压，必须整体丢弃（连 eventSeq
+            // 也不跟踪，否则陈旧域会污染 §2.10 缺口检测）。
+            const ev = a.ev;
+            if (ev.seq < state.lastSnapshotSeq) return state;
+            // 行内即时翻转：后端已置 _needsRefresh，权威快照约 1s 内跟进；
+            // 这里先改匹配行让徽标立即响应，而不是等下一帧批次。
+            // 找不到 rfqKey（超出 200 条窗口等）时不虚构行，只跟踪 eventSeq。
+            let snapshot = state.snapshot;
+            if (snapshot && Array.isArray(snapshot.rfqs)) {
+                const idx = snapshot.rfqs.findIndex(r => r.rfqKey === ev.rfqKey);
+                if (idx >= 0) {
+                    const rfqs = snapshot.rfqs.slice();
+                    rfqs[idx] = { ...rfqs[idx], state: ev.rfqStatus || rfqs[idx].state, reason: ev.msg };
+                    snapshot = { ...snapshot, rfqs };
+                }
+            }
+            return { ...state, snapshot, ...trackEventSeq(state, ev.eventSeq) };
         }
         case 'CONN_STATE':
             return { ...state, bridgeConn: a.status };
