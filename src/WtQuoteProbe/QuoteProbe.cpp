@@ -21,6 +21,7 @@
 // ============================================================================
 
 #include "ThostFtdcTraderApi.h"
+#include "ProbeCheckOnly.h"
 
 #include <atomic>
 #include <chrono>
@@ -48,6 +49,8 @@ struct ProbeConfig {
     double      priceTick = 1.0;        // 由 OnRspQryInstrument 填充
     int         tickOffset= 20;         // bid/ask 偏移 tick 数
     int         qty       = 1;
+    wt_probe::ProbeMode mode = wt_probe::ProbeMode::ActiveProbe;  // --check-only 只读预检
+    int         listenSec = 10;         // --check-only 下登录后监听 OnRtnForQuoteRsp 秒数
 };
 
 static ProbeConfig g_cfg;
@@ -91,6 +94,7 @@ public:
     std::atomic<bool> m_dmReady{false};
     std::atomic<bool> m_quoteSent{false};
     std::atomic<bool> m_done{false};
+    int m_qryForQuoteRet = -999;
 
     int    m_frontId   = 0;
     int    m_sessionId = 0;
@@ -99,7 +103,45 @@ public:
     char   m_quoteSysID[32]  = {0};
     char   m_quoteExchgID[16]= {0};
 
+    // P0: --check-only 只读预检状态与硬门禁
+    wt_probe::ProbeCheckOnlyGuard m_guard{g_cfg.mode};
+    wt_probe::CheckOnlyReport m_report;
+    std::atomic<int> m_qryForQuoteRows{0};
+    std::atomic<uint64_t> m_tdForQuoteRspCount{0};
+    std::string m_tradingDay;
+    bool m_reportPrinted = false;
+    bool m_instFound = false;
+
     int nextReqId() { return ++m_reqId; }
+
+    void dumpCheckOnlyReport() {
+        if (g_cfg.mode != wt_probe::ProbeMode::CheckOnly || m_reportPrinted) return;
+        m_reportPrinted = true;
+        m_report.gateway = "CTP";
+        m_report.loginOk = m_logged.load();
+        m_report.tradeDate = m_tradingDay;
+        char acct[96];
+        std::snprintf(acct, sizeof(acct), "FrontID=%d SessionID=%d", m_frontId, m_sessionId);
+        m_report.accountOrFront = acct;
+        m_report.instrument = g_cfg.instrument;
+        m_report.exchange = g_cfg.exchange;
+        m_report.instrumentFound = m_instFound;
+        m_report.priceTick = g_cfg.priceTick;
+        m_report.qryForQuoteRet = m_qryForQuoteRet;
+        m_report.qryForQuoteRows = m_qryForQuoteRows.load();
+        m_report.tdForQuoteRspCount = m_tdForQuoteRspCount.load();
+        m_report.mutatingRequestsSent = 0;
+        m_report.blockedMutatingAttempts = m_guard.blockedAttempts();
+        m_report.listenSec = g_cfg.listenSec;
+        const std::string txt = wt_probe::FormatCheckOnlyReport(m_report);
+        PLOG("CHECK-ONLY", "\n%s", txt.c_str());
+    }
+
+    void finishCheckOnly() {
+        if (g_cfg.mode != wt_probe::ProbeMode::CheckOnly || m_done) return;
+        dumpCheckOnlyReport();
+        m_done = true;
+    }
 
     // ---------- 连接 / 认证 ----------
     void OnFrontConnected() override {
@@ -142,6 +184,7 @@ public:
         }
         m_frontId   = rsp->FrontID;
         m_sessionId = rsp->SessionID;
+        m_tradingDay = rsp->TradingDay;
         PLOG("OnRspUserLogin", "OK FrontID=%d SessionID=%d MaxOrderRef=%s TradingDay=%s",
              m_frontId, m_sessionId, rsp->MaxOrderRef, rsp->TradingDay);
         m_logged = true;
@@ -175,7 +218,9 @@ public:
                             CThostFtdcRspInfoField* info,
                             int rid, bool isLast) override {
         if (rsp) {
+            m_instFound = true;
             g_cfg.priceTick = rsp->PriceTick;
+            m_report.volumeMultiple = rsp->VolumeMultiple;
             PLOG("OnRspQryInstrument",
                  "code=%s exch=%s tick=%.4f MaxLimitOrderVol=%d volMult=%d",
                  rsp->InstrumentID, rsp->ExchangeID, rsp->PriceTick,
@@ -196,6 +241,8 @@ public:
                                  int rid, bool isLast) override {
         if (rsp) {
             g_cfg.lastPrice = rsp->LastPrice;
+            m_report.limitUp = rsp->UpperLimitPrice;
+            m_report.limitDown = rsp->LowerLimitPrice;
             PLOG("OnRspQryDepthMarketData",
                  "code=%s LastPrice=%.2f Bid1=%.2f Ask1=%.2f UpLimit=%.2f DnLimit=%.2f",
                  rsp->InstrumentID, rsp->LastPrice, rsp->BidPrice1, rsp->AskPrice1,
@@ -203,6 +250,21 @@ public:
         }
         if (isLast) {
             m_dmReady = true;
+            if (g_cfg.mode == wt_probe::ProbeMode::CheckOnly) {
+                // P0: 只读预检——绝不发报价/报单；仅查询 TD 询价并监听窗口内 OnRtnForQuoteRsp
+                CThostFtdcQryForQuoteField qry{};
+                std::strcpy(qry.BrokerID, g_cfg.broker.c_str());
+                std::strcpy(qry.InvestorID, g_cfg.user.c_str());
+                std::strcpy(qry.InstrumentID, g_cfg.instrument.c_str());
+                std::strcpy(qry.ExchangeID, g_cfg.exchange.c_str());
+                m_qryForQuoteRet = m_api->ReqQryForQuote(&qry, nextReqId());
+                PLOG("ReqQryForQuote", "CHECK-ONLY read-only query ret=%d", m_qryForQuoteRet);
+                std::thread([this]() {
+                    std::this_thread::sleep_for(std::chrono::seconds(g_cfg.listenSec));
+                    finishCheckOnly();
+                }).detach();
+                return;
+            }
             // 触发报价/下单
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             const char* mode = std::getenv("QP_MODE");
@@ -214,9 +276,35 @@ public:
         }
     }
 
+    // ---------- P0: TD 询价查询应答与询价推送观测（只读） ----------
+    void OnRspQryForQuote(CThostFtdcForQuoteField* rsp,
+                          CThostFtdcRspInfoField* info,
+                          int rid, bool isLast) override {
+        if (info && info->ErrorID != 0) {
+            PLOG("OnRspQryForQuote", "ERROR id=%d msg=%s", info->ErrorID, info->ErrorMsg);
+        } else if (rsp) {
+            ++m_qryForQuoteRows;
+            PLOG("OnRspQryForQuote", "code=%s ForQuoteRef=%s Status=%c Date=%s Time=%s",
+                 rsp->InstrumentID, rsp->ForQuoteRef, rsp->ForQuoteStatus, rsp->InsertDate, rsp->InsertTime);
+        }
+        (void)rid; (void)isLast;
+    }
+
+    void OnRtnForQuoteRsp(CThostFtdcForQuoteRspField* rsp) override {
+        if (!rsp) return;
+        ++m_tdForQuoteRspCount;
+        PLOG("OnRtnForQuoteRsp", "TD channel RFQ: code=%s.%s ForQuoteSysID=%s Time=%s ActionDay=%s",
+             rsp->ExchangeID, rsp->InstrumentID, rsp->ForQuoteSysID, rsp->ForQuoteTime, rsp->ActionDay);
+    }
+
     // ---------- 普通限价单 (ReqOrderInsert) ----------
     // 用来对比交易角色: Quote 路径需要 SHFE 做市商角色, Order 路径只需要普通投机交易角色
     void sendOrder() {
+        if (!m_guard.Check(wt_probe::MutatingVerb::OrderInsert)) {
+            PLOG("CHECK-ONLY", "BLOCKED ReqOrderInsert in --check-only mode");
+            finishCheckOnly();
+            return;
+        }
         if (m_quoteSent) return;
         if (g_cfg.lastPrice <= 0) {
             PLOG("sendOrder", "ERROR: lastPrice=0, abort");
@@ -269,6 +357,11 @@ public:
 
     // ---------- 双边报价插入 ----------
     void sendQuote() {
+        if (!m_guard.Check(wt_probe::MutatingVerb::QuoteInsert)) {
+            PLOG("CHECK-ONLY", "BLOCKED ReqQuoteInsert in --check-only mode");
+            finishCheckOnly();
+            return;
+        }
         if (m_quoteSent) return;
         if (g_cfg.lastPrice <= 0) {
             PLOG("sendQuote", "ERROR: lastPrice=0, abort");
@@ -320,6 +413,11 @@ public:
 
     // ---------- 双边报价撤单 ----------
     void sendQuoteAction() {
+        if (!m_guard.Check(wt_probe::MutatingVerb::QuoteAction)) {
+            PLOG("CHECK-ONLY", "BLOCKED ReqQuoteAction in --check-only mode");
+            finishCheckOnly();
+            return;
+        }
         if (m_quoteSysID[0] == 0) {
             PLOG("sendQuoteAction", "WARN: QuoteSysID not yet captured, retry in 2s");
             std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -490,14 +588,41 @@ public:
 // ============================================================================
 // main
 // ============================================================================
+static void printUsage(const char* prog) {
+    std::fprintf(stderr,
+        "Usage:\n"
+        "  %s --check-only [--listen-sec N] [instrument exchange]\n"
+        "  %s [instrument exchange [tickOffset [appid [authcode [pass]]]]]\n"
+        "Options:\n"
+        "  --check-only     只读预检：登录、查询合约/行情/询价，绝不发送任何报单/撤单/报价/询价请求\n"
+        "  --listen-sec N   --check-only 下登录后监听 OnRtnForQuoteRsp 秒数（默认 10）\n"
+        "  --help           显示本帮助\n"
+        "Env (active mode): QP_MODE=order|quote, QP_QTY, QP_PRICE, QP_TICK, QP_FRONT, QP_BROKER, QP_USER\n",
+        prog, prog);
+}
+
 int main(int argc, char** argv) {
-    if (argc >= 2) g_cfg.instrument = argv[1];
-    if (argc >= 3) g_cfg.exchange   = argv[2];
-    if (argc >= 4) g_cfg.tickOffset = std::atoi(argv[3]);
+    std::vector<std::string> positional;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--check-only") {
+            g_cfg.mode = wt_probe::ProbeMode::CheckOnly;
+        } else if (arg == "--listen-sec" && i + 1 < argc) {
+            g_cfg.listenSec = std::max(1, std::atoi(argv[++i]));
+        } else if (arg == "--help" || arg == "-h") {
+            printUsage(argv[0]);
+            return 0;
+        } else {
+            positional.push_back(arg);
+        }
+    }
+    if (positional.size() >= 1) g_cfg.instrument = positional[0];
+    if (positional.size() >= 2) g_cfg.exchange   = positional[1];
+    if (positional.size() >= 3) g_cfg.tickOffset = std::atoi(positional[2].c_str());
     // 实验: 命令行覆盖 appid/authcode/password 以定位认证失败根因
-    if (argc >= 5) g_cfg.appid    = argv[4];
-    if (argc >= 6) g_cfg.authcode = argv[5];
-    if (argc >= 7) g_cfg.pass     = argv[6];
+    if (positional.size() >= 4) g_cfg.appid    = positional[3];
+    if (positional.size() >= 5) g_cfg.authcode = positional[4];
+    if (positional.size() >= 6) g_cfg.pass     = positional[5];
     if (const char* q = std::getenv("QP_QTY"))  g_cfg.qty = std::max(1, std::atoi(q));
     if (const char* e = std::getenv("QP_PRICE")) g_cfg.lastPrice = std::atof(e);
     if (const char* e = std::getenv("QP_TICK"))  g_cfg.priceTick = std::atof(e);
@@ -516,7 +641,8 @@ int main(int argc, char** argv) {
                   tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
     g_logFile.open(fname);
 
-    PLOG("main", "=== QuoteProbe start ===");
+    PLOG("main", "=== QuoteProbe start (%s) ===",
+         g_cfg.mode == wt_probe::ProbeMode::CheckOnly ? "CHECK-ONLY" : "ACTIVE");
     PLOG("main", "front=%s broker=%s user=%s",
          g_cfg.front.c_str(), g_cfg.broker.c_str(), g_cfg.user.c_str());
     PLOG("main", "instrument=%s exchange=%s tickOffset=%d qty=%d",
@@ -550,7 +676,10 @@ int main(int argc, char** argv) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         ++waited;
     }
-    if (!spi.m_done) PLOG("main", "TIMEOUT after %ds, forced exit", waited);
+    if (!spi.m_done) {
+        PLOG("main", "TIMEOUT after %ds, forced exit", waited);
+        spi.dumpCheckOnlyReport();
+    }
 
     PLOG("main", "=== QuoteProbe end, log=%s ===", fname);
     api->RegisterSpi(nullptr);
