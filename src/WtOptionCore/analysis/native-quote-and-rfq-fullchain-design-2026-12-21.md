@@ -499,21 +499,21 @@ NS_WTP_END
 
 > 本节为方案的**活页跟踪区**：每完成一个阶段或实测节点，更新 §9.1 状态与 §9.4 日志，避免设计、代码与生产状态脱节。
 
-### 9.1 总体进度看板（截至 2026-12-21）
+### 9.1 总体进度看板（截至 2026-12-22）
 
 | 阶段 | 状态 | 完成日期 | 关联提交 / 版本 | 验收证据 / 待办说明 |
 |---|---|---|---|---|
 | **设计定稿（v6 / v6.1）** | ✅ 已完成 | 2026-12-21 | `cdd1b413` | 五轮复核共 31 项修正沉淀于 §0.1–§0.5 |
 | **设计复核修订（v6.2）** | ✅ 已完成 | 2026-12-21 | 本次文档提交 | 两路独立审查 + 逐条源码复核，新增 §0.6 共 12 项修正；明确“生产业务目标优先于 SimNow 适配” |
-| **P0：Probe 只读基线工具** | ⚠️ 工具已入库，**实测前须修正** | 2026-12-21（初版） | `e4802338` | 初版 3/3 通过；复审发现凭据/旧二进制/线程 UAF/`TradeRight` 显示/`ReqSettlementInfoConfirm` 等问题；`nm` 核验对 `dlopen` 无效；未对生产账号登录 |
-| **P1：`TraderAdapter` 适配器层解耦** | ⚠️ 适配器层已入库，**存在 P1.1 待修项** | 2026-12-21 | `b1b2e7ee`、`3004b838` | 适配器层 Mock 20/20、契约 18/18 + 20/20、`ctest` 30/30、4 日回放 golden 零 diff；复审确认 `AlreadyPending` 误清闩锁、栈溢出隐患、跨日误去重等边界 |
+| **P0：Probe 只读基线工具** | ✅ 初版已入库，✅ **修正版已完成**（实测前无阻断项） | 2026-12-21/22 | `e4802338`（初版）、`abab3088`（修正） | 修正：默认只读 + 未知参数失败关闭、`QP_*` 环境变量凭据、主线程统一计时、互斥快照、`TradeRight` 字符语义、`F=GFEX/G=SGE`、列示 `ReqSettlementInfoConfirm`、日志脱敏；新增 Mock SPI vtable 拦截测试（`nm` 对 `dlopen` 无效）；git 跟踪旧 `QuoteProbe*` 二进制已备份移除 |
+| **P1：`TraderAdapter` 适配器层解耦** | ✅ 已完成 | 2026-12-21 | `b1b2e7ee`、`3004b838` | 适配器层 Mock 20/20、契约 18/18 + 20/20、`ctest` 30/30、4 日回放 golden 零 diff |
 | **生产部署（P0/P1 基线）** | ✅ 已部署并核验 | 2026-12-21 15:29 | `20261221_152816_ef7e16cb` | 同批替换期权/期货 12 个文件；PID `1281285` / `1281362` 单实例、期货登录成功、UI Bridge 正常、配置 SHA 不变（`buy_sell`、`maxLossPerDay=500000`）；备份于 `dist/backup/20261221_152816_ef7e16cb/` |
-| **P1.1：状态机与内存安全加固** | ⏳ **待实施（阻断 P2）** | — | 见优化方案 §2 | `AlreadyPending` 保守冻结契约、限长、ABA/同步重入、显式终态 + 真实插件集成测试 |
-| **工程与发布治理** | ⏳ 待实施（阻断后续发布） | — | 见优化方案 §8 | 更新 `OPTION_OPS_MANUAL.md` / `deploy-futu.sh`；备份后隔离远程非活动旧 `Trader*.so`；补 `nm -DC` vtable 抽查 |
-| **P2：双柜台生产语义闭环** | ⏳ 待实施（依赖 P1.1） | — | 见优化方案 §4 | 快照/实时分离、`QuoteEvent` 双动作、`OnRspOrderDelete` 补 `action`、`_orderids` 冲突、成交去重与参数校验 |
-| **P3：连续报价 + RFQ 回应** | ⏳ 待实施（依赖 P2 + CTP 通道结论） | — | 见优化方案 §5 | 有界 AEP RFQ、`rfqKey`、OQM 逐笔仲裁、生产义务参数模型、网关 `ForQuoteSysID`/`EnquiryNo` |
-| **P4：UI 义务与 RFQ 提示** | ⏳ 待实施（可与 P3 后半并行） | — | 见优化方案 §6 | `rfqs`/`obligation`、扩展 `check_protocol_sync.py`、`RFQRESPOND/RFQIGNORE` 审计 |
-| **P5：生产实测与灰度启用** | ⏳ 待实施（依赖 P0 修正 + P2–P4 + 券商开门） | — | 见优化方案 §7 | 步骤 A/B、实盘阈值标定、先连续 `quote` 后 RFQ 灰度；不以 SimNow 零告警/成交率为准入 |
+| **P1.1：状态机与内存安全加固** | ✅ 已完成 | 2026-12-21 | `4fc029e8` | `AlreadyPending` 保持双层闩锁并收敛 `m_cancelStuck` 保守冻结（不恢复 `"FORCE"`、不重发、不虚增 `m_numCancel`、不丢弃跟踪）；`cancelGen` 防 ABA；限长；同步重入恰好一次回滚；显式终态；RFQ 跨日/跨合约去重；真实 `EsunnyQuoteState` 集成 + OQM 冻结测试通过 |
+| **工程与发布治理** | ✅ SOP/脚本/ABI 门禁已更新；⏳ 远程旧插件隔离待发布窗口 | 2026-12-21 | `e25e4344` | `OPTION_OPS_MANUAL.md` 同批 ABI 原子部署（`WtRunner/WtUftRunner` + 活动 `Trader*.so` + 同批 `cfg_validator`）；`deploy-futu.sh` 补 Esunny 插件；对象级 vtable 符号抽查通过 |
+| **P2：双柜台生产语义闭环** | ✅ 已完成 | 2026-12-21 | `b5b11152` | Esunny 快照/实时分离、`QuoteEvent` 双动作、逐腿 `WTSOrderInfo` 合成（`#B/#S`、逐腿状态独立）、`OnRspOrderDelete` 补 `action`、成交先 `resolveLeg` + `MatchId` 去重、DCE/GFEX 等量 + U16 + `bid<ask`；CTP 价量校验与三通道拒单幂等；`WtCore` 实时成交去重与报价腿首开隔离 |
+| **P3：连续报价 + RFQ 回应** | ✅ 代码与单测已完成；CTP TD/MD 路由待交易时段确认 | 2026-12-21 | `b76dfce8`、`9b967708` | 有界 `OptionRfqLedger`（`rfqKey=tradingDay\|stdCode\|rfqId`）；AEP 独立有界 RFQ 队列；OQM 内嵌逐笔仲裁（复用 `PairState`，默认关闭零回放漂移）；全局速率/并发预算；`stra_quote_rfq`、`HftMocker` pair Mock、CTP `ForQuoteSysID`、Esunny `EnquiryNo` 字符串透传；6 个配置键入 Schema |
+| **P4：UI 义务与 RFQ 提示** | ✅ 已完成 | 2026-12-22 | `b63a8cd7`、`a059974b` | `rfqs`（200 上限）+ `rfqObligation` 快照、`UiEventType::Rfq=5`、`check_protocol_sync.py` 同扫 `UiSnapshotBuilder.cpp` 与 `UiBridge.cpp`（ts-only=0）；`RFQRESPOND,<rfqKey>`/`RFQIGNORE,<rfqKey>` 裸 CSV 命令（worker 实时定价、幂等拒绝、审计、`readonly` 硬门禁）；`RfqPanel` + 节流告警灯；`npm run check` 全绿（vitest 48/48） |
+| **P5：生产实测与灰度启用** | ⏳ 待实施（**外部依赖**：独立测试账号或券商授权维护窗口 + 券商做市报价权限确认） | — | 见优化方案 §7 | 步骤 A 基线（修正后 P0 工具）→ 券商确认 + 交易时段 TD/MD 对比抓包 → 实盘 `riskmon`/RFQ 限流标定 → 步骤 B 最小报价实测 → 先连续 `quote` 后 RFQ 逐品种灰度；不以 SimNow 零告警/成交率为准入 |
 
 ### 9.2 P0 / P1 已交付事实与复核边界
 
@@ -554,4 +554,7 @@ NS_WTP_END
 | 2026-12-21 | P0 工具 + P1 合并 | 合并 `master`（`8d36f540`）：P0 只读预检工具（`e4802338`）、`m_pSession` 修复（`b1b2e7ee`）、P1 柜台解耦与 20 条适配器单测（`3004b838`）、实施记录（`8d36f540`） |
 | 2026-12-21 15:29 | **生产同批部署** | 发布 `20261221_152816_ef7e16cb`（`ef7e16cb` + 远程已有 `WtFutuCore` 工作区补丁快照）；12 个文件原子替换并重启核验通过，配置未改；未推送 origin |
 | 2026-12-21 | **深入复核与 v6.2 修订** | 两路独立审查 + 源码复核确认 P1.1 阻断项与 P0 实测前待修项；明确“生产业务目标优先于 SimNow 适配，丢终态应保守卡住而非强制重发或超时丢弃”；设计方案升 v6.2，实施记录补勘误，新增 `quote-rfq-optimization-plan-2026-12-21.md` |
-| — | P1.1 启动 | 待填写（须先于 P2） |
+| 2026-12-21 | **P1.1 + P0 + 治理完成** | `4fc029e8`（`AlreadyPending` 保守冻结契约）、`abab3088`（P0 探针修正 + Mock SPI 拦截测试）、`e25e4344`（SOP 同批 ABI 部署、`deploy-futu.sh` 补 Esunny 插件）；ext4 全链重建、回放 golden 零 diff |
+| 2026-12-21 | **P2 + P3 完成** | `b5b11152`（双柜台生产语义闭环：快照/实时分离、双动作、逐腿合成、成交归属/去重、参数校验）、`b76dfce8`（有界 AEP RFQ、`OptionRfqLedger`、OQM 内嵌逐笔仲裁、全局预算、`stra_quote_rfq`、CTP `ForQuoteSysID`）；双柜台/契约 52/52、UFT 20/20、ctest 30/30、ABI 124/124、回放 golden 零 diff |
+| 2026-12-22 | **P4 完成（C++ + 前端）** | `b63a8cd7`（`rfqs`/`rfqObligation` 快照、`UiEventType::Rfq=5`、协议检查同扫两文件、`RFQRESPOND/RFQIGNORE` 命令与审计）、`9b967708`（Esunny `EnquiryNo` 字符串透传）、`a059974b`（`RfqPanel`、节流告警灯、`npm run check` vitest 48/48 全绿） |
+| — | P5 启动 | 待填写（依赖独立测试账号/券商授权窗口 + 做市报价权限确认） |
