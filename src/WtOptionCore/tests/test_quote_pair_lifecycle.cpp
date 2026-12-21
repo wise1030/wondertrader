@@ -286,6 +286,10 @@ void testRfqResponseArbitration()
         CHECK(h.quoteCalls == 1);
         CHECK(h.om.submitRfq(key1, "RFQ-1", h.now));
         CHECK(!h.om.submitRfq(key1, "RFQ-1", h.now));   // 同合约同键幂等
+        CHECK(h.om.submitRfq("k-rfq-2", "RFQ-2", h.now));
+        CHECK(h.om.prioritizeRfq("k-rfq-2"));           // P4: 人工优先移至队首
+        CHECK(h.om.ignoreRfq("k-rfq-2"));               // P4: 人工忽略停止自动回应
+        CHECK(!h.om.ignoreRfq("k-rfq-2"));
 
         // 旧连续 pair 未终态前只撤不叠
         h.sweep.requestCount = 1;

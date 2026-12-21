@@ -168,3 +168,23 @@ ESUNNY_USER=<acct> ESUNNY_PASS=<pwd> \
 ### 5.5 后续执行入口
 
 后续按 **`quote-rfq-optimization-plan-2026-12-21.md`** 执行：**先完成 P1.1（阻断 P2）与发布治理，再推进 P2 → P3 → P4 → P5**；P0 探针修正须在真实步骤 A 前完成。
+
+---
+
+## 6. 优化方案实施进展（2026-12-21 续，分支 `feat/quote-rfq-opt-20261221`）
+
+> 本节记录按 `quote-rfq-optimization-plan-2026-12-21.md` 实施的各阶段提交与验收证据；全部构建与测试均在 Linux 原生 ext4（`/root/wt_quote_opt`、`/root/build/quote_opt`、`/root/build/quote_probe_opt`）完成，未触碰主工作区在途改动，未推送 origin。
+
+| 阶段 | 提交 | 核心交付 | 验证证据 |
+|---|---|---|---|
+| **P1.1** | `4fc029e8` | `AlreadyPending` 返回 `1` 并保持适配器/OQM 双层闩锁，等待预算耗尽收敛 `m_cancelStuck` 保守冻结（不恢复 `"FORCE"`、不重发、不虚增 `m_numCancel`、不丢弃跟踪）；`cancelGen` 防 ABA；`quoteRfq/channelId` 限长；同步重入恰好一次回滚；`onPushOrder` 显式终态；RFQ 去重纳入交易日+合约、跨日清理，移除 `_rfq_inbox` 死缓冲 | 驱动真实 `EsunnyQuoteState` 的集成测试 + OQM `AlreadyPending→CancelStuck` 冻结测试通过；`CtpAndEsunny` 32/32、UFT 20/20、`ctest` 30/30、回放 golden 零 diff |
+| **发布治理** | `e25e4344` | `OPTION_OPS_MANUAL.md` §3 改为先构建插件依赖再构建 Runner，公共接口变更须同批原子替换 `WtRunner/WtUftRunner` 与活动 `Trader*.so` 及同批 `cfg_validator`；`deploy-futu.sh` 补 `libParserEsunny.so` / `libTraderEsunny.so` | `bash -n` 通过；远程非活动旧插件隔离待下次发布窗口执行 |
+| **P0 探针修正** | `abab3088` | CTP 默认 `CheckOnly`、`--active` 显式开启、未知参数失败关闭、凭据仅走 `QP_*` 环境变量并全字段限长；两探针移除 detached 线程改主线程计时 + 互斥快照；登录失败即退出；Esunny `TradeRight` 字符语义、`F=GFEX/G=SGE` 映射、合约乘数与品种精确匹配；列示 `ReqSettlementInfoConfirm` 会话写操作；日志脱敏；新增 `MockCThostFtdcTraderApi` / `MockIDstarTradeApi` vtable 拦截测试；备份并移除 git 跟踪旧 `QuoteProbe*` 二进制 | `WtQuoteProbe` 独立构建通过；`test_probe_check_only` + `test_probe_spi_mock` **2/2** 通过；CLI 未知参数/缺凭据返回 `2` |
+| **P2 双柜台闭环** | `b5b11152` | Esunny 快照/实时分离、`QuoteEvent` 双动作、未受理 vs 已受理 `FAIL` 区分、逐腿 `WTSOrderInfo` 合成（`#B/#S` 腿级 ID、逐腿状态独立不串腿）、`OnRspOrderDelete` 补传 `action`、`makeTradeInfo` 先 `resolveLeg` 后 `m_oidCache` + `TradeType` 修正 + `MatchId` 去重、DCE/GFEX 等量 + U16 + `bid<ask` 校验；CTP 价量前置校验与三通道拒单幂等；`WtCore` 实时成交 `(TradingDay,Exchange,TradeID)` 去重与报价腿首开隔离 | 双柜台/契约 **52/52**、UFT **20/20**、`ctest` **30/30**、Esunny 三组模块测试通过、ABI **124/124**、回放 golden 零 diff |
+| **P3 RFQ 全链路** | `b76dfce8` | 有界 `OptionRfqLedger`（`rfqKey=tradingDay\|stdCode\|rfqId`，64/合约、4096 全局）；AEP 独立有界 RFQ 队列（4096、批配额 64、溢出审计、`shared_ptr` 载荷避免事件膨胀）；OQM 内嵌单合约逐笔仲裁（复用 `PairState/trackQuotePair/sendCancelAll`）；策略级全局速率/并发预算；尾置 `stra_quote_rfq`、`HftMocker` pair Mock、`TraderCTP::quoteInsertRfq`（`ForQuoteSysID`）；6 个 RFQ 配置键入 Schema，`buy_sell` 强制关闭并告警 | AEP 4096 上限/溢出、账本去重/上限/迁移、配置门禁、OQM RFQ 仲裁（旧 pair 终态后发送、过期禁发、风控禁发）单测通过；默认关闭下回放 golden 零 diff |
+| **P4 UI 与命令** | 待提交 | C++：`rfqs`（200 条上限）+ `rfqObligation` 快照、`UiEventType::Rfq=5`、`check_protocol_sync.py` 同扫 `UiSnapshotBuilder.cpp` 与 `UiBridge.cpp`、`RFQRESPOND,<rfqKey>` / `RFQIGNORE,<rfqKey>`（worker 实时定价、幂等拒绝、二次确认由前端负责、`readonly` 硬门禁、审计日志）；前端 `RfqPanel.tsx` / 节流告警灯 / `npm run check` 进行中 | `test_uibridge`、`test_command_handlers`、`test_quote_pair_lifecycle` 通过；协议检查 `ts-only=0` |
+
+### 剩余事项
+1. **P4 前端收尾**：`RfqPanel.tsx`、顶部节流告警灯、`dataReducer.test.ts` 与 `npm run check`（`tsc -b` + `vitest` + `check_protocol_sync.py`）。
+2. **发布窗口治理**：下次远程发布时按新 SOP 同批部署，并在备份确认后将远程非活动旧 `Trader*.so` 移出插件扫描目录隔离。
+3. **P5 外部依赖项（不可在代码侧闭环）**：独立测试账号或券商授权维护窗口、券商期权做市报价权限与席位确认、交易时段 CTP TD/MD 询价通道对比抓包、实盘 `riskmon`/RFQ 限流标定及单品种灰度。

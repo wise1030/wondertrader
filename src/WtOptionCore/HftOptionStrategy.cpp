@@ -4896,10 +4896,88 @@ void HftOptionStrategy::onOqmRfqState(const std::string& rfqKey, wt_option::RfqS
             entry->pairKey = bidId;
         }
     }
+    std::string code;
+    if (auto* entry = _rfqLedger.find(rfqKey))
+        code = entry->info.stdCode;
     _rfqLedger.transition(rfqKey, st, nowMs, reason);
     if (st == wt_option::RfqState::Unsupported || st == wt_option::RfqState::BlockedByRisk)
         pushUiAlert(2, fmt::format("RFQ {} {}: {}", rfqKey, wt_option::rfqStateName(st), reason ? reason : ""));
+    if (_uiBridge) {
+        wt_option::UiEventFrame ev;
+        ev.type = wt_option::UiEventType::Rfq;
+        ev.rfqKey = rfqKey;
+        ev.rfqStatus = wt_option::rfqStateName(st);
+        ev.code = code;
+        ev.msg = reason ? reason : "";
+        _uiBridge->pushEvent(std::move(ev));
+    }
     _needsRefresh = true;
+}
+
+wt_option::OptionQuoteManager* HftOptionStrategy::findOqmForCode(const char* stdCode)
+{
+    if (!_otg || stdCode == nullptr) return nullptr;
+    auto otd = _otg->getTradingData(stdCode);
+    if (otd && otd->getQuoteManager()) return otd->getQuoteManager().get();
+    auto utd = _otg->getUnderlyingTradingData(stdCode);
+    if (utd && utd->getQuoteManager()) return utd->getQuoteManager().get();
+    return nullptr;
+}
+
+bool HftOptionStrategy::handleRfqCommand(const std::string& rfqKey, bool ignore, std::string& err)
+{
+    using namespace wt_option;
+    // 在 worker 线程执行（UiBridge::drainCommands）；价格由 OQM 用当前 theo/风控实时计算，拒绝浏览器传价。
+    if (!_optionOqmCfg.enable_rfq_response || _optionOqmCfg.quote_style != OptionQuoteManager::Config::QS_PAIRED) {
+        err = "RFQ response disabled (requires quoting_mode=quote + enable_rfq_response=true)";
+        return false;
+    }
+    auto* entry = _rfqLedger.find(rfqKey);
+    if (!entry || isRfqTerminalState(entry->state)) {
+        err = "unknown or already completed rfqKey";
+        return false;
+    }
+    const uint64_t nowMs = TimeUtils::getLocalTimeNow();
+    const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : (nowMs / 1000.0);
+    auto* qm = findOqmForCode(entry->info.stdCode);
+    if (!qm) {
+        err = "contract not managed by OQM";
+        return false;
+    }
+
+    if (ignore) {
+        if (!qm->ignoreRfq(rfqKey))
+            _rfqLedger.transition(rfqKey, RfqState::Manual, nowMs, "ignored by operator");
+        if (_rfqInflightSwitches > 0) --_rfqInflightSwitches;
+        WTSLogger::log_by_cat("om_quote", LL_WARN,
+            "AUDIT RFQIGNORE key={} code={} state={}", rfqKey, entry->info.stdCode, rfqStateName(entry->state));
+        _needsRefresh = true;
+        return true;
+    }
+
+    if (entry->state == RfqState::Quoted || entry->state == RfqState::Acked || entry->state == RfqState::Sending) {
+        err = "rfq response already in flight";
+        return false;
+    }
+    if (nowMs > entry->recvMs && nowMs - entry->recvMs > static_cast<uint64_t>(_optionOqmCfg.rfq_response_window_ms)) {
+        err = "rfq expired";
+        return false;
+    }
+    if (!consumeRfqGlobalBudget(nowSec, _optionOqmCfg)) {
+        err = "global RFQ rate/inflight budget exhausted";
+        return false;
+    }
+    if (!qm->prioritizeRfq(rfqKey)) {
+        if (_rfqInflightSwitches > 0) --_rfqInflightSwitches;
+        _rfqResponseTimes.pop_back();
+        err = "rfq not in pending queue";
+        return false;
+    }
+    _rfqLedger.transition(rfqKey, RfqState::Sending, nowMs, "manual RFQRESPOND prioritized");
+    WTSLogger::log_by_cat("om_quote", LL_WARN,
+        "AUDIT RFQRESPOND key={} code={} (strategy real-time pricing)", rfqKey, entry->info.stdCode);
+    _needsRefresh = true;
+    return true;
 }
 
 void HftOptionStrategy::handleRfqOnWorker(const WTSRfqInfo& rfq)
@@ -6649,6 +6727,13 @@ void HftOptionStrategy::registerCommands()
             "UI CANCELALL: {} cancels issued (incl. futures legs)", n);
         return n;
     };
+    // P4: RFQRESPOND,<rfqKey> / RFQIGNORE,<rfqKey>（readonly:false 由 UiBridge 硬门禁保证）
+    hooks.rfqRespond = [this](const std::string& key, std::string& err) {
+        return handleRfqCommand(key, false, err);
+    };
+    hooks.rfqIgnore = [this](const std::string& key, std::string& err) {
+        return handleRfqCommand(key, true, err);
+    };
     _cmdHandlers.registerAll(_cmdBus, std::move(hooks));
 
     // P1 follow-up: per-expiry quoting on/off — EXPIRYENABLE,<expiry>,<on|off>
@@ -7176,6 +7261,75 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
 
     v.seq = _batchCount;
     v.tsWallMs = UiBridge::wallMsNow();
+
+    // P4: RFQ 逐笔快照（上限 200）与做市义务聚合
+    {
+        const uint64_t nowMs = UiBridge::wallMsNow();
+        const int64_t windowMs = static_cast<int64_t>(_optionOqmCfg.rfq_response_window_ms);
+        auto entries = _rfqLedger.snapshot(4096);
+        std::vector<double> latencies;
+        for (const auto& e : entries) {
+            const bool terminal = isRfqTerminalState(e.state);
+            ++v.rfqObligation.received;
+            if (e.state == RfqState::Expired) ++v.rfqObligation.expired;
+            if (e.state == RfqState::Rejected || e.state == RfqState::Unsupported) ++v.rfqObligation.rejected;
+            if (e.state == RfqState::BlockedByRisk || e.state == RfqState::BlockedByRateLimit
+                || e.state == RfqState::Overflow) ++v.rfqObligation.blocked;
+            if (e.sentMs > 0) {
+                ++v.rfqObligation.answered;
+                const double lat = static_cast<double>(e.sentMs - e.recvMs);
+                latencies.push_back(lat);
+                if (lat <= static_cast<double>(windowMs)) ++v.rfqObligation.onTime;
+            }
+            if (v.rfqs.size() < 200) {
+                UiSnapshotView::UiRfqView rv;
+                rv.rfqKey = e.rfqKey;
+                rv.rfqId = e.info.rfqId;
+                rv.stdCode = e.info.stdCode;
+                rv.state = rfqStateName(e.state);
+                rv.reason = e.reason;
+                rv.direct = e.info.direct;
+                rv.recvMs = e.recvMs;
+                rv.waitMs = terminal ? (e.doneMs > e.recvMs ? e.doneMs - e.recvMs : 0)
+                                     : (nowMs > e.recvMs ? nowMs - e.recvMs : 0);
+                rv.remainMs = windowMs - static_cast<int64_t>(rv.waitMs);
+                rv.bidLocalId = e.bidLocalId;
+                rv.askLocalId = e.askLocalId;
+                rv.bidPrice = e.bidPrice;
+                rv.askPrice = e.askPrice;
+                rv.bidQty = e.bidQty;
+                rv.askQty = e.askQty;
+                v.rfqs.push_back(std::move(rv));
+            }
+        }
+        if (v.rfqObligation.received > 0)
+            v.rfqObligation.responseRate = static_cast<double>(v.rfqObligation.onTime) / v.rfqObligation.received;
+        if (!latencies.empty()) {
+            std::sort(latencies.begin(), latencies.end());
+            auto pct = [&](double p) {
+                const size_t idx = std::min(latencies.size() - 1,
+                    static_cast<size_t>(std::ceil(p * latencies.size())) - 1);
+                return latencies[idx];
+            };
+            v.rfqObligation.p50Ms = pct(0.50);
+            v.rfqObligation.p95Ms = pct(0.95);
+        }
+        std::set<const OptionQuoteManager*> seenQm;
+        auto countQm = [&](const std::shared_ptr<OptionQuoteManager>& qm) {
+            if (!qm || !seenQm.insert(qm.get()).second) return;
+            if (qm->hasActiveRfqPair()) ++v.rfqObligation.rfqActivePairs;
+            else if (qm->getCurrentMarket().getBestBid().sz() > 0 && qm->getCurrentMarket().getBestAsk().sz() > 0)
+                ++v.rfqObligation.continuousPairs;
+        };
+        if (_grid) {
+            for (const auto& od : _grid->getAllOptions())
+                if (od && od->getTradingData()) countQm(od->getTradingData()->getQuoteManager());
+        }
+        if (_otg) {
+            for (const auto& kv : _otg->getAllUnderlyingTradingData())
+                countQm(kv.second ? kv.second->getQuoteManager() : nullptr);
+        }
+    }
 
     v.hedgeDeltaThreshold = _hedgeCfg.thresholdDelta;   // P1 batch-5.1
     v.stateType = toString(_tstate.type);

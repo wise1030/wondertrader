@@ -1004,4 +1004,6 @@ private:
     void wireOqmRfq(const std::shared_ptr<wt_option::OptionQuoteManager>& om);
     void onOqmRfqState(const std::string& rfqKey, wt_option::RfqState st,
                        uint32_t bidId, uint32_t askId, const char* reason);
+    bool handleRfqCommand(const std::string& rfqKey, bool ignore, std::string& err);
+    wt_option::OptionQuoteManager* findOqmForCode(const char* stdCode);
 };

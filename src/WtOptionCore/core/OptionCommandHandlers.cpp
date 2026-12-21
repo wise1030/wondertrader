@@ -98,6 +98,17 @@ void OptionCommandHandlers::registerAll(CommandBus& bus, Hooks hooks)
         m_hooks.cancelAllLive();
         return true;
     });
+    // P4: RFQRESPOND,<rfqKey> / RFQIGNORE,<rfqKey>（只传唯一键，价格由策略 worker 实时计算）
+    bus.registerCommand("RFQRESPOND", [this](const auto& args, std::string& err) {
+        if (args.size() < 2) { err = "RFQRESPOND needs <rfqKey>"; return false; }
+        if (!m_hooks.rfqRespond) { err = "not initialized"; return false; }
+        return m_hooks.rfqRespond(args[1], err);
+    });
+    bus.registerCommand("RFQIGNORE", [this](const auto& args, std::string& err) {
+        if (args.size() < 2) { err = "RFQIGNORE needs <rfqKey>"; return false; }
+        if (!m_hooks.rfqIgnore) { err = "not initialized"; return false; }
+        return m_hooks.rfqIgnore(args[1], err);
+    });
 }
 
 } // namespace wt_option

@@ -497,6 +497,45 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.EndArray();
     w.EndObject();
 
+    // P4: RFQ 做市义务聚合与逐笔列表（上限 200 条）
+    w.key("rfqObligation"); w.StartObject();
+    w.key("received"); w.Uint(v.rfqObligation.received);
+    w.key("answered"); w.Uint(v.rfqObligation.answered);
+    w.key("onTime"); w.Uint(v.rfqObligation.onTime);
+    w.key("expired"); w.Uint(v.rfqObligation.expired);
+    w.key("rejected"); w.Uint(v.rfqObligation.rejected);
+    w.key("blocked"); w.Uint(v.rfqObligation.blocked);
+    w.numOrNull("responseRate", v.rfqObligation.responseRate);
+    w.numOrNull("p50Ms", v.rfqObligation.p50Ms);
+    w.numOrNull("p95Ms", v.rfqObligation.p95Ms);
+    w.key("continuousPairs"); w.Uint(v.rfqObligation.continuousPairs);
+    w.key("rfqActivePairs"); w.Uint(v.rfqObligation.rfqActivePairs);
+    w.EndObject();
+
+    w.key("rfqs"); w.StartArray();
+    const size_t rfqCap = std::min(v.rfqs.size(), size_t{200});
+    for (size_t i = 0; i < rfqCap; ++i) {
+        const auto& r = v.rfqs[i];
+        w.StartObject();
+        w.key("rfqKey"); w.String(r.rfqKey.c_str());
+        w.key("rfqId"); w.String(r.rfqId.c_str());
+        w.key("stdCode"); w.String(r.stdCode.c_str());
+        w.key("state"); w.String(r.state.c_str());
+        w.key("reason"); w.String(r.reason.c_str());
+        w.key("direct"); w.Int(r.direct);
+        w.key("recvMs"); w.Uint64(r.recvMs);
+        w.key("waitMs"); w.Uint64(r.waitMs);
+        w.key("remainMs"); w.Int64(r.remainMs);
+        w.key("bidLocalId"); w.Uint(r.bidLocalId);
+        w.key("askLocalId"); w.Uint(r.askLocalId);
+        w.numOrNull("bidPrice", r.bidPrice);
+        w.numOrNull("askPrice", r.askPrice);
+        w.numOrNull("bidQty", r.bidQty);
+        w.numOrNull("askQty", r.askQty);
+        w.EndObject();
+    }
+    w.EndArray();
+
     w.key("expiries"); w.StartArray();
     for (const auto& e : v.expiries) {
         w.StartObject();
@@ -742,6 +781,17 @@ void UiSnapshotBuilder::encodeEvent(const UiEventFrame& ev, std::string& out)
         w.key("cmdSeq"); w.Uint64(ev.cmdSeq);
         w.key("ok"); w.Bool(ev.ok);
         w.key("err"); w.String(ev.err.c_str());
+        break;
+    case UiEventType::Rfq:
+        w.key("type"); w.String("rfq");
+        w.key("seq"); w.Uint64(ev.seq);
+        w.key("eventSeq"); w.Uint64(ev.eventSeq);
+        w.key("busSeq"); w.Uint64(ev.busSeq);
+        w.key("ts"); w.Uint64(ev.tsWallMs);
+        w.key("rfqKey"); w.String(ev.rfqKey.c_str());
+        w.key("rfqStatus"); w.String(ev.rfqStatus.c_str());
+        w.key("code"); w.String(ev.code.c_str());
+        w.key("msg"); w.String(ev.msg.c_str());
         break;
     }
     w.EndObject();

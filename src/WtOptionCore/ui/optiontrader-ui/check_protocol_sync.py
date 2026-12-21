@@ -19,6 +19,7 @@ import sys
 _UI_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _UI_APP = os.path.dirname(os.path.abspath(__file__))
 BUILDER = os.path.join(_UI_DIR, "UiSnapshotBuilder.cpp")
+BRIDGE = os.path.join(_UI_DIR, "UiBridge.cpp")
 TYPES = os.path.join(_UI_APP, "frontend", "src", "types.ts")
 
 # 后端帧里由 middleware/策略注入而非 builder 直写的字段(白名单)
@@ -29,8 +30,13 @@ BACKEND_INJECTED = {"snapshotAgeMs", "type"}
 TS_INJECTED = {"snapshotAgeMs", "alertWebhook", "status", "url"}
 
 def backend_fields():
-    txt = open(BUILDER).read()
-    return set(re.findall(r'w\.(?:key|nullable|numOrNull)\("([a-zA-Z_]+)"', txt))
+    # P4: 同扫 UiSnapshotBuilder.cpp（快照 + encodeEvent）与 UiBridge.cpp，封堵事件帧协议盲区
+    fields = set()
+    for path in (BUILDER, BRIDGE):
+        if os.path.exists(path):
+            txt = open(path).read()
+            fields.update(re.findall(r'w\.(?:key|nullable|numOrNull)\("([a-zA-Z_]+)"', txt))
+    return fields
 
 def ts_fields():
     txt = open(TYPES).read()

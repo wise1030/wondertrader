@@ -213,6 +213,31 @@ int main()
     UiSnapshotBuilder::encodeFills({{"X", true, 2, 1, 3.5}}, "sid", 9, fj);
     ASSERT_TRUE(fj.find("\"type\":\"fills\"") != std::string::npos);
 
+    // P4: RFQ snapshot + event encoders
+    v.rfqObligation.received = 3;
+    v.rfqObligation.onTime = 2;
+    v.rfqObligation.responseRate = 2.0 / 3.0;
+    UiSnapshotView::UiRfqView rv;
+    rv.rfqKey = "20261221|SHFE.cu2701C70000|RFQ-1";
+    rv.rfqId = "RFQ-1";
+    rv.stdCode = "SHFE.cu2701C70000";
+    rv.state = "Queued";
+    rv.remainMs = 4500;
+    v.rfqs.push_back(rv);
+    UiSnapshotBuilder::encodeSnapshot(v, "option_mm_ag", json);
+    ASSERT_TRUE(json.find("\"rfqObligation\":{") != std::string::npos);
+    ASSERT_TRUE(json.find("\"rfqs\":[{\"rfqKey\":\"20261221|SHFE.cu2701C70000|RFQ-1\"") != std::string::npos);
+    ASSERT_TRUE(json.find("\"remainMs\":4500") != std::string::npos);
+    UiEventFrame rfev;
+    rfev.type = UiEventType::Rfq;
+    rfev.rfqKey = rv.rfqKey;
+    rfev.rfqStatus = "Expired";
+    rfev.code = rv.stdCode;
+    rfev.msg = "response window elapsed";
+    UiSnapshotBuilder::encodeEvent(rfev, frame);
+    ASSERT_TRUE(frame.find("\"type\":\"rfq\"") != std::string::npos);
+    ASSERT_TRUE(frame.find("\"rfqStatus\":\"Expired\"") != std::string::npos);
+
     // ------------------------------------------------------------------
     // 5) UiBridge loopback integration
     // ------------------------------------------------------------------

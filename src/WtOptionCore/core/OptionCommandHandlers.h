@@ -36,6 +36,8 @@ public:
     using SetQModeOneFn = std::function<bool(const std::string& code, const std::string& mode, std::string& err)>;
     /// P3: cancel every live order (UI Cancel All).
     using CancelAllLiveFn = std::function<uint32_t()>;   // returns cancels issued
+    /// P4: RFQ 人工回应 / 忽略（策略 worker 实时定价与幂等校验，拒绝浏览器传价）
+    using RfqCommandFn = std::function<bool(const std::string& rfqKey, std::string& err)>;
 
     struct Hooks {
         SetStateFn setState;
@@ -48,6 +50,8 @@ public:
         ResetHotParamFn resetHotParam;   // batch 3 (§D-3): PARAMRESET
         SetQModeOneFn setQModeOne;
         CancelAllLiveFn cancelAllLive;
+        RfqCommandFn rfqRespond;
+        RfqCommandFn rfqIgnore;
         /// 2026-12-08 (RESUME latch-clear fix): the UI RESUME verb must clear
         /// the PnlLimit/pricer panic latches exactly like the hot-param
         /// command==3 path — otherwise the operator RESUME is re-forced to

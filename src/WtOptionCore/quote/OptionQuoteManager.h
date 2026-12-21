@@ -230,6 +230,10 @@ public:
     void setRfqStateNotifyFn(RfqStateNotifyFn fn) { m_rfqStateNotify = std::move(fn); }
     /// worker 线程入队一笔待回应询价（单合约上限 64）；返回是否接受入队。
     bool submitRfq(const std::string& rfqKey, const std::string& rfqId, double recvTimeSec);
+    /// P4: 人工优先回应（移至队首，仍走 updateOrders 实时定价与风控仲裁）
+    bool prioritizeRfq(const std::string& rfqKey);
+    /// P4: 人工忽略（停止该 rfqKey 自动回应；若 pair 在场则撤单，终态不丢弃）
+    bool ignoreRfq(const std::string& rfqKey);
     size_t pendingRfqCount() const { return m_rfqQueue.size(); }
     bool hasActiveRfqPair() const { return m_activeRfqPairKey != 0; }
 

@@ -741,6 +741,37 @@ bool OptionQuoteManager::submitRfq(const std::string& rfqKey, const std::string&
     return true;
 }
 
+bool OptionQuoteManager::prioritizeRfq(const std::string& rfqKey)
+{
+    if (rfqKey.empty() || rfqKey == m_activeRfqKey)
+        return false;
+    auto it = std::find_if(m_rfqQueue.begin(), m_rfqQueue.end(),
+        [&](const RfqIntent& a) { return a.rfqKey == rfqKey; });
+    if (it == m_rfqQueue.end())
+        return false;
+    std::rotate(m_rfqQueue.begin(), it, it + 1);
+    return true;
+}
+
+bool OptionQuoteManager::ignoreRfq(const std::string& rfqKey)
+{
+    bool found = false;
+    for (auto it = m_rfqQueue.begin(); it != m_rfqQueue.end(); ++it) {
+        if (it->rfqKey == rfqKey) {
+            m_rfqQueue.erase(it);
+            found = true;
+            break;
+        }
+    }
+    if (m_activeRfqPairKey != 0 && m_activeRfqKey == rfqKey) {
+        sendCancelAll();
+        found = true;
+    }
+    if (found)
+        notifyRfq(rfqKey, RfqState::Manual, 0, 0, "ignored by operator");
+    return found;
+}
+
 void OptionQuoteManager::notifyRfq(const std::string& key, RfqState st,
                                    uint32_t bidId, uint32_t askId, const char* reason)
 {

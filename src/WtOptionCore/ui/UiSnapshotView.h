@@ -303,6 +303,40 @@ struct UiSnapshotView
     uint64_t eventDrops = 0, snapshotCoalesced = 0;
     uint64_t eventSeq = 0;   // §2.10: latest monotonic event sequence (watermark)
 
+    // P4: RFQ 逐笔可观测（上限 200 条，活跃优先）与做市义务聚合
+    struct UiRfqView {
+        std::string rfqKey;
+        std::string rfqId;
+        std::string stdCode;
+        std::string state;
+        std::string reason;
+        int32_t     direct = 0;
+        uint64_t    recvMs = 0;
+        uint64_t    waitMs = 0;
+        int64_t     remainMs = 0;
+        uint32_t    bidLocalId = 0;
+        uint32_t    askLocalId = 0;
+        double      bidPrice = 0.0;
+        double      askPrice = 0.0;
+        double      bidQty = 0.0;
+        double      askQty = 0.0;
+    };
+    struct UiRfqObligationView {
+        uint32_t received = 0;
+        uint32_t answered = 0;
+        uint32_t onTime = 0;
+        uint32_t expired = 0;
+        uint32_t rejected = 0;
+        uint32_t blocked = 0;
+        double   responseRate = 0.0;
+        double   p50Ms = 0.0;
+        double   p95Ms = 0.0;
+        uint32_t continuousPairs = 0;
+        uint32_t rfqActivePairs = 0;
+    };
+    std::vector<UiRfqView> rfqs;
+    UiRfqObligationView rfqObligation;
+
     std::vector<UiExpiryView> expiries;
     std::vector<UiOrderView> orders;                      // live orders only
     std::vector<std::pair<std::string, std::pair<double, double>>> contracts; // code -> {mult, tick}
@@ -335,6 +369,7 @@ enum class UiEventType : uint8_t
     Reject = 2,
     Ack = 3,
     Alert = 4,   // P1 batch-5.5: graded alert (order anomaly / panic / risk)
+    Rfq = 5,     // P4: RFQ lifecycle transition (rfqKey / rfqStatus / code / msg)
 };
 
 struct UiEventFrame
@@ -369,6 +404,10 @@ struct UiEventFrame
     // the dedicated field (code stays empty for alerts).
     uint8_t level = 0;
     std::string msg;
+
+    // P4: RFQ event payload
+    std::string rfqKey;
+    std::string rfqStatus;
 };
 
 } // namespace wt_option

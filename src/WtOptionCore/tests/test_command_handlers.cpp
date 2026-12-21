@@ -42,6 +42,10 @@ int main()
         return 1;
     };
     hooks.cancelAll = [&](const std::string& code) { ++cancel_calls; last_cancel = code; };
+    int rfq_resp = 0, rfq_ign = 0;
+    std::string last_rfq_key;
+    hooks.rfqRespond = [&](const std::string& k, std::string&) { ++rfq_resp; last_rfq_key = k; return true; };
+    hooks.rfqIgnore = [&](const std::string& k, std::string&) { ++rfq_ign; last_rfq_key = k; return true; };
     handlers.registerAll(bus, hooks);
 
     std::string err;
@@ -63,6 +67,14 @@ int main()
     ASSERT_TRUE(bus.dispatch("ORDER,B,cu2600,45000,2", err));
     ASSERT_EQ(order_calls, 1);
     ASSERT_TRUE(!bus.dispatch("ORDER,B,cu2600,notanumber,2", err));
+
+    // P4: RFQRESPOND / RFQIGNORE only carry rfqKey (never browser prices)
+    ASSERT_TRUE(!bus.dispatch("RFQRESPOND", err));
+    ASSERT_TRUE(bus.dispatch("RFQRESPOND,20261221|SHFE.cu2701C70000|RFQ-1", err));
+    ASSERT_EQ(rfq_resp, 1);
+    ASSERT_TRUE(last_rfq_key == "20261221|SHFE.cu2701C70000|RFQ-1");
+    ASSERT_TRUE(bus.dispatch("RFQIGNORE,20261221|SHFE.cu2701C70000|RFQ-1", err));
+    ASSERT_EQ(rfq_ign, 1);
 
     ASSERT_TRUE(bus.dispatch("CANCEL,cu2600", err));
     ASSERT_EQ(cancel_calls, 1);
