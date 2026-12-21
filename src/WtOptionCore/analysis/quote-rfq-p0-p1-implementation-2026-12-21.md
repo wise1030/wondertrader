@@ -3,7 +3,9 @@
 - **日期**：2026-12-21
 - **依据方案**：`native-quote-and-rfq-fullchain-design-2026-12-21.md`（v6 终稿）
 - **实施范围**：**P0（Probe 只读预检工具）** 与 **P1（`TraderAdapter` 柜台解耦 + 双柜台 Mock 一致性测试）**
-- **生产状态**：**未改动生产配置与远程进程**；生产继续保持 `buy_sell`，`enable_rfq_response` 默认 `false`
+- **生产状态（提交时点）**：P0/P1 提交时未改动生产配置与远程进程；**2026-12-21 15:29 已同批部署 `20261221_152816_ef7e16cb`**（见 §5.4），配置仍保持 `buy_sell`，`enable_rfq_response` 未启用
+- **深入复核状态（2026-12-21 复审）**：P1 适配器层目标达成，但复审发现 **P1.1 状态机/内存安全待修项（阻断 P2）** 与 **P0 探针实测前待修项**；原记录部分验证证据与范围表述已在 **§5** 勘误
+- **后续详细方案**：`quote-rfq-optimization-plan-2026-12-21.md`（依据设计方案 **v6.2**）
 
 ---
 
@@ -100,3 +102,68 @@ ESUNNY_USER=<acct> ESUNNY_PASS=<pwd> \
 - **P3**：AEP `AsyncEvent::Rfq`、OQM 内嵌单合约意图仲裁（逐笔 FIFO + 全局限流）、`OptionRfqLedger`，以及 CTP/Esunny 覆写 `quoteInsertRfq`（`ForQuoteSysID` / `EnquiryNo`）——在 P3 完成前，P1 的 `quoteRfq` 对真实柜台按设计**失败关闭**；
 - **P4**：UI 做市义务与 RFQ 提示、`check_protocol_sync.py` 扩展同扫 `UiBridge.cpp`；
 - **P5**：柜台开门后的步骤 B 实测与灰度启用。
+
+---
+
+## 5. 深入复核勘误、新发现缺陷与部署记录（2026-12-21 复审）
+
+> 本节保留 §1–§4 的提交时点事实，同时记录后续两路独立代码审查与逐条源码复核的结论。**§1–§4 中与本节冲突的表述，以本节及设计方案 v6.2 为准。**
+
+### 5.1 评审准绳：生产业务目标优先于 SimNow 适配
+
+- 当前测试环境为 **SimNow 仿真**，经常出现终态回报丢失、回报延迟、账户资金不足（`20018`）与批量行情时间戳滞后；这些在实盘生产中属于不可接受或需单独诊断的柜台/账户问题。
+- **SimNow 丢终态/延迟时系统保守冻结、不自动查询、不自动解冻、不合成终态，恰恰证明风控设计合理，必须保留**；`20029/81004` 重复撤单被拒幂等归类、开盘 L1 数据门禁与 CTG purge、同向成交熔断同理。
+- **严禁为了让 SimNow “少报警、不冻结、多成交”而修改业务逻辑**；测试验收以状态机守恒、幂等与保守冻结正确为准，而非以“仿真零告警”为准。
+
+### 5.2 原记录表述勘误
+
+| 原记录位置 | 原表述 | 复核勘误 |
+|---|---|---|
+| §1.2（`:24`） | “即使控制流误入发单/报价/撤单函数，`ProbeCheckOnlyGuard` 也会直接拦截” | Guard 仅在 CTP `sendOrder/sendQuote/sendQuoteAction` 三处手动埋点；直接调用 `m_api->Req*` 可绕过；`EsunnyQuoteProbe` 定义了 `guard` 但从未调用 `Check()`；且 CTP 仍无条件发送会话写请求 `ReqSettlementInfoConfirm` |
+| §2.2（`:62-66`） | “报价撤单被拒归一化（CTP / Esunny 一致）” | 仅完成**适配器入口归一**。真实 `TraderEsunny::OnRspOrderDelete` 报价分支仍调用 `onTraderError(err)` 未传 `action`（`TraderEsunny.cpp:1816`），会被 `TraderAdapter.cpp:2795` 丢弃，留待 P2 补全 |
+| §3（`:85`） | 全量干净编译清单 | 漏列设计门禁要求的 `WtRunner` / `WtUftRunner` / `WtBtCore`（后续发布构建 `20261221_152816_ef7e16cb` 已补编 `WtRunner/WtUftRunner`） |
+| §3（`:86`） | “双柜台一致性单测 20/20” | 20 条用例仅驱动 `MockQuoteTraderApi` + `RecordingQuoteSink`，**未链接真实 `TraderCTP`/`TraderEsunny`/`EsunnyQuoteState`，也未驱动 OQM**；`emitLiveLeg` 两种参数化走相同代码，且全文件未调用 `cancelQuote()`，掩盖了 §5.3 第 1 项回归 |
+| §3（`:90`） | “`nm` 核验 `EsunnyQuoteProbe` 零变更类 API 引用” | **证据无效**：Esunny SDK 经 `dlopen/dlsym` 加载，全部调用为虚函数间接调用，即使源码调用 `ReqOrderInsert`，`nm` 也不会出现 Dstar 符号；应改为 Mock SPI vtable 拦截测试 |
+| §3（`:91`） | “ABI 头文件闭包 123/123” | `check_abi_headers.py` 仅扫描 `WtOptionCore` `OPTION_CORE_HEADERS` 且只匹配 `.h`，不覆盖 `Includes/*`、`.hpp`（`WTSRfqDef.hpp`/`WTSContractInfo.hpp`）与 `WtCore`；不能替代 `ITraderApi`/`ITraderSpi`/`TraderAdapter` 的 `nm -DC` vtable 抽查 |
+| 头部生产状态 | “未改动生产配置与远程进程” | 为 P0/P1 提交时点事实；后续部署见 §5.4 |
+
+### 5.3 复核新发现的代码与设计缺陷（待优化方案逐项闭环）
+
+1. **【高｜P1 回归】`AlreadyPending` 被当作同步失败，误清闩锁且 `CancelStuck` 永不触发**
+   - 链路：`TraderEsunny::quoteAction` 硬编码 `beginCancel(..., false)`（`TraderEsunny.cpp:1441`）→ 插件在途时返回 `AlreadyPending` 并返回 `-1`（`:1442-1447`）→ `TraderAdapter::doQuoteCancel` 执行 `record.cancelInFlight = false`（`TraderAdapter.cpp:1407`）→ OQM `sent=false` 不递增 `cancelAttempts`（`OptionQuoteManager.cpp:1412-1421, 1534-1546`）。
+   - 后果：适配器闩锁被清、插件仍在途（双源分叉）；OQM 无限重试空转、刷日志，**永远进不了 `m_cancelStuck` 保守冻结**；`cancelAll` 漏报该活 pair（`TraderAdapter.cpp:1654-1655`）。
+   - 定性：**不恢复 `"FORCE"`、不强制重发、不超时丢弃**；应区分 `AlreadyPending` 返回码、保持双层闩锁，并在等待预算耗尽后进入 `m_cancelStuck` 保守冻结。
+2. **【中高｜内存安全】`quoteRfq` / `channelId` 无界 `wt_strcpy` 栈溢出隐患**
+   - `TraderAdapter.cpp:1545` 向栈上 `record.rfqId[64]` 无界拷贝；`:2848` 向 `copy.channelId[32]` 无界拷贝 `_id`。`wt_strcpy` 默认 `strlen+memcpy`（`WTSMarcos.h:94-99`），超长即溢出。
+3. **【中高｜RFQ 接收】去重键跨日/跨合约误杀 + `_rfq_inbox` 只写不读**
+   - `TraderAdapter.cpp:2852` 键仅为 `channelId|rfqId`，无 `stdCode`/交易日，`_rfq_seen` 跨日不清除，命中无日志丢弃；`_rfq_inbox`（约 750KB/通道）无消费者；合约归属未校验（需明确未知合约透传审计还是拒绝）。
+4. **【中｜并发与状态边界】同步重入双回滚、`doQuoteCancel` ABA、`onPushOrder` 终态双标**
+   - `submitQuotePair`（`:1549-1579`）遇同步回调 `<0` 可双回滚；`doQuoteCancel`（`:1404-1410`）锁外回写无 `cancelAttempt` 校验；
+   - `onPushOrder`（`:2585-2613`）仅 `WOS_Canceled` 传 `terminal=true`；`'4'/'a'` 非终态若 `VolLeft=0` 会被 `applyQuoteLegRemaining` 永久误杀且无法恢复；`AllTraded(VolLeft>0)` 漏判；`isError` 非 Canceled 不回滚。
+5. **【中｜P2 前置冲突】Esunny 共享 `Offer.OrderId` 与 `_orderids` 去重冲突**
+   - `TraderAdapter.cpp:2407-2434` 假定 1 个 `OrderID` 对应 1 笔订单；合成双腿共享 `Offer.OrderId` 会把卖腿当重复推送，漏计统计及未来平仓冻结。
+6. **【P0 探针实测前阻断项】**
+   - CTP 沿用硬编码凭据且未补 `QP_PASS/QP_AUTHCODE/QP_APPID`，位置参数传密泄露到 `ps`/history；默认 `ActiveProbe` 且未知参数不失败关闭；git 跟踪的旧 `QuoteProbe*` 二进制不含 `--check-only`；
+   - 两个探针存在回调线程与报告线程数据竞争；`EsunnyQuoteProbe` detached 线程捕获栈上 `this`，主线程超时退出并 `free_library` 后存在 UAF；CTP 90s 硬上限截断 `--listen-sec` 且报告虚标；
+   - Esunny `TradeRight` 把 `'0'/'1'/'2'` 打印为 `48/49/50`，未知交易所误标 `GFEX`，`volumeMultiple` 恒 0；日志输出 `UdpAuthCode`/`authcode_tail`；
+   - 设计 P0/P3/P5 时序矛盾：CTP TD vs MD 通道无法靠 10s TD 只读监听 + 投资者维度 `ReqQryForQuote` 裁决，应改为券商确认 + 交易时段对比抓包。
+7. **【设计 v6.1 缺陷】**
+   - `EsunnyQuoteState::QuoteEvent` 单 `kind` 无法同时表达“推终态 + 报 `CancelRejected(ALREADY_TERMINAL)`”；
+   - `sink->on_order` 丢弃 `hasError/stateMsg`，OQM 无法区分异常 `FAIL('8')` 与正常撤单；
+   - AEP `isControl` 绕过 `kMaxTraderQueue` 进入无界 `std::vector`，RFQ 直接纳入会与有界防风暴冲突；
+   - `OnRspOffer` 快照与 `OnRtnOffer` 实时混同分类、去重键漏 `ErrCode`、`WtCore::onPushTrade` 成交去重未排期。
+
+### 5.4 生产部署记录（`20261221_152816_ef7e16cb`）
+
+- **部署时间**：2026-12-21 15:28–15:30（日盘收盘后、夜盘前）；
+- **发布内容**：`master ef7e16cb` + 当前已在远程运行的 `WtFutuCore` 工作区补丁（SHA-256 `1978a5de0d39456a54535882af8cfe3b192df9e54e6dd87730bb8c7526b0dd25`，避免覆盖回退），共原子替换 **12 个文件**：
+  - 期权：`WtRunner`、`hft/libWtOptionCore.so`、`libWtDataStorage.so`、`parsers/libParserCTP.so`、`traders/libTraderCTP.so`；
+  - 期货：`WtUftRunner`、`libWtUftCore.so`、`uft/libWtFutuCore.so`、`parsers/libParserEsunny.so`、`traders/libTraderEsunny.so`；
+  - 校验工具：`monitor/cfg_validator/run_config_validator` 与同批 `libWtOptionCore.so`。
+- **核验结果**：新 `run_config_validator` 校验活动策略 `option_mm_cu` 为 `errors=0, warnings=0`；期权 PID `1281285`、期货 PID `1281362` 均单实例运行、期货登录成功、UI Bridge `127.0.0.1:8710` 正常监听；启动窗口无 FATAL/SIGSEGV/新拒单；全部配置 SHA-256 前后不变，仍为 `buy_sell`、`maxLossPerDay=500000`。
+- **备份与回滚**：`/home/ubuntu/projects/wondertrader/dist/backup/20261221_152816_ef7e16cb/`（含旧二进制、清单与 `rollback.sh`）。
+- **现役影响边界**：期权 `buy_sell` 且 `enable_quote_api: false`、期货三个策略均 `useBilateralQuote: false`，不经过原生报价路径，故 §5.3 第 1 项 quote 回归不影响当前线上普通单；远程非活动旧 `Trader*.so` 尚未隔离，列入工程治理待办。
+
+### 5.5 后续执行入口
+
+后续按 **`quote-rfq-optimization-plan-2026-12-21.md`** 执行：**先完成 P1.1（阻断 P2）与发布治理，再推进 P2 → P3 → P4 → P5**；P0 探针修正须在真实步骤 A 前完成。
