@@ -12,11 +12,57 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <sstream>
 #include <string>
 
 namespace wt_probe
 {
+
+// 2026-12-21 P0 修正：Esunny 权限字符与交易所映射（与 DstarTradeApiDataType.h / 生产插件对齐）
+inline std::string TradeRightName(int32_t v)
+{
+	switch (v)
+	{
+	case '0': return "0(normal)";
+	case '1': return "1(no-trade)";
+	case '2': return "2(close-only)";
+	default:  return "unknown(" + std::to_string(v) + ")";
+	}
+}
+
+inline const char* MapEsunnyExchangeId(char ex)
+{
+	switch (ex)
+	{
+	case 'Z': return "CZCE";
+	case 'S': return "SHFE";
+	case 'I': return "INE";
+	case 'C': return "CFFEX";
+	case 'D': return "DCE";
+	case 'F': return "GFEX";
+	case 'G': return "SGE";
+	default:  return "UNKNOWN";
+	}
+}
+
+// SDK 定长字符数组可能满长无 NUL，必须按容量截断读取
+inline std::string SdkText(const char* s, size_t n)
+{
+	if (s == nullptr || n == 0)
+		return "";
+	return std::string(s, strnlen(s, n));
+}
+
+template <size_t N>
+inline void CopyField(char (&dst)[N], const std::string& src)
+{
+	static_assert(N > 0, "destination field must have room for NUL");
+	const size_t len = src.size() < (N - 1) ? src.size() : (N - 1);
+	if (len > 0)
+		std::memcpy(dst, src.data(), len);
+	dst[len] = '\0';
+}
 
 enum class ProbeMode
 {
@@ -109,9 +155,10 @@ struct CheckOnlyReport
 	std::string	sampleRfqCode;
 	int32_t		sampleRfqDirect = 0;
 
-	uint64_t	mutatingRequestsSent = 0;	// CheckOnly 下恒为 0
+	uint64_t	mutatingRequestsSent = 0;	// 交易变更请求（报单/撤单/报价/询价），CheckOnly 下恒为 0
+	bool		settlementConfirmSent = false;	// CTP 会话握手写操作（结算单确认）显式列示
 	uint64_t	blockedMutatingAttempts = 0;
-	int			listenSec = 0;
+	int			listenSec = 0;				// 实际监听秒数
 };
 
 inline std::string FormatCheckOnlyReport(const CheckOnlyReport& r)
@@ -119,7 +166,8 @@ inline std::string FormatCheckOnlyReport(const CheckOnlyReport& r)
 	std::ostringstream os;
 	os << "================ CHECK-ONLY REPORT (" << r.gateway << ") ================\n";
 	os << "mode                        : CHECK-ONLY (read-only)\n";
-	os << "mutating_requests_sent      : " << r.mutatingRequestsSent << "\n";
+	os << "mutating_requests_sent      : " << r.mutatingRequestsSent << " (trading mutations)\n";
+	os << "session_write_requests      : " << (r.settlementConfirmSent ? "ReqSettlementInfoConfirm(1)" : "none") << "\n";
 	os << "blocked_mutating_attempts   : " << r.blockedMutatingAttempts << "\n";
 	os << "login_ok                    : " << (r.loginOk ? "YES" : "NO") << "\n";
 	os << "trade_date                  : " << (r.tradeDate.empty() ? "-" : r.tradeDate) << "\n";
@@ -142,7 +190,7 @@ inline std::string FormatCheckOnlyReport(const CheckOnlyReport& r)
 	{
 		os << "trade_right_info            : " << (r.hasTradeRightInfo ? "YES" : "NO") << "\n";
 		if (r.hasTradeRightInfo)
-			os << "buy/sell_trade_right        : " << r.buyTradeRight << " / " << r.sellTradeRight << "\n";
+			os << "buy/sell_trade_right        : " << TradeRightName(r.buyTradeRight) << " / " << TradeRightName(r.sellTradeRight) << "\n";
 		os << "offer_snapshot_count        : " << r.offerSnapshotCount << "\n";
 		os << "enquiry_count               : " << r.enquiryCount
 			<< " (listen " << r.listenSec << "s)\n";

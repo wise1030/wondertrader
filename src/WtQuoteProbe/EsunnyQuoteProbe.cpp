@@ -72,25 +72,32 @@ namespace
 	public:
 		IDstarTradeApi* api = nullptr;
 		wt_probe::ProbeCheckOnlyGuard guard{ wt_probe::ProbeMode::CheckOnly };
+		std::mutex reportMtx;
 		wt_probe::CheckOnlyReport report;
 		std::atomic<bool> logged{ false };
 		std::atomic<bool> ready{ false };
 		std::atomic<bool> done{ false };
+		std::chrono::steady_clock::time_point readyAt{};
 		bool reportPrinted = false;
 		std::string targetUpper;
 
-		void dumpReport()
+		void dumpReport(int actualListenSec)
 		{
-			if (reportPrinted) return;
-			reportPrinted = true;
-			report.gateway = "Esunny";
-			report.loginOk = logged.load();
-			report.instrument = g_cfg.contract;
-			report.instrumentFound = report.instrumentFound;
-			report.mutatingRequestsSent = 0;
-			report.blockedMutatingAttempts = guard.blockedAttempts();
-			report.listenSec = g_cfg.listenSec;
-			ELOG("CHECK-ONLY", "\n%s", wt_probe::FormatCheckOnlyReport(report).c_str());
+			wt_probe::CheckOnlyReport snap;
+			{
+				std::lock_guard<std::mutex> lk(reportMtx);
+				if (reportPrinted) return;
+				reportPrinted = true;
+				report.gateway = "Esunny";
+				report.loginOk = logged.load();
+				report.instrument = g_cfg.contract;
+				report.mutatingRequestsSent = 0;
+				report.settlementConfirmSent = false;
+				report.blockedMutatingAttempts = guard.blockedAttempts();
+				report.listenSec = actualListenSec;
+				snap = report;
+			}
+			ELOG("CHECK-ONLY", "\n%s", wt_probe::FormatCheckOnlyReport(snap).c_str());
 		}
 
 		void OnFrontDisconnected() override
@@ -106,19 +113,21 @@ namespace
 		void OnRspUserLogin(const DstarApiRspLoginField* pRspUserLogin) override
 		{
 			if (pRspUserLogin == nullptr) return;
+			const std::string acctNo = wt_probe::SdkText(pRspUserLogin->AccountNo, sizeof(pRspUserLogin->AccountNo));
+			const std::string tdate = wt_probe::SdkText(pRspUserLogin->TradeDate, sizeof(pRspUserLogin->TradeDate));
 			ELOG("OnRspUserLogin", "AccountIndex=%u AccountNo=%s TradeDate=%s ErrCode=%u",
-				pRspUserLogin->AccountIndex, pRspUserLogin->AccountNo,
-				pRspUserLogin->TradeDate, pRspUserLogin->ErrorCode);
+				pRspUserLogin->AccountIndex, acctNo.c_str(), tdate.c_str(), pRspUserLogin->ErrorCode);
 			if (pRspUserLogin->ErrorCode != 0)
 			{
 				done = true;
 				return;
 			}
 			logged = true;
-			report.tradeDate = pRspUserLogin->TradeDate;
-			char acct[96];
-			std::snprintf(acct, sizeof(acct), "AccountIndex=%u UdpAuthCode=%u",
-				pRspUserLogin->AccountIndex, pRspUserLogin->UdpAuthCode);
+			std::lock_guard<std::mutex> lk(reportMtx);
+			report.tradeDate = tdate;
+			char acct[64];
+			// P0 修正：UdpAuthCode 为 UDP 会话凭证，不落盘
+			std::snprintf(acct, sizeof(acct), "AccountIndex=%u", pRspUserLogin->AccountIndex);
 			report.accountOrFront = acct;
 		}
 
@@ -133,20 +142,18 @@ namespace
 		void OnRspContract(const DstarApiContractField* pContract) override
 		{
 			if (pContract == nullptr || targetUpper.empty()) return;
-			if (upper(pContract->ContractNo) == targetUpper)
+			if (upper(wt_probe::SdkText(pContract->ContractNo, sizeof(pContract->ContractNo))) == targetUpper)
 			{
+				std::lock_guard<std::mutex> lk(reportMtx);
 				report.instrumentFound = true;
-				report.exchange = pContract->ExchangeId == 'Z' ? "CZCE" :
-					(pContract->ExchangeId == 'S' ? "SHFE" :
-					(pContract->ExchangeId == 'I' ? "INE" :
-					(pContract->ExchangeId == 'C' ? "CFFEX" :
-					(pContract->ExchangeId == 'D' ? "DCE" : "GFEX"))));
+				report.exchange = wt_probe::MapEsunnyExchangeId(pContract->ExchangeId);
 				report.priceTick = pContract->ContractTickSize;
+				report.volumeMultiple = (int32_t)pContract->ContractSize;
 				report.limitUp = pContract->LimitUpPrice;
 				report.limitDown = pContract->LimitDownPrice;
-				ELOG("OnRspContract", "FOUND %s exch=%c idx=%u tick=%.4f up=%.2f down=%.2f",
-					pContract->ContractNo, pContract->ExchangeId, pContract->ContractIndex,
-					pContract->ContractTickSize, pContract->LimitUpPrice, pContract->LimitDownPrice);
+				ELOG("OnRspContract", "FOUND %s exch=%c(%s) idx=%u tick=%.4f mult=%.0f up=%.2f down=%.2f",
+					pContract->ContractNo, pContract->ExchangeId, report.exchange.c_str(), pContract->ContractIndex,
+					pContract->ContractTickSize, (double)pContract->ContractSize, pContract->LimitUpPrice, pContract->LimitDownPrice);
 			}
 		}
 
@@ -157,17 +164,20 @@ namespace
 
 		void OnRspTradeRight(const DstarApiTradeRightField* pTradeRight) override
 		{
-			if (pTradeRight == nullptr || targetUpper.size() < 2) return;
-			const std::string comm = upper(pTradeRight->CommodityNo);
-			const std::string prod = targetUpper.substr(0, 2);
-			if (comm == prod || targetUpper.find(comm) == 0)
+			if (pTradeRight == nullptr || targetUpper.empty()) return;
+			const std::string comm = upper(wt_probe::SdkText(pTradeRight->CommodityNo, sizeof(pTradeRight->CommodityNo)));
+			if (comm.empty()) return;
+			const size_t alphaEnd = targetUpper.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ");
+			const std::string prod = targetUpper.substr(0, alphaEnd);
+			if (comm == prod)
 			{
+				std::lock_guard<std::mutex> lk(reportMtx);
 				report.hasTradeRightInfo = true;
 				report.buyTradeRight = (int32_t)pTradeRight->BuyTradeRight;
 				report.sellTradeRight = (int32_t)pTradeRight->SellTradeRight;
-				ELOG("OnRspTradeRight", "comm=%s buy=%u sell=%u (SDK 无报价权限字段)",
-					pTradeRight->CommodityNo, (unsigned)pTradeRight->BuyTradeRight,
-					(unsigned)pTradeRight->SellTradeRight);
+				ELOG("OnRspTradeRight", "comm=%s buy=%s sell=%s (SDK 无报价权限字段)",
+					comm.c_str(), wt_probe::TradeRightName(report.buyTradeRight).c_str(),
+					wt_probe::TradeRightName(report.sellTradeRight).c_str());
 			}
 		}
 
@@ -181,8 +191,11 @@ namespace
 		void OnRspOffer(const DstarApiOfferField* pOffer) override
 		{
 			if (pOffer == nullptr) return;
-			++report.offerSnapshotCount;
-			if (upper(pOffer->ContractNo) == targetUpper)
+			{
+				std::lock_guard<std::mutex> lk(reportMtx);
+				++report.offerSnapshotCount;
+			}
+			if (upper(wt_probe::SdkText(pOffer->ContractNo, sizeof(pOffer->ContractNo))) == targetUpper)
 			{
 				ELOG("OnRspOffer", "code=%s OrderId=%llu State=%c Err=%u",
 					pOffer->ContractNo, (unsigned long long)pOffer->OrderId,
@@ -197,12 +210,9 @@ namespace
 		{
 			ELOG("OnApiReady", "snapshot ready SerialId=%lld, listening %ds for OnRtnEnquiry (read-only)",
 				(long long)nSerialId, g_cfg.listenSec);
-			ready = true;
-			std::thread([this]() {
-				std::this_thread::sleep_for(std::chrono::seconds(g_cfg.listenSec));
-				dumpReport();
-				done = true;
-			}).detach();
+			// P0 修正：仅记录首次就绪时间，由主线程统一计时并输出报告，不派生 detached 线程
+			if (!ready.exchange(true))
+				readyAt = std::chrono::steady_clock::now();
 		}
 
 		void OnRspUdpAuth(const DstarApiRspUdpAuthField*) override {}
@@ -219,15 +229,19 @@ namespace
 		void OnRtnEnquiry(const DstarApiEnquiryField* pEnquiry) override
 		{
 			if (pEnquiry == nullptr) return;
-			++report.enquiryCount;
-			if (report.sampleRfqId.empty())
+			const std::string id = wt_probe::SdkText(pEnquiry->EnquiryNo, sizeof(pEnquiry->EnquiryNo));
+			const std::string code = wt_probe::SdkText(pEnquiry->ContractNo, sizeof(pEnquiry->ContractNo));
 			{
-				report.sampleRfqId = pEnquiry->EnquiryNo;
-				report.sampleRfqCode = pEnquiry->ContractNo;
-				report.sampleRfqDirect = pEnquiry->Direct;
+				std::lock_guard<std::mutex> lk(reportMtx);
+				++report.enquiryCount;
+				if (report.sampleRfqId.empty())
+				{
+					report.sampleRfqId = id;
+					report.sampleRfqCode = code;
+					report.sampleRfqDirect = pEnquiry->Direct;
+				}
 			}
-			ELOG("OnRtnEnquiry", "id=%s code=%s direct=%c",
-				pEnquiry->EnquiryNo, pEnquiry->ContractNo, pEnquiry->Direct);
+			ELOG("OnRtnEnquiry", "id=%s code=%s direct=%c", id.c_str(), code.c_str(), pEnquiry->Direct);
 		}
 
 		void OnRtnTrdExchangeState(const DstarApiTrdExchangeStateField*) override {}
@@ -255,6 +269,7 @@ namespace
 	}
 }
 
+#ifndef WT_PROBE_TEST_NO_MAIN
 int main(int argc, char** argv)
 {
 	if (const char* e = std::getenv("ESUNNY_USER")) g_cfg.user = e;
@@ -346,17 +361,30 @@ int main(int argc, char** argv)
 	const int initRet = api->Init();
 	ELOG("main", "Init ret=%d (SDK=%s)", initRet, api->GetApiVersion());
 
-	int waited = 0;
-	const int maxWait = 60 + g_cfg.listenSec;
-	while (!spi.done && waited < maxWait)
+	// P0 修正：主线程统一计时（登录/快照最长 60s；OnApiReady 后监听 listenSec），无线程 UAF
+	const auto start = std::chrono::steady_clock::now();
+	int actualListen = 0;
+	while (!spi.done.load())
 	{
-		std::this_thread::sleep_for(std::chrono::seconds(1));
-		++waited;
-	}
-	if (!spi.done)
-	{
-		ELOG("main", "TIMEOUT after %ds", waited);
-		spi.dumpReport();
+		const auto now = std::chrono::steady_clock::now();
+		if (spi.ready.load())
+		{
+			actualListen = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - spi.readyAt).count());
+			if (actualListen >= g_cfg.listenSec)
+			{
+				spi.dumpReport(actualListen);
+				spi.done = true;
+				break;
+			}
+		}
+		else if (std::chrono::duration_cast<std::chrono::seconds>(now - start).count() >= 60)
+		{
+			ELOG("main", "TIMEOUT after 60s waiting for OnApiReady");
+			spi.dumpReport(0);
+			spi.done = true;
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
 	}
 
 	ELOG("main", "=== EsunnyQuoteProbe end ===");
@@ -365,3 +393,4 @@ int main(int argc, char** argv)
 	DLLHelper::free_library(hInst);
 	return spi.logged ? 0 : 1;
 }
+#endif // WT_PROBE_TEST_NO_MAIN

@@ -34,8 +34,9 @@
 cmake -S src/WtQuoteProbe -B ~/build/quote_probe -DCMAKE_BUILD_TYPE=Release
 cmake --build ~/build/quote_probe -j4
 
-# CTP 只读预检（通过环境变量覆盖前置/账号，零报单零报价）
-QP_FRONT=tcp://<front> QP_BROKER=<broker> QP_USER=<acct> \
+# CTP 只读预检（凭据全部经环境变量传入；默认即 --check-only，未知参数失败关闭）
+QP_FRONT=tcp://<front> QP_BROKER=<broker> QP_USER=<acct> QP_PASS=<pwd> \
+  QP_APPID=<appid> QP_AUTHCODE=<authcode> \
   ~/build/quote_probe/QuoteProbe --check-only --listen-sec 10 cu2701C70000 SHFE
 
 # Esunny 只读预检

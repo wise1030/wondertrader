@@ -46,9 +46,30 @@ void test_report_explicitly_marks_unverified_quote_permission()
 
 	const std::string txt = FormatCheckOnlyReport(r);
 	assert(txt.find("mutating_requests_sent      : 0") != std::string::npos);
+	assert(txt.find("session_write_requests      : none") != std::string::npos);
 	assert(txt.find("quote_permission_verified   : NO") != std::string::npos);
 	assert(txt.find("td_for_quote_rsp_count      : 0") != std::string::npos);
+	r.settlementConfirmSent = true;
+	assert(FormatCheckOnlyReport(r).find("ReqSettlementInfoConfirm(1)") != std::string::npos);
 	std::cout << "  PASS test_report_explicitly_marks_unverified_quote_permission" << std::endl;
+}
+
+void test_esunny_mappings_and_bounded_fields()
+{
+	assert(TradeRightName('0') == "0(normal)");
+	assert(TradeRightName('1') == "1(no-trade)");
+	assert(TradeRightName('2') == "2(close-only)");
+	assert(std::string(MapEsunnyExchangeId('F')) == "GFEX");
+	assert(std::string(MapEsunnyExchangeId('G')) == "SGE");
+	assert(std::string(MapEsunnyExchangeId('S')) == "SHFE");
+	assert(std::string(MapEsunnyExchangeId('?')) == "UNKNOWN");
+
+	char full[4] = { 'A', 'B', 'C', 'D' };	// 满长无 NUL
+	assert(SdkText(full, sizeof(full)) == "ABCD");
+	char dst[4] = { 0 };
+	CopyField(dst, std::string(64, 'X'));
+	assert(std::string(dst) == "XXX");
+	std::cout << "  PASS test_esunny_mappings_and_bounded_fields" << std::endl;
 }
 }
 
@@ -58,6 +79,7 @@ int main()
 	test_check_only_blocks_all_mutating_verbs();
 	test_active_probe_allows_mutating_verbs();
 	test_report_explicitly_marks_unverified_quote_permission();
+	test_esunny_mappings_and_bounded_fields();
 	std::cout << "All ProbeCheckOnly tests passed" << std::endl;
 	return 0;
 }

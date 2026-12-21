@@ -7,9 +7,18 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 enable_testing()
 
-# 1) SDK 无关的 --check-only 硬门禁与报告单测
+# 1) SDK 无关的 --check-only 硬门禁、映射/限长与 Mock SPI vtable 拦截单测
 add_executable(test_probe_check_only tests/test_probe_check_only.cpp)
 add_test(NAME test_probe_check_only COMMAND test_probe_check_only)
+
+add_executable(test_probe_spi_mock tests/test_probe_spi_mock.cpp)
+target_include_directories(test_probe_spi_mock PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../API/CTP6.3.15
+    ${CMAKE_CURRENT_SOURCE_DIR}/../API/API_V1.0.1.19
+    ${CMAKE_CURRENT_SOURCE_DIR}/../Share)
+target_link_libraries(test_probe_spi_mock PRIVATE pthread dl)
+add_test(NAME test_probe_spi_mock COMMAND test_probe_spi_mock)
 
 # 2) CTP QuoteProbe（含 --check-only 只读预检）
 set(CTP_SDK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../API/CTP6.3.15)
@@ -31,5 +40,5 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../API/API_V1.0.1.19/DstarTradeApi.h)
     target_include_directories(EsunnyQuoteProbe PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/../Share)
-    target_link_libraries(EsunnyQuoteProbe PRIVATE dl pthread boost_filesystem)
+    target_link_libraries(EsunnyQuoteProbe PRIVATE dl pthread)
 endif()

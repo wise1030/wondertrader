@@ -23,6 +23,7 @@
 #include "ThostFtdcTraderApi.h"
 #include "ProbeCheckOnly.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -39,18 +40,19 @@
 struct ProbeConfig {
     std::string front     = "tcp://180.96.49.192:59205";
     std::string broker    = "4600";
-    std::string user      = "010531";
-    std::string pass      = "123456";
-    std::string appid     = "hyzb_trader_1.0";
-    std::string authcode  = "95XW2SCJG6JT4G6J";
+    // 2026-12-21 P0 修正：移除硬编码凭据，仅从 QP_USER/QP_PASS/QP_APPID/QP_AUTHCODE 读取
+    std::string user;
+    std::string pass;
+    std::string appid;
+    std::string authcode;
     std::string instrument= "ag2606";   // 默认合约
     std::string exchange  = "SHFE";
-    double      lastPrice = 0.0;        // 由 OnRspQryDepthMarketData 填充
-    double      priceTick = 1.0;        // 由 OnRspQryInstrument 填充
+    double      lastPrice = 0.0;        // QP_PRICE 仅主动模式使用；只读行情快照存于 SPI 锁内
+    double      priceTick = 1.0;
     int         tickOffset= 20;         // bid/ask 偏移 tick 数
     int         qty       = 1;
-    wt_probe::ProbeMode mode = wt_probe::ProbeMode::ActiveProbe;  // --check-only 只读预检
-    int         listenSec = 10;         // --check-only 下登录后监听 OnRtnForQuoteRsp 秒数
+    wt_probe::ProbeMode mode = wt_probe::ProbeMode::CheckOnly;  // 默认只读；--active 才进入主动模式
+    int         listenSec = 10;         // --check-only 下行情就绪后监听 OnRtnForQuoteRsp 秒数
 };
 
 static ProbeConfig g_cfg;
@@ -103,43 +105,54 @@ public:
     char   m_quoteSysID[32]  = {0};
     char   m_quoteExchgID[16]= {0};
 
-    // P0: --check-only 只读预检状态与硬门禁
+    // P0: --check-only 只读预检状态与硬门禁（回调线程与主线程通过 m_stateMtx 同步）
     wt_probe::ProbeCheckOnlyGuard m_guard{g_cfg.mode};
+    std::mutex m_stateMtx;
     wt_probe::CheckOnlyReport m_report;
     std::atomic<int> m_qryForQuoteRows{0};
     std::atomic<uint64_t> m_tdForQuoteRspCount{0};
+    std::atomic<bool> m_qryForQuoteSent{false};
+    std::atomic<bool> m_loginFailed{false};
+    std::chrono::steady_clock::time_point m_listenStart{};
     std::string m_tradingDay;
+    double m_lastPrice = 0.0;
+    double m_priceTick = 1.0;
     bool m_reportPrinted = false;
     bool m_instFound = false;
 
     int nextReqId() { return ++m_reqId; }
 
-    void dumpCheckOnlyReport() {
-        if (g_cfg.mode != wt_probe::ProbeMode::CheckOnly || m_reportPrinted) return;
-        m_reportPrinted = true;
-        m_report.gateway = "CTP";
-        m_report.loginOk = m_logged.load();
-        m_report.tradeDate = m_tradingDay;
-        char acct[96];
-        std::snprintf(acct, sizeof(acct), "FrontID=%d SessionID=%d", m_frontId, m_sessionId);
-        m_report.accountOrFront = acct;
-        m_report.instrument = g_cfg.instrument;
-        m_report.exchange = g_cfg.exchange;
-        m_report.instrumentFound = m_instFound;
-        m_report.priceTick = g_cfg.priceTick;
-        m_report.qryForQuoteRet = m_qryForQuoteRet;
-        m_report.qryForQuoteRows = m_qryForQuoteRows.load();
-        m_report.tdForQuoteRspCount = m_tdForQuoteRspCount.load();
-        m_report.mutatingRequestsSent = 0;
-        m_report.blockedMutatingAttempts = m_guard.blockedAttempts();
-        m_report.listenSec = g_cfg.listenSec;
-        const std::string txt = wt_probe::FormatCheckOnlyReport(m_report);
+    void dumpCheckOnlyReport(int actualListenSec) {
+        wt_probe::CheckOnlyReport snap;
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            if (g_cfg.mode != wt_probe::ProbeMode::CheckOnly || m_reportPrinted) return;
+            m_reportPrinted = true;
+            m_report.gateway = "CTP";
+            m_report.loginOk = m_logged.load();
+            m_report.tradeDate = m_tradingDay;
+            char acct[96];
+            std::snprintf(acct, sizeof(acct), "FrontID=%d SessionID=%d", m_frontId, m_sessionId);
+            m_report.accountOrFront = acct;
+            m_report.instrument = g_cfg.instrument;
+            m_report.exchange = g_cfg.exchange;
+            m_report.instrumentFound = m_instFound;
+            m_report.priceTick = m_priceTick;
+            m_report.qryForQuoteRet = m_qryForQuoteRet;
+            m_report.mutatingRequestsSent = 0;
+            m_report.blockedMutatingAttempts = m_guard.blockedAttempts();
+            m_report.listenSec = actualListenSec;
+            snap = m_report;
+        }
+        snap.qryForQuoteRows = m_qryForQuoteRows.load();
+        snap.tdForQuoteRspCount = m_tdForQuoteRspCount.load();
+        const std::string txt = wt_probe::FormatCheckOnlyReport(snap);
         PLOG("CHECK-ONLY", "\n%s", txt.c_str());
     }
 
-    void finishCheckOnly() {
-        if (g_cfg.mode != wt_probe::ProbeMode::CheckOnly || m_done) return;
-        dumpCheckOnlyReport();
+    void finishCheckOnly(int actualListenSec = 0) {
+        if (g_cfg.mode != wt_probe::ProbeMode::CheckOnly || m_done.load()) return;
+        dumpCheckOnlyReport(actualListenSec);
         m_done = true;
     }
 
@@ -147,10 +160,10 @@ public:
     void OnFrontConnected() override {
         PLOG("OnFrontConnected", "trader front connected, sending Authenticate");
         CThostFtdcReqAuthenticateField req{};
-        std::strcpy(req.BrokerID, g_cfg.broker.c_str());
-        std::strcpy(req.UserID,   g_cfg.user.c_str());
-        std::strcpy(req.AppID,    g_cfg.appid.c_str());
-        std::strcpy(req.AuthCode, g_cfg.authcode.c_str());
+        wt_probe::CopyField(req.BrokerID, g_cfg.broker);
+        wt_probe::CopyField(req.UserID,   g_cfg.user);
+        wt_probe::CopyField(req.AppID,    g_cfg.appid);
+        wt_probe::CopyField(req.AuthCode, g_cfg.authcode);
         int r = m_api->ReqAuthenticate(&req, nextReqId());
         PLOG("ReqAuthenticate", "sent ret=%d", r);
     }
@@ -164,13 +177,17 @@ public:
                            int rid, bool isLast) override {
         if (info && info->ErrorID != 0) {
             PLOG("OnRspAuthenticate", "ERROR id=%d msg=%s", info->ErrorID, info->ErrorMsg);
+            if (g_cfg.mode == wt_probe::ProbeMode::CheckOnly) {
+                m_loginFailed = true;
+                m_done = true;
+            }
             return;
         }
         PLOG("OnRspAuthenticate", "OK, sending Login");
         CThostFtdcReqUserLoginField req{};
-        std::strcpy(req.BrokerID, g_cfg.broker.c_str());
-        std::strcpy(req.UserID,   g_cfg.user.c_str());
-        std::strcpy(req.Password, g_cfg.pass.c_str());
+        wt_probe::CopyField(req.BrokerID, g_cfg.broker);
+        wt_probe::CopyField(req.UserID,   g_cfg.user);
+        wt_probe::CopyField(req.Password, g_cfg.pass);
         int r = m_api->ReqUserLogin(&req, nextReqId());
         PLOG("ReqUserLogin", "sent ret=%d", r);
     }
@@ -180,21 +197,29 @@ public:
                         int rid, bool isLast) override {
         if (info && info->ErrorID != 0) {
             PLOG("OnRspUserLogin", "ERROR id=%d msg=%s", info->ErrorID, info->ErrorMsg);
+            if (g_cfg.mode == wt_probe::ProbeMode::CheckOnly) {
+                m_loginFailed = true;
+                m_done = true;
+            }
             return;
         }
-        m_frontId   = rsp->FrontID;
-        m_sessionId = rsp->SessionID;
-        m_tradingDay = rsp->TradingDay;
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            m_frontId   = rsp->FrontID;
+            m_sessionId = rsp->SessionID;
+            m_tradingDay = rsp->TradingDay;
+            // 结算单确认属于柜台会话状态写入，显式记录到报告（独立账号/授权窗口执行）
+            m_report.settlementConfirmSent = true;
+        }
         PLOG("OnRspUserLogin", "OK FrontID=%d SessionID=%d MaxOrderRef=%s TradingDay=%s",
-             m_frontId, m_sessionId, rsp->MaxOrderRef, rsp->TradingDay);
+             rsp->FrontID, rsp->SessionID, rsp->MaxOrderRef, rsp->TradingDay);
         m_logged = true;
 
-        // 结算单确认
         CThostFtdcSettlementInfoConfirmField req{};
-        std::strcpy(req.BrokerID,   g_cfg.broker.c_str());
-        std::strcpy(req.InvestorID, g_cfg.user.c_str());
+        wt_probe::CopyField(req.BrokerID,   g_cfg.broker);
+        wt_probe::CopyField(req.InvestorID, g_cfg.user);
         int r = m_api->ReqSettlementInfoConfirm(&req, nextReqId());
-        PLOG("ReqSettlementConfirm", "sent ret=%d", r);
+        PLOG("ReqSettlementConfirm", "session handshake write, sent ret=%d", r);
     }
 
     void OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField* rsp,
@@ -206,10 +231,9 @@ public:
             PLOG("OnRspSettlementConfirm", "OK");
         }
         m_settled = true;
-        // 查询合约
         CThostFtdcQryInstrumentField req{};
-        std::strcpy(req.InstrumentID, g_cfg.instrument.c_str());
-        std::strcpy(req.ExchangeID,   g_cfg.exchange.c_str());
+        wt_probe::CopyField(req.InstrumentID, g_cfg.instrument);
+        wt_probe::CopyField(req.ExchangeID,   g_cfg.exchange);
         int r = m_api->ReqQryInstrument(&req, nextReqId());
         PLOG("ReqQryInstrument", "sent ret=%d code=%s", r, g_cfg.instrument.c_str());
     }
@@ -218,9 +242,12 @@ public:
                             CThostFtdcRspInfoField* info,
                             int rid, bool isLast) override {
         if (rsp) {
-            m_instFound = true;
-            g_cfg.priceTick = rsp->PriceTick;
-            m_report.volumeMultiple = rsp->VolumeMultiple;
+            {
+                std::lock_guard<std::mutex> lk(m_stateMtx);
+                m_instFound = true;
+                m_priceTick = rsp->PriceTick;
+                m_report.volumeMultiple = rsp->VolumeMultiple;
+            }
             PLOG("OnRspQryInstrument",
                  "code=%s exch=%s tick=%.4f MaxLimitOrderVol=%d volMult=%d",
                  rsp->InstrumentID, rsp->ExchangeID, rsp->PriceTick,
@@ -228,9 +255,8 @@ public:
         }
         if (isLast) {
             m_instReady = true;
-            // 查询行情快照
             CThostFtdcQryDepthMarketDataField req{};
-            std::strcpy(req.InstrumentID, g_cfg.instrument.c_str());
+            wt_probe::CopyField(req.InstrumentID, g_cfg.instrument);
             int r = m_api->ReqQryDepthMarketData(&req, nextReqId());
             PLOG("ReqQryDepthMarketData", "sent ret=%d", r);
         }
@@ -240,9 +266,12 @@ public:
                                  CThostFtdcRspInfoField* info,
                                  int rid, bool isLast) override {
         if (rsp) {
-            g_cfg.lastPrice = rsp->LastPrice;
-            m_report.limitUp = rsp->UpperLimitPrice;
-            m_report.limitDown = rsp->LowerLimitPrice;
+            {
+                std::lock_guard<std::mutex> lk(m_stateMtx);
+                m_lastPrice = rsp->LastPrice;
+                m_report.limitUp = rsp->UpperLimitPrice;
+                m_report.limitDown = rsp->LowerLimitPrice;
+            }
             PLOG("OnRspQryDepthMarketData",
                  "code=%s LastPrice=%.2f Bid1=%.2f Ask1=%.2f UpLimit=%.2f DnLimit=%.2f",
                  rsp->InstrumentID, rsp->LastPrice, rsp->BidPrice1, rsp->AskPrice1,
@@ -251,21 +280,22 @@ public:
         if (isLast) {
             m_dmReady = true;
             if (g_cfg.mode == wt_probe::ProbeMode::CheckOnly) {
-                // P0: 只读预检——绝不发报价/报单；仅查询 TD 询价并监听窗口内 OnRtnForQuoteRsp
+                // 只读预检：仅查询 TD 询价并标记监听起点，由主线程统一计时，不派生 detached 线程
                 CThostFtdcQryForQuoteField qry{};
-                std::strcpy(qry.BrokerID, g_cfg.broker.c_str());
-                std::strcpy(qry.InvestorID, g_cfg.user.c_str());
-                std::strcpy(qry.InstrumentID, g_cfg.instrument.c_str());
-                std::strcpy(qry.ExchangeID, g_cfg.exchange.c_str());
-                m_qryForQuoteRet = m_api->ReqQryForQuote(&qry, nextReqId());
-                PLOG("ReqQryForQuote", "CHECK-ONLY read-only query ret=%d", m_qryForQuoteRet);
-                std::thread([this]() {
-                    std::this_thread::sleep_for(std::chrono::seconds(g_cfg.listenSec));
-                    finishCheckOnly();
-                }).detach();
+                wt_probe::CopyField(qry.BrokerID, g_cfg.broker);
+                wt_probe::CopyField(qry.InvestorID, g_cfg.user);
+                wt_probe::CopyField(qry.InstrumentID, g_cfg.instrument);
+                wt_probe::CopyField(qry.ExchangeID, g_cfg.exchange);
+                const int ret = m_api->ReqQryForQuote(&qry, nextReqId());
+                {
+                    std::lock_guard<std::mutex> lk(m_stateMtx);
+                    m_qryForQuoteRet = ret;
+                }
+                PLOG("ReqQryForQuote", "CHECK-ONLY read-only query ret=%d", ret);
+                m_listenStart = std::chrono::steady_clock::now();
+                m_qryForQuoteSent = true;
                 return;
             }
-            // 触发报价/下单
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
             const char* mode = std::getenv("QP_MODE");
             if (mode && std::string(mode) == "order") {
@@ -302,24 +332,29 @@ public:
     void sendOrder() {
         if (!m_guard.Check(wt_probe::MutatingVerb::OrderInsert)) {
             PLOG("CHECK-ONLY", "BLOCKED ReqOrderInsert in --check-only mode");
-            finishCheckOnly();
+            finishCheckOnly(0);
             return;
         }
         if (m_quoteSent) return;
-        if (g_cfg.lastPrice <= 0) {
+        double lastPrice = 0.0, priceTick = 1.0;
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            lastPrice = m_lastPrice;
+            priceTick = m_priceTick;
+        }
+        if (lastPrice <= 0) {
             PLOG("sendOrder", "ERROR: lastPrice=0, abort");
             m_done = true;
             return;
         }
-        // 单边 BID 远离市价, 不会成交
-        double bidPrice = g_cfg.lastPrice - g_cfg.tickOffset * g_cfg.priceTick;
+        double bidPrice = lastPrice - g_cfg.tickOffset * priceTick;
 
         CThostFtdcInputOrderField req{};
-        std::strcpy(req.BrokerID,    g_cfg.broker.c_str());
-        std::strcpy(req.InvestorID,  g_cfg.user.c_str());
-        std::strcpy(req.UserID,      g_cfg.user.c_str());
-        std::strcpy(req.InstrumentID,g_cfg.instrument.c_str());
-        std::strcpy(req.ExchangeID,  g_cfg.exchange.c_str());
+        wt_probe::CopyField(req.BrokerID,    g_cfg.broker);
+        wt_probe::CopyField(req.InvestorID,  g_cfg.user);
+        wt_probe::CopyField(req.UserID,      g_cfg.user);
+        wt_probe::CopyField(req.InstrumentID,g_cfg.instrument);
+        wt_probe::CopyField(req.ExchangeID,  g_cfg.exchange);
 
         int oref = nextReqId() + 2000;
         std::snprintf(req.OrderRef, sizeof(req.OrderRef), "%d", oref);
@@ -331,8 +366,8 @@ public:
         req.CombHedgeFlag[0]  = THOST_FTDC_HF_Speculation;
         req.LimitPrice        = bidPrice;
         req.VolumeTotalOriginal = g_cfg.qty;
-        req.TimeCondition     = THOST_FTDC_TC_GFD;     // 当日有效
-        req.VolumeCondition   = THOST_FTDC_VC_AV;      // 任意数量
+        req.TimeCondition     = THOST_FTDC_TC_GFD;
+        req.VolumeCondition   = THOST_FTDC_VC_AV;
         req.MinVolume         = 1;
         req.ContingentCondition = THOST_FTDC_CC_Immediately;
         req.ForceCloseReason  = THOST_FTDC_FCC_NotForceClose;
@@ -342,7 +377,7 @@ public:
              "code=%s OrderRef=%s BUY %d@%.2f (last=%.2f tick=%.4f off=%d)",
              g_cfg.instrument.c_str(), req.OrderRef,
              req.VolumeTotalOriginal, req.LimitPrice,
-             g_cfg.lastPrice, g_cfg.priceTick, g_cfg.tickOffset);
+             lastPrice, priceTick, g_cfg.tickOffset);
 
         int r = m_api->ReqOrderInsert(&req, nextReqId());
         PLOG("ReqOrderInsert", "API ret=%d", r);
@@ -359,25 +394,31 @@ public:
     void sendQuote() {
         if (!m_guard.Check(wt_probe::MutatingVerb::QuoteInsert)) {
             PLOG("CHECK-ONLY", "BLOCKED ReqQuoteInsert in --check-only mode");
-            finishCheckOnly();
+            finishCheckOnly(0);
             return;
         }
         if (m_quoteSent) return;
-        if (g_cfg.lastPrice <= 0) {
+        double lastPrice = 0.0, priceTick = 1.0;
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            lastPrice = m_lastPrice;
+            priceTick = m_priceTick;
+        }
+        if (lastPrice <= 0) {
             PLOG("sendQuote", "ERROR: lastPrice=0, abort");
             m_done = true;
             return;
         }
 
-        double bidPrice = g_cfg.lastPrice - g_cfg.tickOffset * g_cfg.priceTick;
-        double askPrice = g_cfg.lastPrice + g_cfg.tickOffset * g_cfg.priceTick;
+        double bidPrice = lastPrice - g_cfg.tickOffset * priceTick;
+        double askPrice = lastPrice + g_cfg.tickOffset * priceTick;
 
         CThostFtdcInputQuoteField req{};
-        std::strcpy(req.BrokerID,   g_cfg.broker.c_str());
-        std::strcpy(req.InvestorID, g_cfg.user.c_str());
-        std::strcpy(req.UserID,     g_cfg.user.c_str());
-        std::strcpy(req.InstrumentID, g_cfg.instrument.c_str());
-        std::strcpy(req.ExchangeID,   g_cfg.exchange.c_str());
+        wt_probe::CopyField(req.BrokerID,   g_cfg.broker);
+        wt_probe::CopyField(req.InvestorID, g_cfg.user);
+        wt_probe::CopyField(req.UserID,     g_cfg.user);
+        wt_probe::CopyField(req.InstrumentID, g_cfg.instrument);
+        wt_probe::CopyField(req.ExchangeID,   g_cfg.exchange);
 
         int qref = nextReqId() + 1000;  // 远离 reqid
         std::snprintf(req.QuoteRef, sizeof(req.QuoteRef), "%d", qref);
@@ -398,7 +439,7 @@ public:
              "code=%s QuoteRef=%s BID %d@%.2f ASK %d@%.2f (last=%.2f tick=%.4f off=%d)",
              g_cfg.instrument.c_str(), req.QuoteRef,
              req.BidVolume, req.BidPrice, req.AskVolume, req.AskPrice,
-             g_cfg.lastPrice, g_cfg.priceTick, g_cfg.tickOffset);
+             lastPrice, priceTick, g_cfg.tickOffset);
 
         int r = m_api->ReqQuoteInsert(&req, nextReqId());
         PLOG("ReqQuoteInsert", "API ret=%d", r);
@@ -415,7 +456,7 @@ public:
     void sendQuoteAction() {
         if (!m_guard.Check(wt_probe::MutatingVerb::QuoteAction)) {
             PLOG("CHECK-ONLY", "BLOCKED ReqQuoteAction in --check-only mode");
-            finishCheckOnly();
+            finishCheckOnly(0);
             return;
         }
         if (m_quoteSysID[0] == 0) {
@@ -429,16 +470,19 @@ public:
             }
         }
         CThostFtdcInputQuoteActionField req{};
-        std::strcpy(req.BrokerID,   g_cfg.broker.c_str());
-        std::strcpy(req.InvestorID, g_cfg.user.c_str());
-        std::strcpy(req.UserID,     g_cfg.user.c_str());
-        std::strcpy(req.InstrumentID, g_cfg.instrument.c_str());
-        std::strcpy(req.ExchangeID,   m_quoteExchgID[0] ? m_quoteExchgID : g_cfg.exchange.c_str());
-        std::strcpy(req.QuoteSysID,   m_quoteSysID);
+        wt_probe::CopyField(req.BrokerID,   g_cfg.broker);
+        wt_probe::CopyField(req.InvestorID, g_cfg.user);
+        wt_probe::CopyField(req.UserID,     g_cfg.user);
+        wt_probe::CopyField(req.InstrumentID, g_cfg.instrument);
+        wt_probe::CopyField(req.ExchangeID,   m_quoteExchgID[0] ? std::string(m_quoteExchgID) : g_cfg.exchange);
+        wt_probe::CopyField(req.QuoteSysID,   std::string(m_quoteSysID));
         req.ActionFlag = THOST_FTDC_AF_Delete;
-        req.FrontID    = m_frontId;
-        req.SessionID  = m_sessionId;
-        std::strcpy(req.QuoteRef, m_orderRefBid);
+        {
+            std::lock_guard<std::mutex> lk(m_stateMtx);
+            req.FrontID    = m_frontId;
+            req.SessionID  = m_sessionId;
+        }
+        wt_probe::CopyField(req.QuoteRef,   std::string(m_orderRefBid));
 
         PLOG("ReqQuoteAction", "cancel QuoteSysID=%s exch=%s",
              req.QuoteSysID, req.ExchangeID);
@@ -479,8 +523,8 @@ public:
         if (!q) return;
         // 捕获 QuoteSysID 用于撤单
         if (m_quoteSysID[0] == 0 && q->QuoteSysID[0] != 0) {
-            std::strcpy(m_quoteSysID, q->QuoteSysID);
-            std::strcpy(m_quoteExchgID, q->ExchangeID);
+            wt_probe::CopyField(m_quoteSysID, wt_probe::SdkText(q->QuoteSysID, sizeof(q->QuoteSysID)));
+            wt_probe::CopyField(m_quoteExchgID, wt_probe::SdkText(q->ExchangeID, sizeof(q->ExchangeID)));
         }
         PLOG("OnRtnQuote",
              "code=%s QuoteRef=%s SysID=%s Status=%c(%s) StatusMsg='%s' "
@@ -586,18 +630,22 @@ public:
 };
 
 // ============================================================================
-// main
+// main（WT_PROBE_TEST_NO_MAIN 下由 Mock SPI 测试直接复用 QuoteProbeSpi）
 // ============================================================================
+#ifndef WT_PROBE_TEST_NO_MAIN
 static void printUsage(const char* prog) {
     std::fprintf(stderr,
         "Usage:\n"
-        "  %s --check-only [--listen-sec N] [instrument exchange]\n"
-        "  %s [instrument exchange [tickOffset [appid [authcode [pass]]]]]\n"
+        "  QP_USER=<acct> QP_PASS=<pwd> QP_APPID=<appid> QP_AUTHCODE=<auth> \\\n"
+        "    %s [--check-only] [--listen-sec N] [instrument exchange [tickOffset]]\n"
+        "  %s --active [instrument exchange [tickOffset]]   (主动报价/报单，需显式指定)\n"
         "Options:\n"
-        "  --check-only     只读预检：登录、查询合约/行情/询价，绝不发送任何报单/撤单/报价/询价请求\n"
-        "  --listen-sec N   --check-only 下登录后监听 OnRtnForQuoteRsp 秒数（默认 10）\n"
+        "  --check-only     只读预检（默认）：登录、查询合约/行情/询价，绝不发送报单/撤单/报价/询价请求\n"
+        "  --active         主动诊断模式（发单/报价/撤单），必须显式指定\n"
+        "  --listen-sec N   --check-only 下行情就绪后监听 OnRtnForQuoteRsp 秒数（默认 10）\n"
         "  --help           显示本帮助\n"
-        "Env (active mode): QP_MODE=order|quote, QP_QTY, QP_PRICE, QP_TICK, QP_FRONT, QP_BROKER, QP_USER\n",
+        "Env: QP_FRONT, QP_BROKER, QP_USER, QP_PASS, QP_APPID, QP_AUTHCODE\n"
+        "     (active only: QP_MODE=order|quote, QP_QTY, QP_PRICE, QP_TICK)\n",
         prog, prog);
 }
 
@@ -607,31 +655,44 @@ int main(int argc, char** argv) {
         const std::string arg = argv[i];
         if (arg == "--check-only") {
             g_cfg.mode = wt_probe::ProbeMode::CheckOnly;
+        } else if (arg == "--active") {
+            g_cfg.mode = wt_probe::ProbeMode::ActiveProbe;
         } else if (arg == "--listen-sec" && i + 1 < argc) {
             g_cfg.listenSec = std::max(1, std::atoi(argv[++i]));
         } else if (arg == "--help" || arg == "-h") {
             printUsage(argv[0]);
             return 0;
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::fprintf(stderr, "ERROR: unknown option '%s' (fail-closed)\n", arg.c_str());
+            printUsage(argv[0]);
+            return 2;
         } else {
             positional.push_back(arg);
         }
     }
+    if (positional.size() > 3) {
+        std::fprintf(stderr, "ERROR: too many positional args; credentials must come from env, never argv\n");
+        printUsage(argv[0]);
+        return 2;
+    }
     if (positional.size() >= 1) g_cfg.instrument = positional[0];
     if (positional.size() >= 2) g_cfg.exchange   = positional[1];
     if (positional.size() >= 3) g_cfg.tickOffset = std::atoi(positional[2].c_str());
-    // 实验: 命令行覆盖 appid/authcode/password 以定位认证失败根因
-    if (positional.size() >= 4) g_cfg.appid    = positional[3];
-    if (positional.size() >= 5) g_cfg.authcode = positional[4];
-    if (positional.size() >= 6) g_cfg.pass     = positional[5];
     if (const char* q = std::getenv("QP_QTY"))  g_cfg.qty = std::max(1, std::atoi(q));
     if (const char* e = std::getenv("QP_PRICE")) g_cfg.lastPrice = std::atof(e);
     if (const char* e = std::getenv("QP_TICK"))  g_cfg.priceTick = std::atof(e);
-    // env 覆盖 front / broker / user，便于不修改源码切换前置
-    if (const char* e = std::getenv("QP_FRONT"))  g_cfg.front  = e;
-    if (const char* e = std::getenv("QP_BROKER")) g_cfg.broker = e;
-    if (const char* e = std::getenv("QP_USER"))   g_cfg.user   = e;
+    if (const char* e = std::getenv("QP_FRONT"))    g_cfg.front    = e;
+    if (const char* e = std::getenv("QP_BROKER"))   g_cfg.broker   = e;
+    if (const char* e = std::getenv("QP_USER"))     g_cfg.user     = e;
+    if (const char* e = std::getenv("QP_PASS"))     g_cfg.pass     = e;
+    if (const char* e = std::getenv("QP_APPID"))    g_cfg.appid    = e;
+    if (const char* e = std::getenv("QP_AUTHCODE")) g_cfg.authcode = e;
 
-    // 日志文件
+    if (g_cfg.user.empty() || g_cfg.pass.empty()) {
+        std::fprintf(stderr, "ERROR: QP_USER and QP_PASS env are required (no hardcoded credentials)\n");
+        return 2;
+    }
+
     char fname[64];
     auto t = std::time(nullptr);
     std::tm tmv{};
@@ -643,26 +704,20 @@ int main(int argc, char** argv) {
 
     PLOG("main", "=== QuoteProbe start (%s) ===",
          g_cfg.mode == wt_probe::ProbeMode::CheckOnly ? "CHECK-ONLY" : "ACTIVE");
-    PLOG("main", "front=%s broker=%s user=%s",
-         g_cfg.front.c_str(), g_cfg.broker.c_str(), g_cfg.user.c_str());
+    PLOG("main", "front=%s broker=%s user=<set> credential_source=env",
+         g_cfg.front.c_str(), g_cfg.broker.c_str());
     PLOG("main", "instrument=%s exchange=%s tickOffset=%d qty=%d",
          g_cfg.instrument.c_str(), g_cfg.exchange.c_str(),
          g_cfg.tickOffset, g_cfg.qty);
-    {
-        std::string ac_tail = g_cfg.authcode.size() >= 4
-            ? g_cfg.authcode.substr(g_cfg.authcode.size()-4)
-            : g_cfg.authcode;
-        PLOG("main", "appid=%s authcode_tail=...%s pass_len=%zu",
-             g_cfg.appid.c_str(), ac_tail.c_str(), g_cfg.pass.size());
-    }
     PLOG("main", "log=%s", fname);
 
-    // 创建 flow 目录
     std::system("mkdir -p ./QuoteProbeFlow");
 
     CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi("./QuoteProbeFlow/");
     QuoteProbeSpi spi;
     spi.m_api = api;
+    spi.m_lastPrice = g_cfg.lastPrice;
+    spi.m_priceTick = g_cfg.priceTick;
 
     api->RegisterSpi(&spi);
     api->SubscribePrivateTopic(THOST_TERT_QUICK);
@@ -670,20 +725,32 @@ int main(int argc, char** argv) {
     api->RegisterFront(const_cast<char*>(g_cfg.front.c_str()));
     api->Init();
 
-    // 等待完成 (最长 90s)
-    int waited = 0;
-    while (!spi.m_done && waited < 90) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
-        ++waited;
-    }
-    if (!spi.m_done) {
-        PLOG("main", "TIMEOUT after %ds, forced exit", waited);
-        spi.dumpCheckOnlyReport();
+    // 主线程统一计时：登录/查询超时 30s；行情就绪后监听 listenSec（不再被 90s 硬上限截断）
+    const auto start = std::chrono::steady_clock::now();
+    int actualListen = 0;
+    while (!spi.m_done.load()) {
+        const auto now = std::chrono::steady_clock::now();
+        const int elapsed = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - start).count());
+        if (g_cfg.mode == wt_probe::ProbeMode::CheckOnly && spi.m_qryForQuoteSent.load()) {
+            actualListen = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(now - spi.m_listenStart).count());
+            if (actualListen >= g_cfg.listenSec) {
+                spi.finishCheckOnly(actualListen);
+                break;
+            }
+        } else if (elapsed >= 30) {
+            PLOG("main", "TIMEOUT after %ds before listen window", elapsed);
+            spi.m_loginFailed = !spi.m_logged.load();
+            spi.finishCheckOnly(0);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
 
-    PLOG("main", "=== QuoteProbe end, log=%s ===", fname);
+    const int rc = (spi.m_logged.load() && !spi.m_loginFailed.load()) ? 0 : 1;
+    PLOG("main", "=== QuoteProbe end rc=%d, log=%s ===", rc, fname);
     api->RegisterSpi(nullptr);
     // api->Release();  // CTP 6.3.15 释放有时挂起, 直接 exit
     g_logFile.close();
-    std::_Exit(0);
+    std::_Exit(rc);
 }
+#endif // WT_PROBE_TEST_NO_MAIN
