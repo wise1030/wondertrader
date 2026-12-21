@@ -72,6 +72,9 @@ public:
 
 	virtual int quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust) override;
 
+	// P3: RFQ 回应报价——将询价号按字符串原样拷贝至 EnquiryNo（严禁按整数解析）
+	virtual int quoteInsertRfq(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId) override;
+
 	virtual int quoteAction(WTSEntrustAction* action) override;
 
 	virtual int queryAccount() override;
@@ -254,6 +257,7 @@ private:
     void reportQuoteCancelReject(const esunny_quote::QuotePairSnapshot& snapshot,
                                  uint64_t orderId, uint32_t errCode, const char* channel);
     bool isDuplicateTrade(uint32_t tradeDate, const std::string& exchg, uint64_t matchId);
+    int quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId);
 
     // 原始委托摘要: OnRspOrderInsert/OnRspOrderDelete 应答不含合约与方向字段,
     // 下单时按 Reference 缓存, 应答/回报到达后绑定 OrderId, 用于还原 WTSEntrust 与补全 action。

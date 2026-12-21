@@ -1578,6 +1578,23 @@ int TraderEsunny::queryAccount()
 
 int TraderEsunny::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 {
+	return quoteInsertImpl(bidEntrust, askEntrust, nullptr);
+}
+
+int TraderEsunny::quoteInsertRfq(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId)
+{
+	// EnquiryNo 为 char[21] 系统号字符串，必须非空且限长，严禁 strtoul 解析
+	if (rfqId == NULL || rfqId[0] == '\0'
+		|| strnlen(rfqId, sizeof(DstarApiReqOfferInsertNewField::EnquiryNo)) >= sizeof(DstarApiReqOfferInsertNewField::EnquiryNo))
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] RFQ quote rejected: empty or oversized EnquiryNo");
+		return -1;
+	}
+	return quoteInsertImpl(bidEntrust, askEntrust, rfqId);
+}
+
+int TraderEsunny::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId)
+{
 	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY || !m_bReady)
 	{
 		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Quote inserting: trading channel not ready");
@@ -1661,6 +1678,8 @@ int TraderEsunny::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 	req.SellPrice = askEntrust->getPrice();
 	req.Reference = pair.reference;
 	req.ReplaceId = DSTAR_API_REPLACE_NORMAL;   // v1 never assumes native replace
+	if (rfqId != NULL && rfqId[0] != '\0')
+		wt_strcpy(req.EnquiryNo, rfqId, sizeof(req.EnquiryNo) - 1);	// P3: 询价回应标识
 
 	const int iResult = m_pUserAPI->ReqOfferInsertNew(&req);
 	if (iResult != 0)
