@@ -180,6 +180,9 @@ BINARIES["lib/libWtDataStorage.so"]="$BUILD_BIN/libWtDataStorage.so"
 BINARIES["lib/libWtDataStorageAD.so"]="$BUILD_BIN/libWtDataStorageAD.so"
 BINARIES["lib/parsers/libParserCTP.so"]="$BUILD_BIN/libParserCTP.so"
 BINARIES["lib/traders/libTraderCTP.so"]="$BUILD_BIN/libTraderCTP.so"
+# 2026-12-21 治理补齐：生产期货实际使用 Esunny 行情/交易插件，必须与 libWtUftCore.so 同批部署
+BINARIES["lib/parsers/libParserEsunny.so"]="$BUILD_BIN/libParserEsunny.so"
+BINARIES["lib/traders/libTraderEsunny.so"]="$BUILD_BIN/libTraderEsunny.so"
 
 MISSING=0
 for dst in "${!BINARIES[@]}"; do

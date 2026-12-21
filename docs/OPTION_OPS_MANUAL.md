@@ -121,9 +121,13 @@ REV=$(git rev-parse --short HEAD)
 rm -rf ~/wt_rel_src ~/build/wt_rel_$REV && mkdir -p ~/wt_rel_src
 git archive HEAD src | tar -x -C ~/wt_rel_src --strip-components=1
 cmake ~/wt_rel_src -B ~/build/wt_rel_$REV -DCMAKE_BUILD_TYPE=Release
-cmake --build ~/build/wt_rel_$REV -j$(nproc)
-(cd ~/build/wt_rel_$REV/WtOptionCore && ctest --output-on-failure -j4)   # 须 30/30
-python3 scripts/check_abi_headers.py ~/wt_rel_src/WtOptionCore          # 须 123/123
+# 注意：WtRunner/WtUftRunner 的 post-build 会复制可选插件，须先构建插件依赖再构建 Runner（或全量默认构建）
+cmake --build ~/build/wt_rel_$REV --target ParserUDP ParserCTP ParserEsunny TraderCTP TraderCTPMini TraderCTPOpt TraderEsunny WtDataStorage WtMsgQue WtRiskMonFact -j6
+cmake --build ~/build/wt_rel_$REV --target WtRunner WtUftRunner WtBtRunner WtOptionCore WtFutuCore WtHftStraFact WtUftCore WtBtCore TestUnits TestUnitsUft -j6
+(cd ~/build/wt_rel_$REV/WtOptionCore && ctest --output-on-failure -j4)   # 须全部通过
+python3 scripts/check_abi_headers.py ~/wt_rel_src/WtOptionCore          # 仅覆盖 WtOptionCore .h 闭包
+# 凡改动 Includes/ITraderApi.h、IHftStraCtx.h、HftStrategyDefs.h、WtCore/TraderAdapter.h：
+# 必须补 nm -DC / vtable 槽位抽查，并同批部署 WtRunner / WtUftRunner 与全部活动 Trader*.so（禁止只换 libWtOptionCore.so）
 
 (cd src/WtOptionCore/ui/optiontrader-ui/frontend && npm run check && npm run build)      # tsc -b + vitest + 协议同步 + 打包
 ```
@@ -149,41 +153,71 @@ PY
 SSH="ssh ubuntu@129.211.5.54"
 TAG=$(date +%Y%m%d)-pre-$REV
 
+REL=~/build/wt_rel_$REV/build_x64/Release/bin
+BK=$ROOT/dist/backup/$TAG
 $SSH "set -e
-  cp -a $DIST/hft/libWtOptionCore.so $DIST/hft/libWtOptionCore.so.bak-$TAG
+  mkdir -p $BK/WtRunnerOption/hft $BK/WtRunnerOption/parsers $BK/WtRunnerOption/traders $BK/WtRunnerFutu/uft $BK/monitor/cfg_validator
+  cp -a $DIST/WtRunnerOption/WtRunner $BK/WtRunnerOption/
+  cp -a $DIST/WtRunnerOption/hft/libWtOptionCore.so $BK/WtRunnerOption/hft/
+  cp -a $DIST/WtRunnerOption/libWtDataStorage.so $BK/WtRunnerOption/
+  cp -a $DIST/WtRunnerOption/parsers/libParserCTP.so $BK/WtRunnerOption/parsers/
+  cp -a $DIST/WtRunnerOption/traders/libTraderCTP.so $BK/WtRunnerOption/traders/
+  cp -a $DIST/WtRunnerFutu/WtUftRunner $DIST/WtRunnerFutu/libWtUftCore.so $BK/WtRunnerFutu/
+  cp -a $DIST/WtRunnerFutu/uft/libWtFutuCore.so $BK/WtRunnerFutu/uft/
+  cp -a $DIST/WtRunnerFutu/parsers/libParserEsunny.so $DIST/WtRunnerFutu/traders/libTraderEsunny.so $BK/WtRunnerFutu/
+  cp -a $ROOT/dist/monitor/cfg_validator/* $BK/monitor/cfg_validator/
   cp -a $DIST/config.yaml $DIST/config.yaml.bak-$TAG
-  cp -a $ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py $ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py.bak-$TAG
-  cp -a $ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist $ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist.bak-$TAG"
+  (cd $DIST && sha256sum WtRunnerOption/config.yaml WtRunnerFutu/config.yaml) > $BK/configs.sha256"
 
-scp ~/build/wt_rel_$REV/WtOptionCore/libWtOptionCore.so ubuntu@129.211.5.54:$DIST/hft/libWtOptionCore.so.new
+# 上传至同文件系统暂存目录（旧进程继续运行，禁止只上传 libWtOptionCore.so）
+STAGE=/tmp/wt_stage_$TAG
+$SSH "rm -rf $STAGE && mkdir -p $STAGE/opt/hft $STAGE/opt/parsers $STAGE/opt/traders $STAGE/futu/uft $STAGE/futu/parsers $STAGE/futu/traders $STAGE/validator"
+scp $REL/WtRunner/WtRunner ubuntu@129.211.5.54:$STAGE/opt/WtRunner
+scp ~/build/wt_rel_$REV/WtOptionCore/libWtOptionCore.so ubuntu@129.211.5.54:$STAGE/opt/hft/libWtOptionCore.so
+scp $REL/libWtDataStorage.so ubuntu@129.211.5.54:$STAGE/opt/
+scp $REL/libParserCTP.so ubuntu@129.211.5.54:$STAGE/opt/parsers/
+scp $REL/libTraderCTP.so ubuntu@129.211.5.54:$STAGE/opt/traders/
+scp $REL/WtUftRunner/WtUftRunner $REL/libWtUftCore.so $REL/libParserEsunny.so $REL/libTraderEsunny.so ubuntu@129.211.5.54:$STAGE/futu/
+scp $REL/WtUftRunner/futu/libWtFutuCore.so ubuntu@129.211.5.54:$STAGE/futu/uft/
+scp ~/build/wt_rel_$REV/WtOptionCore/{run_config_validator,libWtOptionCore.so} ubuntu@129.211.5.54:$STAGE/validator/
 scp /tmp/prod_after.yaml ubuntu@129.211.5.54:$DIST/config.yaml.new-$TAG
-scp ~/build/wt_rel_$REV/WtOptionCore/{run_config_validator,libWtOptionCore.so} \
-  ubuntu@129.211.5.54:$ROOT/dist/monitor/cfg_validator/
-rsync -az --delete src/WtOptionCore/ui/optiontrader-ui/frontend/dist/ ubuntu@129.211.5.54:$ROOT/src/WtOptionCore/ui/optiontrader-ui/frontend/dist/
-scp src/WtOptionCore/ui/optiontrader-ui/middleware/main.py ubuntu@129.211.5.54:$ROOT/src/WtOptionCore/ui/optiontrader-ui/middleware/main.py
 
-# 服务端预检（旧进程继续运行）
+# 服务端预检（新 run_config_validator 必须搭配同批 libWtOptionCore.so；ldd 零 not found）
 $SSH "set -e
   PY=/home/ubuntu/hermes-venv/bin/python3
   \$PY $ROOT/dist/monitor/check_yaml_dupkeys.py $DIST/config.yaml.new-$TAG
   \$PY -c \"import yaml;d=yaml.safe_load(open('$DIST/config.yaml.new-$TAG'));yaml.safe_dump(d['strategies']['hft'][0]['params'],open('/tmp/p.yaml','w'))\"
-  LD_LIBRARY_PATH=$ROOT/dist/monitor/cfg_validator $ROOT/dist/monitor/cfg_validator/run_config_validator /tmp/p.yaml | tail -2
-  ldd -r $DIST/hft/libWtOptionCore.so.new | grep 'not found' || echo 'ldd OK'"
+  LD_LIBRARY_PATH=$STAGE/validator $STAGE/validator/run_config_validator /tmp/p.yaml | tail -2
+  for f in $STAGE/opt/WtRunner $STAGE/opt/hft/libWtOptionCore.so $STAGE/futu/WtUftRunner $STAGE/futu/libWtUftCore.so $STAGE/futu/uft/libWtFutuCore.so; do
+    ! LD_LIBRARY_PATH=$STAGE/opt/hft:$STAGE/futu ldd \$f | grep -q 'not found'
+  done"
 ```
 
 ### 3.4 原子晋升、重启与验收
 
 ```bash
 $SSH "set -e
-  mv -f $DIST/hft/libWtOptionCore.so.new $DIST/hft/libWtOptionCore.so
+  cp $STAGE/opt/WtRunner $DIST/WtRunnerOption/.new && mv -f $DIST/WtRunnerOption/.new $DIST/WtRunnerOption/WtRunner
+  cp $STAGE/opt/hft/libWtOptionCore.so $DIST/WtRunnerOption/hft/.new && mv -f $DIST/WtRunnerOption/hft/.new $DIST/WtRunnerOption/hft/libWtOptionCore.so
+  cp $STAGE/opt/libWtDataStorage.so $DIST/WtRunnerOption/.new && mv -f $DIST/WtRunnerOption/.new $DIST/WtRunnerOption/libWtDataStorage.so
+  cp $STAGE/opt/parsers/libParserCTP.so $DIST/WtRunnerOption/parsers/.new && mv -f $DIST/WtRunnerOption/parsers/.new $DIST/WtRunnerOption/parsers/libParserCTP.so
+  cp $STAGE/opt/traders/libTraderCTP.so $DIST/WtRunnerOption/traders/.new && mv -f $DIST/WtRunnerOption/traders/.new $DIST/WtRunnerOption/traders/libTraderCTP.so
+  cp $STAGE/futu/WtUftRunner $DIST/WtRunnerFutu/.new && mv -f $DIST/WtRunnerFutu/.new $DIST/WtRunnerFutu/WtUftRunner
+  cp $STAGE/futu/libWtUftCore.so $DIST/WtRunnerFutu/.new && mv -f $DIST/WtRunnerFutu/.new $DIST/WtRunnerFutu/libWtUftCore.so
+  cp $STAGE/futu/uft/libWtFutuCore.so $DIST/WtRunnerFutu/uft/.new && mv -f $DIST/WtRunnerFutu/uft/.new $DIST/WtRunnerFutu/uft/libWtFutuCore.so
+  cp $STAGE/futu/libParserEsunny.so $DIST/WtRunnerFutu/parsers/.new && mv -f $DIST/WtRunnerFutu/parsers/.new $DIST/WtRunnerFutu/parsers/libParserEsunny.so
+  cp $STAGE/futu/libTraderEsunny.so $DIST/WtRunnerFutu/traders/.new && mv -f $DIST/WtRunnerFutu/traders/.new $DIST/WtRunnerFutu/traders/libTraderEsunny.so
+  cp $STAGE/validator/* $ROOT/dist/monitor/cfg_validator/
   mv -f $DIST/config.yaml.new-$TAG $DIST/config.yaml
   bash $ROOT/dist/monitor/wt_restart_option.sh
+  bash $ROOT/dist/monitor/wt_restart.sh
   bash $ROOT/src/WtOptionCore/ui/optiontrader-ui/start_ui.sh stop
   bash $ROOT/src/WtOptionCore/ui/optiontrader-ui/start_ui.sh start
   sleep 8
-  pgrep -af 'WtRunner -c config.yaml'
-  pgrep -af 'WtUftRunner'
-  md5sum $DIST/hft/libWtOptionCore.so
+  test \$(pgrep -x WtRunner | wc -l) -eq 1
+  test \$(pgrep -x WtUftRunner | wc -l) -eq 1
+  ! grep -E 'libWt(OptionCore|UftCore|FutuCore).*\(deleted\)' /proc/\$(pgrep -x WtRunner)/maps /proc/\$(pgrep -x WtUftRunner)/maps
+  (cd $DIST && sha256sum -c $BK/configs.sha256) || true   # 若本次无配置变更，配置哈希必须一致
   ss -ltnp | grep -E ':8710|:8002'"
 ```
 
