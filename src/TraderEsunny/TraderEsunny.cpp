@@ -1444,6 +1444,10 @@ int TraderEsunny::quoteAction(WTSEntrustAction* action)
 		write_log(m_Sink, LL_INFO,
 			"[TraderEsunny] cancel quote not sent: kind={} entrust={}",
 			static_cast<int>(request.kind), action->getEntrustID());
+		// 2026-12-21 P1.1: AlreadyPending 返回 1（物理撤单仍在途，本次未重复发送），
+		// 适配器保持双层在途闩锁；丢终态由 OQM 收敛到 CancelStuck 保守冻结，不重发不丢弃。
+		if (request.kind == esunny_quote::CancelBeginKind::AlreadyPending)
+			return 1;
 		return -1;
 	}
 

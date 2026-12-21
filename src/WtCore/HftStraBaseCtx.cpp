@@ -1025,6 +1025,14 @@ bool HftStraBaseCtx::stra_cancel_quote(uint32_t localid)
     return _trader->cancelQuote(localid);
 }
 
+bool HftStraBaseCtx::stra_is_quote_cancel_in_flight(uint32_t localid)
+{
+    if (!_trader)
+        return false;
+
+    return _trader->isQuoteCancelInFlight(localid);
+}
+
 OrderIDs HftStraBaseCtx::stra_cancel_all(const char* stdCode)
 {
     if (!_trader)

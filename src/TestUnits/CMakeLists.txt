@@ -49,6 +49,8 @@ INCLUDE_DIRECTORIES(${INCS})
 LINK_DIRECTORIES(${LNKS})
 
 ADD_EXECUTABLE(TestUnits ${SRCS})
+# P1.1: SDK 无关的 Esunny 报价状态机，供 test_quote_gateway_decoupling 做真实插件集成测试
+TARGET_SOURCES(TestUnits PRIVATE ../TraderEsunny/EsunnyQuoteState.cpp)
 TARGET_LINK_LIBRARIES(TestUnits ${LIBS})
 
 # ---------------------------------------------------------------------------

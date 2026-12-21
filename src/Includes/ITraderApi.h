@@ -282,6 +282,11 @@ public:
 	/*
 	 *	做市商双边报价操作接口 (撤改)
 	 */
+	/*
+	 *	报价撤销
+	 *	@return		0=本次物理撤单已发送；1=AlreadyPending（此前撤单仍在途，本次未重复发送）；
+	 *				<0=同步失败（未进入在途）。适配器据 1 保持双层在途闩锁，丢终态时保守冻结。
+	 */
 	virtual int quoteAction(WTSEntrustAction* action) { return -1; }
 
 	/*

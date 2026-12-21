@@ -185,6 +185,9 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
         om->setCancelRetryFn([this](uint32_t localid) {
             return m_orderGateway->cancelRetry(localid);
         });
+        om->setCancelInFlightFn([ctx = m_hftCtx](uint32_t localid) {
+            return ctx && ctx->stra_is_quote_cancel_in_flight(localid);
+        });
         om->setCancelAllFn([this, code]() {
             return m_orderGateway->cancelAll(code);
         });
@@ -532,6 +535,9 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
         futOm->setCancelRetryFn([this](uint32_t localid) {
             return m_orderGateway->cancelRetry(localid);
         });
+        futOm->setCancelInFlightFn([ctx = m_hftCtx](uint32_t localid) {
+            return ctx && ctx->stra_is_quote_cancel_in_flight(localid);
+        });
         futOm->setCancelAllFn([this, hedgeCode]() {
             return m_orderGateway->cancelAll(hedgeCode);
         });
@@ -649,6 +655,9 @@ void OptionTradingGrid::rewireOqmSenders()
         om->setCancelRetryFn([this](uint32_t localid) {
             return m_orderGateway->cancelRetry(localid);
         });
+        om->setCancelInFlightFn([ctx = m_hftCtx](uint32_t localid) {
+            return ctx && ctx->stra_is_quote_cancel_in_flight(localid);
+        });
         om->setCancelAllFn([this, code]() {
             return m_orderGateway->cancelAll(code);
         });
@@ -707,6 +716,9 @@ void OptionTradingGrid::rewireOqmSenders()
         });
         om->setCancelRetryFn([this](uint32_t localid) {
             return m_orderGateway->cancelRetry(localid);
+        });
+        om->setCancelInFlightFn([ctx = m_hftCtx](uint32_t localid) {
+            return ctx && ctx->stra_is_quote_cancel_in_flight(localid);
         });
         om->setCancelAllFn([this, code]() {
             return m_orderGateway->cancelAll(code);

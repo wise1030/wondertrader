@@ -207,6 +207,54 @@ void testCancelAttemptRetry()
     CHECK(h.cancelCalls == before);
 }
 
+void testAlreadyPendingConvergesToCancelStuck()
+{
+    std::printf("=== AlreadyPending keeps latch, skips physical count, converges to CancelStuck ===\n");
+    Harness h;
+    bool pluginInFlight = false;
+    h.om.setCancelInFlightFn([&](uint32_t) { return pluginInFlight; });
+    h.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+    CHECK(h.quoteCalls == 1);
+    CHECK(h.om.getNumCancel() == 0);
+
+    // Initial physical cancel sent; terminal report is then lost (plugin stays in flight).
+    h.sweep.requestCount = 1;
+    h.sweep.sentLocalIds = {1000, 1001};
+    CHECK(h.om.sendCancelAll() == 1);
+    CHECK(h.om.getNumCancel() == 1);
+    pluginInFlight = true;
+
+    // Watchdog retry hits AlreadyPending (retry endpoint returns false, no new physical send).
+    h.retryResult = false;
+    h.now += 1.1;
+    h.om.scanCancelTimeouts(h.now);
+    CHECK(h.retryCalls == 1);
+    CHECK(h.om.getNumCancel() == 1);      // AlreadyPending must NOT inflate physical cancel count
+    CHECK(!h.om.isCancelStuck());         // cancel_max_retries = 2, budget not yet exhausted
+
+    // Next timeout exhausts the wait budget -> CancelStuck + empty sweep keeps frozen.
+    h.sweep = CancelSweepResult{};
+    h.now += 2.1;
+    h.om.scanCancelTimeouts(h.now);
+    CHECK(h.om.isCancelStuck());
+    CHECK(h.om.getNumCancel() == 1);
+
+    // While stuck: new quotes suppressed and no further retry spin.
+    h.now += 10.0;
+    h.om.scanCancelTimeouts(h.now);
+    CHECK(h.retryCalls == 1);
+    CHECK(h.om.updateOrders(Harness::market(1902, 2, 1912, 2)) == 0);
+    CHECK(h.quoteCalls == 1);
+
+    // Only real terminal pushes unblock the pair and clear CancelStuck.
+    pluginInFlight = false;
+    h.om.onOrderStatusChange(1000, true, 2, 2, 1900, true);
+    h.om.onOrderStatusChange(1001, false, 2, 2, 1910, true);
+    CHECK(h.om.updateOrders(Harness::market(1902, 2, 1912, 2)) == 1);
+    CHECK(h.quoteCalls == 2);
+    CHECK(!h.om.isCancelStuck());
+}
+
 void testLateFillAlwaysAccounted()
 {
     std::printf("=== late fill on a terminal old leg remains accounted ===\n");
@@ -241,6 +289,7 @@ int main()
     testPartialCancelSweep();
     testCloseOnlyWaitsForAllState();
     testCancelAttemptRetry();
+    testAlreadyPendingConvergesToCancelStuck();
     testLateFillAlwaysAccounted();
     testQuoteSendFailureNoFallback();
 

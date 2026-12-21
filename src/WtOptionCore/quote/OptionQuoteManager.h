@@ -200,9 +200,14 @@ public:
     /// Explicit new cancel attempt used by the pair watchdog. The ordinary
     /// cancel endpoint de-duplicates a request that is already in flight.
     using CancelRetryFn = std::function<bool(uint32_t)>;
+    /// 2026-12-21 P1.1: queries whether a quote cancel is still physically in flight
+    /// (AlreadyPending). Distinguishes in-flight de-duplication from sync failure so
+    /// lost terminal reports converge to CancelStuck instead of spinning with a cleared latch.
+    using CancelInFlightFn = std::function<bool(uint32_t localid)>;
     void setCancelOrderFn(CancelOrderFn fn) { m_cancelOrder = std::move(fn); }
     void setCancelRetryFn(CancelRetryFn fn) { m_cancelRetry = std::move(fn); }
     void setCancelAllFn(CancelAllFn fn) { m_cancelAll = std::move(fn); }
+    void setCancelInFlightFn(CancelInFlightFn fn) { m_cancelInFlight = std::move(fn); }
 
     /// Called for every localid that enters OQM tracking.  The strategy uses
     /// this to mirror production OQM orders into the single
@@ -364,6 +369,10 @@ private:
     CancelOrderFn m_cancelOrder;       // gateway seam
     CancelRetryFn m_cancelRetry;       // explicit new cancel attempt
     CancelAllFn m_cancelAll;           // gateway seam
+    CancelInFlightFn m_cancelInFlight; // P1.1: AlreadyPending / in-flight query
+    bool isCancelPhysicallyInFlight(uint32_t localid) const {
+        return m_cancelInFlight && m_cancelInFlight(localid);
+    }
     OrderIssuedFn m_orderIssued;       // production registration hook
 
     // --- Incremental diffing ---

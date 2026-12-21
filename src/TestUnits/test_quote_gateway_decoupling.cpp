@@ -30,6 +30,7 @@
 #include "../Includes/WTSContractInfo.hpp"
 #include "../Includes/WTSError.hpp"
 #include "../Includes/WTSTradeDef.hpp"
+#include "../TraderEsunny/EsunnyQuoteState.h"
 
 #include <atomic>
 #include <cstring>
@@ -96,6 +97,13 @@ namespace
 			_askQty = askEntrust->getVolume();
 			_bidPrice = bidEntrust->getPrice();
 			_askPrice = askEntrust->getPrice();
+			if (syncInsertRejectThenFail)
+			{
+				syncInsertRejectThenFail = false;
+				emitInsertReject(_bidTag, true);
+				emitInsertReject(_askTag, false);
+				return -1;
+			}
 			return 0;
 		}
 
@@ -115,7 +123,52 @@ namespace
 			++quoteActionCalls;
 			_lastActionTag = (action != NULL && action->getUserTag() != NULL) ? action->getUserTag() : "<null>";
 			_lastActionEntrustID = (action != NULL) ? action->getEntrustID() : "";
+			if (realEsunnyState != nullptr)
+			{
+				// 与 TraderEsunny::quoteAction 完全一致的 AlreadyPending 返回契约
+				auto req = realEsunnyState->beginCancel(_entrustID, ++_esunnyReqId, false);
+				if (req.kind == esunny_quote::CancelBeginKind::Ready)
+				{
+					realEsunnyState->finishCancel(req.token, true);
+					return 0;
+				}
+				return req.kind == esunny_quote::CancelBeginKind::AlreadyPending ? 1 : -1;
+			}
+			if (syncCancelRejectThenSucceed)
+			{
+				syncCancelRejectThenSucceed = false;
+				emitCancelRejectViaTraderError(_bidTag);
+				return 0;
+			}
 			return failNextCancel ? -1 : 0;
+		}
+
+		void emitOrderState(const std::string& tag, bool isBid, double totalQty,
+			double tradedQty, double volLeft, WTSOrderState st, bool isError = false)
+		{
+			WTSOrderInfo* ord = WTSOrderInfo::create();
+			ord->setCode(CODE);
+			ord->setExchange(EXCHG);
+			ord->setContractInfo(_contract);
+			ord->setUserTag(tag.c_str());
+			ord->setEntrustID(_entrustID.c_str());
+			ord->setOrderID(isBid ? "B1001" : "A1001");
+			ord->setStateMsg("mock-explicit");
+			ord->setDirection(isBid ? WDT_LONG : WDT_SHORT);
+			ord->setOffsetType(WOT_OPEN);
+			ord->setOrderFlag(WOF_QUOTE);
+			ord->setBusinessType(BT_CASH);
+			ord->setNetDirection(true);
+			ord->setVolume(totalQty);
+			ord->setVolTraded(tradedQty);
+			ord->setVolLeft(volLeft);
+			ord->setPrice(isBid ? _bidPrice : _askPrice);
+			ord->setOrderDate(20261221);
+			ord->setOrderTime(20261221100000);
+			ord->setOrderState(st);
+			ord->setError(isError);
+			_spi->onPushOrder(ord);
+			ord->release();
 		}
 
 		void emitLiveLeg(uint32_t localid, const std::string& tag, bool isBid,
@@ -242,6 +295,10 @@ namespace
 		bool			supportRfq = false;
 		bool			failNextInsert = false;
 		bool			failNextCancel = false;
+		bool			syncInsertRejectThenFail = false;
+		bool			syncCancelRejectThenSucceed = false;
+		esunny_quote::State* realEsunnyState = nullptr;
+		uint32_t		_esunnyReqId = 0;
 		int				quoteInsertCalls = 0;
 		int				quoteInsertRfqCalls = 0;
 		int				quoteActionCalls = 0;
@@ -589,6 +646,140 @@ TEST_P(QuoteGatewayDecouplingTest, OnRtnRfqCopiesPayloadAndDedups)
 	EXPECT_STREQ(_sink->rfqs[0].stdCode, stdCode().c_str());
 	EXPECT_EQ(_sink->rfqs[0].direct, 'B');
 	EXPECT_STREQ(_sink->rfqs[0].channelId, _channelId.c_str());
+}
+
+TEST_P(QuoteGatewayDecouplingTest, QuoteRfqRejectsOversizedToken)
+{
+	_api->supportRfq = true;
+	const std::string id63(63, 'R');
+	auto okIds = _adapter->quoteRfq(stdCode().c_str(), 3990.0, 10, 4010.0, 6, id63.c_str(), _contract);
+	ASSERT_NE(okIds.first, 0u);
+	_api->emitTerminalLeg(_api->_bidTag, true, 10, 0, WOS_Canceled);
+	_api->emitTerminalLeg(_api->_askTag, false, 6, 0, WOS_Canceled);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(stdCode().c_str()), 0.0);
+	EXPECT_EQ(_api->quoteInsertRfqCalls, 1);
+
+	const std::string id64(64, 'R');
+	auto bad64 = _adapter->quoteRfq(stdCode().c_str(), 3990.0, 10, 4010.0, 6, id64.c_str(), _contract);
+	EXPECT_EQ(bad64.first, 0u);
+	EXPECT_EQ(bad64.second, 0u);
+	const std::string id1024(1024, 'R');
+	auto bad1024 = _adapter->quoteRfq(stdCode().c_str(), 3990.0, 10, 4010.0, 6, id1024.c_str(), _contract);
+	EXPECT_EQ(bad1024.first, 0u);
+	EXPECT_EQ(_api->quoteInsertRfqCalls, 1);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(stdCode().c_str()), 0.0);
+}
+
+TEST_P(QuoteGatewayDecouplingTest, RfqDedupIncludesContractAndTradingDay)
+{
+	WTSRfqInfo rfq{};
+	std::snprintf(rfq.rfqId, sizeof(rfq.rfqId), "RFQ-DAY-1");
+	std::snprintf(rfq.stdCode, sizeof(rfq.stdCode), "%s", stdCode().c_str());
+	_adapter->onRtnRfq(&rfq);
+	_adapter->onRtnRfq(&rfq);	// 同日同合约同号去重
+	ASSERT_EQ(_sink->rfqs.size(), 1u);
+
+	WTSRfqInfo otherCode = rfq;
+	std::snprintf(otherCode.stdCode, sizeof(otherCode.stdCode), "CFFEX.IF2701");
+	_adapter->onRtnRfq(&otherCode);	// 同号不同合约不得误杀（未知合约审计透传）
+	EXPECT_EQ(_sink->rfqs.size(), 2u);
+
+	_adapter->onLoginResult(true, "ok", 20261222);	// 跨交易日重置去重记忆
+	_adapter->onRtnRfq(&rfq);
+	EXPECT_EQ(_sink->rfqs.size(), 3u);
+}
+
+TEST_P(QuoteGatewayDecouplingTest, NonTerminalZeroVolLeftKeepsLegAliveAndAllTradedTerminates)
+{
+	const auto ids = _adapter->quote(stdCode().c_str(), 3990.0, 10, 4010.0, 6, 0, _contract);
+	ASSERT_NE(ids.first, 0u);
+	ASSERT_NE(ids.second, 0u);
+	const std::string sc = stdCode();
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(sc.c_str()), 4.0);
+
+	// 非终态 '4'（NotTraded_NotQueuing）即使 VolLeft=0 也不得永久误杀该腿
+	_api->emitOrderState(_api->_bidTag, true, 10, 0, 0.0, WOS_NotTraded_NotQueuing);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(sc.c_str()), -6.0);
+	EXPECT_FALSE(_adapter->isQuoteCancelInFlight(ids.first));	// 未发撤单，且腿未被误终结
+
+	// 后续真实在途回报到达，预占必须可恢复
+	_api->emitOrderState(_api->_bidTag, true, 10, 0, 10.0, WOS_NotTraded_Queuing);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(sc.c_str()), 4.0);
+
+	// AllTraded 即使网关误填 VolLeft>0 也必须终结并清零该腿
+	_api->emitOrderState(_api->_bidTag, true, 10, 10, 10.0, WOS_AllTraded);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(sc.c_str()), -6.0);
+	_api->emitTerminalLeg(_api->_askTag, false, 6, 0, WOS_Canceled);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(sc.c_str()), 0.0);
+}
+
+TEST_P(QuoteGatewayDecouplingTest, SyncInsertRejectThenFailRollsBackExactlyOnce)
+{
+	_api->syncInsertRejectThenFail = true;
+	// 非等量 10/6：若同步拒单回调与 ret<0 分支各回滚一次，净未完成量会错为 -4
+	auto ids = _adapter->quote(stdCode().c_str(), 3990.0, 10, 4010.0, 6, 0, _contract);
+	EXPECT_EQ(ids.first, 0u);
+	EXPECT_EQ(ids.second, 0u);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(stdCode().c_str()), 0.0);
+	EXPECT_EQ(_sink->entrusts.size(), 2u);
+}
+
+TEST_P(QuoteGatewayDecouplingTest, SyncCancelRejectInsideQuoteActionNotOverwritten)
+{
+	const auto ids = sendPair(10, 10);
+	_api->syncCancelRejectThenSucceed = true;
+	ASSERT_TRUE(_adapter->cancel(ids.first));
+	ASSERT_EQ(_sink->cancelRejects.size(), 1u);
+	// 同步拒单已递增 cancelGen，quoteAction 返回 0 后不得把闩锁覆写回 true
+	EXPECT_FALSE(_adapter->isQuoteCancelInFlight(ids.first));
+	_api->emitTerminalLeg(_api->_bidTag, true, 10, 0, WOS_Canceled);
+	_api->emitTerminalLeg(_api->_askTag, false, 10, 0, WOS_Canceled);
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(stdCode().c_str()), 0.0);
+}
+
+TEST_P(QuoteGatewayDecouplingTest, RealEsunnyStateAlreadyPendingKeepsAdapterLatch)
+{
+	const auto ids = sendPair(10, 10);
+	esunny_quote::QuotePair def;
+	def.reference = 777001;
+	def.clientReqId = 11;
+	def.entrustId = _api->_entrustID;
+	def.code = CODE;
+	def.exchange = EXCHG;
+	def.buy.direct = esunny_quote::DIRECT_BUY;
+	def.buy.direction = 1;
+	def.buy.offset = 1;
+	def.buy.price = 3990.0;
+	def.buy.quantity = 10;
+	def.buy.userTag = _api->_bidTag;
+	def.sell.direct = esunny_quote::DIRECT_SELL;
+	def.sell.direction = 2;
+	def.sell.offset = 1;
+	def.sell.price = 4010.0;
+	def.sell.quantity = 10;
+	def.sell.userTag = _api->_askTag;
+
+	esunny_quote::State state;
+	ASSERT_TRUE(state.registerQuote(def));
+	state.onInsertAck(777001, 11, 555001, 0);
+	_api->realEsunnyState = &state;
+
+	ASSERT_TRUE(_adapter->cancel(ids.first));
+	EXPECT_TRUE(state.isCancelInFlight(777001));
+	EXPECT_FALSE(_adapter->cancel(ids.first));		// 普通入口去重
+	EXPECT_FALSE(_adapter->cancelQuote(ids.first));	// 显式重试命中 AlreadyPending（返回 false 但未新发）
+	EXPECT_TRUE(_adapter->isQuoteCancelInFlight(ids.first));
+	EXPECT_EQ(_api->quoteActionCalls, 2);
+
+	esunny_quote::QuotePairSnapshot snap;
+	ASSERT_TRUE(state.snapshot(777001, snap));
+	EXPECT_EQ(snap.sentCancelAttempts, 1u);		// 未强制重发
+
+	state.onOffer(777001, 555001, 0, esunny_quote::OfferStatus::Canceled, 0, 0);
+	_api->emitTerminalLeg(_api->_bidTag, true, 10, 0, WOS_Canceled);
+	_api->emitTerminalLeg(_api->_askTag, false, 10, 0, WOS_Canceled);
+	EXPECT_FALSE(_adapter->isQuoteCancelInFlight(ids.first));
+	EXPECT_DOUBLE_EQ(_adapter->getUndoneQty(stdCode().c_str()), 0.0);
 }
 
 INSTANTIATE_TEST_CASE_P(

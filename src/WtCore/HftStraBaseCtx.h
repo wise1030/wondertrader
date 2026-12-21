@@ -122,6 +122,7 @@ public:
 	virtual std::pair<uint32_t, uint32_t> stra_quote(const char* stdCode, double bidPrice, double bidQty,
 														double askPrice, double askQty, const char* userTag = "") override;
 	virtual bool stra_cancel_quote(uint32_t localid) override;
+	virtual bool stra_is_quote_cancel_in_flight(uint32_t localid) override;
 	virtual OrderIDs stra_cancel_all(const char* stdCode) override;
 
 	// 热更新参数 — 从UFT移植

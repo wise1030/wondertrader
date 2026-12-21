@@ -154,6 +154,7 @@ private:
 		bool		askRejectNotified = false;
 		bool		cancelInFlight = false;
 		uint64_t	cancelAttempt = 0;
+		uint64_t	cancelGen = 0;		// P1.1: 状态代次，拒单/终态/新尝试均递增，防锁外 ABA 覆写
 		bool		isRfqResponse = false;
 		char		rfqId[64] = { 0 };
 	};
@@ -215,6 +216,8 @@ public:
 	bool	cancel(uint32_t localid);
 	OrderIDs cancel(const char* stdCode, bool isBuy, double qty = 0);
 	bool	cancelQuote(uint32_t localid);
+	// P1.1: 查询报价腿所属 pair 的撤单是否仍在途（区分 AlreadyPending 与同步失败）
+	bool	isQuoteCancelInFlight(uint32_t localid);
 
 	// 撤销某合约全部活委托(从UFT移植)
 	OrderIDs cancelAll(const char* stdCode);
@@ -320,7 +323,6 @@ private:
 	mutable SpinMutex		_mtx_rfq;
 	std::deque<std::string>	_rfq_fifo;
 	wt_hashset<std::string>	_rfq_seen;
-	std::deque<WTSRfqInfo>	_rfq_inbox;
 
 	void	markTerminal(uint32_t localid);
 	bool	isTerminalSeen(uint32_t localid) const;

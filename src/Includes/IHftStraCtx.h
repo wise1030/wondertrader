@@ -206,6 +206,13 @@ public:
 
 	virtual void	commit_param_watcher() {}
 
+	/*
+	 *	查询报价撤单是否仍在途（2026-12-21 P1.1，尾置 additive）
+	 *	用于区分「插件 AlreadyPending（物理撤单仍在途）」与「同步发送失败」：
+	 *	仍在途时 OQM 保持闩锁并累计等待预算，丢终态收敛到 CancelStuck 保守冻结。
+	 */
+	virtual bool	stra_is_quote_cancel_in_flight(uint32_t localid) { return false; }
+
 protected:
 	std::string _name;
 };

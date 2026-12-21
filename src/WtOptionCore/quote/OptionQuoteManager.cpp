@@ -1410,6 +1410,20 @@ int32_t OptionQuoteManager::cancelQuotePair(uint64_t pairKey, bool forceRetry)
         m_quoteStats->onPhysicalCancel(m_code);
     const double now = m_getTime ? m_getTime() : 0;
     if (!sent) {
+        if (isCancelPhysicallyInFlight(representative)) {
+            // P1.1 (AlreadyPending): physical cancel is still in flight at the plugin.
+            // Keep the pair latch, consume wait budget on explicit watchdog retry WITHOUT
+            // counting a new physical cancel, so a lost terminal converges to CancelStuck.
+            pair.cancelInFlight = true;
+            pair.cancelRetryPending = false;
+            pair.cancelSentTime = now;
+            if (forceRetry)
+                ++pair.cancelAttempts;
+            WTSLogger::log_by_cat("om_quote", LL_WARN,
+                "OQM: {} pair={} cancel already in-flight (AlreadyPending), kept blocking ({}/{})",
+                m_code, pair.key, pair.cancelAttempts, m_cfg.cancel_max_retries);
+            return 0;
+        }
         pair.cancelInFlight = false;
         pair.cancelRetryPending = true;
         return 0;
@@ -1596,11 +1610,19 @@ uint32_t OptionQuoteManager::sendCancelAll() {
     if (!m_cancelAll) return 0;
     const CancelSweepResult result = m_cancelAll();
     if (result.requestCount == 0 && result.sentLocalIds.empty()) {
-        // Nothing was physically sent. Keep every local order/pair active and
-        // retryable; never manufacture presumed-dead state or cancel counts.
+        // Nothing was physically sent. Keep every local order/pair active; never
+        // manufacture presumed-dead state or cancel counts. P1.1: pairs whose cancel
+        // is still in flight (AlreadyPending) or already frozen by CancelStuck must
+        // stay latched/frozen rather than re-entering cancelRetryPending spin.
         for (auto& item : m_pairs) {
             PairState& pair = item.second;
-            if (!pair.bidTerminal || !pair.askTerminal) {
+            if (pair.bidTerminal && pair.askTerminal)
+                continue;
+            const uint32_t rep = !pair.bidTerminal ? pair.bidId : pair.askId;
+            if (m_cancelStuck || isCancelPhysicallyInFlight(rep)) {
+                pair.cancelInFlight = true;
+                pair.cancelRetryPending = false;
+            } else {
                 pair.cancelInFlight = false;
                 pair.cancelRetryPending = true;
             }
@@ -1646,13 +1668,19 @@ uint32_t OptionQuoteManager::sendCancelAll() {
     }
 
     // Partial success: every unresolved pair absent from the sent set remains
-    // explicitly retryable. Never inherit the old "sent>0 marks everything".
+    // explicitly retryable unless its cancel is still in flight / stuck-frozen.
     for (auto& item : m_pairs) {
         PairState& pair = item.second;
         if ((pair.bidTerminal && pair.askTerminal) || sentPairs.count(pair.key) != 0)
             continue;
-        pair.cancelInFlight = false;
-        pair.cancelRetryPending = true;
+        const uint32_t rep = !pair.bidTerminal ? pair.bidId : pair.askId;
+        if (m_cancelStuck || isCancelPhysicallyInFlight(rep)) {
+            pair.cancelInFlight = true;
+            pair.cancelRetryPending = false;
+        } else {
+            pair.cancelInFlight = false;
+            pair.cancelRetryPending = true;
+        }
     }
 
     // requestCount is the physical request count. Pair legs may contribute two
