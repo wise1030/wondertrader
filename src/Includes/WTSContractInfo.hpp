@@ -134,7 +134,9 @@ public:
 	}
 
 protected:
-	WTSCommodityInfo():m_nFeeAlg(-1){}
+	// 2026-12-21 P1: m_pSession 必须零初始化——否则未设置 session 的品种在
+	// TraderAdapter::quote() 读取 getSessionInfo() 时会解引用脏堆野指针（复用堆内存时崩溃）
+	WTSCommodityInfo():m_pSession(NULL), m_nFeeAlg(-1){}
 	virtual ~WTSCommodityInfo() {}
 
 private:
