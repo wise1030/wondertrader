@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include "../Includes/WTSMarcos.h"
 #include "../Includes/WTSTypes.h"
+#include "../Includes/WTSRfqDef.hpp"
 
 NS_WTP_BEGIN
 
@@ -59,6 +60,12 @@ public:
 	 *	@type		处置类别，由适配器按自身订单缓存判定（柜台无关）
 	 */
 	virtual void on_cancel_reject(uint32_t localid, const char* stdCode, WTSCancelRejectType type){}
+
+	/*
+	 *	询价通知（RFQ，2026-12-21 P1）
+	 *	@rfq	询价载荷，指针仅在同步回调期间有效，接收方必须拷贝
+	 */
+	virtual void on_rfq(const WTSRfqInfo* rfq){}
 };
 
 NS_WTP_END

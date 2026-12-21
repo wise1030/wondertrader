@@ -154,10 +154,16 @@ private:
 		bool		askRejectNotified = false;
 		bool		cancelInFlight = false;
 		uint64_t	cancelAttempt = 0;
+		bool		isRfqResponse = false;
+		char		rfqId[64] = { 0 };
 	};
 
+	std::pair<uint32_t, uint32_t> submitQuotePair(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, WTSContractInfo* cInfo, const char* rfqId);
 	bool doQuoteCancel(uint64_t pairKey, bool forceAttempt);
 	void rollbackQuoteLeg(uint32_t localid, double remaining);
+	// 报价腿剩余量单源更新：锁内更新 remaining/terminal 并算带符号差值，锁外同步 updateUndone
+	void applyQuoteLegRemaining(uint32_t localid, double newRemaining, bool terminal);
+	void handleQuoteCancelReject(uint32_t localid, uint64_t pairKey);
 	bool isQuoteLocalId(uint32_t localid, uint64_t* pairKey = NULL) const;
 
 	inline void	printPosition(const char* stdCode, const PosItem& pItem);
@@ -201,6 +207,10 @@ public:
 	// 双边报价接口：返回真实 {bidLocalId, askLocalId}。本地提交是
 	// all-or-none；同步失败返回 {0,0}。
 	std::pair<uint32_t, uint32_t> quote(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, int flag, WTSContractInfo* cInfo = NULL);
+
+	// 询价回应报价接口（2026-12-21 P1）：携带柜台原始询价号 rfqId（BT_FORQUOTE）。
+	// 柜台未覆写 ITraderApi::quoteInsertRfq（默认 -1）时失败关闭，返回 {0,0}。
+	std::pair<uint32_t, uint32_t> quoteRfq(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, const char* rfqId, WTSContractInfo* cInfo = NULL);
 	
 	bool	cancel(uint32_t localid);
 	OrderIDs cancel(const char* stdCode, bool isBuy, double qty = 0);
@@ -253,6 +263,8 @@ public:
 
 	virtual void onTraderError(WTSError* err, void* pData = NULL) override;
 
+	virtual void onRtnRfq(const WTSRfqInfo* rfq) override;
+
 	virtual IBaseDataMgr* getBaseDataMgr() override;
 
 	virtual void handleTraderLog(WTSLogLevel ll, const char* message) override;
@@ -303,6 +315,12 @@ private:
 	mutable SpinMutex		_mtx_terminal;
 	std::deque<uint32_t>	_terminal_fifo;
 	wt_hashset<uint32_t>	_terminal_localids;
+
+	// 询价通知（RFQ，2026-12-21 P1）：有界去重记忆与收件箱（容量 4096）
+	mutable SpinMutex		_mtx_rfq;
+	std::deque<std::string>	_rfq_fifo;
+	wt_hashset<std::string>	_rfq_seen;
+	std::deque<WTSRfqInfo>	_rfq_inbox;
 
 	void	markTerminal(uint32_t localid);
 	bool	isTerminalSeen(uint32_t localid) const;

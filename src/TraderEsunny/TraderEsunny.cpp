@@ -1435,9 +1435,10 @@ int TraderEsunny::quoteAction(WTSEntrustAction* action)
 		return -1;
 
 	const uint32_t clientReqId = ++client_reqid;
+	// 2026-12-21 P1: 移除 "FORCE" 魔法字符串；适配器层已去重，
+	// EsunnyQuoteState 以自身 cancelInFlight 为物理在途唯一真源（在途重复调用返回 AlreadyPending）
 	esunny_quote::CancelRequest request =
-		m_quoteState.beginCancel(action->getEntrustID(), clientReqId,
-			strcmp(action->getUserTag(), "FORCE") == 0);
+		m_quoteState.beginCancel(action->getEntrustID(), clientReqId, false);
 	if (request.kind != esunny_quote::CancelBeginKind::Ready)
 	{
 		write_log(m_Sink, LL_INFO,

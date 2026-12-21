@@ -13,6 +13,7 @@
 
 #include "../Includes/WTSMarcos.h"
 #include "WTSTypes.h"
+#include "WTSRfqDef.hpp"
 
 NS_WTP_BEGIN
 class WTSVariant;
@@ -133,6 +134,12 @@ public:
 
 	// P10: 热更新参数回调(从UFT移植)
 	virtual void on_params_updated() {}
+
+	/*
+	 *	询价通知（RFQ，2026-12-21 P1）
+	 *	柜台/回报线程同步回调，指针仅在回调期间有效；策略侧应仅拷贝入队，在 worker 线程处理
+	 */
+	virtual void on_rfq(const WTSRfqInfo* rfq) {}
 
 protected:
 	std::string _id;

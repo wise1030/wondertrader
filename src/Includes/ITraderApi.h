@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <functional>
 #include "WTSTypes.h"
+#include "WTSRfqDef.hpp"
 
 NS_WTP_BEGIN
 class WTSVariant;
@@ -196,6 +197,13 @@ public:
 	 *	合约状态推送
 	 */
 	virtual void onPushInstrumentStatus(const char* exchg, const char* code, WTSTradeStatus state) {}
+
+	/*
+	 *	询价通知（RFQ，2026-12-21 P1）
+	 *	@rfq	询价载荷（含柜台原始询价号 rfqId、stdCode、direct、recvMs、channelId）
+	 *	指针仅在同步回调期间有效，接收方必须拷贝；默认空实现不影响未接入策略
+	 */
+	virtual void onRtnRfq(const WTSRfqInfo* rfq){}
 };
 
 //下单接口管理接口
@@ -300,6 +308,15 @@ public:
 	 *	查询结算单
 	 */
 	virtual int querySettlement(uint32_t uDate){ return 0; }
+
+	/*
+	 *	询价回应报价插入（RFQ Response，2026-12-21 P1）
+	 *	@bidEntrust / @askEntrust	双边回应报价（BusinessType = BT_FORQUOTE）
+	 *	@rfqId						柜台原始询价号（CTP ForQuoteSysID / Esunny EnquiryNo）
+	 *	默认失败关闭（return -1）：未显式覆写并验证的柜台不得发出无询价号的假回应
+	 */
+	virtual int quoteInsertRfq(WTSEntrust* /*bidEntrust*/, WTSEntrust* /*askEntrust*/, const char* /*rfqId*/)
+	{ return -1; }
 
 };
 

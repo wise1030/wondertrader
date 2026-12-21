@@ -153,3 +153,9 @@ void HftStraContext::on_cancel_reject(uint32_t localid, const char* stdCode, WTS
 	if (_strategy)
 		_strategy->on_cancel_reject(localid, type, getOrderTag(localid));
 }
+
+void HftStraContext::on_rfq(const WTSRfqInfo* rfq)
+{
+	if (_strategy && rfq != NULL)
+		_strategy->on_rfq(rfq);
+}

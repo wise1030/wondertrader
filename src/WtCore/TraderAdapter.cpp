@@ -41,6 +41,8 @@ namespace rj = rapidjson;
 
 // 撤单被拒契约（2026-12-20）：已见终态 localid 的有界记忆容量
 static const size_t TERMINAL_MEMO_CAPACITY = 8192;
+// 询价通知（2026-12-21 P1）：RFQ 去重记忆与收件箱有界容量
+static const size_t RFQ_MEMO_CAPACITY = 4096;
 
 uint32_t makeLocalOrderID()
 {
@@ -1314,9 +1316,16 @@ bool TraderAdapter::isQuoteLocalId(uint32_t localid, uint64_t* pairKey /* = NULL
 	return true;
 }
 
-void TraderAdapter::rollbackQuoteLeg(uint32_t localid, double remaining)
+/*
+ *	报价腿剩余量单源更新（2026-12-21 P1）：
+ *	- 仅由 onPushOrder 的柜台累计 VolLeft / 终态驱动，onPushTrade 不再重复扣减；
+ *	- _mtx_quotes 内原子更新 remaining/terminal 并计算带符号差值，
+ *	  释放锁后再调用 updateUndone（与 quote() 锁纪律一致，严禁持锁日志 IO）；
+ *	- 重复状态推送差值为 0，天然幂等；AllTraded(VolLeft=0) 先于 Canceled 到达时也不会二次回滚。
+ */
+void TraderAdapter::applyQuoteLegRemaining(uint32_t localid, double newRemaining, bool terminal)
 {
-	double delta = 0;
+	double undoDelta = 0;
 	std::string stdCode;
 	{
 		SpinLock lock(_mtx_quotes);
@@ -1327,24 +1336,34 @@ void TraderAdapter::rollbackQuoteLeg(uint32_t localid, double remaining)
 		if (pair == _quotePairs.end())
 			return;
 		QuotePairRecord& record = pair->second;
-		const bool isBid = localid == record.bidLocalId;
+		const bool isBid = (localid == record.bidLocalId);
+		double& rem = isBid ? record.bidRemaining : record.askRemaining;
+		bool& term = isBid ? record.bidTerminal : record.askTerminal;
 		bool& rolledBack = isBid ? record.bidRolledBack : record.askRolledBack;
-		if (rolledBack)
-			return;
-		rolledBack = true;
-		if (isBid) {
-			delta = -remaining;
-			record.bidRemaining = 0;
-			record.bidTerminal = true;
-		} else {
-			delta = remaining;
-			record.askRemaining = 0;
-			record.askTerminal = true;
-		}
+
+		const double sign = isBid ? 1.0 : -1.0;
+		const double oldOpen = (!term && !rolledBack) ? rem : 0.0;
+		const double clamped = std::max(0.0, newRemaining);
+		const bool newTerm = terminal || rolledBack || (clamped <= 0.0);
+		const double newOpen = newTerm ? 0.0 : clamped;
+
+		rem = clamped;
+		term = newTerm;
+		if (newTerm)
+			rolledBack = true;
+		if (record.bidTerminal && record.askTerminal)
+			record.cancelInFlight = false;
+
+		undoDelta = sign * (newOpen - oldOpen);
 		stdCode = record.stdCode;
 	}
-	if (!stdCode.empty() && !decimal::eq(delta, 0))
-		updateUndone(stdCode.c_str(), delta, true);
+	if (!stdCode.empty() && !decimal::eq(undoDelta, 0))
+		updateUndone(stdCode.c_str(), undoDelta, true);
+}
+
+void TraderAdapter::rollbackQuoteLeg(uint32_t localid, double /*remaining*/)
+{
+	applyQuoteLegRemaining(localid, 0.0, true);
 }
 
 bool TraderAdapter::doQuoteCancel(uint64_t pairKey, bool forceAttempt)
@@ -1372,9 +1391,11 @@ bool TraderAdapter::doQuoteCancel(uint64_t pairKey, bool forceAttempt)
 		record.contract ? record.contract->getExchg() : "");
 	action->setEntrustID(record.quoteEntrustID.c_str());
 	// No child OrderSysID here. The plugin resolves QuoteSysID/OrderId from
-	// its private quote state keyed by the pair entrust id. The opaque tag
-	// tells a plugin that this is an explicit NEW attempt (watchdog/retry).
-	action->setUserTag(forceAttempt ? "FORCE" : "");
+	// its private quote state keyed by the pair entrust id.
+	// 2026-12-21 P1: 移除 "FORCE" 魔法字符串；适配器层已按 cancelInFlight 去重，
+	// 插件以自身在途状态为物理在途唯一真源（AlreadyPending 不计新物理发送）。
+	action->setUserTag("");
+	action->setBusinessType(record.isRfqResponse ? BT_FORQUOTE : BT_CASH);
 	action->setActionFlag(WAF_CANCEL);
 	const int32_t ret = _trader_api->quoteAction(action);
 	action->release();
@@ -1422,6 +1443,23 @@ bool TraderAdapter::cancel(uint32_t localid)
 
 std::pair<uint32_t, uint32_t> TraderAdapter::quote(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, int flag, WTSContractInfo* cInfo /* = NULL */)
 {
+	return submitQuotePair(stdCode, bidPrice, bidQty, askPrice, askQty, cInfo, NULL);
+}
+
+std::pair<uint32_t, uint32_t> TraderAdapter::quoteRfq(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, const char* rfqId, WTSContractInfo* cInfo /* = NULL */)
+{
+	if (rfqId == NULL || rfqId[0] == '\0')
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+			"[{}] RFQ quote rejected: empty rfqId for {}", _id.c_str(), stdCode);
+		return {0, 0};
+	}
+	return submitQuotePair(stdCode, bidPrice, bidQty, askPrice, askQty, cInfo, rfqId);
+}
+
+std::pair<uint32_t, uint32_t> TraderAdapter::submitQuotePair(const char* stdCode, double bidPrice, double bidQty, double askPrice, double askQty, WTSContractInfo* cInfo, const char* rfqId)
+{
+	const bool isRfq = (rfqId != NULL && rfqId[0] != '\0');
 	if (bidQty <= 0 || askQty <= 0 || bidPrice <= 0 || askPrice <= 0)
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
@@ -1465,6 +1503,12 @@ std::pair<uint32_t, uint32_t> TraderAdapter::quote(const char* stdCode, double b
 	askEntrust->setOrderFlag(WOF_QUOTE);
 	askEntrust->setContractInfo(cInfo);
 
+	if (isRfq)
+	{
+		bidEntrust->setBusinessType(BT_FORQUOTE);
+		askEntrust->setBusinessType(BT_FORQUOTE);
+	}
+
 	// QuoteRef comes from the framework entrust id. Bid/AskOrderRef are SDK
 	// specific and assigned inside the trader plugin before its API request.
 	if (!_trader_api->makeEntrustID(bidEntrust->getEntrustID(), 64))
@@ -1496,6 +1540,9 @@ std::pair<uint32_t, uint32_t> TraderAdapter::quote(const char* stdCode, double b
 	record.askLocalId = askLocalId;
 	record.bidRemaining = bidQty;
 	record.askRemaining = askQty;
+	record.isRfqResponse = isRfq;
+	if (isRfq)
+		wt_strcpy(record.rfqId, rfqId);
 
 	// Pair state and net undone reservation precede the API call so a fast
 	// callback can be attributed and a synchronous failure can be rolled back.
@@ -1508,7 +1555,10 @@ std::pair<uint32_t, uint32_t> TraderAdapter::quote(const char* stdCode, double b
 	updateUndone(stdCode, bidQty, true);
 	updateUndone(stdCode, -askQty, true);
 
-	const int32_t ret = _trader_api->quoteInsert(bidEntrust, askEntrust);
+	// RFQ 回应走 quoteInsertRfq（默认 -1 失败关闭），连续报价走 quoteInsert
+	const int32_t ret = isRfq
+		? _trader_api->quoteInsertRfq(bidEntrust, askEntrust, rfqId)
+		: _trader_api->quoteInsert(bidEntrust, askEntrust);
 	bidEntrust->release();
 	askEntrust->release();
 	if (ret < 0)
@@ -1524,7 +1574,7 @@ std::pair<uint32_t, uint32_t> TraderAdapter::quote(const char* stdCode, double b
 		updateUndone(stdCode, -bidQty, true);
 		updateUndone(stdCode, askQty, true);
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
-			"[{}] Quote placing failed: {}", _id.c_str(), ret);
+			"[{}] {} placing failed: {}", _id.c_str(), isRfq ? "RFQ quote" : "Quote", ret);
 		return {0, 0};
 	}
 
@@ -1889,10 +1939,8 @@ void TraderAdapter::onRspEntrust(WTSEntrust* entrust, WTSError *err)
 				{
 					// A rejected cancel opens the next attempt; it is never an
 					// insert rejection and must not reach on_entrust(false).
-					SpinLock lock(_mtx_quotes);
-					auto pair = _quotePairs.find(pairKey);
-					if (pair != _quotePairs.end())
-						pair->second.cancelInFlight = false;
+					// 2026-12-21 P1: 统一汇入 handleQuoteCancelReject，按 PairRecord 分类并通知 OQM
+					handleQuoteCancelReject(quoteLocalId, pairKey);
 					return;
 				}
 
@@ -2561,23 +2609,8 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 		}
 		else if (isQuoteLocalId(localid))
 		{
-			// Live quote child: keep pair remaining aligned with the broker.
-			SpinLock lock(_mtx_quotes);
-			auto leg = _quoteLegs.find(localid);
-			if (leg != _quoteLegs.end()) {
-				auto pair = _quotePairs.find(leg->second);
-				if (pair != _quotePairs.end()) {
-					if (localid == pair->second.bidLocalId) {
-						pair->second.bidRemaining = orderInfo->getVolLeft();
-						pair->second.bidTerminal = orderInfo->getVolLeft() <= 0;
-					} else {
-						pair->second.askRemaining = orderInfo->getVolLeft();
-						pair->second.askTerminal = orderInfo->getVolLeft() <= 0;
-					}
-					if (pair->second.bidTerminal && pair->second.askTerminal)
-						pair->second.cancelInFlight = false;
-				}
-			}
+			// Live quote child / synthesized Offer leg: 剩余量单源更新 + 锁外差值同步 _undone_qty
+			applyQuoteLegRemaining(localid, orderInfo->getVolLeft(), false);
 		}
 	}
 
@@ -2724,21 +2757,10 @@ void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 		userTag += _order_pattern.size() + 1;
 		localid = strtoul(userTag, NULL, 10);
 
-		if (isQuoteLocalId(localid))
-		{
-			SpinLock lock(_mtx_quotes);
-			auto leg = _quoteLegs.find(localid);
-			if (leg != _quoteLegs.end()) {
-				auto pair = _quotePairs.find(leg->second);
-				if (pair != _quotePairs.end()) {
-					double& remaining = localid == pair->second.bidLocalId
-						? pair->second.bidRemaining : pair->second.askRemaining;
-					remaining = std::max(0.0, remaining - vol);
-				}
-			}
-		}
-
-		updateUndone(stdCode.c_str(), vol*(isBuy ? -1 : 1), true);
+		// 2026-12-21 P1: 报价腿剩余量与 _undone_qty 仅由 onPushOrder 的柜台累计 VolLeft
+		// 单源更新（带符号差值、锁外调用），此处不再 relative 扣减，避免先状态后成交时双扣。
+		if (!isQuoteLocalId(localid))
+			updateUndone(stdCode.c_str(), vol*(isBuy ? -1 : 1), true);
 	}
 
 	for (auto sink : _sinks)
@@ -2774,6 +2796,82 @@ void TraderAdapter::onTraderError(WTSError* err, void* pData /* = NULL */)
 		return;
 
 	handleCancelReject((WTSEntrustAction*)pData);
+}
+
+/*
+ *	报价腿撤单被拒统一处置（2026-12-21 P1，CTP / Esunny 共用）：
+ *	直接依据 QuotePairRecord 双腿终态分类，清除在途闩锁并通知下游 on_cancel_reject，
+ *	不落入普通单 _orders 未命中的 UNKNOWN 分支。
+ */
+void TraderAdapter::handleQuoteCancelReject(uint32_t localid, uint64_t pairKey)
+{
+	std::string stdCode;
+	bool bothTerminal = false;
+	{
+		SpinLock lock(_mtx_quotes);
+		auto it = _quotePairs.find(pairKey);
+		if (it == _quotePairs.end())
+			return;
+		QuotePairRecord& record = it->second;
+		record.cancelInFlight = false;
+		bothTerminal = record.bidTerminal && record.askTerminal;
+		stdCode = record.stdCode;
+	}
+
+	const WTSCancelRejectType resolved = bothTerminal ? WCRT_ALREADY_TERMINAL : WCRT_REJECTED_LIVE;
+	WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
+		"[{}] Quote cancel rejected for localid {} ({}): resolved type {}",
+		_id.c_str(), localid, stdCode.c_str(), (int)resolved);
+
+	for (auto sink : _sinks)
+		sink->on_cancel_reject(localid, stdCode.c_str(), resolved);
+}
+
+/*
+ *	询价通知（RFQ，2026-12-21 P1）：
+ *	拷贝载荷、按 (channelId, rfqId) 有界去重，锁外转发给下游 sink（下游仅拷贝入队）。
+ */
+void TraderAdapter::onRtnRfq(const WTSRfqInfo* rfq)
+{
+	if (rfq == NULL || rfq->rfqId[0] == '\0' || rfq->stdCode[0] == '\0')
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
+			"[{}] RFQ ignored: null payload or empty rfqId/stdCode", _id.c_str());
+		return;
+	}
+
+	WTSRfqInfo copy = *rfq;
+	copy.rfqId[sizeof(copy.rfqId) - 1] = '\0';
+	copy.stdCode[sizeof(copy.stdCode) - 1] = '\0';
+	copy.channelId[sizeof(copy.channelId) - 1] = '\0';
+	if (copy.channelId[0] == '\0')
+		wt_strcpy(copy.channelId, _id.c_str());
+	if (copy.recvMs == 0)
+		copy.recvMs = (uint64_t)TimeUtils::getLocalTimeNow();
+
+	const std::string key = std::string(copy.channelId) + "|" + copy.rfqId;
+	{
+		SpinLock lock(_mtx_rfq);
+		if (_rfq_seen.find(key) != _rfq_seen.end())
+			return;
+		if (_rfq_fifo.size() >= RFQ_MEMO_CAPACITY)
+		{
+			_rfq_seen.erase(_rfq_fifo.front());
+			_rfq_fifo.pop_front();
+			if (_rfq_inbox.size() >= RFQ_MEMO_CAPACITY)
+				_rfq_inbox.pop_front();
+		}
+		_rfq_seen.insert(key);
+		_rfq_fifo.push_back(key);
+		_rfq_inbox.push_back(copy);
+	}
+
+	WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,
+		"[{}] RFQ received: id={} code={} direct={}",
+		_id.c_str(), copy.rfqId, copy.stdCode, copy.direct);
+
+	for (auto sink : _sinks)
+		sink->on_rfq(&copy);
 }
 
 void TraderAdapter::markTerminal(uint32_t localid)
@@ -2832,6 +2930,14 @@ void TraderAdapter::handleCancelReject(WTSEntrustAction* action)
 	if (localid == 0)
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with unparsable usertag {}, ignored", _id.c_str(), usertag);
+		return;
+	}
+
+	// 2026-12-21 P1: 报价腿撤单被拒走 QuotePairRecord 归一化入口（柜台无关）
+	uint64_t quotePairKey = 0;
+	if (isQuoteLocalId(localid, &quotePairKey))
+	{
+		handleQuoteCancelReject(localid, quotePairKey);
 		return;
 	}
 
