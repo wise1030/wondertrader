@@ -1,0 +1,206 @@
+# 询价回应（RFQ）与原生报价全链路最终复核报告
+
+- **复核日期**：2026-12-21 ～ 2026-12-22（共三轮：全面复核 → 反向复核 → 最终定版核验）
+- **代码基线**：`master` **`f2500381`**（含 P0/P1 → P1.1 / P0 修正 / P2 / P3 / P4 全部合并提交）
+- **生产状态**：期权 `buy_sell`（`enable_quote_api: false`）、期货 `useBilateralQuote: false`；`enable_rfq_response` 默认 `false` 未启用，**生产无 RFQ/原生报价敞口，无需回滚**
+- **关联文档**：
+  - `native-quote-and-rfq-fullchain-design-2026-12-21.md`（v6.2 设计方案）
+  - `quote-rfq-optimization-plan-2026-12-21.md`（优化改进计划）
+  - `quote-rfq-p0-p1-implementation-2026-12-21.md`（实施与勘误记录）
+- **评审原则**：
+  1. **生产业务目标优先于 SimNow 仿真适配**：SimNow 丢终态/延迟时保守冻结、不自动查询/解冻、不合成终态是必须保留的生产保护；
+  2. **丢终态 = 状态不可知 = 保守卡住**，绝不超时丢弃或强制重发冲开闩锁；
+  3. 报告全部结论均经源码逐行核对，行号以 `master f2500381` 为准。
+
+---
+
+## 1. 总体结论
+
+1. **底层框架与柜台网关层（P1.1 / P0 修正 / P2）设计与实施正确、测试充分，可作为后续地基保留。**
+2. **RFQ 回应的上层架构方向合理**（OQM 单一发单出口、复用 `PairState` 生命周期、逐笔不合并、失败关闭、策略 worker 实时定价、有界队列与账本、人工命令只传键不传价）。
+3. **但 P3/P4 新合并的上层仲裁、预算计数与人工命令逻辑存在 4 项高危缺陷**（1 个 use-after-free 内存安全问题、1 组全局预算计数守恒/语义错位、1 个违背交易所最小留存时长的撤单逻辑、1 个未发单即记已发送的指标失真），以及若干中低风险边界缺陷；**真实网关 RFQ 接收侧尚未接线**。
+4. **最终裁定**：在 **P4.1 修复包完成前禁止开启 `enable_rfq_response: true`**（配置层 `buy_sell` 下已强制关闭，保持不变）；完成 P4.1 与接收侧接线后，仍须通过 **P5 实盘/独立账号实测** 才能灰度启用。
+
+---
+
+## 2. 确认设计合理、实施正确的部分（予以保留）
+
+### （1）P1.1 状态机与内存安全加固（`4fc029e8`）
+- `TraderEsunny::quoteAction` 对 `AlreadyPending` 返回 `1`（`TraderEsunny.cpp`），`TraderAdapter::doQuoteCancel` 保持适配器闩锁且不重复计物理撤单/不写 `_cancel_time_cache`；
+- 尾置新增 `IHftStraCtx::stra_is_quote_cancel_in_flight`，OQM 在 `!sent` 时查询：仍在途则保持 `pair.cancelInFlight` 并累计等待预算（不增 `m_numCancel`），耗尽后进入 `m_cancelStuck` 保守冻结并抑制新报价（`OptionQuoteManager.cpp:75-82`）；
+- `cancelGen` 代次防锁外 ABA；`quoteRfq`/`channelId` 限长；`submitQuotePair` 同步重入恰好一次回滚；`onPushOrder` 显式终态集合（`'4'/'a'` 非终态 `VolLeft=0` 不再永久误杀）；
+- 测试驱动真实 `EsunnyQuoteState` 验证通过（`TestUnits` 32/32 等）。
+
+### （2）P0 探针实测前修正（`abab3088`）
+- 默认 `--check-only`、未知参数失败关闭（返回 2）、凭据仅从 `QP_*` / `ESUNNY_*` 环境变量读取、全字段限长拷贝；
+- 移除 detached 计时线程改主线程统一计时 + 互斥报告快照，登录失败即置 `done` 退出，消除 UAF 与 90s 截断虚标；
+- `TradeRight` 按 `'0'/'1'/'2'` 字符语义输出、交易所映射对齐生产（`'F'=GFEX`、`'G'=SGE`）、日志脱敏 `UdpAuthCode`/`authcode`；报告显式列示 `ReqSettlementInfoConfirm` 会话写操作；
+- 用 `MockCThostFtdcTraderApi` / `MockIDstarTradeApi` vtable 拦截测试替代对 `dlopen` 无效的 `nm` 检查；git 跟踪旧 `QuoteProbe*` 二进制已备份移除。
+
+### （3）P2 双柜台生产语义闭环（`b5b11152`）
+- Esunny `OnRspOffer`（快照）与 `OnRtnOffer`（实时）分离，快照历史 `ErrCode` 不误报拒单；`QuoteEvent` 扩展双动作字段；
+- 未受理 `FAIL('8')` 与已受理异常终态区分；逐腿合成 `WTSOrderInfo(WOF_QUOTE)` 使用 `#B/#S` 腿级唯一 `OrderID` 且状态独立不串腿；
+- `OnRspOrderDelete` 报价分支补传 `action`；`makeTradeInfo` 先 `resolveLeg` 后 `m_oidCache` 并修正 `TradeType` 映射、`MatchId` 去重；
+- DCE/GFEX 等量、U16 `1..65535`、`bid<ask` 本地校验；`TraderCTP` 价量前置校验与三通道拒单幂等；
+- `WtCore` 实时成交 `(TradingDay, Exchange, TradeID)` 有界去重（不影响 `onRspTrades` 快照）与 `WOF_QUOTE` 首开统计按 `localid` 隔离。
+
+### （4）P3/P4 架构骨架（方向合理）
+- OQM 唯一发单出口，RFQ pair 复用 `trackQuotePair` / `sendCancelAll` / `onOrderStatusChange` / `finalizePairReject`；
+- 逐笔回应不合并（交易所单次报价只能携带一个询价号）；旧 pair 双腿真实终态后才发新 pair；
+- `quoteInsertRfq` 基类默认 `-1` 失败关闭，杜绝无询价号的“假回应”；CTP 填 `ForQuoteSysID`、Esunny 字符串拷贝 `EnquiryNo`（`9b967708`）；
+- 人工命令 `RFQRESPOND/RFQIGNORE` 只传 `rfqKey`，worker 侧定价、审计日志、`readonly` 由 `UiBridge` 硬门禁（`UiBridge.cpp:592`）保证；
+- AEP RFQ 独立有界队列（4096、批配额 64、溢出审计），账本单合约 64 / 全局完成 4096，`check_protocol_sync.py` 同扫快照与事件两文件（`ts-only=0`）。
+
+---
+
+## 3. 当前 RFQ 回应链路全景（便于对照下文缺陷位置）
+
+```text
+[接收：真实网关未接线]  Esunny OnRtnEnquiry(空) / CTP OnRtnForQuoteRsp(未实现)
+   ↓ (预留接口 ITraderSpi::onRtnRfq)
+TraderAdapter::onRtnRfq  去重键 channelId|tradingDay|stdCode|rfqId，跨日清理
+   ↓ HftStraContext::on_rfq → HftOptionStrategy::on_rfq（仅拷贝）
+AEP::enqueue_rfq         有界队列 4096（独立通道，溢出审计）
+   ↓ worker 线程 handleRfqOnWorker（HftOptionStrategy.cpp:4983）
+OptionRfqLedger::onReceived（rfqKey=tradingDay|stdCode|rfqId，64/合约）
+   → 模式门禁（enable_rfq_response && quote）→ 查 OQM
+   → consumeRfqGlobalBudget（:4856）→ OQM::submitRfq（:728，单合约 FIFO，不合并）
+   ↓ updateOrders（经全部风控门禁后，OptionQuoteManager.cpp:378）
+processRfqArbitration（:782）→ m_sendRfqQuote（= IHftStraCtx::stra_quote_rfq）
+   → HftStraBaseCtx::stra_quote_rfq → TraderAdapter::quoteRfq（BT_FORQUOTE）
+   → ITraderApi::quoteInsertRfq → CTP ForQuoteSysID / Esunny EnquiryNo
+   ↓ 回报（与连续 pair 共用适配器层）
+onPushOrder 剩余量单源记账 / onPushTrade 成交 / 撤单 AlreadyPending 冻结 / CancelReject 归一
+   → OQM 双腿真实终态 → checkActiveRfqCompletion（:868）→ 账本终态 + UI 事件
+```
+
+---
+
+## 4. 最终确认的现存缺陷清单（定版）
+
+> 以下 8 项均已按源码逐行核实。严重度排序即修复优先级顺序。
+
+### F1.【高｜内存安全】`handleRfqCommand` 跨账本迁移使用悬空 `RfqEntry*`（Use-After-Free）
+
+- **机制证据**：`OptionRfqLedger::transition`（`src/WtOptionCore/quote/OptionRfqLedger.h:171-195`）执行流程为：
+  ```cpp
+  RfqEntry entry = std::move(it->second);
+  _active.erase(it);                          // :176 原 unordered_map 节点析构
+  ...
+  if (isRfqTerminalState(st)) pushCompleted(std::move(entry)); // :191
+  else _active.emplace(key, std::move(entry));                  // :193 新建节点
+  ```
+  因此**任何在 `transition` 前获取的 `RfqEntry*` 在迁移后都指向已析构节点**（终态与非终态均如此）。
+- **触发位置**（`src/WtOptionCore/HftOptionStrategy.cpp`）：
+  1. `:4935` `auto* entry = _rfqLedger.find(rfqKey)` → `:4949` `qm->ignoreRfq(rfqKey)` 内部同步调用 `notifyRfq(Manual)` → `onOqmRfqState` → `transition(Manual)` 使 `entry` 悬空 → **`:4953`** 日志仍读 `entry->info.stdCode` 与 `entry->state`；若 `:4950` 直接 `transition`（非终态分支为 `Manual` 终态）同样悬空。
+  2. `:4976` `_rfqLedger.transition(rfqKey, RfqState::Sending, ...)`（即使非终态也先 erase 再 emplace）→ **`:4978`** 日志仍读 `entry->info.stdCode`。
+- **后果**：未定义行为；短字符串走 SSO 时表现为脏日志/静默数据竞争，堆块复用时可导致乱码或崩溃。
+- **修复**：在调用 `ignoreRfq` / `transition` 前将所需字段拷贝为局部 `const std::string code = entry->info.stdCode; const RfqState prevState = entry->state;`，之后仅使用局部副本。
+
+### F2.【高｜计数守恒与语义错位】全局并发预算 `_rfqInflightSwitches` 四重错误
+
+位置：`src/WtOptionCore/HftOptionStrategy.cpp`（`:4856-5026`）：
+
+1. **槽位语义错位（`Quoted` 留场占用切换预算）**：仅在 `isRfqTerminalState(st)` 时扣减（`:4890-4891`），而 `Quoted`（已成功发出回应报价并挂在场上）不是终态（`OptionRfqLedger.h:60-76`）。已回应成功的 RFQ pair 在整个留场期间一直占用 `rfq_max_inflight_replaces`（默认 4）槽位；若 `rfq_pair_counts_as_continuous=true` 则长期不释放。设计本意是限制“同时处于切换中的合约数”，实际变成“在场 RFQ 合约数”。
+2. **`RFQRESPOND` 重复扣预算**：自动入队时 `handleRfqOnWorker` 已调 `consumeRfqGlobalBudget`（`:5018` → `:4867` 自增）；人工点「回应」时在 `:4966` 又调一次（再自增），而终态只减一次 → **每次人工回应净漏 1 个槽位**，累积后所有新 RFQ 永久被判 `BlockedByRateLimit`。
+3. **`RFQIGNORE` 双重扣减**：`:4949` `qm->ignoreRfq` 内部同步经 `onOqmRfqState` 减一次，`:4951` 再减一次 → 释放其他在途 RFQ 的真实预算。
+4. **无生命周期重置**：全文件 `_rfqInflightSwitches` 没有任何清零逻辑，会话切换/断线重连/异常中断后的占用永久残留。
+
+- **修复**：每个 `RfqEntry` 增加 `bool budgetCharged`（或集中映射）保证恰好一加一减；`Quoted`（发单成功）即释放“切换中”计数（留场不占用切换预算）；`RFQRESPOND` 只重排队列不重复扣预算，`RFQIGNORE` 移除手工自减；新增 `resetRfqGlobalBudget()` 在 session begin / 通道断开时调用。
+
+### F3.【高｜做市业务合规】活跃 RFQ pair 缺最小留存时长，连续目标变价立即撤单
+
+- **位置**：`src/WtOptionCore/quote/OptionQuoteManager.cpp:805-815`（`processRfqArbitration` 第 2 步）。
+- **代码行为**：仅当 `same`（当前场口与连续目标 `bidPx/bidQty/askPx/askQty` 完全相等）才保留 RFQ pair，且仅保留到 `rfq_response_window_ms`（回应**截止**窗口）为止；一旦连续目标价格动 1 个 tick（`!same`），立即 `sendCancelAll()`。
+- **业务后果**：回应刚发出就可能毫秒级被撤。交易所对询价回应报价有**最低报价持续时间**要求，过早撤单不被认定为有效回应（做市考核漏回应/违规风险），并显著放大撤单 churn 与撤单流控压力。
+- **修复**：新增 `rfq_min_hold_ms`（按交易所规则配置、Probe 标定）；`minHoldMs` 内除风控硬触发/成交/被拒外不因 `!same` 撤单；`rfq_response_window_ms` 仅用于“最晚发送截止时间”。
+
+### F4.【中高｜指标真实性】人工点击「回应」后未发单即写 `sentMs` 并计入“已回应”
+
+- **证据链**：
+  - `HftOptionStrategy.cpp:4976`：人工 `RFQRESPOND` 成功后仅把 RFQ 移至 OQM 队首，却将账本置为 `RfqState::Sending`；
+  - `OptionRfqLedger.h:185-186`：`transition` 对 `Sending` 执行 `if (entry.sentMs == 0) entry.sentMs = nowMs;`；
+  - `HftOptionStrategy.cpp:7278`：`buildUiSnapshot` 以 `if (e.sentMs > 0)` 判定“已回应”，计入 `answered`、响应时延 `p50/p95` 与 `responseRate`（`:7306`）。
+- **后果**：一笔仅排队尚未发单的 RFQ 被 UI 统计为“已回应”，时延失真；若随后风控拦截或过期未发出，回应率口径错误。
+- **修复**：`sentMs` 仅在 `Quoted`（`m_sendRfqQuote` 实际返回非零 localid）时写入；`Sending` 仅表示排队待发送；同时区分“回应率”与“按时回应率”两个字段。
+
+### F5.【低-中】RFQ 失败与连续报价共享 `noteSendFailure` 退避 & 失败原因误标 `Unsupported`
+
+- **交叉退避（注意精确阈值，非单次即阻断）**：`OptionQuoteManager.cpp:846` RFQ 失败调用 `noteSendFailure(SendKind::Quote)`（实现 `:1261-1291`）。该函数会递增 `m_sendFailStreak`，超过 `send_fail_max_retries`（默认 5）才置 `m_sendFailExhausted`；且目标价量变化会清零 `m_sendFailStreak`（`:151`）、`m_sendBlockedFn` 为真时直接返回（`:1269`）。因此**交叉污染存在但触发条件苛刻**，严重度定为低-中。仍应隔离：RFQ 失败使用独立的轻量退避，不触碰连续报价状态。
+- **误标 `Unsupported`**：`OptionQuoteManager.cpp:844` 将 `m_sendRfqQuote` 返回 `{0,0}` 的所有情况一律记为终态 `Unsupported` 并计入 UI `rejected`。但 `wireOqmRfq` 在 `!_tstate.channelReady || _channelDown` 时也返回 `{0,0}`（通道暂断是瞬态，非柜台不支持）。上游 `updateOrders` 虽多数情况已提前拦截断连，但瞬时竞态/网关同步失败仍会被误归类且不重试。应区分 `ChannelNotReady`（保留队列至过期）与 `Unsupported`。
+
+### F6.【低-中｜条件边界】RFQ 回调仅在 `setupCTG()` 绑定一次
+
+- **事实核验**：`wireOqmRfq` 仅在 `setupCTG()` 内执行（`HftOptionStrategy.cpp:2019-2032`）；`setExpiryEnabled`（`:6556-6586`）调用 `pushExpiryHotAware` **不会重建 OQM**（因此“热开关切换导致漏接”不成立，已在上轮复核中收窄）。
+- **残留边界**：只有 **`setupCTG()` 之后动态新建的 OQM**（如运行时热推送新到期月）不会自动获得 `m_sendRfqQuote` / `m_rfqStateNotify`，这些 OQM 收到 RFQ 会因 `submitRfq` 检查 `!m_sendRfqQuote` 返回 false → `Rejected`。
+- **修复**：将 RFQ 回调绑定下沉到 `OptionTradingGrid` 的统一 OQM 创建与 `rewireOqmSenders` 钩子中（由 `OrderGateway` 或回调注入），保证任何时刻新建/重接 OQM 均自动接线。
+
+### F7.【低】Esunny 合并回报累计成交量可能回退（可自愈）
+
+- **位置**：`src/TraderEsunny/EsunnyQuoteState.cpp:376` `pair->buyMatchQty = buyMatchQty`（直接覆盖），而子单 `onOrderNotification`（`:462`）使用 `std::max`。
+- **影响**：若子单先到、滞后的合并回报 `BuyMatchQty` 较小，累计成交量短暂回退使 `VolLeft` 增大；因 P1.1 `applyQuoteLegRemaining` 按双向差值同步且终态清零，下次正确回报即自愈，仅造成盘中瞬时读数抖动。
+- **修复**：`onOffer` 中改为 `std::max(pair->buyMatchQty, buyMatchQty)`（卖腿同理）。
+
+### F8.【低】义务指标与参数模型不完整
+
+- `responseRate` 实际计算 `onTime / received`（`HftOptionStrategy.cpp:7306`），命名与“回应率”混淆；`received` 统计自 `_rfqLedger.snapshot(4096)` 滑动窗口，日内超过 4096 条后“当日累计收到”数值会缩水（应维护当日单调计数器）。
+- 设计 §4.4 的“生产义务参数模型”目前仅落地 `rfq_response_window_ms` / `rfq_warn_ms`（外加待新增的 `rfq_min_hold_ms`），尚缺 **RFQ 最大价差上限、最小数量下限** 的独立校验，回应价量直接沿用连续报价 `desired`。
+
+---
+
+## 5. 未完成事项清单（分层与准入门槛）
+
+### A. P4.1 内部代码修复包（启用 RFQ 前的硬门槛，无外部依赖）
+
+- [ ] **F1 UAF 修复**：`handleRfqCommand` 迁移前拷贝局部字符串/状态；检查全仓其他 `RfqEntry*` 持有点（`onOqmRfqState` 当前已在迁移后重新 `find`，安全）。
+- [ ] **F2 预算守恒**：`budgetCharged` 一次性加/减、`Quoted` 释放切换槽位、人工命令不重复加减、session begin/断线重置。
+- [ ] **F4 `sentMs` 口径**：仅 `Quoted` 写 `sentMs`；拆分 `responseRate`（实际回应率）与 `onTimeRate`（按时率），`received` 用当日累计计数器。
+- [ ] **F3 最小留存时长**：新增 `rfq_min_hold_ms` 配置键并注册 `ComponentSchemas.h`（`OqmConfigLoader` 同步解析），`minHoldMs` 内防 `!same` 撤单。
+- [ ] **F5/F6/F7 收尾**：RFQ 失败退避与 `noteSendFailure` 解耦、区分 `ChannelNotReady`/`Unsupported`、RFQ 回调绑定下沉 OQM 创建钩子、`onOffer` 成交量 `std::max`。
+- [ ] **F8 义务参数**：补 `rfq_max_spread` / `rfq_min_qty` 校验（按品种配置）。
+- [ ] **回归单测门禁**（全部在 ext4 全链重编后跑，检查无 `[ FAILED ]` 输出而非仅退出码）：
+  1. 连续执行多次人工 `RFQRESPOND`/`RFQIGNORE`（含 ASan/UBSan 构建验证无 UAF）后 `_rfqInflightSwitches` 精确守恒、无额度泄漏/抢占；
+  2. `minHoldMs` 内连续目标变价**不撤** RFQ pair，`minHoldMs` 后按规则切换；
+  3. 人工点击后 `sentMs==0`、`answered` 不变，发单成功 `Quoted` 后才计数；
+  4. 通道未就绪不误标 `Unsupported`；`setupCTG` 后新建 OQM 自动带 RFQ 回调；合并 Offer 迟到成交量不倒退；
+  5. 既有门禁不回归：双柜台/契约 52+、UFT 20/20、`ctest` 30/30、ABI 闭包、4 日回放 `default.golden` 零 diff、前端 `npm run check`。
+
+### B. 真实网关 RFQ 接收与认定闭环（当前只到 `onRtnRfq`，上游断开）
+
+- [ ] **Esunny 接收**：`TraderEsunny::OnRtnEnquiry`（`src/TraderEsunny/TraderEsunny.cpp:2255` 当前为空函数）实现：`EnquiryNo` 原样字符串、`ContractNo → stdCode`（经生产 `toFrameworkCode`/`getExchangeOf` 映射）、`Direct`（`'B'/'S'`）、`channelId`、接收时间戳 → `m_Sink->onRtnRfq(&rfq)`，并补 Mock 测试。
+- [ ] **CTP 接收**：按“券商确认 + 交易时段 TD/MD 长窗口对比抓包”结论，实现 TD `OnRtnForQuoteRsp` 直推（`TraderCTP` 覆写并转发 `onRtnRfq`）或 MD 订阅跨通道路由（当前 `TraderCTP` 中无 `onRtnRfq` 引用）。
+- [ ] **询价号回声核验**：从报价/子单回报提取 `ForQuoteSysID` / `EnquiryNo` 与 `QuotePairRecord.rfqId` 比对，不一致时告警并拒绝计为有效回应（当前账本 `Quoted` 只看发单返回 localid，未核对柜台回声询价号）。
+
+### C. 工程与发布治理
+
+- [ ] **同批部署**：下次远程发布严格按更新后的 `docs/OPTION_OPS_MANUAL.md` 同批替换 `WtRunner`（静态含 `TraderAdapter`）、`libWtOptionCore.so`、活动 `libTraderCTP.so`/`libTraderEsunny.so` 与配套 `WtUftRunner`/`libWtUftCore.so`（若期货头重编）。本次合并改动较大（含 `IHftStraCtx.h`、`OptionQuoteManager` 布局），**若未来部署到远程必须先 ext4 全量重编并保留 `buy_sell` 配置不变**。
+- [ ] **旧插件隔离**：在完整备份确认后，将远程目录非活动旧 `Trader*.so`（期权 `libTraderCTPOpt.so`、期货 5 月各 `Trader*.so` 与 9 月 `libTraderCTP.so`）移出插件扫描目录隔离。
+- [ ] **可选增强**：`UiBridge::translateCommand` 增加 RFQ JSON 白名单分支，使 `ack.cmdSeq` 能精确关联（当前裸 CSV 命令 `cmdSeq=0`，前端按时间窗消费 `ack.err`）。
+
+### D. P5 生产准入与灰度（外部依赖，代码无法替代）
+
+- [ ] **权限与窗口**：独立测试账号或券商授权维护窗口 + 券商书面确认期权做市报价权限与席位要求（`quote_permission_verified` 只读无法证明）。
+- [ ] **阈值标定**：按实盘期权做市报撤单量标定 `riskmon`（`cancel_times_boundary` / `cancel_total_limits`）、`rfq_max_responses_per_sec`、`rfq_max_inflight_replaces`、`rfq_min_hold_ms` 与回应窗口。
+- [ ] **步骤 B 实测**：最小 1 手深虚值报价→整对撤单，验证字段回声、最小留存时长规则、撤单时延 P50/P95/P99、RFQ 认定、丢终态保守冻结行为。
+- [ ] **分步灰度**：单品种先开 `quoting_mode: quote`（`enable_rfq_response: false`）验证连续报价义务与账实零错配 → 再按需开启 `enable_rfq_response: true` → 达标后逐品种推广；**不以 SimNow 零告警或高成交率作为准入依据**。
+
+---
+
+## 6. 三轮复核结论演进对照（追踪用）
+
+| 项目 | 第 1 轮（全面复核） | 第 2 轮（反向复核） | 最终定版（本轮核验） |
+|---|---|---|---|
+| 并发预算问题 | 指出人工重复加/减、不重置 | 补充 `Quoted` 非终态长期占槽位 | **维持高严重度（F2）**，合并为一组 4 项根因 |
+| UAF 内存安全 | 未发现 | 新发现 `handleRfqCommand` 跨 `transition` 使用 `entry`（2 处） | **核实为真实 UAF，列最高优先级（F1）** |
+| 人工点击未发单计 `sentMs` | 未发现 | 新发现 `Sending` 写 `sentMs` 被计入 `answered` | **核实成立（F4）** |
+| RFQ 最小留存时长 | 指出 `!same` 立即撤 | 维持 | **核实成立（F3，高）** |
+| `noteSendFailure` 污染 | 初判中高严重度 | 核实阈值 `>5` 且目标变价重置，下调为低-中 | **定版为低-中（F5）** |
+| `wireOqmRfq` 漏接 | 初判中（含 `setExpiryEnabled` 重建） | 核实 `setExpiryEnabled` 不重建 OQM 且位于 `setupCTG`，收窄为仅动态新增 OQM | **定版为低-中条件边界（F6）** |
+| Esunny 成交量覆盖 | 初判中 | 核实 P1.1 差值机制可自愈，下调为低 | **定版为低（F7）** |
+
+---
+
+## 7. 最终结论
+
+- **底层报价状态机与柜台归一化（P1.1 / P0 修正 / P2）已经具备生产级地基**；
+- **RFQ 回应在代码侧尚不具备开启条件**：须先完成 **A 组 P4.1 修复包（F1–F8 + 回归单测）**，再完成 **B 组真实网关接收与回声核验**，经 **C 组同批部署治理** 后，方可在 **D 组 P5 授权窗口与券商权限确认** 下按“先连续 `quote`、后 RFQ 自动回应”顺序灰度。
