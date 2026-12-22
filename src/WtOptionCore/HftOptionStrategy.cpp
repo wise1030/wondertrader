@@ -2018,15 +2018,23 @@ void HftOptionStrategy::setupCTG()
         // rejected 报单字段有误(15) + immortal ghost orders.
         _otg->rewireOqmSenders();
 
-        // P3: 为全部期权/期货 OQM 绑定 RFQ 发单与账本通知（默认 enable_rfq_response=false 不生效）
-        for (const auto& od : _grid->getAllOptions()) {
-            if (od && od->getTradingData())
-                wireOqmRfq(od->getTradingData()->getQuoteManager());
-        }
-        for (const auto& kv : _otg->getAllUnderlyingTradingData()) {
-            if (kv.second)
-                wireOqmRfq(kv.second->getQuoteManager());
-        }
+        // P4.1 (F6): 通过 OTG 统一钩子注入 RFQ 回调——覆盖现有、后续新建及 rewire 的全部 OQM
+        _otg->setRfqHooks(
+            [this](const std::string& code, double bidP, uint32_t bidQ,
+                   double askP, uint32_t askQ, const std::string& rfqId) -> std::pair<uint32_t, uint32_t> {
+                if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire))
+                    return {0, 0};
+                return _ctx->stra_quote_rfq(code.c_str(), bidP, bidQ, askP, askQ, rfqId.c_str());
+            },
+            [this](const std::string& key, wt_option::RfqState st,
+                   uint32_t bidId, uint32_t askId, const char* reason) {
+                onOqmRfqState(key, st, bidId, askId, reason);
+            },
+            [this]() { return _tstate.channelReady && !_channelDown.load(std::memory_order_acquire); },
+            [this]() {
+                const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
+                return consumeRfqRateBudget(nowSec, _optionOqmCfg.rfq_max_responses_per_sec);
+            });
     }
 
     // B17 fix: give PositionGuards a clock — without it the cooldown never
@@ -3551,7 +3559,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
     // operations via buildSessionHooks().
     cbs.on_session = [this](uint32_t tdate, bool isBegin) {
         auto H = buildSessionHooks();
-        if (isBegin) _channelRecovery.onSessionBegin(tdate, H);
+        if (isBegin) { _channelRecovery.onSessionBegin(tdate, H); resetRfqSessionState(); }
         else         _channelRecovery.onSessionEnd(tdate, H);
     };
 
@@ -3713,7 +3721,7 @@ void HftOptionStrategy::setupAsyncCallbacks()
     cbs.on_channel = [this](bool isReady) {
         auto H = buildChannelRecoveryHooks();
         if (isReady) _channelRecovery.onChannelReady(H);
-        else         _channelRecovery.onChannelLost(H);
+        else { _channelRecovery.onChannelLost(H); resetRfqSessionState(); }
     };
 
 
@@ -4853,42 +4861,38 @@ void HftOptionStrategy::on_rfq(const WTSRfqInfo* rfq)
             "RFQ enqueue failed/dropped (queue full or stopped): id={} code={}", copy.rfqId, copy.stdCode);
 }
 
-bool HftOptionStrategy::consumeRfqGlobalBudget(double nowSec, const wt_option::OptionQuoteManager::Config& cfg)
+bool HftOptionStrategy::consumeRfqRateBudget(double nowSec, uint32_t maxPerSec)
 {
     while (!_rfqResponseTimes.empty() && nowSec - _rfqResponseTimes.front() >= 1.0)
         _rfqResponseTimes.pop_front();
-    const uint32_t maxPerSec = cfg.rfq_max_responses_per_sec;
-    const uint32_t maxInflight = cfg.rfq_max_inflight_replaces;
     if (maxPerSec > 0 && _rfqResponseTimes.size() >= maxPerSec)
         return false;
-    if (maxInflight > 0 && _rfqInflightSwitches >= maxInflight)
-        return false;
     _rfqResponseTimes.push_back(nowSec);
-    ++_rfqInflightSwitches;
     return true;
 }
 
-void HftOptionStrategy::wireOqmRfq(const std::shared_ptr<wt_option::OptionQuoteManager>& om)
+void HftOptionStrategy::resetRfqSessionState()
 {
-    if (!om) return;
-    om->setSendRfqQuoteFn([this, om](double bidP, uint32_t bidQ, double askP, uint32_t askQ,
-                                     const std::string& rfqId) -> std::pair<uint32_t, uint32_t> {
-        if (!_ctx || !_tstate.channelReady || _channelDown.load(std::memory_order_acquire))
-            return {0, 0};
-        return _ctx->stra_quote_rfq(om->code().c_str(), bidP, bidQ, askP, askQ, rfqId.c_str());
-    });
-    om->setRfqStateNotifyFn([this](const std::string& key, wt_option::RfqState st,
-                                   uint32_t bidId, uint32_t askId, const char* reason) {
-        onOqmRfqState(key, st, bidId, askId, reason);
-    });
+    // worker 线程执行：清空各 OQM 待回应队列（同步通知账本终态）并重置切换中预算与速率窗口
+    auto resetOne = [this](const std::shared_ptr<wt_option::OptionQuoteManager>& om) {
+        if (om) om->resetRfqPending();
+    };
+    if (_grid) {
+        for (const auto& od : _grid->getAllOptions())
+            if (od && od->getTradingData()) resetOne(od->getTradingData()->getQuoteManager());
+    }
+    if (_otg) {
+        for (const auto& kv : _otg->getAllUnderlyingTradingData())
+            if (kv.second) resetOne(kv.second->getQuoteManager());
+    }
+    _rfqLedger.resetBudgetTracking();
+    _rfqResponseTimes.clear();
 }
 
 void HftOptionStrategy::onOqmRfqState(const std::string& rfqKey, wt_option::RfqState st,
                                       uint32_t bidId, uint32_t askId, const char* reason)
 {
     const uint64_t nowMs = TimeUtils::getLocalTimeNow();
-    if (wt_option::isRfqTerminalState(st) && _rfqInflightSwitches > 0)
-        --_rfqInflightSwitches;
     if (auto* entry = _rfqLedger.find(rfqKey)) {
         if (bidId != 0) {
             entry->bidLocalId = bidId;
@@ -4899,6 +4903,7 @@ void HftOptionStrategy::onOqmRfqState(const std::string& rfqKey, wt_option::RfqS
     std::string code;
     if (auto* entry = _rfqLedger.find(rfqKey))
         code = entry->info.stdCode;
+    // transition 内部单源释放预算占用（Quoted 或终态），此处不再手动改预算计数
     _rfqLedger.transition(rfqKey, st, nowMs, reason);
     if (st == wt_option::RfqState::Unsupported || st == wt_option::RfqState::BlockedByRisk)
         pushUiAlert(2, fmt::format("RFQ {} {}: {}", rfqKey, wt_option::rfqStateName(st), reason ? reason : ""));
@@ -4932,50 +4937,63 @@ bool HftOptionStrategy::handleRfqCommand(const std::string& rfqKey, bool ignore,
         err = "RFQ response disabled (requires quoting_mode=quote + enable_rfq_response=true)";
         return false;
     }
-    auto* entry = _rfqLedger.find(rfqKey);
-    if (!entry || isRfqTerminalState(entry->state)) {
-        err = "unknown or already completed rfqKey";
-        return false;
+    // F1 (UAF): transition/ignoreRfq 会使 _active 节点失效，先拷贝全部所需字段到局部变量
+    std::string entryCode;
+    RfqState prevState = RfqState::Received;
+    uint64_t entryRecvMs = 0;
+    {
+        const auto* entry = _rfqLedger.find(rfqKey);
+        if (!entry || isRfqTerminalState(entry->state)) {
+            err = "unknown or already completed rfqKey";
+            return false;
+        }
+        entryCode = entry->info.stdCode;
+        prevState = entry->state;
+        entryRecvMs = entry->recvMs;
     }
+
     const uint64_t nowMs = TimeUtils::getLocalTimeNow();
-    const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : (nowMs / 1000.0);
-    auto* qm = findOqmForCode(entry->info.stdCode);
+    auto* qm = findOqmForCode(entryCode.c_str());
     if (!qm) {
         err = "contract not managed by OQM";
         return false;
     }
 
     if (ignore) {
+        // transition 在账本内部原子释放预算占用；不再手工自减（避免双重扣减）
         if (!qm->ignoreRfq(rfqKey))
             _rfqLedger.transition(rfqKey, RfqState::Manual, nowMs, "ignored by operator");
-        if (_rfqInflightSwitches > 0) --_rfqInflightSwitches;
         WTSLogger::log_by_cat("om_quote", LL_WARN,
-            "AUDIT RFQIGNORE key={} code={} state={}", rfqKey, entry->info.stdCode, rfqStateName(entry->state));
+            "AUDIT RFQIGNORE key={} code={} state={}", rfqKey, entryCode, rfqStateName(prevState));
         _needsRefresh = true;
         return true;
     }
 
-    if (entry->state == RfqState::Quoted || entry->state == RfqState::Acked || entry->state == RfqState::Sending) {
+    if (prevState == RfqState::Quoted || prevState == RfqState::Acked || prevState == RfqState::Sending) {
         err = "rfq response already in flight";
         return false;
     }
-    if (nowMs > entry->recvMs && nowMs - entry->recvMs > static_cast<uint64_t>(_optionOqmCfg.rfq_response_window_ms)) {
+    if (nowMs > entryRecvMs && nowMs - entryRecvMs > static_cast<uint64_t>(_optionOqmCfg.rfq_response_window_ms)) {
         err = "rfq expired";
         return false;
     }
-    if (!consumeRfqGlobalBudget(nowSec, _optionOqmCfg)) {
-        err = "global RFQ rate/inflight budget exhausted";
-        return false;
+    // F2: 仅对尚未占用预算的条目按全局切换中上限检查；已扣预算的不再重复加
+    if (!_rfqLedger.isBudgetCharged(rfqKey)) {
+        const uint32_t maxInflight = _optionOqmCfg.rfq_max_inflight_replaces;
+        if (maxInflight > 0 && _rfqLedger.budgetChargedCount() >= maxInflight) {
+            err = "global RFQ inflight budget exhausted";
+            return false;
+        }
     }
     if (!qm->prioritizeRfq(rfqKey)) {
-        if (_rfqInflightSwitches > 0) --_rfqInflightSwitches;
-        _rfqResponseTimes.pop_back();
         err = "rfq not in pending queue";
         return false;
     }
+    _rfqLedger.chargeBudget(rfqKey);   // 幂等：已占用时直接返回 false 不重复计数
+    // Sending 仅表示排队待发送：不写 sentMs、不释放切换中预算（真实 Quoted 时才释放并计时）
     _rfqLedger.transition(rfqKey, RfqState::Sending, nowMs, "manual RFQRESPOND prioritized");
     WTSLogger::log_by_cat("om_quote", LL_WARN,
-        "AUDIT RFQRESPOND key={} code={} (strategy real-time pricing)", rfqKey, entry->info.stdCode);
+        "AUDIT RFQRESPOND key={} code={} (strategy real-time pricing)", rfqKey, entryCode);
     _needsRefresh = true;
     return true;
 }
@@ -4989,10 +5007,10 @@ void HftOptionStrategy::handleRfqOnWorker(const WTSRfqInfo& rfq)
 
     std::string key;
     bool overflow = false;
-    if (!_rfqLedger.onReceived(rfq, tdate, nowMs, &key, &overflow))
+    if (!_rfqLedger.onReceived(rfq, tdate, nowMs, &key, &overflow, _optionOqmCfg.rfq_response_window_ms))
         return;   // 同 rfqKey 幂等去重；Overflow 已在账本记录
     if (overflow) {
-        pushUiAlert(3, fmt::format("RFQ overflow: {} queue > 64", rfq.stdCode));
+        pushUiAlert(2, fmt::format("RFQ overflow: {} queue > 64", rfq.stdCode));
         return;
     }
 
@@ -5002,28 +5020,22 @@ void HftOptionStrategy::handleRfqOnWorker(const WTSRfqInfo& rfq)
         return;
     }
 
-    OptionQuoteManager* qm = nullptr;
-    if (_otg) {
-        auto otd = _otg->getTradingData(rfq.stdCode);
-        if (otd) qm = otd->getQuoteManager().get();
-        if (!qm) {
-            auto utd = _otg->getUnderlyingTradingData(rfq.stdCode);
-            if (utd) qm = utd->getQuoteManager().get();
-        }
-    }
+    OptionQuoteManager* qm = findOqmForCode(rfq.stdCode);
     if (!qm) {
         _rfqLedger.transition(key, RfqState::Unsupported, nowMs, "contract not managed by OQM");
         return;
     }
-    if (!consumeRfqGlobalBudget(nowSec, _optionOqmCfg)) {
-        _rfqLedger.transition(key, RfqState::BlockedByRateLimit, nowMs, "global RFQ rate/inflight budget exhausted");
+    // 切换中预算仅约束尚未 Quoted 的 RFQ；留场中的 Quoted 不占用该槽位
+    const uint32_t maxInflight = _optionOqmCfg.rfq_max_inflight_replaces;
+    if (maxInflight > 0 && _rfqLedger.budgetChargedCount() >= maxInflight) {
+        _rfqLedger.transition(key, RfqState::BlockedByRateLimit, nowMs, "global RFQ inflight switch budget exhausted");
         return;
     }
     if (!qm->submitRfq(key, rfq.rfqId, nowSec)) {
-        if (_rfqInflightSwitches > 0) --_rfqInflightSwitches;
-        _rfqResponseTimes.pop_back();
         _rfqLedger.transition(key, RfqState::Rejected, nowMs, "OQM RFQ queue full or duplicate");
+        return;
     }
+    _rfqLedger.chargeBudget(key);   // 入队成功后才记预算占用（恰好一次）
 }
 
 // ============================================================================
@@ -7266,21 +7278,22 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     {
         const uint64_t nowMs = UiBridge::wallMsNow();
         const int64_t windowMs = static_cast<int64_t>(_optionOqmCfg.rfq_response_window_ms);
+        // P4.1 (F4/F8): 计数取账本当日单调累计，不受 4096 完成环覆盖影响
+        v.rfqObligation.received = static_cast<uint32_t>(_rfqLedger.receivedTotal());
+        v.rfqObligation.answered = static_cast<uint32_t>(_rfqLedger.sentTotal());
+        v.rfqObligation.onTime = static_cast<uint32_t>(_rfqLedger.onTimeTotal());
+        v.rfqObligation.expired = static_cast<uint32_t>(_rfqLedger.expiredTotal());
+        v.rfqObligation.rejected = static_cast<uint32_t>(_rfqLedger.rejectedTotal());
+        v.rfqObligation.blocked = static_cast<uint32_t>(_rfqLedger.blockedTotal());
+
         auto entries = _rfqLedger.snapshot(4096);
         std::vector<double> latencies;
         for (const auto& e : entries) {
-            const bool terminal = isRfqTerminalState(e.state);
-            ++v.rfqObligation.received;
-            if (e.state == RfqState::Expired) ++v.rfqObligation.expired;
-            if (e.state == RfqState::Rejected || e.state == RfqState::Unsupported) ++v.rfqObligation.rejected;
-            if (e.state == RfqState::BlockedByRisk || e.state == RfqState::BlockedByRateLimit
-                || e.state == RfqState::Overflow) ++v.rfqObligation.blocked;
             if (e.sentMs > 0) {
-                ++v.rfqObligation.answered;
                 const double lat = static_cast<double>(e.sentMs - e.recvMs);
                 latencies.push_back(lat);
-                if (lat <= static_cast<double>(windowMs)) ++v.rfqObligation.onTime;
             }
+            const bool terminal = isRfqTerminalState(e.state);
             if (v.rfqs.size() < 200) {
                 UiSnapshotView::UiRfqView rv;
                 rv.rfqKey = e.rfqKey;
@@ -7302,8 +7315,10 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
                 v.rfqs.push_back(std::move(rv));
             }
         }
-        if (v.rfqObligation.received > 0)
-            v.rfqObligation.responseRate = static_cast<double>(v.rfqObligation.onTime) / v.rfqObligation.received;
+        if (v.rfqObligation.received > 0) {
+            v.rfqObligation.responseRate = static_cast<double>(v.rfqObligation.answered) / v.rfqObligation.received;
+            v.rfqObligation.onTimeRate = static_cast<double>(v.rfqObligation.onTime) / v.rfqObligation.received;
+        }
         if (!latencies.empty()) {
             std::sort(latencies.begin(), latencies.end());
             auto pct = [&](double p) {

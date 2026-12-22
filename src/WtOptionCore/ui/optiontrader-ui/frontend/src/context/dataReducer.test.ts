@@ -117,7 +117,7 @@ describe('P4: RFQ snapshot fields + rfq event reduction', () => {
     });
     const OBL: RfqObligationView = {
         received: 3, answered: 2, onTime: 2, expired: 0, rejected: 1, blocked: 0,
-        responseRate: 2 / 3, p50Ms: 120, p95Ms: 350, continuousPairs: 4, rfqActivePairs: 1,
+        responseRate: 2 / 3, onTimeRate: 0.5, p50Ms: 120, p95Ms: 350, continuousPairs: 4, rfqActivePairs: 1,
     };
     const rfqEv = (seq: number, eventSeq: number, key: string, status: string, msg = ''): { type: 'RFQ'; ev: RfqEvent } =>
         ({ type: 'RFQ', ev: { type: 'rfq', seq, eventSeq, busSeq: eventSeq, ts: 5, rfqKey: key, rfqStatus: status, code: 'SHFE.cu2701C70000', msg } });

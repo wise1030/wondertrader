@@ -177,7 +177,9 @@ inline const KeySet& oqmCommon() {
         // 2026-12-21 P3: RFQ 回应门禁、连续义务复用开关、策略级限流与回应窗口
         "enable_rfq_response", "rfq_pair_counts_as_continuous",
         "rfq_max_inflight_replaces", "rfq_max_responses_per_sec",
-        "rfq_response_window_ms", "rfq_warn_ms"
+        "rfq_response_window_ms", "rfq_warn_ms",
+        // P4.1: 最小留存时长与 RFQ 专属价差/数量义务上限
+        "rfq_min_hold_ms", "rfq_max_spread", "rfq_min_qty"
     };
     return k;
 }

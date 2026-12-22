@@ -56,7 +56,7 @@ const ROW = (over: Partial<RfqView>): RfqView => ({
 
 const OBL: RfqObligationView = {
     received: 4, answered: 3, onTime: 2, expired: 1, rejected: 1, blocked: 1,
-    responseRate: 0.5, p50Ms: 120.4, p95Ms: 350.9, continuousPairs: 5, rfqActivePairs: 2,
+    responseRate: 0.5, onTimeRate: 0.4, p50Ms: 120.4, p95Ms: 350.9, continuousPairs: 5, rfqActivePairs: 2,
 };
 
 // ---------------------------------------------------------------------------

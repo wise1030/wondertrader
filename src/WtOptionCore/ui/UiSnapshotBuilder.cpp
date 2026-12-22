@@ -506,6 +506,7 @@ void UiSnapshotBuilder::encodeSnapshot(const UiSnapshotView& v, const std::strin
     w.key("rejected"); w.Uint(v.rfqObligation.rejected);
     w.key("blocked"); w.Uint(v.rfqObligation.blocked);
     w.numOrNull("responseRate", v.rfqObligation.responseRate);
+    w.numOrNull("onTimeRate", v.rfqObligation.onTimeRate);
     w.numOrNull("p50Ms", v.rfqObligation.p50Ms);
     w.numOrNull("p95Ms", v.rfqObligation.p95Ms);
     w.key("continuousPairs"); w.Uint(v.rfqObligation.continuousPairs);

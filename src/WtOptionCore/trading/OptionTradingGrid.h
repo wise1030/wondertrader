@@ -79,6 +79,14 @@ public:
     void setExchange(const std::string& exchg)  { m_exchange = exchg; }
     void setHftCtx(wtp::IHftStraCtx* ctx)            { m_hftCtx = ctx; }
 
+    // P4.1 (F6): 统一 RFQ 回调注入——对当前及后续新建/重接的所有 OQM 自动生效
+    using RfqSendHook = std::function<std::pair<uint32_t, uint32_t>(
+        const std::string& code, double bidP, uint32_t bidQ, double askP, uint32_t askQ, const std::string& rfqId)>;
+    void setRfqHooks(RfqSendHook sendFn,
+                     OptionQuoteManager::RfqStateNotifyFn notifyFn,
+                     std::function<bool()> channelReadyFn,
+                     std::function<bool()> sendBudgetFn);
+
     // P11: Per-instrument-type OQM config (option vs future)
     void setOptionOQMConfig(const OptionQuoteManager::Config& cfg) { m_optionOqmCfg = cfg; }
     void setFutureOQMConfig(const OptionQuoteManager::Config& cfg) { m_futureOqmCfg = cfg; }
@@ -191,6 +199,12 @@ private:
     std::function<PositionOffsetMgrPtr(const std::string&)> m_positionOffsetLookup;
     OrderIssuedFn m_orderIssuedFn;                        // R-P0 registration
     bool m_fifoPnl = false;                               // B5
+
+    RfqSendHook m_rfqSendHook;
+    OptionQuoteManager::RfqStateNotifyFn m_rfqNotifyHook;
+    std::function<bool()> m_rfqChannelReadyHook;
+    std::function<bool()> m_rfqSendBudgetHook;
+    void applyRfqHooks(const std::shared_ptr<OptionQuoteManager>& om);
 
     // Trading object tables.  OptionData/UnderlyingTradingData expose weak
     // back-pointers, so OTG must own the strong references.

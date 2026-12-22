@@ -328,7 +328,8 @@ struct UiSnapshotView
         uint32_t expired = 0;
         uint32_t rejected = 0;
         uint32_t blocked = 0;
-        double   responseRate = 0.0;
+        double   responseRate = 0.0;   // P4.1: 实际回应率（已发回应 / 收到）
+        double   onTimeRate = 0.0;     // P4.1: 按时回应率（窗口内发出 / 收到）
         double   p50Ms = 0.0;
         double   p95Ms = 0.0;
         uint32_t continuousPairs = 0;

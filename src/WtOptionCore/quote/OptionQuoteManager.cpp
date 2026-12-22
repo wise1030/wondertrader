@@ -772,6 +772,17 @@ bool OptionQuoteManager::ignoreRfq(const std::string& rfqKey)
     return found;
 }
 
+void OptionQuoteManager::resetRfqPending()
+{
+    // 先收集 key，避免 notify 回调间接修改 m_rfqQueue 时迭代器失效
+    std::vector<std::string> keys;
+    for (const auto& item : m_rfqQueue) keys.push_back(item.rfqKey);
+    m_rfqQueue.clear();
+    m_rfqNextSendTime = 0.0;
+    for (const auto& k : keys)
+        notifyRfq(k, RfqState::Canceled, 0, 0, "rfq pending queue reset");
+}
+
 void OptionQuoteManager::notifyRfq(const std::string& key, RfqState st,
                                    uint32_t bidId, uint32_t askId, const char* reason)
 {
@@ -801,10 +812,15 @@ int32_t OptionQuoteManager::processRfqArbitration(const MultiMarket& desired,
     const bool same = curBid.px() == bidPx && curBid.sz() == static_cast<int32_t>(bidQty)
         && curAsk.px() == askPx && curAsk.sz() == static_cast<int32_t>(askQty);
 
-    // 2. 活跃 RFQ pair：按开关与回应窗口决定是否留场兼任连续 pair，否则撤旧待终态
+    // 2. 活跃 RFQ pair：minHold 内除风控硬触发外不撤；过 minHold 后按复用开关/窗口/目标偏离决定
     if (m_activeRfqPairKey != 0) {
-        if (bidValid && askValid && same) {
-            if (m_cfg.rfq_pair_counts_as_continuous || (now - m_activeRfqSentTime) <= windowSec) {
+        const double heldMs = (now - m_activeRfqSentTime) * 1000.0;
+        if (!blockBid && !blockAsk && heldMs < m_cfg.rfq_min_hold_ms) {
+            m_lastDesired = desired;
+            return ttlTxns;   // P4.1: 最小留存时长保护（防刚回应即撤导致不被交易所认定）
+        }
+        if (!blockBid && !blockAsk && bidValid && askValid && same) {
+            if (m_cfg.rfq_pair_counts_as_continuous || heldMs <= m_cfg.rfq_response_window_ms) {
                 m_lastDesired = desired;
                 return ttlTxns;
             }
@@ -818,6 +834,12 @@ int32_t OptionQuoteManager::processRfqArbitration(const MultiMarket& desired,
     if (m_rfqQueue.empty())
         return updatePair(desired, false, bidPx, bidQty, blockBid, askPx, askQty, blockAsk, ttlTxns);
 
+    // P4.1: 通道未就绪时保持排队等待恢复（窗口到期由第 1 步判 Expired），绝不误标 Unsupported
+    if (m_rfqChannelReady && !m_rfqChannelReady()) {
+        m_lastDesired = desired;
+        return ttlTxns;
+    }
+
     // 4. RFQ 出队：风控硬拦截优先，绝不凑回应率突破风控
     const RfqIntent front = m_rfqQueue.front();
     if (blockBid || blockAsk) {
@@ -825,9 +847,20 @@ int32_t OptionQuoteManager::processRfqArbitration(const MultiMarket& desired,
         m_rfqQueue.pop_front();
         return ttlTxns;
     }
-    if (!bidValid || !askValid) {
+    // P4.1 (F8): RFQ 专属价差/最小数量义务校验——不满足则不发出违规回应，标记 BlockedByRisk
+    if (m_cfg.rfq_max_spread > 0.0 && (askPx - bidPx) > m_cfg.rfq_max_spread + 1e-9) {
+        notifyRfq(front.rfqKey, RfqState::BlockedByRisk, 0, 0, "spread exceeds rfq_max_spread");
+        m_rfqQueue.pop_front();
+        return ttlTxns;
+    }
+    if (m_cfg.rfq_min_qty > 0.0 && (bidQty < m_cfg.rfq_min_qty || askQty < m_cfg.rfq_min_qty)) {
+        notifyRfq(front.rfqKey, RfqState::BlockedByRisk, 0, 0, "qty below rfq_min_qty");
+        m_rfqQueue.pop_front();
+        return ttlTxns;
+    }
+    if (!bidValid || !askValid || now < m_rfqNextSendTime) {
         m_lastDesired = desired;
-        return ttlTxns;   // 等待有效双边行情，窗口到期后按 Expired 处理
+        return ttlTxns;   // 等待有效双边行情 / RFQ 独立退避结束，窗口到期按 Expired 处理
     }
 
     // 5. 旧连续 pair（或其他代次）未安全终态前，先撤旧等待，绝不叠加双 pair
@@ -838,12 +871,23 @@ int32_t OptionQuoteManager::processRfqArbitration(const MultiMarket& desired,
     }
 
     // 6. 发送带询价号的原生回应 pair（策略侧当前 theo 价量，经上方风控截断）
+    // P4.1: 全局每秒发送预算在真正发单前检查；预算不足保留队列下一拍重试，不丢弃也不误标限流终态
+    if (m_rfqSendBudget && !m_rfqSendBudget()) {
+        m_lastDesired = desired;
+        return ttlTxns;
+    }
     const auto ids = m_sendRfqQuote(bidPx, bidQty, askPx, askQty, front.rfqId);
     if (ids.first == 0 || ids.second == 0) {
         if (ids.first != 0) sendCancelAll();
+        if (m_rfqChannelReady && !m_rfqChannelReady()) {
+            m_rfqNextSendTime = now + 0.5;   // 瞬态断链：保留队列，RFQ 独立退避
+            m_lastDesired = desired;
+            return ttlTxns;
+        }
         notifyRfq(front.rfqKey, RfqState::Unsupported, 0, 0, "gateway quoteInsertRfq unsupported or failed");
         m_rfqQueue.pop_front();
-        noteSendFailure(SendKind::Quote);
+        // P4.1 (F5): 不再调用 noteSendFailure，避免污染连续报价退避；改用 RFQ 独立退避
+        m_rfqNextSendTime = now + 0.5;
         m_lastDesired = desired;
         return ttlTxns;
     }
@@ -1368,7 +1412,7 @@ void OptionQuoteManager::resetCounters() {
     m_stopCancelGateLogged = false;
     if (m_activeRfqPairKey != 0 && !m_activeRfqKey.empty())
         notifyRfq(m_activeRfqKey, RfqState::Canceled, 0, 0, "session reset");
-    m_rfqQueue.clear();
+    resetRfqPending();
     m_activeRfqKey.clear();
     m_activeRfqPairKey = 0;
     m_activeRfqSentTime = 0.0;

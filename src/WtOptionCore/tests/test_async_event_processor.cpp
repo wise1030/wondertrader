@@ -493,6 +493,67 @@ void test_rfq_bounded_queue_and_ledger() {
     std::cout << "  PASS" << std::endl;
 }
 
+void test_rfq_budget_and_metric_conservation() {
+    std::cout << "=== test_rfq_budget_and_metric_conservation ===" << std::endl;
+    OptionRfqLedger l;
+    wtp::WTSRfqInfo r{};
+    std::snprintf(r.rfqId, sizeof(r.rfqId), "RFQ-B1");
+    std::snprintf(r.stdCode, sizeof(r.stdCode), "SHFE.cu2701C70000");
+    std::string key;
+    ASSERT_TRUE(l.onReceived(r, 20261222, 1000, &key, nullptr, 5000.0));
+    ASSERT_EQ(l.receivedTotal(), 1u);
+
+    // 加预算恰好一次
+    ASSERT_TRUE(l.chargeBudget(key));
+    ASSERT_TRUE(!l.chargeBudget(key));
+    ASSERT_EQ(l.budgetChargedCount(), 1u);
+
+    // Sending 不写 sentMs、不释放预算
+    l.transition(key, RfqState::Sending, 1200, "prioritized");
+    ASSERT_EQ(l.budgetChargedCount(), 1u);
+    ASSERT_EQ(l.find(key)->sentMs, 0u);
+    ASSERT_EQ(l.sentTotal(), 0u);
+
+    // Quoted 写 sentMs 且释放切换中预算；重复 Quoted 不重复计数
+    l.transition(key, RfqState::Quoted, 1300, "sent");
+    ASSERT_EQ(l.budgetChargedCount(), 0u);
+    ASSERT_EQ(l.sentTotal(), 1u);
+    ASSERT_EQ(l.onTimeTotal(), 1u);
+    l.transition(key, RfqState::Quoted, 1400, "dup");
+    ASSERT_EQ(l.sentTotal(), 1u);
+
+    // 终态不再重复扣减已释放的预算
+    l.transition(key, RfqState::Canceled, 2000, "done");
+    ASSERT_EQ(l.budgetChargedCount(), 0u);
+
+    // releaseBudget 幂等
+    wtp::WTSRfqInfo r2{};
+    std::snprintf(r2.rfqId, sizeof(r2.rfqId), "RFQ-B2");
+    std::snprintf(r2.stdCode, sizeof(r2.stdCode), "SHFE.cu2701C70000");
+    std::string key2;
+    l.onReceived(r2, 20261222, 2100, &key2);
+    ASSERT_TRUE(l.chargeBudget(key2));
+    ASSERT_EQ(l.budgetChargedCount(), 1u);
+    ASSERT_TRUE(l.releaseBudget(key2));
+    ASSERT_TRUE(!l.releaseBudget(key2));
+    ASSERT_EQ(l.budgetChargedCount(), 0u);
+
+    // resetBudgetTracking 清空全部占用；跨日重置当日计数器
+    l.onReceived(r, 20261222, 3000, &key);   // 新 key? 同 key 已 terminal 在 completedKeys -> false，另用新号
+    wtp::WTSRfqInfo r3{};
+    std::snprintf(r3.rfqId, sizeof(r3.rfqId), "RFQ-B3");
+    std::snprintf(r3.stdCode, sizeof(r3.stdCode), "SHFE.cu2701C70000");
+    l.onReceived(r3, 20261222, 3100, &key);
+    l.chargeBudget(key);
+    ASSERT_EQ(l.budgetChargedCount(), 1u);
+    l.resetBudgetTracking();
+    ASSERT_EQ(l.budgetChargedCount(), 0u);
+    l.rollDay(20261223);
+    ASSERT_EQ(l.receivedTotal(), 0u);
+    ASSERT_EQ(l.sentTotal(), 0u);
+    std::cout << "  PASS" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "WtOptionCore Async Event Processor Tests" << std::endl;
@@ -507,6 +568,7 @@ int main() {
     test_inline_context_guard_and_multi_producer();
     test_cancel_reject_delivered_as_control_event();
     test_rfq_bounded_queue_and_ledger();
+    test_rfq_budget_and_metric_conservation();
 
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

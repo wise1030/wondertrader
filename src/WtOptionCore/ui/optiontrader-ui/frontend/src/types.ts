@@ -264,6 +264,7 @@ export interface RfqObligationView {
   rejected: number;
   blocked: number;
   responseRate: number | null;
+  onTimeRate: number | null;   // P4.1: 按时回应率（窗口内发出 / 收到）
   p50Ms: number | null;
   p95Ms: number | null;
   continuousPairs: number;    // 双边在场连续报价 pair 数

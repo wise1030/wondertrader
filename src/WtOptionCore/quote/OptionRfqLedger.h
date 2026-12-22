@@ -95,6 +95,8 @@ struct RfqEntry {
     double          askPrice = 0.0;
     double          bidQty = 0.0;
     double          askQty = 0.0;
+    double          windowMs = 5000.0;      // P4.1: 该笔回应截止窗口（用于按时率统计）
+    bool            budgetCharged = false;  // P4.1: 是否占用切换中全局预算（由账本单源加/减）
     std::string     reason;
 };
 
@@ -103,16 +105,28 @@ public:
     static constexpr size_t kMaxPerContract = 64;
     static constexpr size_t kMaxCompleted = 4096;
 
+    void rollDay(uint32_t tradingDay)
+    {
+        if (_statsDay != tradingDay) {
+            _statsDay = tradingDay;
+            _receivedTotal = _sentTotal = _onTimeTotal = 0;
+            _expiredTotal = _rejectedTotal = _blockedTotal = 0;
+        }
+    }
+
     /// 接收询价（同 rfqKey 幂等去重；单合约超限记 Overflow 审计）。返回是否新入队。
     bool onReceived(const wtp::WTSRfqInfo& rfq, uint32_t tradingDay, uint64_t nowMs,
-                    std::string* outKey = nullptr, bool* outOverflow = nullptr)
+                    std::string* outKey = nullptr, bool* outOverflow = nullptr,
+                    double windowMs = 5000.0)
     {
+        rollDay(tradingDay);
         const std::string key = makeRfqKey(tradingDay, rfq.stdCode, rfq.rfqId);
         if (outKey) *outKey = key;
         if (outOverflow) *outOverflow = false;
         if (_active.find(key) != _active.end() || _completedKeys.find(key) != _completedKeys.end())
             return false;
 
+        ++_receivedTotal;   // P4.1: 当日单调累计（不受 4096 完成环覆盖影响）
         const std::string code = rfq.stdCode;
         auto& q = _contractQueue[code];
         if (q.size() >= kMaxPerContract) {
@@ -120,9 +134,11 @@ public:
             entry.rfqKey = key;
             entry.info = rfq;
             entry.recvMs = rfq.recvMs ? rfq.recvMs : nowMs;
+            entry.windowMs = windowMs;
             entry.state = RfqState::Overflow;
             entry.doneMs = nowMs;
             entry.reason = "per-contract queue cap (64) exceeded";
+            ++_blockedTotal;
             pushCompleted(std::move(entry));
             if (outOverflow) *outOverflow = true;
             return false;
@@ -132,6 +148,7 @@ public:
         entry.rfqKey = key;
         entry.info = rfq;
         entry.recvMs = rfq.recvMs ? rfq.recvMs : nowMs;
+        entry.windowMs = windowMs;
         entry.state = RfqState::Queued;
         _active.emplace(key, std::move(entry));
         q.push_back(key);
@@ -167,7 +184,49 @@ public:
         }
     }
 
+    // --- P4.1: 预算占用单源记账（ledger 内部维护计数，策略层只读 budgetChargedCount()） ---
+    bool chargeBudget(const std::string& key)
+    {
+        auto it = _active.find(key);
+        if (it == _active.end() || it->second.budgetCharged) return false;
+        it->second.budgetCharged = true;
+        ++_chargedCount;
+        return true;
+    }
+
+    bool releaseBudget(const std::string& key)
+    {
+        auto it = _active.find(key);
+        if (it == _active.end() || !it->second.budgetCharged) return false;
+        it->second.budgetCharged = false;
+        if (_chargedCount > 0) --_chargedCount;
+        return true;
+    }
+
+    uint32_t budgetChargedCount() const { return _chargedCount; }
+
+    bool isBudgetCharged(const std::string& key) const
+    {
+        auto it = _active.find(key);
+        return it != _active.end() && it->second.budgetCharged;
+    }
+
+    void resetBudgetTracking()
+    {
+        for (auto& kv : _active) kv.second.budgetCharged = false;
+        _chargedCount = 0;
+    }
+
+    // --- P4.1: 当日单调义务指标 ---
+    uint64_t receivedTotal() const { return _receivedTotal; }
+    uint64_t sentTotal() const { return _sentTotal; }
+    uint64_t onTimeTotal() const { return _onTimeTotal; }
+    uint64_t expiredTotal() const { return _expiredTotal; }
+    uint64_t rejectedTotal() const { return _rejectedTotal; }
+    uint64_t blockedTotal() const { return _blockedTotal; }
+
     /// 状态迁移；终态从活跃表移入全局 4096 环形完成表。
+    /// P4.1：进入 Quoted 或任意终态自动释放预算占用（恰好一次）；sentMs 仅在 Quoted 写入。
     void transition(const std::string& key, RfqState st, uint64_t nowMs, const char* reason = "")
     {
         auto it = _active.find(key);
@@ -180,13 +239,33 @@ public:
             auto& q = qit->second;
             q.erase(std::remove(q.begin(), q.end(), key), q.end());
         }
+
+        // 预算释放：Quoted（已发出留场）或终态释放“切换中”槽位，清标记保证幂等
+        if (entry.budgetCharged && (st == RfqState::Quoted || isRfqTerminalState(st))) {
+            entry.budgetCharged = false;
+            if (_chargedCount > 0) --_chargedCount;
+        }
+
+        const bool wasSent = (entry.sentMs != 0);
         entry.state = st;
         if (reason && reason[0] != '\0') entry.reason = reason;
-        if (st == RfqState::Quoted || st == RfqState::Acked || st == RfqState::Sending) {
-            if (entry.sentMs == 0) entry.sentMs = nowMs;
-            if (st == RfqState::Acked) entry.ackedMs = nowMs;
+        if (st == RfqState::Quoted && entry.sentMs == 0) {
+            entry.sentMs = nowMs;
+        }
+        if (st == RfqState::Acked && entry.ackedMs == 0)
+            entry.ackedMs = nowMs;
+
+        // 当日指标：仅首次真实发单与首次进入对应终态计入
+        if (!wasSent && entry.sentMs != 0) {
+            ++_sentTotal;
+            if (nowMs >= entry.recvMs && (nowMs - entry.recvMs) <= entry.windowMs)
+                ++_onTimeTotal;
         }
         if (isRfqTerminalState(st)) {
+            if (st == RfqState::Expired) ++_expiredTotal;
+            if (st == RfqState::Rejected || st == RfqState::Unsupported) ++_rejectedTotal;
+            if (st == RfqState::BlockedByRisk || st == RfqState::BlockedByRateLimit
+                || st == RfqState::Overflow) ++_blockedTotal;
             entry.doneMs = nowMs;
             pushCompleted(std::move(entry));
         } else {
@@ -242,6 +321,10 @@ private:
     std::deque<RfqEntry> _completed;
     std::unordered_set<std::string> _completedKeys;
     uint64_t _overflows = 0;
+    uint32_t _chargedCount = 0;
+    uint32_t _statsDay = 0;
+    uint64_t _receivedTotal = 0, _sentTotal = 0, _onTimeTotal = 0;
+    uint64_t _expiredTotal = 0, _rejectedTotal = 0, _blockedTotal = 0;
 };
 
 } // namespace wt_option

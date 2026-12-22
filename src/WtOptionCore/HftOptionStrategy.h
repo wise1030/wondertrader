@@ -306,10 +306,10 @@ private:
     wt_option::OptionQuoteManager::Config _optionOqmCfg;
     wt_option::OptionQuoteManager::Config _futureOqmCfg;
 
-    // P3: RFQ 逐笔账本与策略级共享限流预算（仅 AEP worker 线程读写）
+    // P3/P4.1: RFQ 逐笔账本与每秒实际发送速率窗口（仅 AEP worker 线程读写；
+    // 切换中预算计数由账本 budgetChargedCount() 单源维护，杜绝漂移）
     wt_option::OptionRfqLedger _rfqLedger;
     std::deque<double> _rfqResponseTimes;
-    uint32_t _rfqInflightSwitches = 0;
 
     // RiskFilterChain configs (per instrument type)
     struct RiskFilterConfig {
@@ -1000,8 +1000,8 @@ private:
 
     // P3: RFQ worker 消费、策略级全局限流与 OQM 绑定
     void handleRfqOnWorker(const WTSRfqInfo& rfq);
-    bool consumeRfqGlobalBudget(double nowSec, const wt_option::OptionQuoteManager::Config& cfg);
-    void wireOqmRfq(const std::shared_ptr<wt_option::OptionQuoteManager>& om);
+    bool consumeRfqRateBudget(double nowSec, uint32_t maxPerSec);
+    void resetRfqSessionState();
     void onOqmRfqState(const std::string& rfqKey, wt_option::RfqState st,
                        uint32_t bidId, uint32_t askId, const char* reason);
     bool handleRfqCommand(const std::string& rfqKey, bool ignore, std::string& err);

@@ -228,6 +228,9 @@ int main()
     ASSERT_TRUE(json.find("\"rfqObligation\":{") != std::string::npos);
     ASSERT_TRUE(json.find("\"rfqs\":[{\"rfqKey\":\"20261221|SHFE.cu2701C70000|RFQ-1\"") != std::string::npos);
     ASSERT_TRUE(json.find("\"remainMs\":4500") != std::string::npos);
+    v.rfqObligation.onTimeRate = 0.5;
+    UiSnapshotBuilder::encodeSnapshot(v, "option_mm_ag", json);
+    ASSERT_TRUE(json.find("\"onTimeRate\":") != std::string::npos);
     UiEventFrame rfev;
     rfev.type = UiEventType::Rfq;
     rfev.rfqKey = rv.rfqKey;
@@ -300,6 +303,46 @@ int main()
 
     close(fd);
     bridge.stop();
+
+    // ------------------------------------------------------------------
+    // 5b) P4.1: JSON RFQ 命令透传（cmdSeq 精确关联 + CSV 注入拦截）
+    // ------------------------------------------------------------------
+    {
+        UiBridge::Config cfg3;
+        cfg3.enabled = true;
+        cfg3.port = 0;
+        cfg3.readonly = false;
+        cfg3.heartbeatSec = 0;
+        cfg3.sid = "rfq-test";
+        UiBridge b3(cfg3);
+        ASSERT_TRUE(b3.start());
+        int fd3 = connectLocal(b3.boundPort());
+        (void)recvLine(fd3);   // hello
+        ASSERT_TRUE(sendAll(fd3, "{\"cmd\":\"rfq_respond\",\"rfqKey\":\"20261221|SHFE.cu2701C70000|RFQ-9\",\"cmdSeq\":42}\n"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        std::string gotWire;
+        b3.drainCommands([&](const std::string& line, std::string& err) {
+            (void)err;
+            gotWire = line;
+            return true;
+        });
+        ASSERT_TRUE(gotWire == "RFQRESPOND,20261221|SHFE.cu2701C70000|RFQ-9");
+        std::string ack3 = recvLine(fd3);
+        ASSERT_TRUE(ack3.find("\"cmdSeq\":42") != std::string::npos);
+        ASSERT_TRUE(ack3.find("\"ok\":true") != std::string::npos);
+
+        // CSV 逗号注入必须被 JSON 翻译层拒绝，不进入 worker
+        ASSERT_TRUE(sendAll(fd3, "{\"cmd\":\"rfq_ignore\",\"rfqKey\":\"BAD,INJECT\",\"cmdSeq\":43}\n"));
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        gotWire.clear();
+        b3.drainCommands([&](const std::string&, std::string&) { gotWire = "called"; return true; });
+        ASSERT_TRUE(gotWire.empty());
+        std::string nack3 = recvLine(fd3);
+        ASSERT_TRUE(nack3.find("\"ok\":false") != std::string::npos);
+        ASSERT_TRUE(nack3.find("\"cmdSeq\":43") != std::string::npos);
+        close(fd3);
+        b3.stop();
+    }
 
     // ------------------------------------------------------------------
     // 6) FIFO overflow with no clients -> drops counted, worker never blocks

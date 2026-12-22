@@ -84,6 +84,7 @@ export const RfqPanel: React.FC<Props> = ({ onNotify }) => {
         {chip('已回应', String(obl?.answered ?? 0))}
         {chip('按时', String(obl?.onTime ?? 0))}
         {chip('回应率', rfqFmtRate(obl?.responseRate))}
+        {chip('按时率', rfqFmtRate(obl?.onTimeRate))}
         {chip('超时', String(obl?.expired ?? 0), (obl?.expired ?? 0) > 0)}
         {chip('被拒', String(obl?.rejected ?? 0), (obl?.rejected ?? 0) > 0)}
         {chip('拦截', String(obl?.blocked ?? 0), (obl?.blocked ?? 0) > 0)}

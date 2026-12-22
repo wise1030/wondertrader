@@ -72,8 +72,11 @@ public:
         bool rfq_pair_counts_as_continuous = false;
         uint32_t rfq_max_inflight_replaces = 4;    // 策略级并发切换上限（由策略层共享预算执行）
         uint32_t rfq_max_responses_per_sec = 2;    // 策略级每秒回应预算（由策略层共享预算执行）
-        double rfq_response_window_ms = 5000.0;    // 回应截止窗口
+        double rfq_response_window_ms = 5000.0;    // 回应截止窗口（最晚发送时间）
         double rfq_warn_ms = 2000.0;               // 待回应预警阈值
+        double rfq_min_hold_ms = 3000.0;           // P4.1: 最小留存时长（内不因连续目标变化撤单）
+        double rfq_max_spread = 0.0;               // P4.1: RFQ 最大价差义务（0=沿用连续目标价差不额外限制）
+        double rfq_min_qty = 1.0;                  // P4.1: RFQ 最小数量义务
         // ③ (live-pressure-test): swept orders are kept presumed-dead for fill
         // attribution instead of being forgotten; purge them after this TTL.
         // 0 = keep until a terminal callback arrives.
@@ -228,6 +231,10 @@ public:
         const std::string& rfqKey, RfqState state, uint32_t bidId, uint32_t askId, const char* reason)>;
     void setSendRfqQuoteFn(SendRfqQuoteFn fn) { m_sendRfqQuote = std::move(fn); }
     void setRfqStateNotifyFn(RfqStateNotifyFn fn) { m_rfqStateNotify = std::move(fn); }
+    using RfqGateFn = std::function<bool()>;
+    void setRfqChannelReadyFn(RfqGateFn fn) { m_rfqChannelReady = std::move(fn); }
+    void setRfqSendBudgetFn(RfqGateFn fn) { m_rfqSendBudget = std::move(fn); }
+    void resetRfqPending();   // P4.1: 清空待回应队列并同步通知账本终态（不遗漏 Queued）
     /// worker 线程入队一笔待回应询价（单合约上限 64）；返回是否接受入队。
     bool submitRfq(const std::string& rfqKey, const std::string& rfqId, double recvTimeSec);
     /// P4: 人工优先回应（移至队首，仍走 updateOrders 实时定价与风控仲裁）
@@ -413,6 +420,9 @@ private:
     CancelInFlightFn m_cancelInFlight; // P1.1: AlreadyPending / in-flight query
     SendRfqQuoteFn m_sendRfqQuote;     // P3: RFQ 回应发单出口
     RfqStateNotifyFn m_rfqStateNotify; // P3: RFQ 账本状态通知
+    RfqGateFn m_rfqChannelReady;       // P4.1: 通道就绪门禁（未就绪保持排队，不误标 Unsupported）
+    RfqGateFn m_rfqSendBudget;         // P4.1: 全局限速预算（每秒实际发送回应数）
+    double m_rfqNextSendTime = 0.0;    // P4.1: RFQ 独立退避（不污染连续报价 noteSendFailure）
     std::deque<RfqIntent> m_rfqQueue;
     std::string m_activeRfqKey;
     uint64_t m_activeRfqPairKey = 0;

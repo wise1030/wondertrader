@@ -307,10 +307,19 @@ void testRfqResponseArbitration()
         CHECK(h.om.hasActiveRfqPair());
         CHECK(!states.empty() && states.back().second == RfqState::Quoted);
 
-        // 回应窗口内目标偏离：撤旧 RFQ pair，终态后回落连续报价
+        // F3: 最小留存时长（默认 3000ms）内即使连续目标偏离也不撤
+        h.sweep.requestCount = 0;
+        h.sweep.sentLocalIds.clear();
+        h.now += 1.0;
+        const int cancelsBefore = h.om.getNumCancel();
+        h.om.updateOrders(Harness::market(1905, 2, 1915, 2));
+        CHECK(h.om.hasActiveRfqPair());
+        CHECK(h.om.getNumCancel() == cancelsBefore);   // minHold 内未发撤单
+
+        // minHold 过后（heldMs=3.5s > 3s）且目标偏离：撤旧 RFQ pair，终态后回落连续报价
         h.sweep.requestCount = 1;
         h.sweep.sentLocalIds = {2000, 2001};
-        h.now += 1.0;
+        h.now += 2.5;
         h.om.updateOrders(Harness::market(1905, 2, 1915, 2));
         CHECK(h.om.hasActiveRfqPair());   // 仅发撤单，未收真实终态前仍保守视为活跃阻塞
         h.om.onOrderStatusChange(2000, true, 2, 2, 1900, true);
@@ -361,6 +370,106 @@ void testRfqResponseArbitration()
     }
 }
 
+void testRfqP41GatesAndBackoff()
+{
+    std::printf("=== P4.1: RFQ channel gate, local backoff, obligation caps ===\n");
+    // 1) 通道未就绪：保持队列，不误标 Unsupported；窗口到期按 Expired 处理
+    {
+        Harness h(true, true);
+        bool chReady = false;
+        int rfqCalls = 0;
+        std::vector<RfqState> states;
+        h.om.setRfqChannelReadyFn([&]() { return chReady; });
+        h.om.setSendRfqQuoteFn([&](double, uint32_t, double, uint32_t, const std::string&) {
+            ++rfqCalls;
+            return std::make_pair(2000u, 2001u);
+        });
+        h.om.setRfqStateNotifyFn([&](const std::string&, RfqState st, uint32_t, uint32_t, const char*) {
+            states.push_back(st);
+        });
+        CHECK(h.om.submitRfq("k-ch", "RFQ-CH", h.now));
+        h.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(rfqCalls == 0);
+        CHECK(h.om.pendingRfqCount() == 1);
+        CHECK(states.empty() || states.back() != RfqState::Unsupported);
+
+        h.now += 6.0;   // 超时后过期
+        h.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(!states.empty() && states.back() == RfqState::Expired);
+        CHECK(h.om.pendingRfqCount() == 0);
+    }
+    {
+        // 2) 网关同步失败：标 Unsupported 但绝不触发连续报价 noteSendFailure 退避
+        Harness h(true, true);
+        h.om.setRfqChannelReadyFn([]() { return true; });
+        h.om.setSendRfqQuoteFn([](double, uint32_t, double, uint32_t, const std::string&) {
+            return std::make_pair(0u, 0u);
+        });
+        std::vector<RfqState> states;
+        h.om.setRfqStateNotifyFn([&](const std::string&, RfqState st, uint32_t, uint32_t, const char*) {
+            states.push_back(st);
+        });
+        CHECK(h.om.submitRfq("k-fail", "RFQ-F", h.now));
+        h.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(!states.empty() && states.back() == RfqState::Unsupported);
+        CHECK(h.om.pendingRfqCount() == 0);
+        // 连续报价仍应立即正常发出（未被 RFQ 失败注入 m_sendFailPending）
+        CHECK(h.om.updateOrders(Harness::market(1901, 2, 1911, 2)) == 1);
+        CHECK(h.quoteCalls == 1);
+    }
+    {
+        // 3) 全局每秒发送预算回调：预算不足时保留队列下拍再发，不丢弃
+        Harness h(true, true);
+        bool budgetOk = false;
+        int rfqCalls = 0;
+        h.om.setSendRfqQuoteFn([&](double, uint32_t, double, uint32_t, const std::string&) {
+            ++rfqCalls;
+            return std::make_pair(2000u, 2001u);
+        });
+        h.om.setRfqSendBudgetFn([&]() { return budgetOk; });
+        CHECK(h.om.submitRfq("k-bud", "RFQ-B", h.now));
+        h.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(rfqCalls == 0 && h.om.pendingRfqCount() == 1);
+        budgetOk = true;
+        h.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(rfqCalls == 1 && h.om.pendingRfqCount() == 0);
+    }
+    {
+        // 4) F8 价差/最小数量义务：超出 rfq_max_spread 判 BlockedByRisk，不发出
+        OptionQuoteManager::Config cfg = Harness::makeCfg(true, true);
+        cfg.rfq_max_spread = 5.0;   // 目标价差 10 > 5
+        OptionQuoteManager om("SHFE.cu2701.C.94000", cfg);
+        om.setActive(true);
+        int calls = 0;
+        std::vector<RfqState> states;
+        om.setSendRfqQuoteFn([&](double, uint32_t, double, uint32_t, const std::string&) {
+            ++calls; return std::make_pair(1u, 2u);
+        });
+        om.setRfqStateNotifyFn([&](const std::string&, RfqState st, uint32_t, uint32_t, const char*) {
+            states.push_back(st);
+        });
+        CHECK(om.submitRfq("k-spr", "RFQ-S", 100.0));
+        om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(calls == 0);
+        CHECK(!states.empty() && states.back() == RfqState::BlockedByRisk);
+    }
+    {
+        // 5) resetRfqPending：清空队列并同步通知账本终态，不残留 Queued
+        Harness h(true, true);
+        std::vector<RfqState> states;
+        h.om.setSendRfqQuoteFn([](double, uint32_t, double, uint32_t, const std::string&) {
+            return std::make_pair(1u, 2u);
+        });
+        h.om.setRfqStateNotifyFn([&](const std::string&, RfqState st, uint32_t, uint32_t, const char*) {
+            states.push_back(st);
+        });
+        CHECK(h.om.submitRfq("k-rst", "RFQ-RST", h.now));
+        h.om.resetRfqPending();
+        CHECK(h.om.pendingRfqCount() == 0);
+        CHECK(!states.empty() && states.back() == RfqState::Canceled);
+    }
+}
+
 void testLateFillAlwaysAccounted()
 {
     std::printf("=== late fill on a terminal old leg remains accounted ===\n");
@@ -397,6 +506,7 @@ int main()
     testCancelAttemptRetry();
     testAlreadyPendingConvergesToCancelStuck();
     testRfqResponseArbitration();
+    testRfqP41GatesAndBackoff();
     testLateFillAlwaysAccounted();
     testQuoteSendFailureNoFallback();
 

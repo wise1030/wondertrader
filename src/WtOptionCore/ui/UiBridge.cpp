@@ -200,6 +200,19 @@ bool translateCommand(const std::string& line, const std::string& verb,
         wire = "CANCELALL";
         return true;
     }
+    if (verb == "rfq_respond" || verb == "rfq_ignore")
+    {
+        // P4.1: RFQ JSON 命令透传（使 ack.cmdSeq 可精确关联；防 CSV 注入仅允许安全字符）
+        std::string rfqKey;
+        if (!strField("rfqKey", rfqKey)) { err = verb + " needs rfqKey"; return false; }
+        if (rfqKey.size() > 200 || rfqKey.find_first_of(",\r\n\t") != std::string::npos)
+        {
+            err = "invalid rfqKey";
+            return false;
+        }
+        wire = (verb == "rfq_respond" ? "RFQRESPOND," : "RFQIGNORE,") + rfqKey;
+        return true;
+    }
     if (verb == "order")
     {
         std::string code, side;

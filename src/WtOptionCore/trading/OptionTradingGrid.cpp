@@ -114,6 +114,7 @@ void OptionTradingGrid::onAddOption(const OptionDataPtr& od)
     omCfg.tick_size = od->getTickSize();  // now carries the real tick (B03)
     omCfg.right_flag = (od->getRight() == OR_Call) ? 1 : 0;  // B3
     auto om = std::make_shared<OptionQuoteManager>(code, omCfg);
+    applyRfqHooks(om);   // P4.1 (F6): 新建即绑定 RFQ 回调
     if (m_quoteStats) om->setQuoteStatistics(m_quoteStats);
     if (m_preTradeFn) om->setPreTradeCheckFn(m_preTradeFn);   // A2
     if (m_sendBlockedFn) om->setSendBlockedFn(m_sendBlockedFn);   // S0-9
@@ -473,6 +474,7 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
     futOmCfg.exchange = m_exchange;
     futOmCfg.tick_size = utd->getTickSize();
     auto futOm = std::make_shared<OptionQuoteManager>(hedgeCode, futOmCfg);
+    applyRfqHooks(futOm);   // P4.1 (F6): 新建即绑定 RFQ 回调
     if (m_quoteStats) futOm->setQuoteStatistics(m_quoteStats);
     if (m_preTradeFn) futOm->setPreTradeCheckFn(m_preTradeFn);   // A2
     if (m_sendBlockedFn) futOm->setSendBlockedFn(m_sendBlockedFn);   // S0-9
@@ -573,6 +575,35 @@ ExpiryTradingDataPtr OptionTradingGrid::__createExpiryTradingData(const ExpiryDa
         "OTG::__createExpiryTradingData exp={} hedge={}", ed->getExpiry(), hedgeCode);
 
     return etd;
+}
+
+void OptionTradingGrid::setRfqHooks(RfqSendHook sendFn,
+                                    OptionQuoteManager::RfqStateNotifyFn notifyFn,
+                                    std::function<bool()> channelReadyFn,
+                                    std::function<bool()> sendBudgetFn)
+{
+    m_rfqSendHook = std::move(sendFn);
+    m_rfqNotifyHook = std::move(notifyFn);
+    m_rfqChannelReadyHook = std::move(channelReadyFn);
+    m_rfqSendBudgetHook = std::move(sendBudgetFn);
+    for (auto& kv : m_tblOptionTradingData) {
+        if (kv.second) applyRfqHooks(kv.second->getQuoteManager());
+    }
+    for (auto& kv : m_tblUnderlyingTradingData) {
+        if (kv.second) applyRfqHooks(kv.second->getQuoteManager());
+    }
+}
+
+void OptionTradingGrid::applyRfqHooks(const std::shared_ptr<OptionQuoteManager>& om)
+{
+    if (!om || !m_rfqSendHook) return;
+    om->setSendRfqQuoteFn([send = m_rfqSendHook, code = om->code()](
+        double bidP, uint32_t bidQ, double askP, uint32_t askQ, const std::string& rfqId) {
+        return send(code, bidP, bidQ, askP, askQ, rfqId);
+    });
+    om->setRfqStateNotifyFn(m_rfqNotifyHook);
+    om->setRfqChannelReadyFn(m_rfqChannelReadyHook);
+    om->setRfqSendBudgetFn(m_rfqSendBudgetHook);
 }
 
 // ============================================================================
@@ -723,6 +754,14 @@ void OptionTradingGrid::rewireOqmSenders()
         om->setCancelAllFn([this, code]() {
             return m_orderGateway->cancelAll(code);
         });
+    }
+
+    // P4.1 (F6): 幂等重接时同步覆盖全部 RFQ 回调（即使后续重接顺序变化也不会丢绑定）
+    for (auto& kv : m_tblOptionTradingData) {
+        if (kv.second) applyRfqHooks(kv.second->getQuoteManager());
+    }
+    for (auto& kv : m_tblUnderlyingTradingData) {
+        if (kv.second) applyRfqHooks(kv.second->getQuoteManager());
     }
 }
 

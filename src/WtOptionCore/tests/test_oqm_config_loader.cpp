@@ -308,6 +308,29 @@ static void test_rfq_config_gate()
               "RFQ rate/window fields parsed");
         n->release();
     }
+    {
+        // P4.1: rfq_min_hold_ms / rfq_max_spread / rfq_min_qty schema + clamp
+        WTSVariant* n = WTSVariant::createObject();
+        n->append("quoting_mode", "quote");
+        n->append("rfq_response_window_ms", 4000.0);
+        n->append("rfq_min_hold_ms", 2500.0);
+        n->append("rfq_max_spread", 12.0);
+        n->append("rfq_min_qty", 3.0);
+        ParseDiagnostics d;
+        auto cfg = parseOqmConfig(n, false, d);
+        check(d.unknownKeys == 0, "P4.1 RFQ obligation keys accepted by schema");
+        check(cfg.rfq_min_hold_ms == 2500.0 && cfg.rfq_max_spread == 12.0 && cfg.rfq_min_qty == 3.0,
+              "P4.1 minHold/maxSpread/minQty parsed");
+        n->release();
+
+        WTSVariant* bad = WTSVariant::createObject();
+        bad->append("rfq_min_hold_ms", 9000.0);   // >= window 5000 -> clamp + warn
+        ParseDiagnostics db;
+        auto cb = parseOqmConfig(bad, false, db);
+        check(cb.rfq_min_hold_ms < cb.rfq_response_window_ms && !db.warnings.empty(),
+              "rfq_min_hold_ms >= window clamped with warning");
+        bad->release();
+    }
 }
 
 int main() {
