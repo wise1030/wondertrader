@@ -261,3 +261,36 @@ onPushOrder 剩余量单源记账 / onPushTrade 成交 / 撤单 AlreadyPending �
 - INE/GFEX 询价下发通道与 `ForQuoteSysID` 口径、SHFE/INE/GFEX `ForQuoteSysID` 细则、CFFEX 具体窗口秒数与在场连续单认定细则；
 - 券商对同一做市权限账号开启独立第二个 MD 会话的限制（生产启用 `md_rfq_enabled` 建议同时配置 `md_rfq_instruments`/`md_rfq_products` 限定范围，避免非 OQM 管理合约询价计入 `Unsupported` 分母）；
 - 远程同批发布与旧插件隔离、P5 实盘 Probe 与灰度（均未执行）。
+
+---
+
+## 10. 最终二次全量复核补充（2026-12-23，追加修复）
+
+> 本节覆盖自 P0/P1（`e4802338`/`3004b838`/`8d36f540`）至 v6.3（`c4124b18`）全部询价相关提交链的最终交叉复核。复核确认以下关键项**已正确闭环**，并新发现并修复了 **2 个 P3/P4.1 遗留的非 v6.3 缺陷**。
+
+### （1）复核确认无误的关键边界
+- **ABI/vtable 纯尾置**：`ITraderSpi::onRtnRfq`、`ITraderApi::quoteInsertRfq`、`IHftStraCtx::stra_is_quote_cancel_in_flight`/`stra_quote_rfq`、`HftStrategy::on_rfq`、`ITrdNotifySink::on_rfq` 均为纯尾置默认实现；`ITraderApi`/`IHftStraCtx`/`HftStrategy` 的虚析构均位于类声明顶部，新虚函数在尾部 `};`/`protected:` 之前，未挪动任何既有槽位。`WTSRfqInfo` 为独立 POD，未改 `WTS*` 既有布局。
+- **RFQ pair 撤单与 `BT_FORQUOTE`**：RFQ pair 与连续 pair 共用 `TraderAdapter::doQuoteCancel` → `_trader_api->quoteAction`（非普通 `orderAction`），`action` 用 `quoteEntrustID` 由插件私有 quote 状态解析 `QuoteSysID`/`OrderId`；`TraderCTP::quoteAction` 与 `TraderEsunny::quoteAction` 均不读取 `BusinessType`，`BT_FORQUOTE` 不会把撤单误路由到普通报单接口。
+- **Esunny `quoteInsertRfq` 与回声核验**：`EnquiryNo` 限长 `< sizeof(char[21])` 拒绝超长后 `-1` 失败关闭并由 `TraderAdapter` 回滚；`ReplaceId = DSTAR_API_REPLACE_NORMAL(0)`（普通报价、非 CFFEX 顶单替换，与填 `EnquiryNo` 不冲突）；回声核验带 `!snapshot.definition.rfqId.empty()` 且 `!echoNo.empty()` 双重守卫并仅作用于去重后的真实更新（`pushUpdate || pushTerminal`），交易所回报不带 `EnquiryNo` 时不会误报。
+- **CTP `ForQuoteSysID` 回声与长度**：`ForQuoteSysID` 类型为 `TThostFtdcOrderSysIDType`（`char[21]`），发送侧 `sizeof` 限长一致；仅非空且不一致时打 `LL_ERROR`，不伪造终态。
+- **账本/预算与 `CoveredByContinuous`**：切换预算由账本 `budgetCharged`/`_chargedCount` 单源维护，`Quoted` 与全部终态（含 `CoveredByContinuous`）自动释放；`CoveredByContinuous` 立即进 4096 完成环不滞留 `_active`，`keyByPair` 只扫 `_active` 且生产无调用方，连续 pair 后续成交/撤单不会被误归因到已覆盖 RFQ。
+- **AEP 队列有界与日志限频**：`_rfq_queue` 容量 4096、溢出返回 `false` 并计数；AEP 队列满日志有 5s CAS 节流。
+
+### （2）本次新发现并修复的 2 个遗留缺陷
+1. **AEP trader 洪峰下 RFQ 队列饿死（P3 引入，严重度：高，生产开启 RFQ 后高回报负载下会丢询价）**
+   - 根因：`OptionAsyncEventProcessor::worker_loop` 第 1 步 trader 批次按 `kTraderBatchQuota=256` 打满 `events`；第 1b 步 RFQ 排空外层条件却写成 `events.size() < kTraderBatchQuota`，导致 trader 队列积压 ≥256 时该条件恒为 `false`（每拍 0 条 RFQ 被消费），而 MD overflow/ring（步 2/3 按 `BATCH_CAPACITY=1024` 判断）照常流动。持续委托/成交回报负载下 `_rfq_queue` 只进不出，最终 4096 溢出丢弃真实询价。
+   - 修复：第 1b 步改为**独立预留 `kRfqBatchQuota=64` 配额**（条件改为 `consumed < _rfq_queue.size() && consumed < kRfqBatchQuota && events.size() < BATCH_CAPACITY`），trader 满配额 256 后仍保证 RFQ 每拍 64 条吞吐（256+64=320 << 1024，不挤占 MD 预留空间），FIFO 顺序不变。
+   - 红→绿证据：新增 `test_rfq_not_starved_by_trader_flood`（先用标记回调阻塞 worker，预置 4096 trader 积压 + 128 RFQ 后放行），旧代码实测在第 **4096** 个 trader 处理完才交付第 128 个 RFQ（测试断言 `512` 失败、进程退出码 1）；修复后精确在第 **512** 个 trader 时交付完全部 128 个 RFQ，且 128 个 `rfqId` 顺序严格 FIFO。
+2. **会话/断链重置漏清部分期权 OQM 待回应队列（P4.1 F2 引入，严重度：中）**
+   - 根因：`HftOptionStrategy::resetRfqSessionState` 原先遍历 `_grid->getAllOptions()`（`OptionData` 内是 `weak_ptr` `m_tradingData`）加 `_otg->getAllUnderlyingTradingData()`，而 `findOqmForCode` 与 `setRfqHooks` 的真源是 `_otg` 的 `m_tblOptionTradingData` 和 `m_tblUnderlyingTradingData`。若某 OQM 仅存在于 `_otg` 表中（或 `OptionData` 已提前绑定 `TradingData` 导致 `onAddOption` 提前 return 未入库等不一致场景），其 `m_rfqQueue` 不会被清空，但 `_rfqLedger` 预算却被 `resetBudgetTracking()` 清掉，造成账本与 OQM 队列状态分叉（残留 RFQ 后续仍可能被发出）。
+   - 修复：新增 `OptionTradingGrid::resetRfqPendingAll()`（非虚函数，不改布局/vtable），按指针去重遍历 `_otg` 两个真源表调用各 OQM `resetRfqPending()`（同步通知 `Canceled` 终态给账本）；策略层再并上 `_grid` 弱引用兜底遍历（`resetRfqPending` 幂等）。补充 `testOtgResetRfqPendingAllCoversBothTables` 单测覆盖 2 个期权 OQM + 1 个 UTD OQM（全部清空、`Canceled` 通知到位、零误发单）。
+
+### （3）附带卫生改进
+- `HftOptionStrategy::on_rfq` 在 AEP 入队失败（队列满/停止）时与 AEP 内部日志一致增加 **5s CAS 节流**，避免极端询价风暴在回报回调线程刷大量重复 `LL_ERROR`。
+
+### （4）本轮复核最终验证（Linux ext4 全新构建目录 `/root/build/rfq_final`，基线含 `4971b064`）
+- 全链 Release 构建（Runners、`WtCore`/`WtUftCore`/`WtBtCore`/`WtOptionCore`/`WtFutuCore`、全部活动插件、全部 `test_*`、`TestUnits`/`TestUnitsUft`）通过；
+- RFQ/双柜台契约/v6.3 网关定向用例 **59/59**；全量 `TestUnits` **332 通过、仅 1 条既有失败**（`test_session.test_allday`，`src/TestUnits/test_session.cpp:13` 的 `minuteToTime(1440)==0` 既有纯时间换算断言，与 RFQ 无关）；`TestUnitsUft` **20/20**；`ctest` **30/30**；Esunny 三组模块测试通过；ABI **124/124**；
+- 4 日回放 `exit=0`、`hard=0`、`default.golden` **56 行零 diff**；
+- ASan/UBSan（`-fno-omit-frame-pointer`）：含 OTG 重置用例的 `test_quote_pair_lifecycle` 全通过；链接 ASan 版 `libWtOptionCore.so` 的独立驱动覆盖 RFQ 洪峰配额（精确 512）与 4096 满队列溢出计数（4096 接收 + 4 drop + stop 全量排空 4097 条交付）通过、零 Sanitizer 报告；
+- 前端 `npm run check`（`tsc -b` + vitest **48/48** + `ts-only=0`）通过。
