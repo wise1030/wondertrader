@@ -503,6 +503,17 @@ void TraderEsunny::handleQuoteOffer(const DstarApiOfferField* pOffer, esunny_quo
 	if (!m_quoteState.snapshot(event.reference, snapshot))
 		return;
 
+	// P4.1: RFQ 询价号回声核验——柜台回报 EnquiryNo 与发送时不一致则报硬错误并标注，
+	// 不伪造终态、保持真实订单跟踪（仅在去重后的真实更新上检查）。
+	if (!snapshot.definition.rfqId.empty() && (event.pushUpdate || event.pushTerminal)) {
+		const std::string echoNo(pOffer->EnquiryNo, strnlen(pOffer->EnquiryNo, sizeof(pOffer->EnquiryNo)));
+		if (!echoNo.empty() && echoNo != snapshot.definition.rfqId) {
+			write_log(m_Sink, LL_ERROR,
+				"[TraderEsunny] RFQ EnquiryNo echo mismatch: expected={} got={} ref={} code={}",
+				snapshot.definition.rfqId, echoNo, pOffer->Reference, pOffer->ContractNo);
+		}
+	}
+
 	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] Offer ref={} orderId={} state={} err={} buyMatch={} sellMatch={} src={}",
 		pOffer->Reference, pOffer->OrderId, pOffer->OrderState, pOffer->ErrCode,
 		pOffer->BuyMatchQty, pOffer->SellMatchQty, static_cast<int>(source));
@@ -1641,6 +1652,7 @@ int TraderEsunny::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust
 	pair.entrustId = bidEntrust->getEntrustID();
 	pair.code = contractCode;
 	pair.exchange = quoteExchange;
+	pair.rfqId = (rfqId != NULL ? rfqId : "");   // P4.1: 记录发送询价号用于回声核验
 	pair.buy.direct = esunny_quote::DIRECT_BUY;
 	pair.buy.direction = bidEntrust->getDirection();
 	pair.buy.offset = bidEntrust->getOffsetType();
@@ -2254,6 +2266,38 @@ void TraderEsunny::OnRtnOffer(const DstarApiOfferField* pOffer)
 ///询价通知
 void TraderEsunny::OnRtnEnquiry(const DstarApiEnquiryField* pEnquiry)
 {
+	// P4.1 (B): Esunny 询价通知归一化为 WTSRfqInfo 上抛（EnquiryNo 为不透明字符串，严禁 strtoul）
+	if (pEnquiry == NULL || m_Sink == NULL)
+		return;
+	const std::string enqId(pEnquiry->EnquiryNo, strnlen(pEnquiry->EnquiryNo, sizeof(pEnquiry->EnquiryNo)));
+	const std::string rawContract(pEnquiry->ContractNo, strnlen(pEnquiry->ContractNo, sizeof(pEnquiry->ContractNo)));
+	if (enqId.empty() || rawContract.empty())
+		return;
+	if (enqId.size() >= 64 || rawContract.size() >= 32) {
+		write_log(m_Sink, LL_WARN, "[TraderEsunny] OnRtnEnquiry ignored: id/contract too long id={} code={}",
+			enqId.c_str(), rawContract.c_str());
+		return;
+	}
+
+	const std::string exchg = getExchangeOf(pEnquiry->ContractNo);
+	const std::string fwCode = toFrameworkCode(rawContract.c_str(), exchg);
+	std::string stdCode = exchg.empty() ? fwCode : (exchg + "." + fwCode);
+	if (m_bdMgr != NULL && !exchg.empty()) {
+		if (WTSContractInfo* c = m_bdMgr->getContract(fwCode.c_str(), exchg.c_str()))
+			stdCode = c->getFullCode();
+	}
+
+	wtp::WTSRfqInfo rfq{};
+	wt_strcpy(rfq.rfqId, enqId.c_str(), sizeof(rfq.rfqId) - 1);
+	wt_strcpy(rfq.stdCode, stdCode.c_str(), sizeof(rfq.stdCode) - 1);
+	rfq.direct = static_cast<int32_t>(pEnquiry->Direct);
+	rfq.exchTimeMs = 0;	// DstarApiEnquiryField 无时间字段
+	rfq.recvMs = static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
+	// channelId 留空由 TraderAdapter 填入自身通道 ID，保证适配器去重/路由一致
+
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRtnEnquiry id={} code={} direct={}",
+		rfq.rfqId, rfq.stdCode, rfq.direct);
+	m_Sink->onRtnRfq(&rfq);
 }
 ///市场状态通知
 void TraderEsunny::OnRtnTrdExchangeState(const DstarApiTrdExchangeStateField* pTrdExchangeState)

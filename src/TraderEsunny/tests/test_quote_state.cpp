@@ -427,6 +427,21 @@ static void testOfferAndChildOrderDedup()
 	CHECK(!offerAfterCancel.pushTerminal && !offerAfterCancel.pushUpdate);
 }
 
+static void testCumulativeMatchMonotonic()
+{
+	// P4.1 (F7): 子单先到、滞后合并 Offer 成交量较小，累计成交量不得回退
+	State state;
+	QuotePairSnapshot snap;
+	CHECK(state.registerQuote(makePair(215, 35)));
+	state.onInsertAck(215, 35, 8820, 0);
+	state.onOrderNotification(215, DIRECT_BUY, 8820, 0, OfferStatus::Live, 5);
+	CHECK(state.snapshot(215, snap) && snap.buyMatchQty == 5);
+	state.onOffer(215, 8820, 0, OfferStatus::Live, 3, 0);   // 迟到较小成交量
+	CHECK(state.snapshot(215, snap) && snap.buyMatchQty == 5);
+	state.onOffer(215, 8820, 0, OfferStatus::Live, 7, 0);   // 更大成交量正常推进
+	CHECK(state.snapshot(215, snap) && snap.buyMatchQty == 7);
+}
+
 int main()
 {
 	testQuantityRules();
@@ -441,6 +456,7 @@ int main()
 	testTerminalWithErrCodeDualAction();
 	testLiveErrCodeKeepsPairAlive();
 	testOfferAndChildOrderDedup();
+	testCumulativeMatchMonotonic();
 	std::cout << "All Esunny quote-state tests passed" << std::endl;
 	return 0;
 }

@@ -590,6 +590,8 @@ int TraderCTP::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, c
 	state.bid.price = bidEntrust->getPrice();
 	state.bid.qty = bidEntrust->getVolume();
 	state.bid.userTag = bidEntrust->getUserTag();
+	if (rfqId != NULL && rfqId[0] != '\0')
+		state.rfqId = rfqId;	// P4.1: 记录回应询价号用于回声核验
 	state.ask.contract = quoteCt;
 	state.ask.direction = askEntrust->getDirection();
 	state.ask.offset = askEntrust->getOffsetType();
@@ -1062,6 +1064,7 @@ void TraderCTP::OnRtnQuote(CThostFtdcQuoteField *pQuote)
 
 	const uint32_t quoteRef = (uint32_t)atoi(pQuote->QuoteRef);
 	std::string quoteTag;
+	std::string expectedRfqId;
 	{
 		std::lock_guard<std::mutex> lock(m_mtxQuote);
 		QuoteState* state = findQuoteState(pQuote->FrontID, pQuote->SessionID, quoteRef);
@@ -1075,7 +1078,15 @@ void TraderCTP::OnRtnQuote(CThostFtdcQuoteField *pQuote)
 			if (strlen(pQuote->AskOrderSysID) > 0)
 				state->askSysID = pQuote->AskOrderSysID;
 			quoteTag = state->bid.userTag;
+			expectedRfqId = state->rfqId;
 		}
+	}
+	// P4.1: RFQ ForQuoteSysID 回声一致性核验（不一致报硬错误，不伪造终态、保持真实跟踪）
+	if (!expectedRfqId.empty() && strlen(pQuote->ForQuoteSysID) > 0
+		&& expectedRfqId != std::string(pQuote->ForQuoteSysID, strnlen(pQuote->ForQuoteSysID, sizeof(pQuote->ForQuoteSysID)))) {
+		write_log(m_sink, LL_ERROR,
+			"[TraderCTP] RFQ ForQuoteSysID echo mismatch: expected={} got={} QuoteRef={}",
+			expectedRfqId, pQuote->ForQuoteSysID, quoteRef);
 	}
 
 	WTSEntrust* quote = WTSEntrust::create(
@@ -1110,6 +1121,38 @@ void TraderCTP::OnRtnQuote(CThostFtdcQuoteField *pQuote)
 	if (m_sink)
 		m_sink->onPushQuote(quote);
 	quote->release();
+}
+
+void TraderCTP::OnRtnForQuoteRsp(CThostFtdcForQuoteRspField *pForQuoteRsp)
+{
+	// P4.1: CTP TD 直推询价通知 → WTSRfqInfo（柜台 TD 下发时生效；若仅 MD 下发则依赖后续 MD 路由结论）
+	if (pForQuoteRsp == NULL || m_sink == NULL)
+		return;
+	const std::string sysId(pForQuoteRsp->ForQuoteSysID,
+		strnlen(pForQuoteRsp->ForQuoteSysID, sizeof(pForQuoteRsp->ForQuoteSysID)));
+	const std::string rawCode(pForQuoteRsp->InstrumentID,
+		strnlen(pForQuoteRsp->InstrumentID, sizeof(pForQuoteRsp->InstrumentID)));
+	const std::string exchg(pForQuoteRsp->ExchangeID,
+		strnlen(pForQuoteRsp->ExchangeID, sizeof(pForQuoteRsp->ExchangeID)));
+	if (sysId.empty() || rawCode.empty() || sysId.size() >= 64 || rawCode.size() >= 32)
+		return;
+
+	std::string stdCode = exchg.empty() ? rawCode : (exchg + "." + rawCode);
+	if (m_bdMgr != NULL && !exchg.empty()) {
+		if (WTSContractInfo* c = m_bdMgr->getContract(rawCode.c_str(), exchg.c_str()))
+			stdCode = c->getFullCode();
+	}
+
+	wtp::WTSRfqInfo rfq{};
+	wt_strcpy(rfq.rfqId, sysId.c_str(), sizeof(rfq.rfqId) - 1);
+	wt_strcpy(rfq.stdCode, stdCode.c_str(), sizeof(rfq.stdCode) - 1);
+	rfq.direct = 0;	// CTP 询价无方向字段，双边回应
+	rfq.exchTimeMs = 0;
+	rfq.recvMs = static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
+
+	write_log(m_sink, LL_INFO, "[TraderCTP] TD OnRtnForQuoteRsp id={} code={} day={}",
+		rfq.rfqId, rfq.stdCode, pForQuoteRsp->TradingDay);
+	m_sink->onRtnRfq(&rfq);
 }
 
 void TraderCTP::OnErrRtnQuoteInsert(CThostFtdcInputQuoteField *pInputQuote, CThostFtdcRspInfoField *pRspInfo)

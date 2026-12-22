@@ -148,6 +148,9 @@ public:
 
 	virtual void OnRtnQuote(CThostFtdcQuoteField *pQuote) override;
 
+	// P4.1: CTP TD 直推询价通知（若柜台 TD 下发则直接接入；MD 路由待交易时段对比确认）
+	virtual void OnRtnForQuoteRsp(CThostFtdcForQuoteRspField *pForQuoteRsp) override;
+
 	virtual void OnErrRtnOrderInsert(CThostFtdcInputOrderField *pInputOrder, CThostFtdcRspInfoField *pRspInfo) override;
 
 	virtual void OnErrRtnQuoteInsert(CThostFtdcInputQuoteField *pInputQuote, CThostFtdcRspInfoField *pRspInfo) override;
@@ -205,6 +208,7 @@ private:
 		std::string		quoteSysID;
 		std::string		bidSysID;
 		std::string		askSysID;
+		std::string		rfqId;			// P4.1: RFQ 回应 ForQuoteSysID（回声核验）
 		QuoteLegState	bid;
 		QuoteLegState	ask;
 		bool			cancelRejectNotified = false;	// P2: 同一撤单尝试的三通道拒单去重

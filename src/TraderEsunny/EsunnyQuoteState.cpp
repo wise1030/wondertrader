@@ -373,8 +373,9 @@ namespace esunny_quote
 			return { QuoteEventKind::Unknown, reference, orderId };
 
 		cacheOrderId(*pair, orderId);
-		pair->buyMatchQty = buyMatchQty;
-		pair->sellMatchQty = sellMatchQty;
+		// P4.1 (F7): 累计成交量单调递增——迟到的合并 Offer 不得使子单已报的成交量倒退
+		pair->buyMatchQty = std::max(pair->buyMatchQty, buyMatchQty);
+		pair->sellMatchQty = std::max(pair->sellMatchQty, sellMatchQty);
 		if (!pair->buyNormalTerminal)
 			pair->buyStatus = status;
 		if (!pair->sellNormalTerminal)

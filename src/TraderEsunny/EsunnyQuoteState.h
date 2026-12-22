@@ -28,6 +28,7 @@ namespace esunny_quote
 		std::string	entrustId;
 		std::string	code;
 		std::string	exchange;
+		std::string	rfqId;		// P4.1: RFQ 回应发送的 EnquiryNo（用于回声一致性核验，普通连续报价为空）
 		QuoteLeg	buy;
 		QuoteLeg	sell;
 	};
