@@ -505,13 +505,18 @@ void OptionAsyncEventProcessor::worker_loop()
             }
         }
 
-        // 1b. Drain bounded RFQ queue with its own small quota (FIFO preserved).
-        if (events.size() < kTraderBatchQuota && _rfq_count.load(std::memory_order_acquire) > 0) {
+        // 1b. Drain bounded RFQ queue with its OWN reserved quota (kRfqBatchQuota, FIFO preserved).
+        // 复核修复：旧条件 events.size() < kTraderBatchQuota 在 trader 批次打满 256 时恒 false，
+        // 导致 trader 积压 >=256 期间 RFQ 排空数为 0（MD 队列却照常流动），持续洪峰会把 RFQ
+        // 饿到 4096 有界队列溢出丢弃。现在为 RFQ 独立预留 kRfqBatchQuota 槽位（256+64 << 1024），
+        // trader 洪峰下 RFQ 每拍仍有确定吞吐，FIFO 顺序不变。
+        if (_rfq_count.load(std::memory_order_acquire) > 0) {
             std::lock_guard<std::mutex> lock(_rfq_mtx);
             size_t consumed = 0;
-            for (; consumed < _rfq_queue.size() && events.size() < kTraderBatchQuota; ++consumed) {
-                if (consumed >= kRfqBatchQuota) break;
+            while (consumed < _rfq_queue.size() && consumed < kRfqBatchQuota
+                   && events.size() < BATCH_CAPACITY) {
                 events.push_back(std::move(_rfq_queue[consumed]));
+                ++consumed;
             }
             if (consumed > 0) {
                 _rfq_queue.erase(_rfq_queue.begin(), _rfq_queue.begin() + consumed);

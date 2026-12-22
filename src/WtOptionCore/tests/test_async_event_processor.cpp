@@ -580,6 +580,70 @@ void test_rfq_budget_and_metric_conservation() {
     std::cout << "  PASS" << std::endl;
 }
 
+void test_rfq_not_starved_by_trader_flood() {
+    std::cout << "=== test_rfq_not_starved_by_trader_flood ===" << std::endl;
+    OptionAsyncEventProcessor proc;
+    std::atomic<bool> gate{false};
+    std::atomic<bool> blockEntered{false};
+    std::atomic<uint64_t> traderSeen{0};
+    std::atomic<uint64_t> rfqSeen{0};
+    std::atomic<uint64_t> traderAtFullRfq{0};
+
+    AsyncCallbacks cbs;
+    cbs.on_trade = [&](const std::string&, uint32_t localid, bool, double, double) {
+        if (localid == 999999u) {
+            blockEntered.store(true, std::memory_order_release);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!gate.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return;
+        }
+        traderSeen.fetch_add(1, std::memory_order_relaxed);
+    };
+    std::vector<std::string> rfqOrder;
+    cbs.on_rfq = [&](const wtp::WTSRfqInfo& r) {
+        rfqOrder.emplace_back(r.rfqId);
+        const uint64_t n = rfqSeen.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n == 128u)
+            traderAtFullRfq.store(traderSeen.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    };
+    proc.setCallbacks(cbs);
+    proc.start();
+
+    // 用首笔回调占住 worker，预置 4096 条 trader 积压 + 128 条 RFQ（确定性无竞态）
+    proc.enqueue_trade(999999u, "SHFE.cu2701", true, 1.0, 1900.0);
+    for (int i = 0; i < 2000 && !blockEntered.load(std::memory_order_acquire); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    ASSERT_TRUE(blockEntered.load(std::memory_order_acquire));
+
+    for (uint32_t i = 1; i <= 4096u; ++i)
+        proc.enqueue_trade(i, "SHFE.cu2701", true, 1.0, 1900.0);
+    for (int i = 0; i < 128; ++i) {
+        wtp::WTSRfqInfo r{};
+        std::snprintf(r.rfqId, sizeof(r.rfqId), "RFQ-%d", i);
+        std::snprintf(r.stdCode, sizeof(r.stdCode), "SHFE.cu2701C70000");
+        ASSERT_TRUE(proc.enqueue_rfq(r));
+    }
+
+    gate.store(true, std::memory_order_release);
+    // 等待 128 条 RFQ 全部被消费（旧实现需等 trader 积压降到 256 以下后才轮到 RFQ）
+    for (int i = 0; i < 3000 && rfqSeen.load(std::memory_order_relaxed) < 128u; ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    proc.stop();   // stop 排空剩余队列并 join worker 后读取容器安全
+    ASSERT_EQ(rfqSeen.load(), 128u);
+    // 确定性验证：第 128 条 RFQ 到达时，已处理的 trader 事件不得超过 2 拍配额（2*256=512）。
+    // 旧代码此处 >= 3841（需先把 4096 条 trader 排空到 <256 才轮到 RFQ）；新代码恰为 512。
+    ASSERT_EQ(traderAtFullRfq.load(), 512u);
+    ASSERT_EQ(rfqOrder.size(), 128u);
+    for (int i = 0; i < 128; ++i) {
+        char expected[32];
+        std::snprintf(expected, sizeof(expected), "RFQ-%d", i);
+        ASSERT_TRUE(rfqOrder[i] == expected);
+    }
+    std::cout << "  PASS" << std::endl;
+}
+
 int main() {
     std::cout << "========================================" << std::endl;
     std::cout << "WtOptionCore Async Event Processor Tests" << std::endl;
@@ -595,6 +659,7 @@ int main() {
     test_cancel_reject_delivered_as_control_event();
     test_rfq_bounded_queue_and_ledger();
     test_rfq_budget_and_metric_conservation();
+    test_rfq_not_starved_by_trader_flood();
 
     std::cout << "\nALL TESTS PASSED" << std::endl;
     return 0;

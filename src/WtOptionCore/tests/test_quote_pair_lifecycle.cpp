@@ -5,6 +5,12 @@
 // cancel-sweep success, explicit CloseOnly waiting, and new-attempt retries.
 
 #include "quote/OptionQuoteManager.h"
+#include "trading/OptionTradingGrid.h"
+#include "data/OptionGrid.h"
+#include "data/OptionData.h"
+#include "data/ExpiryData.h"
+
+#include <map>
 
 #include <cstdio>
 #include <cstdlib>
@@ -583,6 +589,65 @@ void testRfqCffexContinuousCoverage()
     }
 }
 
+void testOtgResetRfqPendingAllCoversBothTables()
+{
+    std::printf("=== final review: OTG resetRfqPendingAll covers option + UTD OQMs ===\n");
+    auto grid = std::make_shared<OptionGrid>("TEST", "TEST.UNDER", nullptr, nullptr);
+    auto otg = std::make_shared<OptionTradingGrid>(grid);
+
+    auto cfg = Harness::makeCfg(true, true);
+    otg->setOptionOQMConfig(cfg);
+    otg->setFutureOQMConfig(cfg);
+
+    int sendCalls = 0;
+    std::map<std::string, RfqState> lastState;
+    otg->setRfqHooks(
+        [&](const std::string&, double, uint32_t, double, uint32_t, const std::string&) {
+            ++sendCalls;
+            return std::make_pair(1u, 2u);
+        },
+        [&](const std::string& key, RfqState st, uint32_t, uint32_t, const char*) {
+            lastState[key] = st;
+        },
+        []() { return false; },   // 通道未就绪：仅入队不发单
+        []() { return true; });
+
+    auto ed = std::make_shared<ExpiryData>(202612, "TEST");
+    ed->setHedgeCode("TEST.HEDGE");
+    otg->onAddExpiry(ed);
+
+    OptionInfo info1;
+    info1.code = "TEST.OPT.C1"; info1.expiry = 202612; info1.multiplier = 100;
+    auto od1 = std::make_shared<OptionData>(info1);
+    od1->setExpiryData(ed);
+    otg->onAddOption(od1);
+
+    OptionInfo info2;
+    info2.code = "TEST.OPT.C2"; info2.expiry = 202612; info2.multiplier = 100;
+    auto od2 = std::make_shared<OptionData>(info2);
+    od2->setExpiryData(ed);
+    otg->onAddOption(od2);
+
+    auto utdOm = otg->getUnderlyingTradingData("TEST.HEDGE")->getQuoteManager();
+    auto om1 = od1->getTradingData()->getQuoteManager();
+    auto om2 = od2->getTradingData()->getQuoteManager();
+    CHECK(utdOm && om1 && om2);
+    if (!utdOm || !om1 || !om2) return;
+
+    CHECK(utdOm->submitRfq("k-utd", "RFQ-U", 100.0));
+    CHECK(om1->submitRfq("k-o1", "RFQ-O1", 100.0));
+    CHECK(om2->submitRfq("k-o2", "RFQ-O2", 100.0));
+    CHECK(utdOm->pendingRfqCount() == 1 && om1->pendingRfqCount() == 1 && om2->pendingRfqCount() == 1);
+
+    const size_t n = otg->resetRfqPendingAll();
+    CHECK(n == 3);   // 1 个期货/UTD OQM + 2 个期权 OQM（两表并集去重）
+    CHECK(utdOm->pendingRfqCount() == 0 && om1->pendingRfqCount() == 0 && om2->pendingRfqCount() == 0);
+    CHECK(sendCalls == 0);
+    CHECK(lastState["k-utd"] == RfqState::Canceled
+          && lastState["k-o1"] == RfqState::Canceled
+          && lastState["k-o2"] == RfqState::Canceled);
+}
+
 void testLateFillAlwaysAccounted()
 {
     std::printf("=== late fill on a terminal old leg remains accounted ===\n");
@@ -621,6 +686,7 @@ int main()
     testRfqResponseArbitration();
     testRfqP41GatesAndBackoff();
     testRfqCffexContinuousCoverage();
+    testOtgResetRfqPendingAllCoversBothTables();
     testLateFillAlwaysAccounted();
     testQuoteSendFailureNoFallback();
 

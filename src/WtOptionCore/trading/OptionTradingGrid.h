@@ -86,6 +86,9 @@ public:
                      OptionQuoteManager::RfqStateNotifyFn notifyFn,
                      std::function<bool()> channelReadyFn,
                      std::function<bool()> sendBudgetFn);
+    /// 清空 _otg 两个真源表（m_tblOptionTradingData / m_tblUnderlyingTradingData）中所有 OQM 的
+    /// 待回应 RFQ 队列（同步通知账本终态），返回去重后清理的 OQM 个数；非虚函数，不改 vtable/布局。
+    size_t resetRfqPendingAll();
 
     // P11: Per-instrument-type OQM config (option vs future)
     void setOptionOQMConfig(const OptionQuoteManager::Config& cfg) { m_optionOqmCfg = cfg; }

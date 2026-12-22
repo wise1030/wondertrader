@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include "quote/OptionQuoteManager.h"
 #include "risk/OptionRisk.h"
@@ -592,6 +593,22 @@ void OptionTradingGrid::setRfqHooks(RfqSendHook sendFn,
     for (auto& kv : m_tblUnderlyingTradingData) {
         if (kv.second) applyRfqHooks(kv.second->getQuoteManager());
     }
+}
+
+size_t OptionTradingGrid::resetRfqPendingAll()
+{
+    size_t count = 0;
+    std::set<const OptionQuoteManager*> seen;
+    auto resetOm = [&](const std::shared_ptr<OptionQuoteManager>& om) {
+        if (!om || !seen.insert(om.get()).second) return;
+        om->resetRfqPending();
+        ++count;
+    };
+    for (auto& kv : m_tblOptionTradingData)
+        if (kv.second) resetOm(kv.second->getQuoteManager());
+    for (auto& kv : m_tblUnderlyingTradingData)
+        if (kv.second) resetOm(kv.second->getQuoteManager());
+    return count;
 }
 
 void OptionTradingGrid::applyRfqHooks(const std::shared_ptr<OptionQuoteManager>& om)

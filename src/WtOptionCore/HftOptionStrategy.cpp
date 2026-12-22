@@ -4856,9 +4856,17 @@ void HftOptionStrategy::on_rfq(const WTSRfqInfo* rfq)
     copy.stdCode[sizeof(copy.stdCode) - 1] = '\0';
     copy.channelId[sizeof(copy.channelId) - 1] = '\0';
     if (copy.rfqId[0] == '\0' || copy.stdCode[0] == '\0') return;
-    if (!_async->enqueue_rfq(copy))
-        WTSLogger::log_by_cat("om_quote", LL_ERROR,
-            "RFQ enqueue failed/dropped (queue full or stopped): id={} code={}", copy.rfqId, copy.stdCode);
+    if (!_async->enqueue_rfq(copy)) {
+        // AEP 队列已满日志已做 5s 节流；回报线程侧同样节流，防极端询价风暴刷爆日志
+        static std::atomic<uint64_t> s_lastRfqDropLogMs{0};
+        const uint64_t nowMs = TimeUtils::getLocalTimeNow();
+        uint64_t prev = s_lastRfqDropLogMs.load(std::memory_order_relaxed);
+        if ((nowMs > prev + 5000 || nowMs < prev) &&
+            s_lastRfqDropLogMs.compare_exchange_strong(prev, nowMs)) {
+            WTSLogger::log_by_cat("om_quote", LL_ERROR,
+                "RFQ enqueue failed/dropped (queue full or stopped, throttled 5s): id={} code={}", copy.rfqId, copy.stdCode);
+        }
+    }
 }
 
 bool HftOptionStrategy::consumeRfqRateBudget(double nowSec, uint32_t maxPerSec)
@@ -4873,17 +4881,16 @@ bool HftOptionStrategy::consumeRfqRateBudget(double nowSec, uint32_t maxPerSec)
 
 void HftOptionStrategy::resetRfqSessionState()
 {
-    // worker 线程执行：清空各 OQM 待回应队列（同步通知账本终态）并重置切换中预算与速率窗口
-    auto resetOne = [this](const std::shared_ptr<wt_option::OptionQuoteManager>& om) {
-        if (om) om->resetRfqPending();
-    };
+    // worker 线程执行：清空各 OQM 待回应队列（同步通知账本终态）并重置切换中预算与速率窗口。
+    // 复核修复：_otg 的 m_tblOptionTradingData / m_tblUnderlyingTradingData 是 RFQ 钩子与查找的真源，
+    // 原先只遍历 _grid->getAllOptions() 会漏掉仅登记在 _otg 表中的期权 OQM；现取两源并集
+    //（_grid 的弱引用兜底 OQM 也覆盖，resetRfqPending 幂等，重复调用无副作用）。
+    if (_otg) _otg->resetRfqPendingAll();
     if (_grid) {
-        for (const auto& od : _grid->getAllOptions())
-            if (od && od->getTradingData()) resetOne(od->getTradingData()->getQuoteManager());
-    }
-    if (_otg) {
-        for (const auto& kv : _otg->getAllUnderlyingTradingData())
-            if (kv.second) resetOne(kv.second->getQuoteManager());
+        for (const auto& od : _grid->getAllOptions()) {
+            if (od && od->getTradingData() && od->getTradingData()->getQuoteManager())
+                od->getTradingData()->getQuoteManager()->resetRfqPending();
+        }
     }
     _rfqLedger.resetBudgetTracking();
     _rfqResponseTimes.clear();
