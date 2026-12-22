@@ -331,6 +331,24 @@ static void test_rfq_config_gate()
               "rfq_min_hold_ms >= window clamped with warning");
         bad->release();
     }
+    {
+        // v6.3: CFFEX 连续报价窗口覆盖开关（默认 true，显式 false 可关，Schema 注册无 unknownKeys）
+        WTSVariant* defNode = WTSVariant::createObject();
+        defNode->append("quoting_mode", "quote");
+        ParseDiagnostics dd;
+        auto dc = parseOqmConfig(defNode, false, dd);
+        check(dc.rfq_cffex_continuous_covers, "rfq_cffex_continuous_covers defaults true");
+        defNode->release();
+
+        WTSVariant* offNode = WTSVariant::createObject();
+        offNode->append("quoting_mode", "quote");
+        offNode->append("rfq_cffex_continuous_covers", false);
+        ParseDiagnostics dof;
+        auto oc = parseOqmConfig(offNode, false, dof);
+        check(!oc.rfq_cffex_continuous_covers && dof.unknownKeys == 0,
+              "rfq_cffex_continuous_covers=false parsed without schema unknown key");
+        offNode->release();
+    }
 }
 
 int main() {

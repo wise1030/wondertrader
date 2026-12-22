@@ -179,7 +179,9 @@ inline const KeySet& oqmCommon() {
         "rfq_max_inflight_replaces", "rfq_max_responses_per_sec",
         "rfq_response_window_ms", "rfq_warn_ms",
         // P4.1: 最小留存时长与 RFQ 专属价差/数量义务上限
-        "rfq_min_hold_ms", "rfq_max_spread", "rfq_min_qty"
+        "rfq_min_hold_ms", "rfq_max_spread", "rfq_min_qty",
+        // v6.3: CFFEX 窗口内连续报价覆盖回应义务开关（默认 true，仅 enable_rfq_response=true 时有效）
+        "rfq_cffex_continuous_covers"
     };
     return k;
 }

@@ -66,7 +66,7 @@ const OBL: RfqObligationView = {
 describe('rfqShared terminal/pending/urgent sets (mirror OptionRfqLedger.h)', () => {
     it('terminal set covers the C++ enum terminal states', () => {
         for (const st of ['Filled', 'Canceled', 'Rejected', 'Expired', 'Unsupported',
-            'BlockedByRisk', 'BlockedByRateLimit', 'Overflow', 'Manual'])
+            'BlockedByRisk', 'BlockedByRateLimit', 'Overflow', 'Manual', 'CoveredByContinuous'])
             expect(isRfqTerminal(st)).toBe(true);
         for (const st of ['Received', 'Queued', 'Sending', 'Quoted', 'Acked'])
             expect(isRfqTerminal(st)).toBe(false);
@@ -104,6 +104,8 @@ describe('rfqShared display helpers', () => {
         expect(rfqStateClass('Queued')).toBe('bg-yellow-400 text-gray-900');
         expect(rfqStateClass('Sending')).toBe('bg-yellow-400 text-gray-900');
         expect(rfqStateClass('Acked')).toBe('bg-green-600 text-white');
+        expect(rfqStateClass('CoveredByContinuous')).toBe('bg-green-600 text-white');
+        expect(isRfqPending({ state: 'CoveredByContinuous' })).toBe(false);
         expect(rfqStateClass('Manual')).toBe('bg-gray-500 text-white');
         expect(rfqStateClass('SomethingNew')).toBe('bg-gray-300 text-gray-700');   // fallback
     });

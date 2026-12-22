@@ -551,6 +551,32 @@ void test_rfq_budget_and_metric_conservation() {
     l.rollDay(20261223);
     ASSERT_EQ(l.receivedTotal(), 0u);
     ASSERT_EQ(l.sentTotal(), 0u);
+
+    // v6.3: CoveredByContinuous 终态——记 sentMs/sentTotal/onTimeTotal、释放预算、进完成环不滞留 _active、不计失败类计数
+    wtp::WTSRfqInfo rc{};
+    std::snprintf(rc.rfqId, sizeof(rc.rfqId), "RFQ-COV");
+    std::snprintf(rc.stdCode, sizeof(rc.stdCode), "CFFEX.IO2606-C-4000");
+    std::string covKey;
+    const size_t activeBefore = l.activeCount();
+    ASSERT_TRUE(l.onReceived(rc, 20261223, 5000, &covKey, nullptr, 5000.0));
+    l.chargeBudget(covKey);
+    ASSERT_EQ(l.budgetChargedCount(), 1u);
+    l.transition(covKey, RfqState::CoveredByContinuous, 5300, "covered by continuous");
+    ASSERT_EQ(l.coveredTotal(), 1u);
+    ASSERT_EQ(l.sentTotal(), 1u);
+    ASSERT_EQ(l.onTimeTotal(), 1u);
+    ASSERT_EQ(l.budgetChargedCount(), 0u);
+    ASSERT_EQ(l.activeCount(), activeBefore);
+    ASSERT_TRUE(l.find(covKey) == nullptr);   // 终态已移出 _active
+    ASSERT_TRUE(isRfqTerminalState(RfqState::CoveredByContinuous));
+    l.transition(covKey, RfqState::CoveredByContinuous, 5400, "dup");
+    ASSERT_EQ(l.coveredTotal(), 1u);
+    ASSERT_EQ(l.sentTotal(), 1u);
+    ASSERT_EQ(l.rejectedTotal(), 0u);
+    ASSERT_EQ(l.expiredTotal(), 0u);
+    ASSERT_EQ(l.blockedTotal(), 0u);
+    l.rollDay(20261224);
+    ASSERT_EQ(l.coveredTotal(), 0u);
     std::cout << "  PASS" << std::endl;
 }
 

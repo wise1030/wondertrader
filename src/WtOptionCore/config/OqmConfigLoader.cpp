@@ -118,6 +118,8 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     cfg.rfq_min_hold_ms = node->has("rfq_min_hold_ms") ? node->getDouble("rfq_min_hold_ms") : 3000.0;
     cfg.rfq_max_spread = node->has("rfq_max_spread") ? node->getDouble("rfq_max_spread") : 0.0;
     cfg.rfq_min_qty = node->has("rfq_min_qty") ? node->getDouble("rfq_min_qty") : 1.0;
+    cfg.rfq_cffex_continuous_covers = node->has("rfq_cffex_continuous_covers")
+        ? node->getBoolean("rfq_cffex_continuous_covers") : true;
     if (!effectiveQuote && cfg.enable_rfq_response) {
         diag.warn(fmt::format("{} enable_rfq_response=true requires quoting_mode=quote — "
                               "forced OFF under buy_sell (RFQ observe/audit only)", path));

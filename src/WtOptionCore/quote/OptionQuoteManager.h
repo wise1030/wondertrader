@@ -77,6 +77,9 @@ public:
         double rfq_min_hold_ms = 3000.0;           // P4.1: 最小留存时长（内不因连续目标变化撤单）
         double rfq_max_spread = 0.0;               // P4.1: RFQ 最大价差义务（0=沿用连续目标价差不额外限制）
         double rfq_min_qty = 1.0;                  // P4.1: RFQ 最小数量义务
+        // v6.3 (CTP 指南 p.45): CFFEX 不填 ForQuoteSysID，窗口内对该合约报价即认定回应义务；
+        // true 时若已有满足义务的活跃连续 pair 在场，直接以 CoveredByContinuous 结清，避免撤换连续 pair。
+        bool rfq_cffex_continuous_covers = true;
         // ③ (live-pressure-test): swept orders are kept presumed-dead for fill
         // attribution instead of being forgotten; purge them after this TTL.
         // 0 = keep until a terminal callback arrives.

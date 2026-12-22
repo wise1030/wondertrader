@@ -470,6 +470,119 @@ void testRfqP41GatesAndBackoff()
     }
 }
 
+void testRfqCffexContinuousCoverage()
+{
+    std::printf("=== v6.3: CFFEX continuous quote coverage ===\n");
+    struct Ctx {
+        OptionQuoteManager om;
+        double now = 100.0;
+        int quoteCalls = 0;
+        uint32_t nextId = 1000;
+        int rfqCalls = 0;
+        std::string lastRfqId;
+        int budgetCalls = 0;
+        bool chReady = true;
+        CancelSweepResult sweep;
+        std::vector<std::pair<RfqState, std::pair<uint32_t, uint32_t>>> events;
+
+        Ctx(const std::string& code, OptionQuoteManager::Config cfg) : om(code, cfg) {
+            om.setGetTimeFn([this]() { return now; });
+            om.setActive(true);
+            om.setSendQuoteFn([this](double, uint32_t, double, uint32_t) {
+                ++quoteCalls;
+                const uint32_t b = nextId++;
+                return std::make_pair(b, nextId++);
+            });
+            om.setCancelAllFn([this]() { return sweep; });
+            om.setCancelOrderFn([this](uint32_t) { return true; });
+            om.setSendRfqQuoteFn([this](double, uint32_t, double, uint32_t, const std::string& id) {
+                ++rfqCalls;
+                lastRfqId = id;
+                const uint32_t b = nextId++;
+                return std::make_pair(b, nextId++);
+            });
+            om.setRfqStateNotifyFn([this](const std::string&, RfqState st,
+                                          uint32_t b, uint32_t a, const char*) {
+                events.emplace_back(st, std::make_pair(b, a));
+            });
+            om.setRfqChannelReadyFn([this]() { return chReady; });
+            om.setRfqSendBudgetFn([this]() { ++budgetCalls; return true; });
+        }
+    };
+
+    // 1) CFFEX 已有健康连续 pair：直接 CoveredByContinuous，不撤旧、不发新、不占发送预算
+    {
+        Ctx c("CFFEX.IO2606-C-4000", Harness::makeCfg(true, true));
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        CHECK(c.quoteCalls == 1);   // 连续 pair id=1000/1001
+        CHECK(c.om.submitRfq("20261222|CFFEX.IO2606-C-4000|FQ-C1", "FQ-C1", c.now));
+        const int cancelsBefore = c.om.getNumCancel();
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        CHECK(c.rfqCalls == 0);
+        CHECK(c.quoteCalls == 1);
+        CHECK(c.om.getNumCancel() == cancelsBefore);
+        CHECK(c.budgetCalls == 0);
+        CHECK(c.om.pendingRfqCount() == 0);
+        CHECK(!c.events.empty() && c.events.back().first == RfqState::CoveredByContinuous);
+        CHECK(c.events.back().second.first == 1000 && c.events.back().second.second == 1001);
+        const size_t evCount = c.events.size();
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        CHECK(c.quoteCalls == 1 && c.events.size() == evCount);   // 不重复覆盖/发单
+    }
+
+    // 2) 开关关闭：CFFEX 回落专用 RFQ pair（wire 上 ForQuoteSysID 由网关留空）
+    {
+        auto cfg = Harness::makeCfg(true, true);
+        cfg.rfq_cffex_continuous_covers = false;
+        Ctx c("CFFEX.IO2606-C-4000", cfg);
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        c.sweep.requestCount = 2;
+        c.sweep.sentLocalIds = {1000, 1001};
+        CHECK(c.om.submitRfq("k-c2", "FQ-C2", c.now));
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        CHECK(c.rfqCalls == 0);   // 旧连续 pair 未真实终态前不发新 pair
+        c.om.onOrderStatusChange(1000, true, 2, 2, 4000, true);
+        c.om.onOrderStatusChange(1001, false, 2, 2, 4010, true);
+        c.sweep.requestCount = 0;
+        c.sweep.sentLocalIds.clear();
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        CHECK(c.rfqCalls == 1 && c.lastRfqId == "FQ-C2");
+        CHECK(!c.events.empty() && c.events.back().first == RfqState::Quoted);
+    }
+
+    // 3) 通道未就绪：绝不以连续覆盖结清，保持排队；恢复后再覆盖
+    {
+        Ctx c("CFFEX.IO2606-C-4000", Harness::makeCfg(true, true));
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        c.chReady = false;
+        CHECK(c.om.submitRfq("k-c3", "FQ-C3", c.now));
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        CHECK(c.rfqCalls == 0 && c.om.pendingRfqCount() == 1 && c.events.empty());
+        c.chReady = true;
+        c.om.updateOrders(Harness::market(4000, 2, 4010, 2));
+        CHECK(!c.events.empty() && c.events.back().first == RfqState::CoveredByContinuous);
+    }
+
+    // 4) 非 CFFEX（SHFE）：不触发连续覆盖，走标准撤旧后发专用 RFQ pair 流程
+    {
+        Ctx c("SHFE.cu2701C70000", Harness::makeCfg(true, true));
+        c.om.updateOrders(Harness::market(1900, 2, 1910, 2));   // id=1000/1001
+        c.sweep.requestCount = 2;
+        c.sweep.sentLocalIds = {1000, 1001};
+        CHECK(c.om.submitRfq("k-shfe", "FQ-SH", c.now));
+        c.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(c.rfqCalls == 0);   // 先撤旧，未标记 CoveredByContinuous
+        for (const auto& ev : c.events)
+            CHECK(ev.first != RfqState::CoveredByContinuous);
+        c.om.onOrderStatusChange(1000, true, 2, 2, 1900, true);
+        c.om.onOrderStatusChange(1001, false, 2, 2, 1910, true);
+        c.sweep.requestCount = 0;
+        c.sweep.sentLocalIds.clear();
+        c.om.updateOrders(Harness::market(1900, 2, 1910, 2));
+        CHECK(c.rfqCalls == 1 && c.lastRfqId == "FQ-SH");
+    }
+}
+
 void testLateFillAlwaysAccounted()
 {
     std::printf("=== late fill on a terminal old leg remains accounted ===\n");
@@ -507,6 +620,7 @@ int main()
     testAlreadyPendingConvergesToCancelStuck();
     testRfqResponseArbitration();
     testRfqP41GatesAndBackoff();
+    testRfqCffexContinuousCoverage();
     testLateFillAlwaysAccounted();
     testQuoteSendFailureNoFallback();
 

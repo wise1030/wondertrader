@@ -33,7 +33,10 @@ enum class RfqState {
     BlockedByRisk,
     BlockedByRateLimit,
     Overflow,
-    Manual
+    Manual,
+    // v6.3: 由窗口内/在场连续报价满足的询价回应（CFFEX 不填 ForQuoteSysID、按合约时间窗认定）。
+    // 尾置新枚举值，不影响既有枚举数值；属终态，进入后转入有界 _completed 环，不滞留 _active。
+    CoveredByContinuous
 };
 
 inline const char* rfqStateName(RfqState s)
@@ -53,6 +56,7 @@ inline const char* rfqStateName(RfqState s)
         case RfqState::BlockedByRateLimit:return "BlockedByRateLimit";
         case RfqState::Overflow:          return "Overflow";
         case RfqState::Manual:            return "Manual";
+        case RfqState::CoveredByContinuous: return "CoveredByContinuous";
     }
     return "Unknown";
 }
@@ -69,6 +73,7 @@ inline bool isRfqTerminalState(RfqState s)
         case RfqState::BlockedByRateLimit:
         case RfqState::Overflow:
         case RfqState::Manual:
+        case RfqState::CoveredByContinuous:
             return true;
         default:
             return false;
@@ -111,6 +116,7 @@ public:
             _statsDay = tradingDay;
             _receivedTotal = _sentTotal = _onTimeTotal = 0;
             _expiredTotal = _rejectedTotal = _blockedTotal = 0;
+            _coveredTotal = 0;
         }
     }
 
@@ -224,9 +230,11 @@ public:
     uint64_t expiredTotal() const { return _expiredTotal; }
     uint64_t rejectedTotal() const { return _rejectedTotal; }
     uint64_t blockedTotal() const { return _blockedTotal; }
+    uint64_t coveredTotal() const { return _coveredTotal; }   // v6.3: 其中由连续报价窗口覆盖的笔数（已含在 sentTotal 内）
 
     /// 状态迁移；终态从活跃表移入全局 4096 环形完成表。
-    /// P4.1：进入 Quoted 或任意终态自动释放预算占用（恰好一次）；sentMs 仅在 Quoted 写入。
+    /// P4.1/v6.3：进入 Quoted 或任意终态自动释放预算占用（恰好一次）；
+    /// sentMs 仅在 Quoted / CoveredByContinuous（连续覆盖视为回应发出时刻）写入。
     void transition(const std::string& key, RfqState st, uint64_t nowMs, const char* reason = "")
     {
         auto it = _active.find(key);
@@ -249,7 +257,7 @@ public:
         const bool wasSent = (entry.sentMs != 0);
         entry.state = st;
         if (reason && reason[0] != '\0') entry.reason = reason;
-        if (st == RfqState::Quoted && entry.sentMs == 0) {
+        if ((st == RfqState::Quoted || st == RfqState::CoveredByContinuous) && entry.sentMs == 0) {
             entry.sentMs = nowMs;
         }
         if (st == RfqState::Acked && entry.ackedMs == 0)
@@ -266,6 +274,7 @@ public:
             if (st == RfqState::Rejected || st == RfqState::Unsupported) ++_rejectedTotal;
             if (st == RfqState::BlockedByRisk || st == RfqState::BlockedByRateLimit
                 || st == RfqState::Overflow) ++_blockedTotal;
+            if (st == RfqState::CoveredByContinuous) ++_coveredTotal;
             entry.doneMs = nowMs;
             pushCompleted(std::move(entry));
         } else {
@@ -325,6 +334,7 @@ private:
     uint32_t _statsDay = 0;
     uint64_t _receivedTotal = 0, _sentTotal = 0, _onTimeTotal = 0;
     uint64_t _expiredTotal = 0, _rejectedTotal = 0, _blockedTotal = 0;
+    uint64_t _coveredTotal = 0;
 };
 
 } // namespace wt_option

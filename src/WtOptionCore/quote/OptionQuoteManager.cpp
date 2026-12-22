@@ -11,10 +11,25 @@
 #include "WTSLogger.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 
 namespace wt_option {
+
+namespace {
+bool isCffexContractCode(const std::string& code)
+{
+    static const char kEx[] = "CFFEX";
+    const std::size_t dot = code.find('.');
+    const std::size_t len = (dot == std::string::npos) ? code.size() : dot;
+    if (len != 5) return false;
+    for (std::size_t i = 0; i < 5; ++i) {
+        if (std::toupper(static_cast<unsigned char>(code[i])) != kEx[i]) return false;
+    }
+    return true;
+}
+} // namespace
 
 OptionQuoteManager::OptionQuoteManager(const std::string& code, const Config& cfg)
     : m_code(code), m_cfg(cfg)
@@ -861,6 +876,44 @@ int32_t OptionQuoteManager::processRfqArbitration(const MultiMarket& desired,
     if (!bidValid || !askValid || now < m_rfqNextSendTime) {
         m_lastDesired = desired;
         return ttlTxns;   // 等待有效双边行情 / RFQ 独立退避结束，窗口到期按 Expired 处理
+    }
+
+    // 4b. v6.3 (CFFEX): 交易所不依据 ForQuoteSysID 而按询价后时间窗内是否对该合约报价认定（CTP 指南 p.45）。
+    // 若当前已有健康在场连续 pair（未在撤单/拒单处理中、未 presumedDead、价量满足义务），直接记
+    // CoveredByContinuous 终态结清——不撤换连续 pair、不发新单、不占每秒发送预算、立即进账本完成环。
+    // 若无合规连续 pair 在场，则落入第 5/6 步发送 ForQuoteSysID 留空的专用原生报价 pair，同样满足 CFFEX 窗口认定。
+    if (m_cfg.rfq_cffex_continuous_covers && isCffexContractCode(m_code) && m_currentPairKey != 0) {
+        auto pit = m_pairs.find(m_currentPairKey);
+        if (pit != m_pairs.end()) {
+            const PairState& ps = pit->second;
+            auto legHealthy = [](const std::vector<OrderState>& orders, uint32_t id) {
+                for (const auto& o : orders) {
+                    if (o.localid == id)
+                        return o.active && !o.presumedDead && !o.cancelPending && o.filled < o.qty;
+                }
+                return false;
+            };
+            const bool liveOk = !ps.bidTerminal && !ps.askTerminal
+                && !ps.cancelInFlight && !ps.cancelRetryPending && !ps.rejectPending
+                && legHealthy(m_bidOrders, ps.bidId) && legHealthy(m_askOrders, ps.askId)
+                && curBid.px() > 0 && curAsk.px() > 0 && curBid.sz() > 0 && curAsk.sz() > 0
+                && !hasActiveCloseOrder();
+            const bool spreadOk = m_cfg.rfq_max_spread <= 0.0
+                || (curAsk.px() - curBid.px()) <= m_cfg.rfq_max_spread + 1e-9;
+            const bool qtyOk = m_cfg.rfq_min_qty <= 0.0
+                || (curBid.sz() >= m_cfg.rfq_min_qty && curAsk.sz() >= m_cfg.rfq_min_qty);
+            if (liveOk && spreadOk && qtyOk) {
+                const uint32_t cBidId = ps.bidId, cAskId = ps.askId;
+                m_rfqQueue.pop_front();
+                m_lastDesired = desired;
+                notifyRfq(front.rfqKey, RfqState::CoveredByContinuous, cBidId, cAskId,
+                          "covered by live continuous quote (CFFEX window rule)");
+                WTSLogger::log_by_cat("om_quote", LL_INFO,
+                    "OQM: {} RFQ covered by live continuous pair key={} bidId={} askId={} (CFFEX window rule)",
+                    m_code, front.rfqKey, cBidId, cAskId);
+                return ttlTxns;
+            }
+        }
     }
 
     // 5. 旧连续 pair（或其他代次）未安全终态前，先撤旧等待，绝不叠加双 pair

@@ -19,6 +19,7 @@ export function rfqCommandLine(verb: RfqCommandVerb, rfqKey: string): string {
 const TERMINAL = new Set([
     'Filled', 'Canceled', 'Rejected', 'Expired', 'Unsupported',
     'BlockedByRisk', 'BlockedByRateLimit', 'Overflow', 'Manual',
+    'CoveredByContinuous',
 ]);
 
 export function isRfqTerminal(state: string): boolean {
@@ -59,6 +60,7 @@ const STATE_CLASS: Record<string, string> = {
     Quoted: 'bg-green-600 text-white',
     Acked: 'bg-green-600 text-white',
     Filled: 'bg-green-600 text-white',
+    CoveredByContinuous: 'bg-green-600 text-white',
     Canceled: 'bg-gray-400 text-white',
     Manual: 'bg-gray-500 text-white',
 };
