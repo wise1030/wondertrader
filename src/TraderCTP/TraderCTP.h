@@ -12,8 +12,10 @@
 #include <string>
 #include <queue>
 #include <stdint.h>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "../Includes/WTSTypes.h"
@@ -27,6 +29,8 @@
 #include "../Share/WtKVCache.hpp"
 
 USING_NS_WTP;
+
+class CtpMdRfqSession;
 
 class TraderCTP : public ITraderApi, public CThostFtdcTraderSpi
 {
@@ -56,6 +60,11 @@ private:
 	int authenticate();
 
 	int doLogin();
+
+	// v6.3: MD 询价订阅专用会话与统一询价上抛（TD/MD 共用 emitRfqInfo）
+	void startMdRfqSession();
+	void emitRfqInfo(const char* exchg, const char* instId, const char* sysId,
+		const char* tradingDay, const char* source);
 
 	//////////////////////////////////////////////////////////////////////////
 	//ITraderApi接口
@@ -302,5 +311,21 @@ protected:
 
 	std::unordered_map<std::string, QuoteState>	m_quoteStates;
 	std::unordered_map<uint32_t, std::vector<std::string>> m_quoteRefs;
+
+	// v6.3: CTP MD 询价订阅专用会话（默认关闭；独立于 TD SPI 与 ParserCTP，不走 Parser 路由）
+	bool					m_mdRfqEnabled = false;
+	std::vector<std::string>	m_mdRfqFronts;
+	std::string				m_mdRfqModule = "thostmduserapi_se";
+	std::vector<std::string>	m_mdRfqExchanges;
+	std::vector<std::string>	m_mdRfqProducts;
+	std::vector<std::string>	m_mdRfqInstruments;
+	bool					m_mdRfqOptionsOnly = false;
+	int						m_mdRfqBatchSize = 1000;
+	int						m_mdRfqBatchIntervalMs = 1000;
+	int						m_mdRfqPeriodicSec = 300;
+	std::unique_ptr<CtpMdRfqSession> m_mdRfqSession;
+
+	// v6.3: 豁免在 wire 上填写 ForQuoteSysID 的交易所（默认 CFFEX；CTP 指南 p.45）
+	std::unordered_set<std::string> m_rfqOmitForQuoteSysIdExchg{ "CFFEX" };
 };
 

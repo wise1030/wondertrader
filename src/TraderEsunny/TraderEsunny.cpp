@@ -1,4 +1,5 @@
 #include "TraderEsunny.h"
+#include "EsunnyRfqRules.h"
 
 #include "../Includes/WTSError.hpp"
 #include "../Includes/WTSContractInfo.hpp"
@@ -2266,31 +2267,44 @@ void TraderEsunny::OnRtnOffer(const DstarApiOfferField* pOffer)
 ///询价通知
 void TraderEsunny::OnRtnEnquiry(const DstarApiEnquiryField* pEnquiry)
 {
-	// P4.1 (B): Esunny 询价通知归一化为 WTSRfqInfo 上抛（EnquiryNo 为不透明字符串，严禁 strtoul）
+	// P4.1/v6.3: Esunny 询价经交易接口通知流 OnRtnEnquiry 下发（行情接口无此接口）。
+	// EnquiryNo 为 char[21] 不透明字符串（严禁 strtoul）；Direct 'N'(DSTAR_API_DIRECT_ALL) 归一化为 0=双边。
 	if (pEnquiry == NULL || m_Sink == NULL)
 		return;
 	const std::string enqId(pEnquiry->EnquiryNo, strnlen(pEnquiry->EnquiryNo, sizeof(pEnquiry->EnquiryNo)));
 	const std::string rawContract(pEnquiry->ContractNo, strnlen(pEnquiry->ContractNo, sizeof(pEnquiry->ContractNo)));
 	if (enqId.empty() || rawContract.empty())
 		return;
-	if (enqId.size() >= 64 || rawContract.size() >= 32) {
+	if (enqId.size() >= sizeof(wtp::WTSRfqInfo::rfqId) || rawContract.size() >= sizeof(wtp::WTSRfqInfo::stdCode)) {
 		write_log(m_Sink, LL_WARN, "[TraderEsunny] OnRtnEnquiry ignored: id/contract too long id={} code={}",
 			enqId.c_str(), rawContract.c_str());
 		return;
 	}
 
-	const std::string exchg = getExchangeOf(pEnquiry->ContractNo);
+	// DstarApiEnquiryField 无 ExchangeId 字段：必须命中合约快照交易所映射（与 makeOrderInfo 一致），
+	// 未命中时严禁拼接裸 fwCode 上抛（裸码无交易所前缀会导致 findOqmForCode 误路由/误标 Unsupported）。
+	const std::string exchg = getExchangeOf(rawContract.c_str());
+	if (exchg.empty()) {
+		write_log(m_Sink, LL_WARN, "[TraderEsunny] OnRtnEnquiry skipped: unknown exchange (contract snapshot not ready?) code={} id={}",
+			rawContract, enqId);
+		return;
+	}
+
 	const std::string fwCode = toFrameworkCode(rawContract.c_str(), exchg);
-	std::string stdCode = exchg.empty() ? fwCode : (exchg + "." + fwCode);
-	if (m_bdMgr != NULL && !exchg.empty()) {
+	std::string stdCode = exchg + "." + fwCode;
+	if (m_bdMgr != NULL) {
 		if (WTSContractInfo* c = m_bdMgr->getContract(fwCode.c_str(), exchg.c_str()))
 			stdCode = c->getFullCode();
+	}
+	if (stdCode.size() >= sizeof(wtp::WTSRfqInfo::stdCode)) {
+		write_log(m_Sink, LL_WARN, "[TraderEsunny] OnRtnEnquiry skipped: stdCode too long ({})", stdCode);
+		return;
 	}
 
 	wtp::WTSRfqInfo rfq{};
 	wt_strcpy(rfq.rfqId, enqId.c_str(), sizeof(rfq.rfqId) - 1);
 	wt_strcpy(rfq.stdCode, stdCode.c_str(), sizeof(rfq.stdCode) - 1);
-	rfq.direct = static_cast<int32_t>(pEnquiry->Direct);
+	rfq.direct = esunny_rfq::normalizeRfqDirect(pEnquiry->Direct);
 	rfq.exchTimeMs = 0;	// DstarApiEnquiryField 无时间字段
 	rfq.recvMs = static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
 	// channelId 留空由 TraderAdapter 填入自身通道 ID，保证适配器去重/路由一致

@@ -8,6 +8,8 @@
  * \brief 
  */
 #include "TraderCTP.h"
+#include "CtpMdRfqSession.h"
+#include "CtpRfqRules.h"
 
 #include "../Includes/WTSError.hpp"
 #include "../Includes/WTSContractInfo.hpp"
@@ -37,6 +39,33 @@ inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, cons
 
 	sink->handleTraderLog(ll, buffer);
 }
+
+namespace {
+// 支持 VT_String（逗号/分号分隔）或 VT_Array 的字符串列表参数读取
+std::vector<std::string> readListParam(WTSVariant* obj, const char* key)
+{
+	std::vector<std::string> out;
+	if (obj == NULL || !obj->has(key))
+		return out;
+	WTSVariant* v = obj->get(key);
+	if (v == NULL)
+		return out;
+	if (v->type() == WTSVariant::VT_String)
+		return ctp_rfq::splitList(v->asCString());
+	if (v->type() == WTSVariant::VT_Array)
+	{
+		for (uint32_t i = 0; i < v->size(); ++i)
+		{
+			WTSVariant* item = v->get(i);
+			if (item == NULL || item->type() != WTSVariant::VT_String)
+				continue;
+			std::vector<std::string> parts = ctp_rfq::splitList(item->asCString());
+			out.insert(out.end(), parts.begin(), parts.end());
+		}
+	}
+	return out;
+}
+} // namespace
 
 uint32_t strToTime(const char* strTime)
 {
@@ -91,6 +120,11 @@ TraderCTP::TraderCTP()
 
 TraderCTP::~TraderCTP()
 {
+	if (m_mdRfqSession)
+	{
+		m_mdRfqSession->stop();
+		m_mdRfqSession.reset();
+	}
 }
 
 bool TraderCTP::init(WTSVariant* params)
@@ -143,12 +177,44 @@ bool TraderCTP::init(WTSVariant* params)
 
 	m_bQuickStart = params->getBoolean("quick");
 
+	// v6.3: ForQuoteSysID 豁免交易所（默认 CFFEX；显式配置时整体替换，空字符串=不豁免任何交易所）
+	if (params->has("rfq_omit_forquotesysid_exchanges"))
+	{
+		m_rfqOmitForQuoteSysIdExchg = ctp_rfq::toUpperSet(
+			readListParam(params, "rfq_omit_forquotesysid_exchanges"));
+	}
+
+	// v6.3: MD 询价订阅专用会话（默认关闭；仅显式 md_rfq_enabled=true 时启用）
+	m_mdRfqEnabled = params->getBoolean("md_rfq_enabled");
+	m_mdRfqFronts = readListParam(params, "md_rfq_front");
+	m_mdRfqModule = params->getCString("md_rfq_module");
+	if (m_mdRfqModule.empty())
+		m_mdRfqModule = "thostmduserapi_se";
+	m_mdRfqExchanges = params->has("md_rfq_exchanges")
+		? ctp_rfq::parseUpperList(params->getCString("md_rfq_exchanges"))
+		: ctp_rfq::parseUpperList("DCE,CZCE");
+	if (m_mdRfqExchanges.empty())
+		m_mdRfqExchanges = ctp_rfq::parseUpperList("DCE,CZCE");
+	m_mdRfqProducts = readListParam(params, "md_rfq_products");
+	m_mdRfqInstruments = ctp_rfq::normalizeExplicitInstruments(readListParam(params, "md_rfq_instruments"));
+	m_mdRfqOptionsOnly = params->getBoolean("md_rfq_options_only");
+	m_mdRfqBatchSize = params->has("md_rfq_batch_size") ? (int)params->getInt32("md_rfq_batch_size") : 1000;
+	m_mdRfqBatchIntervalMs = params->has("md_rfq_batch_interval_ms") ? (int)params->getInt32("md_rfq_batch_interval_ms") : 1000;
+	m_mdRfqPeriodicSec = params->has("md_rfq_periodic_sec") ? (int)params->getInt32("md_rfq_periodic_sec") : 300;
+
 	return true;
 }
 
 void TraderCTP::release()
 {
 	m_bStopped = true;
+
+	// 先停独立 MD 询价会话（join 订阅线程并 Release MD API），再释放 TD API
+	if (m_mdRfqSession)
+	{
+		m_mdRfqSession->stop();
+		m_mdRfqSession.reset();
+	}
 
 	if (m_pUserAPI)
 	{
@@ -250,6 +316,78 @@ void TraderCTP::connect()
 					queryPositions();
 			}
 		}));
+	}
+
+	// v6.3: MD 询价订阅会话（默认关闭；初始化失败不影响 TD 交易链路）
+	startMdRfqSession();
+}
+
+void TraderCTP::startMdRfqSession()
+{
+	if (!m_mdRfqEnabled || m_mdRfqSession != NULL)
+		return;
+
+	CtpMdRfqSessionConfig cfg;
+	cfg.fronts = m_mdRfqFronts;
+	cfg.broker = m_strBroker;
+	cfg.user = m_strUser;
+	cfg.pass = m_strPass;
+	// 独立 .con 流目录，避免与 ParserCTP 的 CTPMDFlow 流文件冲突
+	cfg.flowDir = StrUtil::standardisePath(m_strFlowDir + "md_rfq/");
+	cfg.binDir = getBinDir();
+	cfg.module = m_mdRfqModule;
+	cfg.exchanges = m_mdRfqExchanges;
+	cfg.products = m_mdRfqProducts;
+	cfg.explicitInstruments = m_mdRfqInstruments;
+	cfg.optionsOnly = m_mdRfqOptionsOnly;
+	cfg.batchSize = m_mdRfqBatchSize;
+	cfg.batchIntervalMs = m_mdRfqBatchIntervalMs;
+	cfg.periodicResubscribeSec = m_mdRfqPeriodicSec;
+
+	cfg.listContracts = [this](const std::string& exchg, uint32_t tradingDay) {
+		std::vector<CtpMdRfqInstrument> out;
+		if (m_bdMgr == NULL)
+			return out;
+		WTSArray* ay = m_bdMgr->getContracts(exchg.c_str(), tradingDay);
+		if (ay != NULL)
+		{
+			WTSArray::Iterator it = ay->begin();
+			for (; it != ay->end(); ++it)
+			{
+				WTSContractInfo* c = STATIC_CONVERT(*it, WTSContractInfo*);
+				if (c == NULL)
+					continue;
+				CtpMdRfqInstrument item;
+				item.nativeCode = c->getCode();
+				item.exchg = c->getExchg();
+				item.product = c->getProduct();
+				item.isOption = (c->getCommInfo() != NULL && c->getCommInfo()->isOption());
+				out.push_back(std::move(item));
+			}
+			ay->release();
+		}
+		return out;
+	};
+	cfg.onRfq = [this](const std::string& exchg, const std::string& instId,
+		const std::string& sysId, const std::string& tradingDay) {
+		emitRfqInfo(exchg.c_str(), instId.c_str(), sysId.c_str(), tradingDay.c_str(), "MD-RFQ");
+	};
+	cfg.log = [this](WTSLogLevel ll, const std::string& msg) {
+		write_log(m_sink, ll, "{}", msg);
+	};
+
+	std::unique_ptr<CtpMdRfqSession> session(new CtpMdRfqSession(cfg));
+	if (session->init())
+	{
+		session->start();
+		m_mdRfqSession = std::move(session);
+		write_log(m_sink, LL_INFO, "[TraderCTP] MD RFQ subscription session started (fronts={}, exchanges={})",
+			cfg.fronts.size(), cfg.exchanges.size());
+	}
+	else
+	{
+		session->stop();
+		write_log(m_sink, LL_WARN, "[TraderCTP] MD RFQ session init failed — TD trading path unaffected");
 	}
 }
 
@@ -483,7 +621,7 @@ int TraderCTP::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 
 int TraderCTP::quoteInsertRfq(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* rfqId)
 {
-	// P3: RFQ 回应必须携带合法 ForQuoteSysID（TThostFtdcOrderSysIDType[21]），严禁退化为普通报价
+	// P3/v6.3: rfqId 关联令牌必须合法（<=20 字符，与 ForQuoteSysID 域宽一致）；是否写入 wire 由交易所规则决定
 	if (rfqId == NULL || rfqId[0] == '\0' || strnlen(rfqId, sizeof(CThostFtdcInputQuoteField::ForQuoteSysID)) >= sizeof(CThostFtdcInputQuoteField::ForQuoteSysID))
 	{
 		write_log(m_sink, LL_ERROR, "[TraderCTP] RFQ quote rejected: empty or oversized ForQuoteSysID");
@@ -542,6 +680,23 @@ int TraderCTP::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, c
 		quoteCt = bidEntrust->getContractInfo();
 	if (quoteCt == NULL)
 		return -1;
+	if (nativeExchg.empty() && quoteCt->getExchg() != NULL)
+		nativeExchg = quoteCt->getExchg();
+
+	// v6.3 (CTP 指南 p.45): DCE/CZCE 应填 ForQuoteSysID；CFFEX 不填（按询价后时间窗内是否对该合约报价认定）。
+	// rfqId 作为内部关联令牌仍需非空，但在豁免交易所不写入 req.ForQuoteSysID，也不记入回声比对 state.rfqId。
+	const bool isRfqCall = (rfqId != NULL && rfqId[0] != '\0');
+	const std::string wireSysId = isRfqCall
+		? ctp_rfq::wireForQuoteSysId(nativeExchg, rfqId, m_rfqOmitForQuoteSysIdExchg,
+			sizeof(CThostFtdcInputQuoteField::ForQuoteSysID))
+		: std::string();
+	const bool fillForQuoteSysId = !wireSysId.empty();
+	if (isRfqCall && !fillForQuoteSysId)
+	{
+		write_log(m_sink, LL_INFO,
+			"[TraderCTP] RFQ exchange {} omits ForQuoteSysID on wire (internal rfqId={})",
+			nativeExchg, rfqId);
+	}
 
 	wt_strcpy(req.InstrumentID, nativeCode.c_str());
 	wt_strcpy(req.ExchangeID, nativeExchg.c_str());
@@ -572,8 +727,8 @@ int TraderCTP::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, c
 	req.AskVolume = (int)askEntrust->getVolume();
 	req.AskOffsetFlag = wrapOffsetType(askEntrust->getOffsetType());
 	req.AskHedgeFlag = THOST_FTDC_HF_Speculation;
-	if (rfqId != NULL && rfqId[0] != '\0')
-		wt_strcpy(req.ForQuoteSysID, rfqId, sizeof(req.ForQuoteSysID) - 1);	// P3: 询价回应标识
+	if (fillForQuoteSysId)
+		wt_strcpy(req.ForQuoteSysID, wireSysId.c_str(), sizeof(req.ForQuoteSysID) - 1);	// P3/v6.3: 询价回应标识（按交易所规则填写）
 
 	QuoteState state;
 	state.quoteRef = quoteRef;
@@ -590,8 +745,8 @@ int TraderCTP::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, c
 	state.bid.price = bidEntrust->getPrice();
 	state.bid.qty = bidEntrust->getVolume();
 	state.bid.userTag = bidEntrust->getUserTag();
-	if (rfqId != NULL && rfqId[0] != '\0')
-		state.rfqId = rfqId;	// P4.1: 记录回应询价号用于回声核验
+	if (fillForQuoteSysId)
+		state.rfqId = wireSysId;	// P4.1: 仅当 wire 实际发送 ForQuoteSysID 时记录用于回声核验
 	state.ask.contract = quoteCt;
 	state.ask.direction = askEntrust->getDirection();
 	state.ask.offset = askEntrust->getOffsetType();
@@ -1125,22 +1280,48 @@ void TraderCTP::OnRtnQuote(CThostFtdcQuoteField *pQuote)
 
 void TraderCTP::OnRtnForQuoteRsp(CThostFtdcForQuoteRspField *pForQuoteRsp)
 {
-	// P4.1: CTP TD 直推询价通知 → WTSRfqInfo（柜台 TD 下发时生效；若仅 MD 下发则依赖后续 MD 路由结论）
-	if (pForQuoteRsp == NULL || m_sink == NULL)
+	// SHFE/CFFEX 做市商 TD 免订阅直推（CTP 指南 p.27/p.44）；DCE/CZCE 走 MD 会话
+	if (pForQuoteRsp == NULL)
 		return;
-	const std::string sysId(pForQuoteRsp->ForQuoteSysID,
-		strnlen(pForQuoteRsp->ForQuoteSysID, sizeof(pForQuoteRsp->ForQuoteSysID)));
-	const std::string rawCode(pForQuoteRsp->InstrumentID,
-		strnlen(pForQuoteRsp->InstrumentID, sizeof(pForQuoteRsp->InstrumentID)));
-	const std::string exchg(pForQuoteRsp->ExchangeID,
-		strnlen(pForQuoteRsp->ExchangeID, sizeof(pForQuoteRsp->ExchangeID)));
-	if (sysId.empty() || rawCode.empty() || sysId.size() >= 64 || rawCode.size() >= 32)
+	emitRfqInfo(pForQuoteRsp->ExchangeID, pForQuoteRsp->InstrumentID,
+		pForQuoteRsp->ForQuoteSysID, pForQuoteRsp->TradingDay, "TD");
+}
+
+void TraderCTP::emitRfqInfo(const char* exchgRaw, const char* instRaw, const char* sysIdRaw,
+	const char* tradingDay, const char* source)
+{
+	if (m_sink == NULL)
 		return;
 
-	std::string stdCode = exchg.empty() ? rawCode : (exchg + "." + rawCode);
-	if (m_bdMgr != NULL && !exchg.empty()) {
+	const std::string sysId(sysIdRaw ? sysIdRaw : "", sysIdRaw ? strnlen(sysIdRaw, 64) : 0);
+	const std::string rawCode(instRaw ? instRaw : "", instRaw ? strnlen(instRaw, 64) : 0);
+	const std::string exchg(exchgRaw ? exchgRaw : "", exchgRaw ? strnlen(exchgRaw, 32) : 0);
+	if (sysId.empty() || rawCode.empty() || sysId.size() >= sizeof(wtp::WTSRfqInfo::rfqId)
+		|| rawCode.size() >= sizeof(wtp::WTSRfqInfo::stdCode))
+		return;
+
+	// 统一经基础数据映射为框架标准全码；缺失交易所且基础数据查不到时拒绝裸码上抛
+	std::string stdCode;
+	if (m_bdMgr != NULL)
+	{
 		if (WTSContractInfo* c = m_bdMgr->getContract(rawCode.c_str(), exchg.c_str()))
 			stdCode = c->getFullCode();
+	}
+	if (stdCode.empty())
+	{
+		if (exchg.empty())
+		{
+			write_log(m_sink, LL_WARN, "[TraderCTP] {} RFQ skipped: unknown exchange for code={} id={}",
+				source ? source : "CTP", rawCode, sysId);
+			return;
+		}
+		stdCode = exchg + "." + rawCode;
+	}
+	if (stdCode.size() >= sizeof(wtp::WTSRfqInfo::stdCode))
+	{
+		write_log(m_sink, LL_WARN, "[TraderCTP] {} RFQ skipped: stdCode too long ({})",
+			source ? source : "CTP", stdCode);
+		return;
 	}
 
 	wtp::WTSRfqInfo rfq{};
@@ -1150,8 +1331,8 @@ void TraderCTP::OnRtnForQuoteRsp(CThostFtdcForQuoteRspField *pForQuoteRsp)
 	rfq.exchTimeMs = 0;
 	rfq.recvMs = static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
 
-	write_log(m_sink, LL_INFO, "[TraderCTP] TD OnRtnForQuoteRsp id={} code={} day={}",
-		rfq.rfqId, rfq.stdCode, pForQuoteRsp->TradingDay);
+	write_log(m_sink, LL_INFO, "[TraderCTP] {} OnRtnForQuoteRsp id={} code={} day={}",
+		source ? source : "CTP", rfq.rfqId, rfq.stdCode, tradingDay ? tradingDay : "");
 	m_sink->onRtnRfq(&rfq);
 }
 

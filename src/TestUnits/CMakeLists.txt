@@ -51,6 +51,12 @@ LINK_DIRECTORIES(${LNKS})
 ADD_EXECUTABLE(TestUnits ${SRCS})
 # P1.1: SDK 无关的 Esunny 报价状态机，供 test_quote_gateway_decoupling 做真实插件集成测试
 TARGET_SOURCES(TestUnits PRIVATE ../TraderEsunny/EsunnyQuoteState.cpp)
+# v6.3: CTP MD 询价会话（生产经 DLLHelper 动态加载；单测注入 Fake CThostFtdcMdApi 离线驱动）
+TARGET_SOURCES(TestUnits PRIVATE ../TraderCTP/CtpMdRfqSession.cpp)
+TARGET_INCLUDE_DIRECTORIES(TestUnits PRIVATE ../TraderCTP ../TraderEsunny)
+IF(GNUCC)
+    TARGET_LINK_LIBRARIES(TestUnits ${CMAKE_DL_LIBS})
+ENDIF()
 TARGET_LINK_LIBRARIES(TestUnits ${LIBS})
 
 # ---------------------------------------------------------------------------
