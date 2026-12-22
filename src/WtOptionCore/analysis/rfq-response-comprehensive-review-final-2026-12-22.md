@@ -204,3 +204,31 @@ onPushOrder 剩余量单源记账 / onPushTrade 成交 / 撤单 AlreadyPending �
 
 - **底层报价状态机与柜台归一化（P1.1 / P0 修正 / P2）已经具备生产级地基**；
 - **RFQ 回应在代码侧尚不具备开启条件**：须先完成 **A 组 P4.1 修复包（F1–F8 + 回归单测）**，再完成 **B 组真实网关接收与回声核验**，经 **C 组同批部署治理** 后，方可在 **D 组 P5 授权窗口与券商权限确认** 下按“先连续 `quote`、后 RFQ 自动回应”顺序灰度。
+
+---
+
+## 8. 修复落实记录（2026-12-22）
+
+> 本节记录按本报告 A/B/C 组执行修复的结果；D 组与外部实测/远程发布项仍保持未完成状态。生产配置仍为 `buy_sell` 且 `enable_rfq_response` 默认 `false`。
+
+### （1）A 组 P4.1 修复包（F1–F8）——已完成代码与单测
+- **F1 UAF**：`handleRfqCommand` 在任何 `transition`/`ignoreRfq` 前将 `entryCode/prevState/entryRecvMs` 拷入局部作用域，迁移后不再解引用 `RfqEntry*`；
+- **F2 预算守恒与语义**：切换中预算计数改由 `OptionRfqLedger` 内部 `budgetCharged` 标记与 `_chargedCount` 单源维护（`chargeBudget`/`releaseBudget`/`transition` 幂等），`Quoted` 与终态自动释放切换槽位（留场不占切换预算）；人工 `RFQRESPOND` 已扣不重复加、`RFQIGNORE` 不再手动自减；`resetRfqSessionState()` 在 worker `on_session(begin)` 与 `on_channel(false)` 中重置预算与速率窗口，并同步清空 OQM 待回应队列（`resetRfqPending` 通知账本终态）；
+- **F3 最小留存时长**：新增 `rfq_min_hold_ms`（默认 3000ms，Schema 注册，`>= window` 自动收敛并告警）；`minHoldMs` 内除风控硬触发外不因连续目标 `!same` 撤单，`window_ms` 仅作最晚发送窗口；
+- **F4 `sentMs` 口径**：`sentMs` 仅在 `Quoted` 写入；指标拆分 `responseRate`（回应率）与 `onTimeRate`（按时率，前端面板与 `types.ts` 同步），全部计数改用账本当日单调累计（`rollDay` 按交易日重置），不再受 4096 完成环覆盖影响；
+- **F5 失败解耦与分类**：移除 RFQ 路径对 `noteSendFailure` 的调用，改 `m_rfqNextSendTime` 独立退避；新增 `m_rfqChannelReady` 门禁，通道未就绪保持队列等待或过期，不误标 `Unsupported`；全局每秒发送预算改由 `m_rfqSendBudget` 在真正发单前检查（预算不足留队下拍重试，不丢弃）；
+- **F6 OQM 统一接线**：新增 `OptionTradingGrid::setRfqHooks` + `applyRfqHooks`，接入期权/期货 OQM 创建点与 `rewireOqmSenders()`，覆盖现有、后续新建及热重接的所有 OQM；
+- **F7 成交量单调**：`EsunnyQuoteState::onOffer` 买卖累计成交量改 `std::max`；
+- **F8 义务参数**：新增 `rfq_max_spread`、`rfq_min_qty` 配置键（Schema + Loader + 加载校验），不满足义务的回应判 `BlockedByRisk` 绝不发出。
+
+### （2）B 组真实网关接收与回声——代码侧已完成，TD/MD 实测路由仍待 P5
+- **Esunny 接收**：`OnRtnEnquiry` 实现并上抛 `WTSRfqInfo`（`EnquiryNo` 字符串原样、`ContractNo→stdCode`、`Direct`、`recvMs`）；
+- **CTP TD 直推接收**：实现 `TraderCTP::OnRtnForQuoteRsp` 覆写并上抛 `WTSRfqInfo`（柜台 TD 下发时直接生效）；若仅 MD 下发，跨通道 MD 路由仍需按交易时段对比结论实施（**未擅自启用 MD 订阅**）；
+- **回声一致性核验**：`QuoteState`（CTP）与 `QuotePair`（Esunny）记录发送的 `rfqId`，在 `OnRtnQuote` 比对 `ForQuoteSysID`、在 `handleQuoteOffer` 比对 `EnquiryNo`——不一致输出 `LL_ERROR` 硬错误日志，保持真实订单跟踪、不伪造终态。
+
+### （3）C 组工程治理——代码侧完成，远程操作待发布窗口
+- `UiBridge::translateCommand` 新增 `rfq_respond` / `rfq_ignore` JSON 分支（使 `ack.cmdSeq` 可精确关联），带逗号/换行/长度注入防护；裸 CSV 保持兼容；
+- **未执行**：远程同批部署与远程非活动旧 `Trader*.so` 隔离（留待下次发布窗口执行）。
+
+### （4）D 组 P5——仍待外部条件（未实施）
+独立测试账号/券商授权维护窗口、券商做市报价权限与席位书面确认、实盘 `riskmon`/RFQ 限流/最小留存时长标定、步骤 B 最小报价实测与分步灰度。
