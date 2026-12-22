@@ -1,7 +1,7 @@
 # WtOptionCore 原生报价（CTP / Esunny）与询价回应（RFQ）全链路设计方案
 
 - **日期**：2026-12-21
-- **版本**：**v6.2（生产语义深入复核修订版）**
+- **版本**：**v6.3（2026-12-22 官方 SDK 头文件与《CTP客户端开发指南》勘误版；§0.7 为最新权威口径）**
 - **状态**：**P0 工具与 P1 已合并 `master`（`8d36f540`）并部署（`20261221_152816_ef7e16cb`）；复审确认 P1.1 阻断项（须先于 P2 完成）与 P0 实测前待修项，P2–P5 待实施**（详见 **§0.6、§9** 与优化方案）
 - **评审准绳**：**以实际生产业务目标与实盘柜台语义为准，严禁为适配 SimNow 仿真环境而放松业务逻辑**；丢终态/回报延迟时必须保守冻结，不自动查询、不自动解冻、不合成终态、不超时丢弃
 - **生产原则**：在目标柜台开通 quote 权限并完成授权 Probe 验证前，生产配置**始终保持 `buy_sell`**、`enable_rfq_response: false`；`maxLossPerDay=500000` 等风控参数不随本方案调整；`m_cancelStuck` 保持保守冻结
@@ -88,6 +88,90 @@
 | 10 | **`QuoteEvent` 单 `kind` 无法表达双动作，`sink->on_order` 丢错误标记** | `EsunnyQuoteState.h:71-76` 单枚举无法同时“推终态 + 报 `CancelRejected`”；`TraderAdapter.cpp:2646` 丢弃 `hasError/stateMsg` | P2 扩展 `QuoteEvent` 携带 `pushTerminal + cancelRejectType`；明确异常终态向 OQM 传递错误/告警的唯一入口，避免双终态路径 |
 | 11 | **AEP `isControl` 无界绕过与 RFQ 防风暴冲突** | `OptionAsyncEventProcessor.cpp:312-342` 控制事件绕过 `kMaxTraderQueue` 进入无界 `std::vector` | `AsyncEvent::Rfq` **不直接复用无界 `isControl`**，定义独立有界队列 + 溢出审计/告警策略 |
 | 12 | **发布 SOP 与 ABI 同批红线冲突，远程旧插件未隔离** | `docs/OPTION_OPS_MANUAL.md:158-180` 仅晋升 `libWtOptionCore.so`，而 `WtCore` 静态内嵌于 `WtRunner`；远程仍有 5 月/7 月/9 月旧 `Trader*.so`；`check_abi_headers.py` 不覆盖 `.hpp`/`WtCore` | 列入**工程治理**：更新 SOP 与 `deploy-futu.sh`，同批部署 `WtRunner/WtUftRunner` 与活动插件；备份后隔离非活动旧 `Trader*.so`；补 `nm -DC` vtable 抽查与 harness 重编门禁 |
+
+### 0.7 v6.2 → v6.3 官方 SDK 头文件与开发指南勘误（2026-12-22）
+
+> 本节依据仓库内**官方 SDK 头文件原文注释（GBK 解码）**与**上期所官方《CTP客户端开发指南 V3.5-中文.pdf》**（`src/WtQuoteProbe/`）直接核验得出。**凡早期版本中“CTP 询价 TD/MD 路由待实测二选一”“`ForQuoteSysID` 一律必填”“存量连续报价一律不能算 RFQ 回应”等表述与 §0.7 冲突的，一律以 §0.7 为准。**
+
+#### （1）CTP 询价下发通道：按交易所分流，不是二选一
+
+官方《CTP客户端开发指南 V3.5》p.27 §4.1.6「订阅和接收询价」原文：
+
+- **上期所（SHFE）& 中金所（CFFEX）**：**询价流通过交易接口（TD）传输**。“做市商接收询价**不需要订阅**，因为服务端在做市商登录交易接口时对其账号进行身份验证，并根据其在交易所的权限，发送对应合约的询价。”p.44 §4.2.10 补充：“交易接口中有做市商权限的账号在登录系统之后会自动接收到投资者的询价……接收询价的函数是 `OnRtnForQuoteRsp`。”
+- **大商所（DCE）& 郑商所（CZCE）**：**询价流通过行情接口（MD）传输**。“投资者仍是通过交易接口进行询价。而做市商则**必须先订阅投资者询价**，服务端才会转发询价流。”订阅接口为 MD `SubscribeForQuoteRsp` / `UnSubscribeForQuoteRsp`，回调为 MD `OnRtnForQuoteRsp`。
+
+头文件交叉佐证（`src/API/CTP6.3.15/`）：
+
+- `ThostFtdcTraderApi.h:305`：`OnRtnForQuoteRsp`（注释 `///询价通知`）；TD 侧**没有** `SubscribeForQuoteRsp`。
+- `ThostFtdcMdApi.h:74,144,150`：MD 侧 `OnRtnForQuoteRsp`、`SubscribeForQuoteRsp`（`///订阅询价`）、`UnSubscribeForQuoteRsp`。
+- `ThostFtdcUserApiStruct.h:4026`：`CThostFtdcForQuoteRspField`（注释 `///发给做市商的询价请求`），字段为 `TradingDay / InstrumentID / ForQuoteSysID / ForQuoteTime / ActionDay / ExchangeID`（无方向字段，双边回应 `direct=0`）。
+- **切勿混用** `ReqQryForQuote`/`OnRspQryForQuote`（`ThostFtdcUserApiStruct.h:3475,3527`）：其返回 `CThostFtdcForQuoteField`（含 `InvestorID`、`ForQuoteRef`、`ForQuoteStatus`=`FQST_*`），查的是**本投资者自己发出的询价记录**，不是发给做市商的询价。
+
+#### （2）`ForQuoteSysID` 与 CFFEX 义务认定分交易所规则（PDF p.45 原文）
+
+> “自 v6.3.6 版本开始，报价的接口新增 `ForQuoteSysID`；**接入大商所和郑商所**的做市商进行报价时应将收到的询价请求（`OnRtnForQuoteRsp`）中的询价编号（`ForQuoteSysID`）填入报价域中；交易所将依据该字段对做市商的报价义务完成率进行统计。**注意：接入中金所的做市商不需要填入此字段**。中金所判定做市商报价/应价义务完成率的规则是，在交易所发送投资者询价请求给做市商之后一段时间内（交易所指定，比如 1 分钟内）做市商是否对该合约进行报价，如果有则记为完成义务，如果没有则记为没有完成义务。”
+
+由此修正 v6.2 两条统一假设：
+
+1. **`ForQuoteSysID` 不再一刀切填写**：`DCE`、`CZCE` **必须填**；`CFFEX` **不填**（wire 上 `req.ForQuoteSysID` 留空）；其余交易所（`SHFE`/`INE`/`GFEX`）默认填（CTP v6.3.6 仅点名 CFFEX 豁免），可用网关参数 `rfq_omit_forquotesysid_exchanges` 覆盖调整（`TraderCTP` 参数，非 OQM 参数）。
+2. **CFFEX 窗口内连续报价可满足义务**：CFFEX 认定义务的粒度是「合约 + 询价后规定时间窗内是否发生报价」，不要求绑定 `ForQuoteSysID`。因此：
+   - 若 CFFEX 合约当前已有**健康在场连续 pair**（双腿活跃、未在撤单/拒单处理、未 `presumedDead`、价量满足 `rfq_max_spread`/`rfq_min_qty`、通道就绪、无风控拦截、无 CloseOnly 活动），OQM 直接以尾置终态 **`CoveredByContinuous`** 结清该笔 RFQ（保留连续 pair 的 `bidId/askId` 供审计，**不撤换连续 pair、不发新单、不占每秒发送预算**；账本写入 `sentMs`、计入 `sentTotal`/`onTimeTotal`、自动释放切换预算，并立即进入有界 `_completed` 完成环，不滞留 `_active`）；
+   - 若无合规连续 pair 在场（或配置 `rfq_cffex_continuous_covers: false` 关闭覆盖），OQM 回落发送**专用原生报价 pair**（`quoteInsertRfq`，wire 上 `ForQuoteSysID` 为空）——该报价动作同样发生在询价后窗口内，满足 CFFEX 认定；
+   - `TraderAdapter` 的 pair 归因按 `QuoteRef`/`userTag`/本地 ID，不依赖 `OnRtnQuote.ForQuoteSysID`，故 CFFEX wire 留空不影响订单跟踪；CTP 网关 `state.rfqId` 仅在 wire 实际填了 `ForQuoteSysID` 时记录，避免无意义的回声告警。
+3. **报价回报与子单本地号差异（PDF p.45，运维/实现注意）**：
+   - **DCE 期货报价、CFFEX 期权报价**只保证收到**第一笔 `OnRtnQuote`（状态“未成交”）**，后续状态不再更新 → 必须继续以子单 `OnRtnOrder` 为主要状态/成交依据（本框架现状即如此，不得改为依赖 `OnRtnQuote` 推断后续成交/撤单）；
+   - 双边报价的子单 `OrderLocalID` 在 **CZCE 和 CFFEX 相同**、在 **DCE 不同** → 归属必须依赖 `userTag`/`Reference` 与本地 ID 映射，不得跨腿假定 `OrderLocalID` 唯一（现状符合）。
+   - 另注（PDF p.44）：中金所股指期权业务规则上投资者询价间隔不低于 60s（60s 内交易所只接收不处理），做市商侧仍按本框架 `rfq_response_window_ms` 尽快回应。
+
+#### （3）Esunny 询价实现机制核验
+
+- **下发通道：交易接口（TD）通知流，非行情接口**：`OnRtnEnquiry` 仅声明于 `IDstarTradeSpi`（`src/API/API_V1.0.1.19/DstarTradeApi.h:122`，注释 `///询价通知`）；行情接口 `DstarQuoteApi.h` 全部回调只有 `OnApiReady/OnDisconnect/OnError/OnRspCommodity/OnRspContract/OnRtnQuote`，**没有任何询价接口**。
+- **服务端主动推送、无需按合约订阅**：
+  - 与 `OnRtnOrder`、`OnRtnMatch` 一样走 TCP 通知流（Notice Stream）；
+  - `SetSubscribeStartId`（`DstarTradeApi.h:174`）：`-1`=从最新开始订阅、`0`=从头、`>0`=指定流号；生产 `TraderEsunny.cpp:1172` 在 `Init` 前调用 `SetSubscribeStartId(-1)`，**从最新开始、不重放历史询价**（避免启动时拉入开盘前已过期询价）；
+  - `SetRealTimeDataFilter` 仅 `0=不过滤任何数据` / `-1=过滤所有实时数据`（`DstarTradeApiDataType.h:92-96`）；生产 `TraderEsunny` 未调用，默认 `0` 不过滤，**询价通知不会被行情/数据过滤器屏蔽**。
+- **载荷字段与回应**（`DstarTradeApiStruct.h` `DstarApiEnquiryField`）：
+  - `ContractNo`（合约编号，**载荷不带 `ExchangeId`**）、`Direct`（`DstarApiDirectType`）、`EnquiryNo`（`DstarApiSystemNoType = char[21]`，不透明系统字符串，可能含前导零，严禁 `strtoul`）；
+  - `Direct` 取值（`DstarTradeApiDataType.h:163-165`）：`'B'` 买方向、`'S'` 卖方向、**`'N'`（`DSTAR_API_DIRECT_ALL`）全部/双边**；
+  - 回应报价在 `ReqOfferInsertNew`（`DstarApiReqOfferInsertNewField`）填写 `EnquiryNo` 字符串；连续报价该字段保持空串 `""`（不是 `"0"`）。`ReqOfferInsertNew` 才有 `BuyOrderQty/SellOrderQty/ReplaceId`，继续使用它正确。
+  - `DstarTradeApiError.h` 中 `10000049~10000052`（如 `10000050 不满足询价间隔`、`10000052 场上有合理报价，不能询价`）混含**投资者发起询价侧**语义，做市商回应侧不硬编码拦截错误码。
+
+#### （4）v6.3 代码落实与配置键汇总
+
+| 修正点 | 落实位置 | 行为 |
+|---|---|---|
+| CTP TD 接收（SHFE/CFFEX） | `TraderCTP::OnRtnForQuoteRsp` → `emitRfqInfo(..., "TD")` | 免订阅直推，统一解析 `stdCode`、上抛 `m_sink->onRtnRfq` |
+| CTP MD 接收（DCE/CZCE，需 `SubscribeForQuoteRsp`） | 新增 `CtpMdRfqSession`（`src/TraderCTP/CtpMdRfqSession.h/.cpp`）+ `TraderCTP::startMdRfqSession` | **不走 `ParserCTP`/`IParserSpi` 跨模块路由**（避免改动 `IParserSpi`/`IParserStub` vtable 及多 parser→trader 映射歧义）；在 `TraderCTP` 内建立**独立 `CThostFtdcMdApi` 会话**（独立 SPI 类避免与 `CThostFtdcTraderSpi` 同名回调冲突；独立 `md_rfq/` 流目录避免 `.con` 冲突），订阅后经**同一 `emitRfqInfo` 与同一 `m_sink->onRtnRfq`** 进入 `TraderAdapter`（与 TD 天然按 `channelId|day|stdCode|rfqId` 去重，且直接复用 HFT `TraderAdapter → on_rfq` 链路）。默认关闭，不影响 `buy_sell` 生产。 |
+| MD 订阅范围/流控/重连 | `CtpMdRfqSession` + `CtpRfqRules.h` | 默认交易所 `DCE,CZCE`；支持 `md_rfq_products` 品种过滤、`md_rfq_options_only`、`md_rfq_instruments` 显式合约列表（非空时优先于交易所枚举）；默认 1000 合约/批、1 批/秒、流控返回非 0 重试 3 次；重连登录后按新 epoch 自动重订阅；基础数据未就绪空列表延迟重试；默认每 300s 周期重订阅覆盖盘中新上市合约；`stop()` 幂等、CV 即时唤醒、先 `RegisterSpi(nullptr)` 后 `Release()` 且在锁外执行。 |
+| `ForQuoteSysID` 按交易所规则 | `TraderCTP::quoteInsertRfq` / `quoteInsertImpl` / `ctp_rfq::wireForQuoteSysId` | DCE/CZCE 填、CFFEX 默认豁免不填；`rfq_omit_forquotesysid_exchanges` 参数可整体覆盖默认豁免集（默认 `"CFFEX"`） |
+| Esunny `'N'` 与未知交易所保护 | `EsunnyRfqRules.h` + `TraderEsunny::OnRtnEnquiry` | `Direct`：`'B'→66('B')`、`'S'→83('S')`（与 `WTSRfqInfo` 及前端 `rfqDirectLabel` 一致）、**`'N'`/未知→`0`**；交易所未知（合约快照未命中）时 `LL_WARN` 并**跳过，不拼裸码**；命中后 `stdCode` 优先取 `m_bdMgr->getContract(...)->getFullCode()`，否则 `exchg + "." + fwCode`（与 `makeOrderInfo` 映射路径一致） |
+| CFFEX 连续覆盖状态 | `OptionRfqLedger.h`（`RfqState::CoveredByContinuous` 尾置）、`OptionQuoteManager`、`rfqShared.ts` | 新枚举尾置不改既有值；前端终态集合与绿色徽标已同步，`tsc -b`/vitest 覆盖 |
+
+**新增网关 `TraderCTP` 参数（写在 `traders` 对应 CTP 交易通道配置中；全部默认不影响生产）：**
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `md_rfq_enabled` | `false` | MD 询价会话总开关；为 `false` 时完全不创建 MD API/线程/连接 |
+| `md_rfq_front` | 空（字符串或数组） | MD 前置地址（如 `tcp://...:...`）；启用开关但地址为空时会话不启动并打 `LL_WARN`，绝不从 TD 地址猜测端口 |
+| `md_rfq_module` | `"thostmduserapi_se"` | MD API 动态库名（同 `ParserCTP` `ctpmodule` 约定） |
+| `md_rfq_exchanges` | `"DCE,CZCE"` | 枚举订阅的交易所列表（仅在该开关启用且未指定 `md_rfq_instruments` 时使用） |
+| `md_rfq_products` | `""`（不过滤） | 品种白名单（如 `"m,CZCE.AP"`，支持裸品种 `"m"` 或 `"EXCH.prod"`），用于把订阅范围收敛到策略报价品种 |
+| `md_rfq_instruments` | 空（字符串或数组） | 显式合约代码列表（支持 `"DCE.m2605-C-3000"` 或裸码，自动去交易所前缀并去重）；**非空时替代交易所枚举，且不依赖基础数据快照是否就绪** |
+| `md_rfq_options_only` | `false` | `true` 时仅订阅期权类合约 |
+| `md_rfq_batch_size` / `md_rfq_batch_interval_ms` | `1000` / `1000` | 订阅分批大小与批间间隔 ms（构造函数内收敛到 `[1,2000]`、`>=0`） |
+| `md_rfq_periodic_sec` | `300` | 周期重订阅秒数（覆盖盘中新上市合约）；`0`=仅在登录/重连时订阅 |
+| `rfq_omit_forquotesysid_exchanges` | `"CFFEX"` | 在 wire 上豁免填写 `ForQuoteSysID` 的交易所集合；显式配置时整体替换（设 `""` 表示全部不豁免） |
+
+> **生产配置强约束**：
+> 1. `md_rfq_enabled` 只有在明确交易 DCE/CZCE 品种、且策略侧 `quoting_mode: quote` + `enable_rfq_response: true` 灰度开启时才需要打开；`buy_sell` 下即使误开 `md_rfq_enabled`，策略 `handleRfqOnWorker` 也会将询价标 `Unsupported` 仅作审计、绝不自动回应。
+> 2. **必须用 `md_rfq_instruments` 或 `md_rfq_products` 将 MD 订阅范围限制在本策略 OQM 管理的合约/品种内**：否则同所非本策略管理合约的投资者询价也会经 `onRtnRfq` 进入账本并记为 `Unsupported`（设计保留的审计口径），拉低 `responseRate`/`onTimeRate` 分母。建议生产优先用 `md_rfq_instruments` 精确列出管理合约（订阅即时完成、不依赖枚举快照）。
+> 3. 独立 MD 会话会多占用一个柜台 MD 登录会话，需确认券商允许多 MD 会话与做市权限账号的询价订阅（属 P5 授权窗口确认项；这也是 `ParserCTP` 复用方案之外的权衡——本方案换取零 vtable 改动、HFT 单链路直达与独立隔离）。
+
+#### （5）仍需 P5 实盘/券商确认的外部项（未在本轮代码中假定完成）
+
+1. **INE（上能源）与 GFEX（广期所）的询价下发通道**：PDF V3.5 成文早于广期所，未列 INE/GFEX；默认 `md_rfq_exchanges` 不含二者。若策略需交易 INE/GFEX 询价回应，先在授权窗口通过 Probe/抓包确认其走 TD 还是 MD 及是否需填 `ForQuoteSysID`，再调整 `md_rfq_exchanges`/`md_rfq_omit_forquotesysid_exchanges`。
+2. **SHFE/INE/GFEX 的 `ForQuoteSysID` 填写口径**：默认按“非 CFFEX 豁免集即填”处理，P5 结合柜台回报与交易所义务统计确认。
+3. **CFFEX 窗口认定的精确细则**：交易所给定的具体窗口秒数、在场连续单是否无需窗口内新报价动作即足额认定、以及 CFFEX 连续报价价差/数量义务细则，以券商/交易所文件与 P5 实测为准；若认定要求窗口内必须新发出报价动作，置 `rfq_cffex_continuous_covers: false` 即可逐笔发送窗口内新报价 pair。
 
 ---
 
@@ -245,8 +329,8 @@ NS_WTP_END
 └──────────────────────────────┬────────────────────────────────────────┘
                                │ ITraderApi / ITraderSpi
 ┌─ 柜台插件 TraderCTP / TraderEsunny ─▼─────────────────────────────────┐
-│ CTP:    RFQ 通道（TD 直推或 MD 订阅，待 P0 确认）→ onRtnRfq           │
-│         quoteInsertRfq → req.ForQuoteSysID = rfqId                    │
+│ CTP:    TD 免订阅直推（SHFE/CFFEX）+ MD SubscribeForQuoteRsp（DCE/CZCE）│
+│         → onRtnRfq（v6.3 §0.7）；ForQuoteSysID 按交易所填写/豁免      │
 │ Esunny: OnRtnEnquiry → onRtnRfq                                       │
 │         quoteInsertRfq → 字符串拷贝 req.EnquiryNo = rfqId             │
 │         OnRspOffer/OnRtnOffer → 合成双腿 WTSOrderInfo → onPushOrder   │
@@ -261,14 +345,14 @@ NS_WTP_END
 
 ### 4.2 RFQ 接收（柜台 → 策略）
 
-1. **CTP 通道前置确认（v6.2 修正：步骤 A 不定路由，交易时段对比确认）**：
-   - `QuoteProbe --check-only` 仅有 TD 会话，且 `ReqQryForQuote` 为投资者维度查询（含 `InvestorID/InvestUnitID/InsertTimeStart/End`），**10s TD 监听 0 条既不能排除 TD 直推，也不能证明必须走 MD**；
-   - 因此步骤 A 仅输出连通性/合约/权限基线；CTP RFQ 路由以**券商柜台确认 + 交易时段 TD/MD 长窗口对比抓包**为前置输入，作为 P3 CTP 接收实现依据，不阻塞 P1.1/P2；
-   - 若确认仅 MD 通道下发，评审两种方案：
-     - **方案 CTP-MD-1**：`ParserCTP` 订阅 `SubscribeForQuoteRsp` 接收询价，经引擎跨通道路由至对应 `TraderAdapter`（需处理多 parser/多 trader 映射与无行情订阅合约的过滤）；
-     - **方案 CTP-MD-2**：`TraderCTP` 内部建立独立 `CThostFtdcMdApi` 会话专门订阅询价（需评估柜台重复登录限制与运维复杂度）。
+1. **CTP 通道（v6.3 官方指南已定性，详见 §0.7）**：
+   - `ReqQryForQuote` 为**投资者自身询价记录查询**（`CThostFtdcForQuoteField`），不能用来接收做市商询价（P0 旧 Probe 误读结论已在 v6.3 勘正）；
+   - **SHFE/CFFEX**：走 **TD 免订阅直推**，由 `TraderCTP::OnRtnForQuoteRsp` 上抛；
+   - **DCE/CZCE**：走 **MD `SubscribeForQuoteRsp` 订阅**，v6.3 落地 **方案 CTP-MD-2（`TraderCTP` 内独立 `CtpMdRfqSession`）**，复用 `m_sink->onRtnRfq` 直达 `TraderAdapter`，不改 `IParserSpi`/`IParserStub` 路由；
+   - **INE/GFEX**：官方 V3.5 指南未列，仍需授权窗口实测确认后配置。
 2. **Esunny 通道**：
-   - 覆写 `TraderEsunny::OnRtnEnquiry`，将 `EnquiryNo`（原样字符串）、`ContractNo` 映射的 `stdCode`、`Direct`（`'B'`/`'S'`）填入 `WTSRfqInfo`，调用 `m_Sink->onRtnRfq(&rfq)`。
+   - 交易接口通知流 `IDstarTradeSpi::OnRtnEnquiry`（行情接口无此接口），`SetSubscribeStartId(-1)` 从最新订阅、默认 `SetRealTimeDataFilter(0)` 不过滤；
+   - 覆写 `TraderEsunny::OnRtnEnquiry`，将 `EnquiryNo`（原样字符串）、`ContractNo` 经快照交易所映射的 `stdCode`（交易所未知则拒绝裸码跳过）、`Direct`（`'B'→66`、`'S'→83`、`'N'→0`）填入 `WTSRfqInfo`，调用 `m_Sink->onRtnRfq(&rfq)`（v6.3 §0.7）。
 
 ### 4.3 RFQ 回应（策略 → 柜台，时序安全且失败关闭）
 

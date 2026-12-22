@@ -232,3 +232,32 @@ onPushOrder 剩余量单源记账 / onPushTrade 成交 / 撤单 AlreadyPending �
 
 ### （4）D 组 P5——仍待外部条件（未实施）
 独立测试账号/券商授权维护窗口、券商做市报价权限与席位书面确认、实盘 `riskmon`/RFQ 限流/最小留存时长标定、步骤 B 最小报价实测与分步灰度。
+
+---
+
+## 9. v6.3 官方 SDK 头文件与开发指南勘误落实（2026-12-22）
+
+> 本节记录对 CTP/Esunny SDK 头文件原文及仓库内官方《CTP客户端开发指南 V3.5-中文.pdf》（`src/WtQuoteProbe/`）交叉核验后的修正。详细原文引用、参数表与配置约束见设计文档 `native-quote-and-rfq-fullchain-design-2026-12-21.md` **§0.7（v6.3）**。**凡此前“CTP TD/MD 待二选一”“`ForQuoteSysID` 一律必填”“CFFEX 存量连续报价不算回应”的说法均以本节为准。**生产仍为 `buy_sell` 且 `enable_rfq_response=false`，未做任何远程部署。
+
+### （1）官方核验结论
+- **CTP 通道按交易所分流（PDF p.27/p.44）**：SHFE/CFFEX 走 **TD 免订阅直推**（做市权限账号登录自动收到 `OnRtnForQuoteRsp`）；**DCE/CZCE 走 MD，必须先调用 `SubscribeForQuoteRsp`**。`ReqQryForQuote`/`CThostFtdcForQuoteField` 查的是本投资者自己发出的询价，不是做市商收到的询价。INE/GFEX 未列于 V3.5 指南，留待 P5 实测。
+- **CTP `ForQuoteSysID` 规则（PDF p.45）**：DCE/CZCE 应填 `ForQuoteSysID`；**CFFEX 不填**，按“交易所发出询价后规定时间窗内是否对该合约报价”认定完成义务。PDF 同页还明确：DCE 期货报价与 CFFEX 期权报价只保证首笔 `OnRtnQuote`（后续看 `OnRtnOrder` 子单状态）；双边子单 `OrderLocalID` 在 CZCE/CFFEX 相同、在 DCE 不同（归属须靠 `userTag`/本地 ID，现状符合）。
+- **Esunny 询价机制**：仅在交易接口 `IDstarTradeSpi::OnRtnEnquiry`（`DstarTradeApi.h:122`）通知流下发，行情接口 `DstarQuoteApi.h` 无询价接口；生产 `SetSubscribeStartId(-1)` 从最新订阅不重放历史，未设 `SetRealTimeDataFilter`（默认 `0` 不过滤）。载荷 `DstarApiEnquiryField` 仅 `ContractNo/Direct/EnquiryNo`（无 `ExchangeId`），`EnquiryNo` 为 `char[21]` 字符串；`Direct` 含 `'N'`（`DSTAR_API_DIRECT_ALL`）。
+
+### （2）代码修正清单
+1. **CTP MD 询价接收（新增 `CtpMdRfqSession`）**：在 `TraderCTP` 内建独立 `CThostFtdcMdApi` 会话（避免与 `CThostFtdcTraderSpi` 多继承同名回调冲突；独立 `md_rfq/` 流目录；默认 `md_rfq_enabled=false` 不创建），登录后按 `md_rfq_exchanges`（默认 `DCE,CZCE`）/ `md_rfq_products` / `md_rfq_instruments` 订阅 `SubscribeForQuoteRsp`（默认 1000/批、1 批/s、流控重试、重连自动重订阅、空列表延迟重试、周期重订阅覆盖新上市合约）。收到 MD `OnRtnForQuoteRsp` 与 TD `OnRtnForQuoteRsp` 统一走 `TraderCTP::emitRfqInfo` 上抛 `m_sink->onRtnRfq`，复用既有 `TraderAdapter` 去重与路由，**不改动 `IParserSpi`/`IParserStub` 虚表与引擎路由**。
+2. **`ForQuoteSysID` 按交易所填写**：`ctp_rfq::wireForQuoteSysId` 纯函数决定 wire 值；默认 `rfq_omit_forquotesysid_exchanges="CFFEX"`（显式配置整体替换）；CFFEX 时 `req.ForQuoteSysID` 留空且不记录 `state.rfqId`（避免无效回声比对），`rfqId` 仅作内部关联令牌。
+3. **CFFEX 窗口内连续报价覆盖**：OQM 新增 `rfq_cffex_continuous_covers`（Schema + Loader，默认 `true`）；当 CFFEX 合约已有健康在场连续 pair 且价量满足义务、通道就绪、无风控拦截时，直接记尾置终态 **`RfqState::CoveredByContinuous`**（写入 `sentMs`、计入 `sentTotal`/`onTimeTotal` 与内部 `coveredTotal`、释放切换预算、立即进 `_completed` 完成环不滞留 `_active`，**不撤换连续 pair、不发新单、不占每秒发送预算**）；否则回落发送专用 `quoteInsertRfq`（CFFEX wire 上 `ForQuoteSysID` 为空），同样满足窗口内报价认定。前端 `rfqShared.ts` 终态集合与绿色徽标同步。
+4. **Esunny `OnRtnEnquiry` 两处修正**：`EsunnyRfqRules.h::normalizeRfqDirect` 将 `'N'`/未知归一化为 `0`（`'B'→66`、`'S'→83` 保持与 `WTSRfqInfo`/前端一致）；`getExchangeOf` 未命中时 `LL_WARN` 并跳过，**不再回退拼接无交易所前缀的裸码**；`stdCode` 优先取 `getFullCode()`，否则 `exchg + "." + fwCode`。
+
+### （3）验证（Linux ext4）
+- 新增 `TestUnits` 用例 `test_rfq_v63_gateway.cpp`（CtpRfqRules / EsunnyRfqRules / 注入 `FakeMdApi` 的 `CtpMdRfqSession` 离线测试：过滤与分批、流控重试、重连重订阅、回调透传、基础数据迟到重试、长批间休眠即时 `stop` 与 `stop` 幂等）；
+- 更新 `test_quote_pair_lifecycle`（CFFEX 覆盖/关闭开关回落/通道未就绪不误覆盖/非 CFFEX 不覆盖）、`test_async_event_processor`（`CoveredByContinuous` 预算与指标守恒、进完成环）、`test_oqm_config_loader`（新键 Schema 与解析）及前端 `RfqPanel.test.tsx`；
+- Linux ext4 全新构建目录实测结果：`CtpAndEsunny` + 契约 + v6.3 新增网关用例 **59/59**（其中 v6.3 新增 7/7）；全量 `TestUnits` **312 通过**，仅 4 条与本次无关的既有基线失败（`test_session.test_allday`、`test_shm.test_sharehelper`、`test_theta_grid.replay_ec_4d`、`test_theta_grid.replay_ec_4d_shadow_lifecycle`）；`TestUnitsUft` **20/20**；`ctest` **30/30**（0 失败）；Esunny 三组模块测试通过；ABI `124/124`；4 日回放 `exit=0`、`hard=0`、`default.golden` **56 行零 diff**；
+- ASan/UBSan（含 LeakSanitizer）独立驱动（30 轮 MD 会话启动/重连/并发 `stop` 压测 + 2000 轮账本 `CoveredByContinuous` 预算守恒）与 ASan 版 `test_quote_pair_lifecycle`（含 CFFEX 覆盖用例）全部通过、零 Sanitizer 报告；
+- 前端 `npm run check`（`tsc -b` + vitest **48/48** + `check_protocol_sync.py` `ts-only=0`）通过。
+
+### （4）仍需外部窗口确认的事项（未实施）
+- INE/GFEX 询价下发通道与 `ForQuoteSysID` 口径、SHFE/INE/GFEX `ForQuoteSysID` 细则、CFFEX 具体窗口秒数与在场连续单认定细则；
+- 券商对同一做市权限账号开启独立第二个 MD 会话的限制（生产启用 `md_rfq_enabled` 建议同时配置 `md_rfq_instruments`/`md_rfq_products` 限定范围，避免非 OQM 管理合约询价计入 `Unsupported` 分母）；
+- 远程同批发布与旧插件隔离、P5 实盘 Probe 与灰度（均未执行）。
