@@ -193,35 +193,7 @@ void CloseoutOrchestrator::onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick,
         // 周五夜 00:58 实证: 持仓未平挂死至重启)。executor 发单仍逐单过 preCheck
         // (价格/时段/频控); 完成失败仍走 FAILED→FAILED_FINAL(U2-3)/retry 链。
         // REVERSIBLE halt 豁免语义 (v7.9) 不变。
-        ContractState anchor_buf;
-        const ContractState* anchorState =
-            _deps.portfolio->getContractSnapshot(*_deps.anchor_code, anchor_buf) ? &anchor_buf : nullptr;
-        MarketSnapshot snap;
-        snap.bid1 = anchorState ? anchorState->bid1 : 0;
-        snap.ask1 = anchorState ? anchorState->ask1 : 0;
-        snap.bid1_qty = tick->bidqty(0);
-        snap.ask1_qty = tick->askqty(0);
-        snap.price_tick = anchorState ? anchorState->tick_size : 0;
-        snap.upper_limit = tick->upperlimit();
-        snap.lower_limit = tick->lowerlimit();
-        {
-            uint32_t at = tick->actiontime();
-            uint32_t hh = at / 10000000;
-            uint32_t mm = (at / 100000) % 100;
-            uint32_t ss = (at / 1000) % 100;
-            uint32_t mmm = at % 1000;
-            snap.timestamp_ms = static_cast<uint64_t>(hh) * 3600000ULL + static_cast<uint64_t>(mm) * 60000ULL +
-                                static_cast<uint64_t>(ss) * 1000ULL + mmm;
-        }
-        _deps.executor->run(ctx, snap);
-
-        if (_deps.executor->isCompleted()) {
-            if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::COMPLETED) {
-                _deps.risk_monitor->markCloseoutCompleted(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
-            }
-        } else if (_deps.executor->isFailed()) {
-            _deps.risk_monitor->markCloseoutFailed(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
-        }
+        runExecutorBlock(ctx, tick, now_ms);
     }
 
     // Reset hedge flags on terminal/transient closeout states
@@ -233,6 +205,79 @@ void CloseoutOrchestrator::onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick,
         if (_deps.executor && !_deps.executor->isCompleted())
             _deps.executor->reset();
     }
+}
+
+void CloseoutOrchestrator::runExecutorBlock(wtp::IUftStraCtx* ctx, const wtp::WTSTickData* tick, uint64_t now_ms)
+{
+    ContractState anchor_buf;
+    const ContractState* anchorState =
+        _deps.portfolio->getContractSnapshot(*_deps.anchor_code, anchor_buf) ? &anchor_buf : nullptr;
+    MarketSnapshot snap;
+    snap.bid1 = anchorState ? anchorState->bid1 : 0;
+    snap.ask1 = anchorState ? anchorState->ask1 : 0;
+    // 盘口量: tick 路径取实时值并缓存; timer 路径用最近缓存值(绝不传0触发 calcBatchQty 升档SWEEP)
+    if (tick) {
+        _last_bid1_qty = tick->bidqty(0);
+        _last_ask1_qty = tick->askqty(0);
+    }
+    snap.bid1_qty = tick ? tick->bidqty(0) : _last_bid1_qty;
+    snap.ask1_qty = tick ? tick->askqty(0) : _last_ask1_qty;
+    snap.price_tick = anchorState ? anchorState->tick_size : 0;
+    snap.upper_limit = tick ? tick->upperlimit() : 0;
+    snap.lower_limit = tick ? tick->lowerlimit() : 0;
+    // 时间戳域统一: tick 路径与 timer 路径均使用"当日毫秒"(0~86399999, 自午夜起)。
+    // 原 timer 分支曾传 epoch 毫秒(~1.77e12)与 tick 当日毫秒混用, 导致 _settle_quiet_since /
+    // _prev_round_ts 落入未来、静止门禁卡死(自审 Bug A 实证修复)。
+    uint32_t at = 0;
+    if (tick) {
+        at = tick->actiontime();
+    } else {
+        uint32_t d = 0;
+        TimeUtils::getDateTime(d, at);
+    }
+    uint32_t hh = at / 10000000;
+    uint32_t mm = (at / 100000) % 100;
+    uint32_t ss = (at / 1000) % 100;
+    uint32_t mmm = at % 1000;
+    snap.timestamp_ms = static_cast<uint64_t>(hh) * 3600000ULL + static_cast<uint64_t>(mm) * 60000ULL +
+                        static_cast<uint64_t>(ss) * 1000ULL + mmm;
+    _deps.executor->run(ctx, snap);
+
+    if (_deps.executor->isCompleted()) {
+        if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::COMPLETED) {
+            _deps.risk_monitor->markCloseoutCompleted(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
+        }
+    } else if (_deps.executor->isFailed()) {
+        _deps.risk_monitor->markCloseoutFailed(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
+    }
+}
+
+void CloseoutOrchestrator::onTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms, bool is_trading_session)
+{
+    RecursiveSpinGuard _g(_lock);
+    const auto cs0 = _deps.risk_monitor->getCloseoutSub();
+    if (cs0 == CloseoutSub::IDLE || cs0 == CloseoutSub::COMPLETED)
+        return;
+    // 时段硬门(修复 Bug C): 休市/收盘后不进入 executor 发单, 避免向闭市市场发平仓单
+    if (!is_trading_session)
+        return;
+
+    // 2026-12-22 定时器兜底: 行情静默期(无 tick)仍推进 closeout ——
+    //   ①最小 TickContext 复用 processTrigger: FAILED→checkCloseoutRetry(retry 链不中断),
+    //     触发判定(time_hms 用 ctx 交易所时间, 与 tick 路径同基准);
+    //   ②随后走与 onTick 完全相同的 hedge 延迟启动 + executor 追价 + 复位链
+    //     (tick=nullptr: executor 快照取 portfolio 缓存盘口, 量/涨跌停取 0)。
+    // is_trading_session 由上层 isOrderSubmissionAllowed 真实计算(与 tick 路径同源):
+    // 收盘/休市期间 FAILED 分支不重试, 不空耗 retry 配额。
+    TickContext tc{};
+    if (_deps.anchor_code)
+        tc.code = *_deps.anchor_code;
+    tc.time_hms = ctx->stra_get_time();
+    tc.timestamp = now_ms;
+    tc.date = ctx->stra_get_date();
+    tc.is_trading_session = is_trading_session;
+    processTrigger(ctx, tc); // 递归自旋锁内重入安全
+    onTick(ctx, nullptr, now_ms);
 }
 
 void CloseoutOrchestrator::executeHedge(wtp::IUftStraCtx* ctx)

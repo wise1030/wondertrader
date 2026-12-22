@@ -14,6 +14,8 @@
 *   - PerformanceAnalyzer: 绩效分析
 */
 #include "UftFutuMmStrategy.h"
+#include <cstring>
+#include <cstdio>
 #include "FutuModuleAssembler.h"
 #include "FutuTime.h"  // 19.35: replayMsFromTick
 #include "FutuRuntimeOps.h"
@@ -105,6 +107,7 @@ void registerConfigAuditWhitelist(futu::ConfigAudit& audit)
 #include "SpreadArbitrageManager.h"
 #include "FutuComponentFactory.h"
 #include "FutuConfigLoader.h"
+#include "FutuConfig.h"
 #include "SelfTradePrevention.h"
 #include "OrderRouter.h"
 #include "StrategyCoordinator.h"
@@ -228,7 +231,16 @@ UftFutuMmStrategy::UftFutuMmStrategy(const char* id)
       _hot_mgr()
 {}
 
-UftFutuMmStrategy::~UftFutuMmStrategy() {}
+UftFutuMmStrategy::~UftFutuMmStrategy()
+{
+    // 2026-12-22: 先停 UI 桥与异步监控写盘线程（防访问析构中的组件）
+    _ui_bridge.stop();
+    _mon_bridge.stop();
+    // 2026-12-22: 停 closeout 定时器线程 (join 前置标志, 防进程退出时悬垂线程访问已析构成员)
+    _closeout_timer_stop.store(true, std::memory_order_release);
+    if (_closeout_timer_thread.joinable())
+        _closeout_timer_thread.join();
+}
 
 //==========================================================================
 // 初始化
@@ -240,7 +252,34 @@ bool UftFutuMmStrategy::init(WTSVariant* cfg)
         return false;
 
     // 配置解析与校验已拆分至 FutuConfigLoader (架构重构 C1)
-    return FutuConfigLoader::load(cfg, _config, _contract_infos, id());
+    if (!FutuConfigLoader::load(cfg, _config, _contract_infos, id()))
+        return false;
+
+    // 2026-12-22: 显式 per-合约报价覆盖表构建
+    _per_contract_quotes.clear();
+    for (const auto& ci : _contract_infos) {
+        if (ci.base_spread > 0 || ci.base_qty > 0)
+            _per_contract_quotes[ci.code] = {ci.base_spread, ci.base_qty};
+    }
+
+    // 2026-12-22: 同进程同合约跨 FutuMM 子策略重复配置检查 (fail-fast 拒绝重复加载)
+    // 本地账本按策略独立, 同一合约若分给两个子策略会导致双边各自管理部分库存、物理账户净额互抵/20031。
+    {
+        static std::mutex s_owner_mtx;
+        static std::map<std::string, std::string> s_owner_by_code;
+        std::lock_guard<std::mutex> lk(s_owner_mtx);
+        for (const auto& ci : _contract_infos) {
+            auto it = s_owner_by_code.find(ci.code);
+            if (it != s_owner_by_code.end() && it->second != id()) {
+                WTSLogger::error("UftFutuMmStrategy[{}] DUPLICATE CONTRACT CONFIG: {} already owned by strategy [{}] -> init rejected",
+                                 id(), ci.code, it->second);
+                return false;
+            }
+        }
+        for (const auto& ci : _contract_infos)
+            s_owner_by_code[ci.code] = id();
+    }
+    return true;
 }
 
 //==========================================================================
@@ -299,7 +338,12 @@ void UftFutuMmStrategy::handleRiskAlert(const RiskAlert& alert)
     // zombie-halt 路径同类; disable 与 arb 主循环同线程。
     if (alert.level == RiskAlert::Level::EMERGENCY) {
         if (_risk_monitor && !_risk_monitor->isTradingHalted()) {
-            _risk_monitor->haltTrading(RiskCategory::IRREVERSIBLE, -alert.value);
+            // 2026-12-22: 日亏锚缺失(昨收不可得)时组合回撤读数不可信 —— 依据镜像口径的
+            // EMERGENCY 不得升级为 IRREVERSIBLE 强平, 安全降级 REVERSIBLE 停报价 + 告警,
+            // 等待有效昨收或人工处置(与 H1c 同一基准有效性门, 用户裁定)。
+            const bool basis_invalid = (_portfolio && _portfolio->hasInvalidCloseBasis());
+            _risk_monitor->haltTrading(basis_invalid ? RiskCategory::REVERSIBLE : RiskCategory::IRREVERSIBLE,
+                                       -alert.value);
             // §20.4 (2026-10-21 实盘实证): arb 线程 halt 必须同步提升 qphase。
             // 报价门禁读 TradingState.qphase(canQuote)，而 isTradingHalted→qphase
             // 的提升原本只存在于 RiskCoordinator 违规路径(MdSpi)与 onChannelReady；
@@ -307,9 +351,21 @@ void UftFutuMmStrategy::handleRiskAlert(const RiskAlert& alert)
             // 与上方注释"IRREVERSIBLE halt(停 MM 报价)"的意图不符。
             // 原子写(CAS 带 canTransition 校验)，arb 线程安全，模式同 haltTrading 复合写。
             _trading_state.setQuotingPhase(QuotingPhase::RISK_HALTED);
-            WTSLogger::error("[ARB_RISK] EMERGENCY halt triggered: arb portfolio drawdown {:.2f} >= {:.2f}",
-                             alert.value,
-                             alert.threshold);
+            if (basis_invalid) {
+                WTSLogger::error("[ARB_RISK] EMERGENCY degraded to REVERSIBLE (close-basis missing, drawdown "
+                                 "untrusted): arb portfolio drawdown {:.2f} >= {:.2f}",
+                                 alert.value,
+                                 alert.threshold);
+                _risk_monitor->broadcastRiskAlert("ARB_RISK_DEGRADED",
+                                              fmt::format("EMERGENCY downgraded to REVERSIBLE: close-basis "
+                                                          "anchor missing; drawdown {:.2f} vs stop {:.2f} "
+                                                          "(mirror basis untrusted)",
+                                                          alert.value, alert.threshold));
+            } else {
+                WTSLogger::error("[ARB_RISK] EMERGENCY halt triggered: arb portfolio drawdown {:.2f} >= {:.2f}",
+                                 alert.value,
+                                 alert.threshold);
+            }
         }
         if (_spread_arb_manager && _spread_arb_manager->isEnabled())
             _spread_arb_manager->disable();
@@ -398,6 +454,13 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
 
     // 初始化业务模块（需要合约参数 + ctx 用于 BilateralStats Per-Quoter sessInfo 注入）
     initBusinessModules(ctx);
+    // 2026-12-22: closeout 定时器兜底 —— 在业务模块装配完成后启动, 持有有效 ctx
+    _timer_ctx.store(ctx, std::memory_order_release);
+    if (!_closeout_timer_thread.joinable())
+    {
+        _closeout_timer_stop.store(false, std::memory_order_release);
+        _closeout_timer_thread = std::thread([this] { closeoutTimerLoop(); });
+    }
 
     //============================================================
     // 配置校验（在 initBusinessModules 之后，所有模块参数已加载）
@@ -419,7 +482,7 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
         // GLFT 参数范围校验
         if (!_spread_optimizers.empty()) {
             const auto& glft = _spread_optimizers.begin()->second->getParams();
-            FutuConfigValidator::checkRange("base_spread", glft.base_spread, 0.5, 20.0, vr);
+            FutuConfigValidator::checkRange("base_spread", glft.base_spread, param_spec::BASE_SPREAD.min_val, param_spec::BASE_SPREAD.max_val, vr); // param_spec 统一口径
             FutuConfigValidator::checkRange("phi", glft.phi, 0.01, 2.0, vr);
             FutuConfigValidator::checkPositive("tick_size", glft.tick_size, vr);
             FutuConfigValidator::checkRange("skew_tick_max", glft.skew_tick_max, 1.0, 20.0, vr);
@@ -501,6 +564,7 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
             break;
         }
     }
+_hot_mgr.registerPerContractHotParams(ctx, _contract_infos);
     _hot_mgr.registerParams(ctx, _config, glft_defaults, sig_defaults, coord_mp.alpha_sensitivity,
                             contract_max_delta_default);
 
@@ -516,6 +580,7 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
         t.aggregators = &_signal_aggregators;
         t.coordinator = _coordinator.get();
         t.portfolio = _portfolio.get();
+        t.per_contract_quotes = &_per_contract_quotes;
         _hot_mgr.applyAll(t, id());
         WTSLogger::info("UftFutuMmStrategy[{}] initial hot params synced from shared memory", id());
     }
@@ -580,6 +645,23 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
         mbCfg.flush_interval_ms = _config.monitor.flush_interval_ms;
         _mon_bridge.init(id(), _portfolio.get(), mbCfg);
     }
+
+    // FutuConsole 只读实时 UI 桥 (默认关, 回测强制关; bind 失败仅告警不影响交易)
+    if (_config.ui.enabled && !_is_backtest) {
+        FutuUiBridge::Config ucfg;
+        ucfg.enabled = true;
+        ucfg.port = _config.ui.port;
+        ucfg.interval_ms = _config.ui.interval_ms;
+        ucfg.token = _config.ui.token;
+        ucfg.sid = id();
+        if (_ui_bridge.start(ucfg)) {
+            WTSLogger::info("UftFutuMmStrategy[{}] FutuUiBridge listening on 127.0.0.1:{} (readonly, interval {}ms)",
+                            id(), _ui_bridge.boundPort(), _config.ui.interval_ms);
+        } else {
+            WTSLogger::error("UftFutuMmStrategy[{}] FutuUiBridge start failed on 127.0.0.1:{} (port busy? trading continues without UI)",
+                             id(), _config.ui.port);
+        }
+    }
 }
 
 void UftFutuMmStrategy::on_session_begin(IUftStraCtx* ctx, uint32_t uTDate)
@@ -602,14 +684,82 @@ void UftFutuMmStrategy::on_session_end(IUftStraCtx* ctx, uint32_t uTDate)
 // on_tick 子函数 (P2-1a: 从 on_tick 拆出)
 //============================================================
 
+void UftFutuMmStrategy::closeoutTimerLoop()
+{
+    // 修正版定时器循环: 200ms 周期(10ms 分片睡眠确保析构 stop 快速响应)。
+    // closeout 活跃时以 try_lock 获取回调大锁 _cb_mtx 后直接执行:
+    //   - 与 on_tick/on_order/on_trade 严格互斥(全部回调无条件持 _cb_mtx), 无并发发单;
+    //   - try_lock 非阻塞: 主回调繁忙时本轮跳过, 零死锁, 析构 join 零卡死。
+    while (!_closeout_timer_stop.load(std::memory_order_acquire))
+    {
+        for (int i = 0; i < 20; i++)
+        {
+            if (_closeout_timer_stop.load(std::memory_order_acquire))
+                return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (_closeout_timer_stop.load(std::memory_order_acquire))
+            return;
+        // FutuUiBridge 静默期快照兜底（独立于 closeout 状态，复用本定时器 200ms 周期，不新增线程）：
+        // 解决夜盘收盘后/行情稀疏合约(如 EC)/停机无 tick 时 on_tick 不触发导致快照永不刷新的问题。
+        // 严格 try_lock 非阻塞（抢不到立即跳过，绝不与 tick 抢锁造成延迟）；正常 tick 活跃时(≤300ms 内有 tick)不介入。
+        if (_ui_bridge.isEnabled() && !_closeout_timer_stop.load(std::memory_order_acquire))
+        {
+            const uint64_t nowS = FutuUiBridge::steadyMsNow();
+            if (nowS >= _ui_next_pub_ms.load(std::memory_order_relaxed))
+            {
+                const uint64_t lastTickS = _ui_last_tick_steady_ms.load(std::memory_order_acquire);
+                if (lastTickS == 0 || nowS >= lastTickS + 300)
+                {
+                    wtp::IUftStraCtx* uctx = _timer_ctx.load(std::memory_order_acquire);
+                    if (uctx)
+                    {
+                        std::unique_lock<std::recursive_mutex> ulk(_cb_mtx, std::try_to_lock);
+                        if (ulk.owns_lock() && !_closeout_timer_stop.load(std::memory_order_acquire))
+                            publishUiSnapshotIfDue(uctx, nowS);
+                    }
+                }
+            }
+        }
+
+        if (!_risk_monitor)
+            continue;
+        const auto cs = _risk_monitor->getCloseoutSub();
+        if (cs == CloseoutSub::IDLE || cs == CloseoutSub::COMPLETED)
+            continue;
+        wtp::IUftStraCtx* ctx = _timer_ctx.load(std::memory_order_acquire);
+        if (!ctx)
+            continue;
+        // 心跳门控: 仅在 tick 静默超过 1 秒(或启动后无 tick)时才介入 ——
+        // 正常行情(含正常 14:58/22:58 closeout)下绝不拿锁、绝不重复驱动 executor
+        uint64_t wall_now = TimeUtils::getLocalTimeNow();
+        uint64_t last_tick_wall = _last_tick_wall_ms.load(std::memory_order_acquire);
+        if (last_tick_wall != 0 && wall_now >= last_tick_wall && wall_now - last_tick_wall < 1000)
+            continue;
+        std::unique_lock<std::recursive_mutex> lk(_cb_mtx, std::try_to_lock);
+        if (!lk.owns_lock())
+            continue;
+        if (_closeout_timer_stop.load(std::memory_order_acquire))
+            break;
+        FutuRuntimeOps::onCloseoutTimer(*this, ctx);
+    }
+}
+
 void UftFutuMmStrategy::handleQuotingAutoResume()
 {
     if (_trading_state.qphase != QuotingPhase::ERROR || _quoting_paused_since == 0)
         return;
 
-    uint64_t paused_ms =
-        (_exchange_time_ms > 0 ? _exchange_time_ms.load(std::memory_order_acquire) : TimeUtils::getLocalTimeNow()) -
-        _quoting_paused_since;
+    // 2026-12-22: 读取侧时钟表达式与所有写入侧(onEntrust/onChannelLost/ORDER_RATE)完全一致
+    // (均为 _exchange_time_ms>0 ? _exchange_time_ms : getLocalTimeNow()), 并以 int64 差值
+    // 钳制非负 —— 消除原实现跨时钟混算负值转 uint64 下溢(1.84e19 ms 退避瞬间绕过), 且不改
+    // 存储值(test_v10_r8a / replay 契约不变)。
+    const uint64_t now_clock = _exchange_time_ms.load(std::memory_order_acquire) > 0
+                                   ? _exchange_time_ms.load(std::memory_order_acquire)
+                                   : TimeUtils::getLocalTimeNow();
+    const uint64_t since_clock = _quoting_paused_since.load(std::memory_order_acquire);
+    const int64_t diff_ms = static_cast<int64_t>(now_clock) - static_cast<int64_t>(since_clock);
+    const uint64_t paused_ms = diff_ms > 0 ? static_cast<uint64_t>(diff_ms) : 0ULL;
     uint64_t wait_threshold = 10000; // 初始等待 10 秒
     if (_order_error_count > 0) {
         uint32_t shift = (_order_error_count < 5) ? _order_error_count.load(std::memory_order_acquire) : 5;
@@ -743,7 +893,28 @@ void UftFutuMmStrategy::handleCoordinatorTick(IUftStraCtx* ctx, const char* stdC
 
 void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickData* tick)
 {
+    // 2026-12-22: 心跳记录(~1ns 原子写, 供 closeout 定时器做静默门控: 平时零接触大锁)
+    _last_tick_wall_ms.store(TimeUtils::getLocalTimeNow(), std::memory_order_release);
     FUTU_CB_LOCK_GUARD();
+
+    // UI tick 到达时间戳放在早退分支之前（_channel_ready=false 早退时行情 tick 仍在到达，md_age 必须如实反映行情心跳）；
+    // 桥关闭时仅一次原子布尔分支，零时钟读取。
+    uint64_t uiNowS = 0;
+    if (_ui_bridge.isEnabled() && tick)
+    {
+        uiNowS = FutuUiBridge::steadyMsNow();
+        const uint64_t nowW = FutuUiBridge::wallMsNow();
+        _ui_last_tick_steady_ms.store(uiNowS, std::memory_order_relaxed);
+        for (size_t i = 0; i < _contract_infos.size() && i < UI_MAX_CONTRACTS; ++i)
+        {
+            if (std::strcmp(_contract_infos[i].code.c_str(), stdCode) == 0)
+            {
+                _ui_last_tick_wall_ms[i] = nowW;
+                break;
+            }
+        }
+    }
+
     drainPendingCommands(ctx, true); // V8-R6/WS-E Md 检查点: Session 域 (快速路径 ~1ns)
 
     // V8-P0-1: 热参数 drain -- watcher 线程只写共享内存+置脏, 此处(_cb_mtx 内)
@@ -856,8 +1027,108 @@ void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickDa
 
     _tick_count++;
 
-    // MonitorBridge: 节流落盘 (内部仅时间戳比较, 到点才写盘)
+    // MonitorBridge: 节流投递 (内部仅时间戳比较, 到点才拷贝快照交后台写盘线程)
     _mon_bridge.maybeFlush(ctx);
+
+    // FutuUiBridge: 1Hz 节流快照 (复用入口已读的 steady 时钟，避免重复 clock_gettime)
+    if (_ui_bridge.isEnabled() && uiNowS != 0) {
+        publishUiSnapshotIfDue(ctx, uiNowS);
+    }
+}
+
+void UftFutuMmStrategy::publishUiSnapshotIfDue(wtp::IUftStraCtx* ctx, uint64_t nowSteadyMs)
+{
+    if (!_ui_bridge.isEnabled() || !_portfolio)
+        return;
+    const uint64_t nowS = nowSteadyMs;
+    const uint64_t nextPub = _ui_next_pub_ms.load(std::memory_order_relaxed);
+    if (nowS < nextPub)
+        return;
+    _ui_next_pub_ms.store(nowS + _config.ui.interval_ms, std::memory_order_relaxed);
+
+    FutuUiSnapshotData s;
+    s.wall_ms = FutuUiBridge::wallMsNow();
+    s.tdate = ctx ? ctx->stra_get_date() : 0;
+    std::snprintf(s.sid, sizeof(s.sid), "%s", id());
+    std::snprintf(s.anchor_code, sizeof(s.anchor_code), "%s", _config.anchor_code.c_str());
+
+    s.phase = static_cast<int>(_trading_state.phase.load(std::memory_order_acquire));
+    s.qphase = static_cast<int>(_trading_state.qphase.load(std::memory_order_acquire));
+    if (_risk_monitor) {
+        s.halted = _risk_monitor->isTradingHalted() ? 1 : 0;
+        s.halt_category = static_cast<int>(_risk_monitor->getHaltCategory());
+        s.closeout_sub = static_cast<int>(_risk_monitor->getCloseoutSub());
+    }
+    s.close_basis_valid = !_portfolio->hasInvalidCloseBasis() ? 1 : 0;
+    s.cost_basis_stale = _portfolio->hasStaleCostBasis() ? 1 : 0;
+    s.backlog_level = _coordinator ? _coordinator->backlogLevel() : 0;
+
+    const auto agg = _portfolio->getAggregates();
+    s.daily_pnl = agg.total_pnl;
+    s.unrealized_pnl = agg.unrealized_pnl;
+    s.total_delta = agg.total_delta;
+    s.net_delta = agg.net_delta;
+    s.gross_exposure = agg.gross_exposure;
+    const auto& pp = _portfolio->getParams();
+    s.max_loss = pp.max_loss;
+    s.max_delta_soft = pp.portfolio_max_delta;
+    s.tick_count = _tick_count;
+
+    auto snapList = _portfolio->getAllContractsSnapshot();
+    std::vector<std::string> codes;
+    std::vector<std::pair<const char*, const char*>> tags;
+    codes.reserve(snapList.size());
+    for (const auto& cs : snapList) codes.push_back(cs.code);
+    _hot_mgr.getQuotingSourceTagsBatch(codes, _per_contract_quotes, tags); // 单次批量快照 + 字面量指针，零重复构 map
+
+    uint32_t n = 0;
+    for (const auto& cs : snapList) {
+        if (n >= UI_MAX_CONTRACTS) break;
+        FutuUiContractItem& c = s.contracts[n];
+        std::snprintf(c.code, sizeof(c.code), "%s", cs.code.c_str());
+        c.last_price = cs.last_price;
+        c.bid1 = cs.bid1;
+        c.ask1 = cs.ask1;
+        c.preclose = cs.preclose;
+        c.multiplier = cs.multiplier;
+        c.tick_size = cs.tick_size;
+        c.position = cs.position;
+        c.shadow_net = cs.shadow_net;
+        c.pos_bod = cs.pos_bod;
+        c.max_position = cs.max_position;
+        c.daily_pnl = cs.daily_pnl;
+        c.realized_pnl = cs.realized_pnl;
+        c.unrealized_pnl = cs.unrealized_pnl;
+        c.close_basis_ok = (cs.close_basis_anchor_valid && cs.preclose > 0) ? 1 : 0;
+        c.shadow_stale = cs.shadow_stale ? 1 : 0;
+        c.is_active = cs.is_active ? 1 : 0;
+
+        auto qit = _quoters.find(cs.code);
+        if (qit != _quoters.end() && qit->second) {
+            c.base_spread = qit->second->config().base_spread;
+            c.base_qty = qit->second->config().base_qty;
+        } else {
+            c.base_spread = _config.quoting.base_spread;
+            c.base_qty = _config.quoting.base_qty;
+        }
+        if (n < tags.size()) {
+            std::snprintf(c.bs_src, sizeof(c.bs_src), "%s", tags[n].first);
+            std::snprintf(c.bq_src, sizeof(c.bq_src), "%s", tags[n].second);
+        }
+
+        for (size_t k = 0; k < _contract_infos.size() && k < UI_MAX_CONTRACTS; ++k) {
+            if (_contract_infos[k].code == cs.code) {
+                c.last_tick_wall_ms = _ui_last_tick_wall_ms[k];
+                if (c.max_position <= 0) c.max_position = _contract_infos[k].max_position;
+                if (c.tick_size <= 0) c.tick_size = _contract_infos[k].tick_size;
+                if (c.multiplier <= 0) c.multiplier = _contract_infos[k].multiplier;
+                break;
+            }
+        }
+        n++;
+    }
+    s.contract_count = n;
+    _ui_bridge.publishSnapshot(s);
 }
 
 void UftFutuMmStrategy::on_order_queue(IUftStraCtx* ctx, const char* stdCode, WTSOrdQueData* newOrdQue)
@@ -1090,6 +1361,7 @@ void UftFutuMmStrategy::on_params_updated()
     t.aggregators = &_signal_aggregators;
     t.coordinator = _coordinator.get();
     t.portfolio = _portfolio.get();
+    t.per_contract_quotes = &_per_contract_quotes;
     _hot_mgr.applyAll(t, id());
 
     WTSLogger::info("UftFutuMmStrategy[{}] === HOT UPDATE COMPLETE ===", id());

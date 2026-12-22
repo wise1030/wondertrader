@@ -255,6 +255,12 @@ public:
     /// 新交易日重置所有合约的日内 PnL (realized/unrealized/daily)。
     /// 持仓与均价保留(隔夜持仓的浮盈从当日开盘价重新累计由 markToMarket 负责)。
     void resetDailyPnl();
+    /// 2026-12-22 紧急修复: 本地持仓从 position.membin 恢复完成后重锚 pos_bod。
+    /// 此前 onSessionBegin(resetDailyPnl) 早于 membin 持仓加载, 把 pos_bod 快照为 0,
+    /// 导致 intraday 重启后 daily_pnl = (pos - 0)*last*mult 退化为"持仓全额市值"假亏损!
+    void reanchorPosBodAfterSync();
+    /// 标记当前处于启动持仓恢复前 (session begin 后、onChannelReady 持仓同步前), 期间 pos_bod 锚未就绪
+    void markPositionRestorePending();
 
     /// 12-06 U3.1: 昨收盘价播种 (tick 首价缓存/测试/外部源共用; 幂等, 仅未缓存时写)
     void seedDayAnchor(const std::string& code, double preclose);
@@ -291,6 +297,14 @@ public:
     /// §20.9 批 4: 累计 shadow-book divergence (markShadowStale) 事件数 (巡检 KPI 用)
     uint64_t getShadowStaleEvents() const { return _shadow_stale_total.load(std::memory_order_relaxed); }
     bool hasStaleCostBasis() const;
+
+    /// H1c(2026-12-07 复核): 昨收基准有效性暴露 —— 任一合约 pos_bod 已快照但 preclose
+    /// 仍缺失(通道未填 PreClose 字段)时返回 true。日亏熔断消费 daily_pnl 前检查,
+    /// 不可信时降级 REVERSIBLE (对齐 hasStaleCostBasis/cost_basis_stale 既有模式)。
+    bool hasInvalidCloseBasis() const;
+    /// 2026-12-22: 供 CLOSE_BASIS_MISSING 告警专用判定 —— 要求 last_price>0
+    /// (真实行情已到达仍无昨收才报错, 盘前无行情快照不早报); 与强平降级判定解耦。
+    bool hasMissingCloseBasisWithPrice() const;
     double getShadowNet(const std::string& code) const;
     double getShadowRealizedPnl(const std::string& code) const;
 
@@ -485,6 +499,8 @@ private:
     std::vector<ContractState> _contracts;
 
     /// O(1) contract lookup map (stores index, not pointer, to avoid dangling pointer on vector resize)
+    bool _pos_sync_done = true; ///< 默认 true 保持 resetDailyPnl 既有直调契约; 实盘 onSessionBegin 显式置 false
+    bool _pos_restore_pending = false; ///< 实盘启动持仓恢复窗口标志 (onSessionBegin 置 true, 持仓同步后清除)
     wtp::wt_hashmap<std::string, size_t> _code_to_state;
 
     std::atomic<double> _snapshot_unrealized_pnl{0};

@@ -14,7 +14,6 @@
 
 #include "ISignalSource.h"
 #include "MarketDataContext.h"
-#include "../../Share/RingBuffer.hpp"
 #include <cmath>
 #include <algorithm>
 
@@ -37,8 +36,7 @@ public:
     };
 
     explicit TradeFlowSignalSource(const Config& cfg = Config())
-        : _cfg(cfg), _enabled(true), _net_flow(0), _buy_volume(0), _sell_volume(0), _large_volume(0), _total_volume(0),
-          _trade_count(0)
+        : _cfg(cfg), _enabled(true)
     {}
 
     //==========================================================================
@@ -55,41 +53,24 @@ public:
 
     void update(const MarketDataContext& book) override
     {
-        // TradeFlow双路径数据不一致修复
-        // 优先使用onTrade()维护的内部状态(SSOT)，仅当onTrade未被调用时回退到MarketDataContext
-        if (_trade_count > 0) {
-            // 使用onTrade()路径的内部状态
-            _result.net_flow = _net_flow;
-            double total = _total_volume;
-            if (total > 0) {
-                _result.buy_volume = (_net_flow + total) / 2.0;
-                _result.sell_volume = total - _result.buy_volume;
-                _result.net_flow_normalized = std::clamp(_net_flow / total, -1.0, 1.0);
-            } else {
-                _result.buy_volume = 0;
-                _result.sell_volume = 0;
-                _result.net_flow_normalized = 0;
-            }
-            _result.large_trade_ratio = (_total_volume > 0) ? _large_volume / _total_volume : 0;
-            _result.avg_trade_size = (_trade_count > 0) ? _total_volume / _trade_count : 0;
-            _result.confidence = 1.0;
-        } else {
-            // 回退: 无onTrade数据时使用MarketDataContext
-            auto flow = book.getTradeFlowAnalysis();
-            _result.net_flow = flow.net_flow;
-            _result.buy_volume = flow.buy_pressure * std::abs(flow.net_flow);
-            _result.sell_volume = flow.sell_pressure * std::abs(flow.net_flow);
-            _result.large_trade_ratio = flow.large_trade_ratio;
-            _result.avg_trade_size = flow.avg_trade_size;
-            // 优先用 TradeFlowTracker 计算的统计显著性归一化
-            // (比 buy_pressure/sell_pressure 比值更不易饱和)
-            _result.net_flow_normalized = flow.net_flow_normalized;
-            // V10-P2-5: 无成交统计显著性门 (n>3, 与 getAnalysis 的显著性门一致) ——
-            // TradeFlowAnalysis 构造默认 buy=sell_pressure=0.5, 零成交也满置信参与
-            // 加权, 清淡期系统性稀释 alpha 并污染方向一致性度量
-            _result.confidence = (flow.buy_pressure + flow.sell_pressure > 0) ? 1.0 : 0.5;
-            _result.valid = (flow.recent_trades > 3);
-        }
+        // M2-A 修复(2026-12-07): 删除 onTrade() SSOT 死分支 —— 该方法全库无调用者(设计后未接线),
+        // _trade_count 恒 0, "双路径"实为单路径; 市场成交流的权威实现在
+        // MarketDataContext::TradeFlowTracker (onTickInference 推断 + onTransaction 逐笔)。
+        // 唯一路径: TradeFlowAnalysis + 显著性门(recent_trades>3)。
+        auto flow = book.getTradeFlowAnalysis();
+        _result.net_flow = flow.net_flow;
+        _result.buy_volume = flow.buy_pressure * std::abs(flow.net_flow);
+        _result.sell_volume = flow.sell_pressure * std::abs(flow.net_flow);
+        _result.large_trade_ratio = flow.large_trade_ratio;
+        _result.avg_trade_size = flow.avg_trade_size;
+        // 优先用 TradeFlowTracker 计算的统计显著性归一化
+        // (比 buy_pressure/sell_pressure 比值更不易饱和)
+        _result.net_flow_normalized = flow.net_flow_normalized;
+        // V10-P2-5: 无成交统计显著性门 (n>3, 与 getAnalysis 的显著性门一致) ——
+        // TradeFlowAnalysis 构造默认 buy=sell_pressure=0.5, 零成交也满置信参与
+        // 加权, 清淡期系统性稀释 alpha 并污染方向一致性度量
+        _result.confidence = (flow.buy_pressure + flow.sell_pressure > 0) ? 1.0 : 0.5;
+        _result.valid = (flow.recent_trades > 3);
         _result.timestamp = book.getTimestamp();
     }
 
@@ -100,60 +81,11 @@ public:
 
     void reset() override
     {
-        _net_flow = 0;
-        _buy_volume = 0;
-        _sell_volume = 0;
-        _large_volume = 0;
-        _total_volume = 0;
-        _trade_count = 0;
         _result = TradeFlowSignalResult();
     }
 
     /// Set configuration
     void setConfig(const Config& cfg) { _cfg = cfg; }
-
-    //==========================================================================
-    // Trade Recording (called when trade is detected)
-    //==========================================================================
-
-    /// Record a trade
-    void onTrade(double qty, bool isBuy, uint64_t timestamp)
-    {
-        double signed_qty = isBuy ? qty : -qty;
-
-        _net_flow += signed_qty;
-        _total_volume += qty;
-        _trade_count++;
-
-        if (qty >= _cfg.large_trade_threshold) {
-            _large_volume += qty;
-        }
-
-        // Store in history
-        TradeSample sample;
-        sample.qty = qty;
-        sample.is_buy = isBuy;
-        sample.timestamp = timestamp;
-        _trade_history.push(sample);
-
-        // Remove old samples (time-based window ~5 seconds)
-        uint64_t cutoff = timestamp - 5000;
-        while (_trade_history.size() > 0 && _trade_history.front().timestamp < cutoff) {
-            const TradeSample& old = _trade_history.front();
-            double old_signed = old.is_buy ? old.qty : -old.qty;
-            _net_flow -= old_signed;
-            _total_volume -= old.qty;
-            if (old.qty >= _cfg.large_trade_threshold) {
-                _large_volume -= old.qty;
-            }
-            // 防止_trade_count下溢 — uint32_t的0-1会回绕到4294967295
-            // 改为条件判断保护，仅当_trade_count>0时才递减
-            if (_trade_count > 0) {
-                _trade_count--;
-            }
-            _trade_history.pop();
-        }
-    }
 
     //==========================================================================
     // Additional Accessors
@@ -168,21 +100,6 @@ private:
     bool _enabled;
     TradeFlowSignalResult _result;
 
-    // Trade tracking
-    struct TradeSample
-    {
-        double qty;
-        bool is_buy;
-        uint64_t timestamp;
-    };
-    RingBuffer<TradeSample, 256> _trade_history;
-
-    double _net_flow;
-    double _buy_volume;
-    double _sell_volume;
-    double _large_volume;
-    double _total_volume;
-    uint32_t _trade_count;
 };
 
 } // namespace futu

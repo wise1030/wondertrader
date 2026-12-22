@@ -63,6 +63,7 @@ private:
     RiskLiquidator _liquidator;                  // 2b: 统一强平原语 (从 coordinator 迁入)
     uint64_t _last_halt_log_ms = 0;              // 2b: halted 日志限频 (从 coordinator 迁入)
     std::vector<RiskViolation> _violations_buf;  // 2b: 风控违规复用缓冲 (从 coordinator 迁入)
+    uint32_t _close_basis_alert_date = 0;        // 2026-12-22: 日亏锚缺失 ERROR 告警的每日去重戳
     uint64_t _rate_breach_since_ms = 0;          // V10-R8-a: ORDER_RATE 持续违规起点 (0=无违规; Md 单写者)
 };
 } // namespace futu

@@ -29,6 +29,8 @@ void CorrelationManager::addRelation(const std::string& code1,
     if (_calculators.find(key) == _calculators.end()) {
         auto calc = std::make_shared<SpreadCalculator>();
         SpreadCalculatorConfig cfg;
+        // window_size<=0 兜底 100: fromVariant 已挡显式配 0(加载期 WARN), 此处为构造默认路径防御;
+        // SpreadCalculator 自身缺省 200 不在本链路(setConfig 显式覆盖)。
         cfg.window_size = _config.window_size > 0 ? _config.window_size : 100;
         cfg.min_samples = 10;
         // 跨品种 pair 的 beta 截断带围绕 expectedBeta 设置 (默认带宽 ±3x),

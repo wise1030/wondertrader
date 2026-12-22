@@ -10,6 +10,7 @@
 #include "StrategyCoordinator.h"
 #include "FutuPortfolio.h"
 #include "FutuConfigAudit.h"          // F-core P1-4(2026-09-19): 配置读取审计
+#include "FutuConfig.h"               // Item 3: param_spec 单一参数规格
 #include "../WTSUtils/WTSCfgLoader.h" // F-core P1-4: hotparams.yaml 键集合审计
 #include "../Includes/IUftStraCtx.h"
 #include "../WTSTools/WTSLogger.h"
@@ -90,12 +91,25 @@ void FutuHotParamManager::applyAll(const Targets& t, const char* strategy_id)
     // 从共享内存读取更新后的参数值，同步到各模块
     //============================================================
 
+    // Item 2: 汇总当前生效的 per-合约热参键快照与静态覆盖表
+    std::unordered_map<std::string, std::pair<double, double>> hot_ov;
+    for (const auto& sp : _per_hot_slots) {
+        if (!sp->present.load(std::memory_order_acquire) || !sp->shmem)
+            continue;
+        double v = hotparam_load(sp->shmem);
+        auto& pr = hot_ov[sp->code];
+        if (sp->is_spread) pr.first = v; else pr.second = v;
+    }
+    std::unordered_map<std::string, std::pair<double, double>> static_ov;
+    if (t.per_contract_quotes)
+        static_ov = *t.per_contract_quotes;
+
     // 报价参数 → SpreadOptimizer
     for (auto& [code, optimizer] : *t.spread_opts) {
         if (!optimizer)
             continue;
         GLFTParams p = optimizer->getParams(); // Copy current params
-        p.base_spread = hotVal(HP_BASE_SPREAD);
+        p.base_spread = resolveQuotingParams(static_ov, code, hot_ov, hotVal(HP_BASE_SPREAD), hotVal(HP_BASE_QTY)).first;
         p.confidence_weight_min = hotVal(HP_CONFIDENCE_WEIGHT_MIN);
         p.confidence_weight_max = hotVal(HP_CONFIDENCE_WEIGHT_MAX);
         p.phi = hotVal(HP_PHI);
@@ -115,10 +129,29 @@ void FutuHotParamManager::applyAll(const Targets& t, const char* strategy_id)
     for (auto& [code, quoter] : *t.quoters) {
         if (!quoter)
             continue;
-        quoter->updateQuotingParams(t.config->quoting.base_spread,
-                                    t.config->quoting.base_qty,
+        auto pq = resolveQuotingParams(static_ov, code, hot_ov, hotVal(HP_BASE_SPREAD), hotVal(HP_BASE_QTY));
+        quoter->updateQuotingParams(pq.first,
+                                    pq.second,
                                     t.config->quoting.level_qty_multiplier,
                                     t.config->quoting.level_step);
+    }
+
+    // Item 8: 每次应用 (启动首次与热更新) 打印每合约最终生效 baseSpread/baseQty 与精确来源
+    for (const auto& kv : *t.quoters) {
+        if (!kv.second) continue;
+        const std::string& code = kv.first;
+        auto it = hot_ov.find(code);
+        bool hot_bs = (it != hot_ov.end() && it->second.first > 0);
+        bool hot_bq = (it != hot_ov.end() && it->second.second > 0);
+        auto st_it = static_ov.find(code);
+        bool st_bs = (st_it != static_ov.end() && st_it->second.first > 0);
+        bool st_bq = (st_it != static_ov.end() && st_it->second.second > 0);
+        const char* src_bs = hot_bs ? "contract-hotparam" : (st_bs ? "contract-config" : (_global_hot_in_file_bs.load(std::memory_order_acquire) ? "global-hotparam" : "global-config"));
+        const char* src_bq = hot_bq ? "contract-hotparam" : (st_bq ? "contract-config" : (_global_hot_in_file_bq.load(std::memory_order_acquire) ? "global-hotparam" : "global-config"));
+        WTSLogger::info("FutuHotParam[{}] Effective {}: baseSpread={}({}) baseQty={}({})",
+                        strategy_id ? strategy_id : "", code,
+                        kv.second->config().base_spread, src_bs,
+                        kv.second->config().base_qty, src_bq);
     }
 
     // Alpha权重 → SignalAggregator
@@ -226,6 +259,93 @@ void FutuHotParamManager::applyAll(const Targets& t, const char* strategy_id)
     }
 }
 
+void FutuHotParamManager::registerPerContractHotParams(wtp::IUftStraCtx* ctx, const std::vector<ContractInfo>& contract_infos)
+{
+    if (!ctx)
+        return;
+    _per_hot_slots.clear();
+    for (const auto& ci : contract_infos) {
+        const double def_bs = ci.base_spread > 0 ? ci.base_spread : 0.0;
+        const double def_bq = ci.base_qty > 0 ? ci.base_qty : 0.0;
+        {
+            std::unique_ptr<PerContractHotSlot> slot = std::unique_ptr<PerContractHotSlot>(new PerContractHotSlot());
+            slot->code = ci.code;
+            slot->is_spread = true;
+            slot->key = "base_spread." + ci.code;
+            slot->shmem = ctx->sync_param(slot->key.c_str(), def_bs > 0 ? def_bs : 0.0);
+            slot->present.store(false, std::memory_order_release);
+            _per_hot_slots.push_back(std::move(slot));
+        }
+        {
+            std::unique_ptr<PerContractHotSlot> slot = std::unique_ptr<PerContractHotSlot>(new PerContractHotSlot());
+            slot->code = ci.code;
+            slot->is_spread = false;
+            slot->key = "base_qty." + ci.code;
+            slot->shmem = ctx->sync_param(slot->key.c_str(), def_bq > 0 ? def_bq : 0.0);
+            slot->present.store(false, std::memory_order_release);
+            _per_hot_slots.push_back(std::move(slot));
+        }
+    }
+    WTSLogger::info("FutuHotParamManager: registered {} per-contract hot slots (keys base_spread.<code> / base_qty.<code>)",
+                    _per_hot_slots.size());
+}
+
+std::unordered_map<std::string, std::pair<double, double>> FutuHotParamManager::getActivePerContractHot() const
+{
+    std::unordered_map<std::string, std::pair<double, double>> out;
+    for (const auto& sp : _per_hot_slots) {
+        if (!sp->present.load(std::memory_order_acquire) || !sp->shmem)
+            continue;
+        double v = hotparam_load(sp->shmem);
+        auto& pr = out[sp->code];
+        if (sp->is_spread) pr.first = v; else pr.second = v;
+    }
+    return out;
+}
+
+void FutuHotParamManager::getQuotingSourceTagsBatch(
+    const std::vector<std::string>& codes,
+    const std::unordered_map<std::string, std::pair<double, double>>& static_ov,
+    std::vector<std::pair<const char*, const char*>>& outTags) const
+{
+    outTags.clear();
+    outTags.reserve(codes.size());
+    auto hot = getActivePerContractHot(); // 每次发布只取一次快照，避免每合约每字段重复构 map
+    const bool gbs = _global_hot_in_file_bs.load(std::memory_order_acquire);
+    const bool gbq = _global_hot_in_file_bq.load(std::memory_order_acquire);
+    for (const auto& code : codes)
+    {
+        const char* sbs = gbs ? "global-hotparam" : "global-config";
+        const char* sbq = gbq ? "global-hotparam" : "global-config";
+        auto hit = hot.find(code);
+        auto sit = static_ov.find(code);
+        bool hot_bs = (hit != hot.end() && hit->second.first > 0);
+        bool hot_bq = (hit != hot.end() && hit->second.second > 0);
+        bool st_bs = (sit != static_ov.end() && sit->second.first > 0);
+        bool st_bq = (sit != static_ov.end() && sit->second.second > 0);
+        if (hot_bs) sbs = "contract-hotparam"; else if (st_bs) sbs = "contract-config";
+        if (hot_bq) sbq = "contract-hotparam"; else if (st_bq) sbq = "contract-config";
+        outTags.emplace_back(sbs, sbq);
+    }
+}
+
+std::string FutuHotParamManager::getQuotingSourceTag(
+    const std::string& code, bool is_spread,
+    const std::unordered_map<std::string, std::pair<double, double>>& static_ov) const
+{
+    auto hot = getActivePerContractHot();
+    auto hit = hot.find(code);
+    if (hit != hot.end() && (is_spread ? hit->second.first : hit->second.second) > 0)
+        return "contract-hotparam";
+    auto sit = static_ov.find(code);
+    if (sit != static_ov.end() && (is_spread ? sit->second.first : sit->second.second) > 0)
+        return "contract-config";
+    bool in_file = is_spread ? _global_hot_in_file_bs.load(std::memory_order_acquire)
+                             : _global_hot_in_file_bq.load(std::memory_order_acquire);
+    return in_file ? "global-hotparam" : "global-config";
+}
+
+
 } // namespace futu
 
 namespace futu
@@ -234,7 +354,9 @@ namespace futu
 int32_t FutuHotParamManager::syncFromFile(const char* filepath)
 {
     std::vector<std::pair<uint32_t, double>> parsed;
-    if (!parseHotParamFile(filepath, parsed))
+    std::vector<std::pair<size_t, double>> dyn_parsed;
+    bool hbs = false, hbq = false;
+    if (!parseHotParamFile(filepath, parsed, &_per_hot_slots, &dyn_parsed, &hbs, &hbq))
         return -1;
 
     uint32_t updated = 0;
@@ -258,16 +380,50 @@ int32_t FutuHotParamManager::syncFromFile(const char* filepath)
         }
     }
 
+    _global_hot_in_file_bs.store(hbs, std::memory_order_release);
+    _global_hot_in_file_bq.store(hbq, std::memory_order_release);
+
+    // Item 2: per-合约热参键同步 —— 文件内存在且合法则更新值并置 present=true;
+    // 文件中移除则 present=false (回退 per-合约静态/全局热参), 值或存在性变化均触发 apply
+    bool dyn_dirty = false;
+    if (!_per_hot_slots.empty()) {
+        std::vector<bool> valid_flags(_per_hot_slots.size(), false);
+        for (const auto& kv : dyn_parsed) {
+            size_t idx = kv.first;
+            if (idx >= _per_hot_slots.size()) continue;
+            valid_flags[idx] = true;
+            PerContractHotSlot* slot = _per_hot_slots[idx].get();
+            const double cur = hotparam_load(slot->shmem);
+            if (cur != kv.second) {
+                WTSLogger::info("FutuHotParamManager: hot param '{}' {} -> {}", slot->key, cur, kv.second);
+                hotparam_store(slot->shmem, kv.second);
+                dyn_dirty = true;
+            }
+        }
+        for (size_t i = 0; i < _per_hot_slots.size(); i++) {
+            PerContractHotSlot* slot = _per_hot_slots[i].get();
+            bool old_present = slot->present.load(std::memory_order_acquire);
+            if (old_present != valid_flags[i]) {
+                slot->present.store(valid_flags[i], std::memory_order_release);
+                dyn_dirty = true;
+            }
+        }
+    }
+
     // V8-P0-1: 只置脏标志, applyAll 由 on_tick 在 _cb_mtx 内执行
-    if (updated > 0)
+    if (updated > 0 || dyn_dirty)
         _pending_apply.store(true, std::memory_order_release);
 
     return static_cast<int32_t>(updated);
 }
 
-bool FutuHotParamManager::parseHotParamFile(const char* filepath, std::vector<std::pair<uint32_t, double>>& out)
+bool FutuHotParamManager::parseHotParamFile(const char* filepath, std::vector<std::pair<uint32_t, double>>& out,
+                                            const std::vector<std::unique_ptr<PerContractHotSlot>>* slots,
+                                            std::vector<std::pair<size_t, double>>* dyn_out,
+                                            bool* has_bs, bool* has_bq)
 {
     out.clear();
+    if (dyn_out) dyn_out->clear();
     WTSVariant* cfg = WTSCfgLoader::load_from_file(filepath);
     if (!cfg)
     {
@@ -287,8 +443,8 @@ bool FutuHotParamManager::parseHotParamFile(const char* filepath, std::vector<st
         double hi;
     };
     static const Bounds bounds[HP_COUNT] = {
-        /* base_spread */ {0.5, 20.0},          // validator checkRange [0.5,20] / loader error (0,20]
-        /* base_qty */ {1e-6, 100.0},           // loader error (0,100]
+        /* base_spread */ {param_spec::BASE_SPREAD.min_val, param_spec::BASE_SPREAD.max_val}, // param_spec 单一来源 (Item 3)
+        /* base_qty */ {param_spec::BASE_QTY.min_val, param_spec::BASE_QTY.max_val},           // param_spec 单一来源
         /* level_qty_multiplier */ {0.0, 1000.0}, // 宽松: loader warn [0.1,1.0] 走交叉复查
         /* level_step */ {1e-6, 100.0},         // loader error (0,100]
         /* max_delta */ {1e-6, 1e8},            // loader error (0,1e8]; 0=静默关组合 skew+WIDEN 分母
@@ -314,47 +470,57 @@ bool FutuHotParamManager::parseHotParamFile(const char* filepath, std::vector<st
     };
     static_assert(sizeof(bounds) / sizeof(bounds[0]) == HP_COUNT, "bounds table size mismatch");
 
+    auto parseNumeric = [](const char* raw, double& val) -> bool {
+        if (!raw || !*raw) return false;
+        char* end = nullptr;
+        errno = 0;
+        double v = std::strtod(raw, &end);
+        if (end != raw && *end == '\0' && errno != ERANGE) { val = v; return true; }
+        return false;
+    };
+    auto inBounds = [](double val, const Bounds& b) -> bool { return (val >= b.lo && val <= b.hi); };
+
     const char* const* names = paramNames();
     for (uint32_t i = 0; i < HP_COUNT; i++)
     {
         const char* key = names[i];
         if (!cfg->has(key))
             continue;
-
-        // V8-R5 语义修正: WTSVariant 内部标量统一字符串存储 (yaml_to_variant
-        // 对所有标量 as<std::string>, asDouble=atof), "abc"/"true"/空串静默
-        // 变 0.0 -- strtod 全串校验拒收非数值内容
-        const char* raw = cfg->getCString(key);
         double val = 0;
-        bool numeric = false;
-        if (raw && *raw)
-        {
-            char* end = nullptr;
-            errno = 0;
-            double v = std::strtod(raw, &end);
-            if (end != raw && *end == '\0' && errno != ERANGE)
-            {
-                val = v;
-                numeric = true;
-            }
-        }
-        if (!numeric)
-        {
-            WTSLogger::warn("FutuHotParamManager: '{}' non-numeric value '{}', skipped", key, raw ? raw : "");
+        if (!parseNumeric(cfg->getCString(key), val)) {
+            WTSLogger::warn("FutuHotParamManager: '{}' non-numeric value, skipped", key);
             continue;
         }
         const Bounds& b = bounds[i];
-        // NaN: 两个比较均为 false -> !true 拒收; inf: 超上界拒收
-        if (!(val >= b.lo && val <= b.hi))
-        {
-            WTSLogger::warn("FutuHotParamManager: '{}'={} out of range [{},{}], skipped",
-                            key,
-                            val,
-                            b.lo,
-                            b.hi);
+        if (!inBounds(val, b)) {
+            WTSLogger::warn("FutuHotParamManager: '{}'={} out of range [{},{}], skipped", key, val, b.lo, b.hi);
             continue;
         }
         out.emplace_back(i, val);
+    }
+    if (has_bs) *has_bs = cfg->has(names[HP_BASE_SPREAD]);
+    if (has_bq) *has_bq = cfg->has(names[HP_BASE_QTY]);
+
+    // Item 2: per-合约热参键 (base_spread.<code> / base_qty.<code>) —— 与固定键同一精度与边界校验
+    if (dyn_out && slots && !slots->empty()) {
+        for (size_t idx = 0; idx < slots->size(); idx++) {
+            const PerContractHotSlot* slot = (*slots)[idx].get();
+            if (!cfg->has(slot->key.c_str()))
+                continue;
+            double val = 0;
+            if (!parseNumeric(cfg->getCString(slot->key.c_str()), val)) {
+                WTSLogger::warn("FutuHotParamManager: '{}' non-numeric value, skipped", slot->key);
+                continue;
+            }
+            const Bounds b = slot->is_spread
+                ? Bounds{param_spec::BASE_SPREAD.min_val, param_spec::BASE_SPREAD.max_val}
+                : Bounds{param_spec::BASE_QTY.min_val, param_spec::BASE_QTY.max_val};
+            if (!inBounds(val, b)) {
+                WTSLogger::warn("FutuHotParamManager: '{}'={} out of range [{},{}], skipped", slot->key, val, b.lo, b.hi);
+                continue;
+            }
+            dyn_out->emplace_back(idx, val);
+        }
     }
 
     cfg->release();
@@ -508,6 +674,11 @@ void FutuHotParamManager::logDriftSummary(const char* filepath, const char* stra
         const char* const* names = paramNames();
         for (uint32_t i = 0; i < HP_COUNT; ++i)
             audit.noteReadPath(filepath, names[i]);
+        for (const auto& sp : _per_hot_slots) {
+            // Item 2: 仅文件内存在的键记已读 —— 未配置的可选 per-合约键不应产生 READ-MISSING
+            if (hp_root->has(sp->key.c_str()))
+                audit.noteReadPath(filepath, sp->key);
+        }
         hp_root->release();
     }
 

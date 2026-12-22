@@ -31,6 +31,8 @@ public:
 
     /// 通道恢复序列 (持仓同步/风控恢复/AUTO REDUCE)
     static void onChannelReady(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx);
+    /// 2026-12-22: closeout 定时器兜底 (timer 线程持 _cb_mtx 直执, 行情静默期推进状态机/追价)
+    static void onCloseoutTimer(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx);
 
     /// 会话开始 (日内状态复位/arb线程启动/双边统计 session start)
     static void onSessionBegin(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx, uint32_t uTDate);

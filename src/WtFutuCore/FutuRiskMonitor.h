@@ -368,10 +368,14 @@ public:
     /// Determine action with risk category (for recovery mechanism)
     /// @param violations List of violations
     /// @param outCategory Output: risk category (reversible/irreversible)
+    /// @param cost_basis_stale 成本基不可信(UnifiedNetBook shadow 陈旧)
+    /// @param close_basis_invalid 昨收日亏锚不可信(H1c: 通道未填 PreClose 字段) ——
+    ///        与 cost_basis_stale 同语义并入: 输入不可信时日亏不得驱动不可逆决策
     /// @return Action to take
     RiskAction determineActionWithCategory(const std::vector<RiskViolation>& violations,
                                            RiskCategory& outCategory,
-                                           bool cost_basis_stale = false) const;
+                                           bool cost_basis_stale = false,
+                                           bool close_basis_invalid = false) const;
 
     //==========================================================================
     // State
@@ -393,6 +397,10 @@ public:
 
     /// 成本簿 stale 事件上报（EventNotifier/GUI 可见；按时间节流）
     void broadcastCostBasisStale(const std::string& code);
+
+    /// 2026-12-22: 公开告警出口 —— 供 RiskCoordinator/UftFutuMmStrategy 外送风险告警
+    /// (CLOSE_BASIS_MISSING / ARB_RISK_DEGRADED 等), 转发到私有 broadcastAlert 实现。
+    void broadcastRiskAlert(const std::string& alertType, const std::string& message);
 
     /// Halt trading with category (irreversible risks need manual recovery)
     /// @param category Risk category (reversible/irreversible)

@@ -1,13 +1,17 @@
 # WtFutuCore — 期货高频做市与套利策略（WonderTrader UFT 插件）
 
 WtFutuCore 是运行于 WonderTrader UFT 引擎之上的**期货做市 + 内存套利**策略模块，
-以插件形态（`libWtFutuCore.so`）由 WtUftRunner 加载。生产形态为**单进程双策略**：
-ao（烧碱 ao2611/ao2612，SHFE，含夜盘）+ ec（集运指数 ec2611/ec2612，INE，仅日盘），
-共享交易通道与账户，策略间簿记相互独立。
+以插件形态（`libWtFutuCore.so`）由 WtUftRunner 加载。当前生产形态（截至 2026-12-22）为
+**单进程双活跃策略**：MA（甲醇 `CZCE.MA701`/`CZCE.MA705`，夜盘至 23:00）+ EC（集运指数 `INE.ec2612`/`INE.ec2701`），
+另有 `futu_mm_ao_live`（`SHFE.ao2701`/`ao2612`）配置为 `active: false`（2026-12-07 起因易盛测试行情无 AO 供给及 SimNow 封禁史停用）。
+多策略共享同一交易通道与资金账户，但**持仓风险按各策略本地账本（`position.membin` / 引擎本地持仓）独立计算**；
+做市与套利统一组合盈亏是设计口径。
 
 - 策略层只依赖 `Includes/` 公开接口；对引擎的全部直接依赖收敛于 `FutuEnginePort` 一个入口。
-- 本文档只描述**当前生效**的项目状态；历史过程记录见 `AGENTS.md`，运维待办见
-  `docs/TODO.md`，配置逐键说明见 `CONFIG.md`。
+- 本文档只描述**当前生效**的项目状态；历史过程记录见 `AGENTS.md`，配置逐键说明见 `CONFIG.md`，
+  **部署运维手册见 [`../../docs/FUTU_OPS_MANUAL.md`](../../docs/FUTU_OPS_MANUAL.md)**（运维脚本见仓库 `scripts/deployment/`）。
+- 当前已知未上线项（P0，用户裁定暂缓）：启动清扫旧挂单、优雅停机撤单、`POSITION-DRIFT` 账实漂移实时告警、账户层平仓量封顶。
+  运维期间严禁盘中随意重启遗留挂单（应急清场用 `scripts/deployment/esunny_cleanup/`）。
 
 ---
 
@@ -20,7 +24,7 @@ src/WtFutuCore/
 ├── FutuModuleAssembler.h/.cpp    # 组件装配与依赖注入（ApplicationDeps）
 ├── FutuComponentFactory.*        # 模块工厂
 ├── FutuConfigLoader.*            # 主配置解析 + 校验
-├── FutuConfigAudit.*             # 四源配置键级审计（unknown/read_missing）
+├── FutuConfigAudit.*             # 配置键级审计（按源独立关闭 Source.closed，源名按策略唯一化）
 ├── FutuConfigMap.*               # 主配置→CoordinatorConfig 唯一映射
 ├── FutuConfig.* / FutuConfigValidator.* / FutuConfigAudit.*
 ├── FutuQuoter.*                  # 三层报价执行器（Obligation/Flexible/Bilateral）
@@ -107,11 +111,15 @@ on_tick(_cb_mtx)
 |---|---|---|
 | `config.yaml`（策略节点） | 合约/报价/风控/收盘/性能/日志闸门 | 启动加载 |
 | `coordinator.yaml` | 模块开关/信号/毒性/自动撤单/闩锁/skew/arb 执行 | 启动加载 |
-| `hotparams.yaml` | 24 个热参数（报价基数/量/权重/阈值等） | **稳态权威**：watcher 秒级热更，覆盖主配置同名键 |
-| `spread_arbitrage.yaml` | pair 定义/风控/子策略参数/ThetaGrid 网格 | 启动加载 |
+| `hotparams_<策略>.yaml` | 24 个固定热参数 + 动态 per-合约键 `base_spread.<code>` / `base_qty.<code>` | **稳态权威**：watcher 秒级热更；报价基数按四层优先级覆盖（见下） |
+| `spread_arbitrage_<策略>.yaml` | pair 定义/风控/子策略参数/ThetaGrid 网格（未启用套利的策略不加载） | 启动加载 |
 
-- 全部读取经 `FutuConfig::readX` 单一插桩点，启动输出四源 `[CONFIG-AUDIT]` 报告
-  （unknown / read_missing / 漂移）；fixture 配置 unknown=0 硬断言（契约测试锁定）。
+- 报价参数（`baseSpread`/`baseQty`）四层优先级（字段级独立）：per-合约热参键 > per-合约静态
+  `contracts[].baseSpread/baseQty` > 全局热参 `base_spread/base_qty` > 全局静态 `quoting.baseSpread/baseQty`。
+  区间统一走 `param_spec`（`[0.5,20]` 与 `(0,100]`）；支持单位别名（`baseSpreadTicks`/`baseQtyLots` 等）与
+  公共参数模板 `params.baseParamsFile`（C++ 层递归合并）。详见 `CONFIG.md` §2.4/§4.4。
+- 全部读取经 `FutuConfig::readX` 单一插桩点，启动按源独立关闭输出 `[CONFIG-AUDIT]` 报告（源名如
+  `config.yaml@<策略id>`、`spread_arbitrage.yaml[<路径>]`）；fixture 配置 unknown=0 硬断言（契约测试锁定）。
 - 主配置→CoordinatorConfig 经 `FutuConfigMap` 唯一映射（13 字段）。
 - **生产运行态权威 = 远程 dist 配置**；本目录 `config/` 为样例/开发模板
   （`config_demo_prod.yaml` 为生产快照脱敏版，仅作部署演示）。
@@ -153,7 +161,11 @@ on_tick(_cb_mtx)
 - 报价门禁经 `HaltGate` 求值：三模式 `legacy`（默认，仅既有标志）/ `union` /
   `bits`；切换为纯配置改动。
 - ERROR 相位单轨：下单错误走指数退避自探恢复，不消耗风控恢复预算。
-- 日亏熔断：含浮亏口径超 `maxDailyLoss` → IRREVERSIBLE 停机 + 强平（收盘平仓豁免）。
+- 日亏基准与熔断：日亏权威基准为昨收 `pre_close` 恒等式 `(pos×last − pos_bod×preclose)×mult + day_cashflow`
+  （`pos_bod` 于启动持仓恢复完成后由 `reanchorPosBodAfterSync` 重锚，修复此前早于 `membin` 加载快照为 0
+  导致把持仓全额市值当亏损强平的缺陷）；`preclose` 缺失或持仓恢复待完成期间禁用失真日亏强平——
+  日亏/arb 回撤降级 `REVERSIBLE` 停报价并告警（`CLOSE_BASIS_MISSING`），禁止用 `pre_settle` 静默回退。
+  仅基准有效时含浮亏日亏击穿 `maxLoss` 才触发 `IRREVERSIBLE` 停机 + 强平（closeout 活跃窗口让位 closeout）。
 
 ### 5.6 收盘平仓（Closeout 族）
 - Orchestrator（触发/驱动，时段窗口可配）→ Executor（渐进执行：DRAIN 静止门禁 →
@@ -167,10 +179,15 @@ on_tick(_cb_mtx)
 ### 5.8 其他
 - 双边统计：义务口径（我方双边在场深度，非市场深度），段内覆盖率 `cov`、
   L0 宽度 `w0` 与全深度加权 `avg` 双口径；周期行内存积压 + 定点/周期 flush。
-- 热参数：watcher 值比对驱动，tick 线程 drain 应用；应用后交叉复查（权重和/量纲/
-  阈值序）只告警不阻断；启动打印与主配置的漂移摘要。
+- 热参数：watcher 值比对驱动，tick 线程在 `_cb_mtx` 内 drain 应用；per-合约热参键按 `present` 原子标志
+  判定文件内是否存在（删除键自动回落）；应用后打印每合约最终生效值与来源标签
+  （`contract-hotparam` / `contract-config` / `global-hotparam` / `global-config`），交叉复查只告警不阻断。
 - 日志：热路径（QUOTE/STICKY/REQUOTE/TOXIC/SIGNAL_DECOMP）经 HotLogGate 1/N 采样；
   实盘 logcfg 异步落盘。
+- Web 监控（2026-12-23 双 UI 分工）：盘中实时只读 **FutuConsole P1-Lite**（`FutuUiBridge` 进程内 SeqLock POD 快照页 +
+  无锁 MPMC 事件环 + 独立 IO 线程回环 JSON Lines，middleware FastAPI 聚合 MA/EC 双策略桥于 `:8003`，物理只读、
+  token 鉴权、纯原生静态前端零构建）；原 `MonitorBridge` 改为后台异步写盘线程供 **MonSvr**（`:8080`）日级回顾，
+  策略回调内不再做 JSON/CSV 文件 I/O。对比与实测开销见 `docs/design/FUTU_UI_REVISION_2026-12-22.md` 与 `ui/futu-ui/README.md`。
 
 ## 6. 构建 / 测试 / 回测 / 部署
 
@@ -181,8 +198,9 @@ cd src/build_all && cmake .. && make -j$(nproc) WtFutuCore     # Debug 回测用
 
 # 测试
 make -j$(nproc) TestUnits && ./build_x64/Debug/bin/TestUnits/TestUnits
-# 基线 228 项 / 224 过；4 个环境性失败（test_session/test_shm 框架依赖 +
-# test_theta_grid×2 缺 /tmp/opencode 回放 CSV，跑前 mkdir -p /tmp/opencode）
+# 当前基线（2026-12-22）：TestUnits 282 通过 + 1 个历史遗留失败 test_session.test_allday；TestUnitsUft 20/20。
+# 注意：发布构建须在 Linux 原生文件系统（勿在 /mnt/d 增量 make），框架头文件目录钉在基线 26f7b758，
+# 新增源文件后重跑 cmake 刷新 GLOB，执行测试加 < /dev/null 防结尾 "press enter" 挂起（详见 ../../docs/FUTU_OPS_MANUAL.md §3）。
 
 # 回测冒烟
 cd dist/WtBtFutu
@@ -193,14 +211,16 @@ LD_LIBRARY_PATH=./uft:$LD_LIBRARY_PATH timeout 900 ./uft/WtBtRunner \
 # （0 HALT/zombie/error、session end Delta=0、资金收敛）；回测无逐比特判据（见 §7）
 ```
 
-**生产部署**（详见根 AGENTS.md §5 与 `scripts/deployment/`）：
-- 仅 Release；远程备份 `.bak_YYYYMMDD_xxx` → `.so.new` + `mv -f` 原子替换 →
-  kill 后轮询等退出 → 启动后 `ps` 确认单实例；cron 值守 08:40/20:40。
-- 策略层改动仅需 `libWtFutuCore.so`；**WtUftCore 头文件成员变更必须 runner+lib
-  同树重编译、成对部署、md5 双校验**（ABI/ODR 铁律）。
-- 运维工具：`scripts/deployment/channel_watchdog.sh`（settlement 卡死/管线静默/
-  行情断连告警）、`reconcile_journals.py`（成交日志对账）、`convert_trades.py`
-  （监控页成交转换）、`analyze_toxicity_markout.py`（毒性 episode 离线评估）。
+**生产部署与运维**（完整 SOP 见 [`../../docs/FUTU_OPS_MANUAL.md`](../../docs/FUTU_OPS_MANUAL.md)）：
+- 生产目录为自包含的 `/home/ubuntu/projects/wondertrader/dist/WtRunnerFutu/`，重启统一用 `dist/monitor/wt_restart.sh`（cron 值守 08:40/20:40）。
+- 仅 Release；远程备份 `.bak_YYYYMMDD_xxx` → `.so.new` + `md5` 比对 → `mv -f` 原子替换 → 重启验收（单实例、
+  `pos_bod re-anchored`、全源 `unknown=0 read_missing=0`、无异常 `TRADING_HALTED`）。
+- 策略层改动仅需 `uft/libWtFutuCore.so`；**`Includes/` 虚接口 / `TraderAdapter` 布局变更必须同树重编并成对部署
+  `WtUftRunner` + `libWtUftCore.so`**（ABI/ODR 铁律）；期权 RFQ 提交不得混入期货构建（基线 `26f7b758`）。
+- 仓库托管运维工具（`scripts/deployment/`，用 `sync_ops_scripts.sh` 同步到线上且绝不自动重启）：
+  `wt_restart.sh`、`channel_watchdog.sh`（通道/行情/登录态告警）、`wt_runner_start.sh`、`read_position_membin.py`
+  （只读本地持仓核对）、`esunny_cleanup/`（应急全撤挂单+平仓对账工具，严禁在 Runner 运行时执行）、
+  `convert_trades.py`（原子写成交 CSV）、`reconcile_journals.py`（成交日志对账）、`analyze_toxicity_markout.py`（离线评估）。
 
 ## 7. 已知限制（当前事实）
 

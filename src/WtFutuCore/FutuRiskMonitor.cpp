@@ -142,6 +142,14 @@ void FutuRiskMonitor::broadcastAlert(const std::string& alertType, const std::st
     }
 }
 
+void FutuRiskMonitor::broadcastRiskAlert(const std::string& alertType, const std::string& message)
+{
+    // 2026-12-22: ERROR 级单日志出口 + EventNotifier 外送 (不经过 broadcastAlert 再写 WARN)
+    WTSLogger::error("[RISK] {}: {}", alertType, message);
+    if (_event_notifier)
+        futu::notifyAlert(_event_notifier, alertType.c_str(), message.c_str());
+}
+
 std::vector<RiskViolation> FutuRiskMonitor::checkRiskLimits(const FutuPortfolio* portfolio)
 {
     std::vector<RiskViolation> violations;
@@ -382,7 +390,8 @@ bool FutuRiskMonitor::checkRateLimits()
 
 RiskAction FutuRiskMonitor::determineActionWithCategory(const std::vector<RiskViolation>& violations,
                                                         RiskCategory& outCategory,
-                                                        bool cost_basis_stale) const
+                                                        bool cost_basis_stale,
+                                                        bool close_basis_invalid) const
 {
     outCategory = RiskCategory::REVERSIBLE; // Default: reversible
 
@@ -392,10 +401,14 @@ RiskAction FutuRiskMonitor::determineActionWithCategory(const std::vector<RiskVi
     // 1. Check for irreversible risks (daily loss) - requires manual intervention
     for (const auto& v : violations) {
         if (v.type == RiskLimitType::DAILY_LOSS && v.severity == RiskSeverity::CRITICAL) {
-            if (cost_basis_stale) {
-                // 成本基不可信时，日亏不得驱动不可逆决策。
+            // H1c(2026-12-07): close_basis_invalid(昨收锚缺失)与 cost_basis_stale 同语义并入 ——
+            // 退化镜像口径的 daily_pnl 与昨收口径系统性偏移(隔夜跳空归属不同),
+            // 不可信读数不得驱动不可逆平仓决策。
+            if (cost_basis_stale || close_basis_invalid) {
+                // 成本基/昨收锚不可信时，日亏不得驱动不可逆决策。
                 outCategory = RiskCategory::REVERSIBLE;
-                WTSLogger::warn("[RISK] DAILY_LOSS critical but cost basis stale -> downgraded to REVERSIBLE HALT");
+                WTSLogger::warn("[RISK] DAILY_LOSS critical but cost basis {} -> downgraded to REVERSIBLE HALT",
+                                cost_basis_stale ? "stale" : "close-basis invalid");
                 return RiskAction::HALT_TRADING;
             }
             outCategory = RiskCategory::IRREVERSIBLE;

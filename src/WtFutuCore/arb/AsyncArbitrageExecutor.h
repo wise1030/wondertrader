@@ -440,6 +440,7 @@ private:
     alignas(64) std::atomic_flag _tick_size_spin = ATOMIC_FLAG_INIT;
     char _tick_size_spin_pad[64]{};
     wtp::wt_hashmap<std::string, double> _tick_sizes;
+    std::atomic<uint64_t> _last_ticksize_drop_ms{0}; ///< H2: tick_size 缺失丢信号限频告警戳
     std::atomic<double> _min_profit_threshold{0.0}; // Minimum profit threshold in ticks (主线程写, arb线程读)
 
     // Tick counter for signal generation

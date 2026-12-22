@@ -423,8 +423,12 @@ void AsyncArbitrageExecutor::executeSignal(const SpreadSignal& signal)
     double leg2_qty = signal.leg2_qty > 0 ? signal.leg2_qty : signal.suggested_size;
 
     // Get tick sizes for price adjustment
-    double leg1_tick_size = 0.2; // Default
-    double leg2_tick_size = 0.2;
+    // H2 修复(2026-12-07 复核): 缺省 0.2 删除 —— 历史事故模式残留
+    // (assembler:491 实证: 0.2 缺省曾造成 depth_imbalance 2.5 倍偏差, MarketDataContext 层已修, 此处同类漏网)。
+    // 未注册(合约信息 tick_size<=0 被 assembler:684 门控跳过)时错误档位下的对冲/止损委托
+    // = 错价格真金白银, 必须 fail-fast: 丢弃信号 + 限频 ERROR (数据缺陷不自愈, defer 无意义)。
+    double leg1_tick_size = 0.0;
+    double leg2_tick_size = 0.0;
     {
         SpinLockGuard lock(_tick_size_spin);
         auto it1 = _tick_sizes.find(signal.leg1_code);
@@ -433,6 +437,20 @@ void AsyncArbitrageExecutor::executeSignal(const SpreadSignal& signal)
         auto it2 = _tick_sizes.find(signal.leg2_code);
         if (it2 != _tick_sizes.end())
             leg2_tick_size = it2->second;
+    }
+    if (leg1_tick_size <= 0 || leg2_tick_size <= 0)
+    {
+        uint64_t now_ms = arbNowUs(_replay_now_us) / 1000;
+        uint64_t last = _last_ticksize_drop_ms.load(std::memory_order_relaxed);
+        if (now_ms - last > 60000 &&
+            _last_ticksize_drop_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+        {
+            WTSLogger::error("[ARB] signal dropped: tick_size unregistered (leg1={} leg2={}), "
+                             "check contract info tick_size; signals keep dropping until fixed",
+                             signal.leg1_code, signal.leg2_code);
+        }
+        _arb_manager->onArbSignalDropped(signal.pair_id, is_close_signal(signal.type)); // 释放 in_flight 防 pair 卡死
+        return;
     }
 
     // Store original prices for profit recalculation

@@ -253,9 +253,29 @@ SpreadSignal ThetaGridStrategy::makeSignal(SpreadSignalType type, int direction,
 
     // 入场 FAK 限价封顶（P2 → 10-14 锚定修正）: 锚定盘口 touch 而非 last/mid
     // （last 锚定下 ec 远月半价差 2.1pt 使 cap 结构性够不到对手价, 回测实证
-    // slip 1.0~3.0 五档零完整建仓）; touch 缺失(0)回退 leg_price。
-    // 买腿=ask+slip, 卖腿=bid-slip: slip 语义="可接受的穿价深度上限"。
+    // slip 1.0~3.0 五档零完整建仓）。
+    // M4 修复(2026-12-07 复核): OPEN 类 touch 缺失(0)不再回退 leg_price —— touch 缺失
+    // 意味着该腿当前无有效盘口, 用 last 兜底开仓 = 无流动性时刻的激进入场(cap 可能停在
+    // bid 一侧)。改为 confidence=0 交给 processSignals 置信度闸丢弃(复用 onArbSignalDropped
+    // 的 in_flight 释放链), 等盘口恢复自然重试; 限频 WARN 暴露。
     {
+        bool touch_missing = (state.leg1_ask <= 0 || state.leg1_bid <= 0 ||
+                              state.leg2_ask <= 0 || state.leg2_bid <= 0);
+        if (touch_missing &&
+            (type == SpreadSignalType::OPEN_LONG_SPREAD || type == SpreadSignalType::OPEN_SHORT_SPREAD))
+        {
+            uint64_t now_ms = ts_us / 1000;
+            if (now_ms - _last_touch_warn_ms > 60000)
+            {
+                _last_touch_warn_ms = now_ms;
+                WTSLogger::warn("[ThetaGrid] {} open signal skipped: touch missing (l1 a={} b={} l2 a={} b={}), "
+                                "waiting for valid book",
+                                _pair_id, state.leg1_ask, state.leg1_bid, state.leg2_ask, state.leg2_bid);
+            }
+            sig.confidence = 0.0; // 置信度闸丢弃(min_conf>=0.3), 复用 in_flight 释放链
+            (void)direction;
+            return sig;
+        }
         double l1_buy = state.leg1_ask > 0 ? state.leg1_ask : state.leg1_price;
         double l1_sell = state.leg1_bid > 0 ? state.leg1_bid : state.leg1_price;
         double l2_buy = state.leg2_ask > 0 ? state.leg2_ask : state.leg2_price;

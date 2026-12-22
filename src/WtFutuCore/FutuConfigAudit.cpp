@@ -39,8 +39,10 @@ void ConfigAudit::beginSource(const std::string& source, wtp::WTSVariant* root)
 {
     if (source.empty() || root == nullptr)
         return;
-
+    // Item 6: 迟到新源允许登记审计; 但同名且已完成 report 的源不重复打开 (兼容旧同名关闭契约)
     std::lock_guard<std::mutex> _g(_mtx);
+    if (_sources.find(source) != _sources.end() && _sources[source].closed)
+        return;
     Source& src = _sources[source];
     src.name = source;
 
@@ -99,7 +101,7 @@ void ConfigAudit::walkSource(Source& src, wtp::WTSVariant* node, const std::stri
 
 void ConfigAudit::noteRead(wtp::WTSVariant* node, const char* key)
 {
-    if (_closed.load(std::memory_order_relaxed) || key == nullptr)
+    if (key == nullptr)
         return;
 
     std::lock_guard<std::mutex> _g(_mtx);
@@ -118,6 +120,8 @@ void ConfigAudit::noteRead(wtp::WTSVariant* node, const char* key)
         return; // 非登记源 (如单测临时构造的 variant) 不计入审计
 
     Source& src = _sources[source];
+    if (src.closed)
+        return; // 本源已完成 report, 后续读取不再计入
     if (src.name.empty())
         src.name = source;
     std::string path = prefix.empty() ? std::string(key) : (prefix + "." + key);
@@ -126,11 +130,13 @@ void ConfigAudit::noteRead(wtp::WTSVariant* node, const char* key)
 
 void ConfigAudit::noteReadPath(const std::string& source, const std::string& path)
 {
-    if (_closed.load(std::memory_order_relaxed) || source.empty() || path.empty())
+    if (source.empty() || path.empty())
         return;
 
     std::lock_guard<std::mutex> _g(_mtx);
     Source& src = _sources[source];
+    if (src.closed)
+        return;
     if (src.name.empty())
         src.name = source;
     src.read.insert(path);
@@ -211,9 +217,11 @@ size_t ConfigAudit::report(const char* tag)
     {
         std::lock_guard<std::mutex> _g(_mtx);
 
-        for (const auto& kv : _sources)
+        for (auto& kv : _sources)
         {
-            const Source& src = kv.second;
+            Source& src = kv.second;
+            if (src.closed)
+                continue; // 已报告过的源不重复报告 (多策略各自在 init 末尾调用 report)
             std::vector<std::string> unknown;
             for (const auto& path : src.present)
             {
@@ -274,9 +282,9 @@ size_t ConfigAudit::report(const char* tag)
             }
 
             total_unknown += unknown.size();
+            src.closed = true; // Item 6: 关闭本 Source, 不影响后续策略的新 Source
         }
-
-        _closed.store(true, std::memory_order_relaxed); // 启动报告后关闭, 后续 note* 近零开销
+        _closed.store(true, std::memory_order_relaxed); // 保留 closed() 查询语义("启动报告已发生"), 不再用于拦截新源读取
     }
 
     return total_unknown;

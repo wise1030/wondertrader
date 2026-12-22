@@ -1,6 +1,11 @@
 # WonderTrader 部署与安装指南
 
-本文档详细说明 WonderTrader 的编译、安装、部署及运维流程。
+本文档详细说明 WonderTrader 的通用编译、安装、部署流程。
+
+> **本仓库生产系统运维指引（优先阅读）**：
+> - **期货做市（WtFutuCore / WtUftRunner）**生产部署、基线钉死构建、发布/回滚 SOP 与应急清场见 [`FUTU_OPS_MANUAL.md`](FUTU_OPS_MANUAL.md)；
+> - **期权做市（WtOptionCore / WtRunnerOption）**生产发布与运维见 [`OPTION_OPS_MANUAL.md`](OPTION_OPS_MANUAL.md)。
+> 下文为上游通用构建说明（其中 `scripts/deployment` 的部分 bat 脚本在本仓库并不存在或面向旧布局，生产发布请勿照搬）。
 
 ## 1. 环境准备 (Prerequisites)
 

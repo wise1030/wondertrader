@@ -23,3 +23,11 @@ scperform.dat
 scperform.ini
 simplecache.dat
 __pycache__/
+scripts/deployment/esunny_cleanup/build/
+
+# 本地构建/测试运行产物与合并备份（不入库）
+/ui/
+/generated/
+/src/Testing/
+kvcache_*_test.dat
+*.orig-*

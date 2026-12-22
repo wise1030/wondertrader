@@ -372,16 +372,17 @@ TEST(U3RiskResume, ApplyClearsAllHaltState)
 // ⑨ U3.5: 梯子滞回 (进入/保持/退出阈值)
 TEST(U3Backlog, LadderHysteresis)
 {
+	// 2026-12-22: 阈值上调至 1000/4000 (滞回 500/2000), 断言同步更新
 	StrategyCoordinator::BacklogLadder l;
 	EXPECT_EQ(l.update(100), 0);
-	EXPECT_EQ(l.update(600), 1) << ">500ms 进入 L1";
-	EXPECT_EQ(l.update(300), 1) << "滞回保持 (250~500 不降)";
-	EXPECT_EQ(l.update(240), 0) << "<250ms 退出 L1";
-	EXPECT_EQ(l.update(2500), 1) << "单步进入 (0→1, 不跳级)";
-	EXPECT_EQ(l.update(2100), 2) << ">2000ms L1→L2";
-	EXPECT_EQ(l.update(1500), 2) << "滞回保持";
-	EXPECT_EQ(l.update(900), 1) << "<1000ms L2→L1";
-	EXPECT_EQ(l.update(240), 0);
+	EXPECT_EQ(l.update(1200), 1) << ">1000ms 进入 L1";
+	EXPECT_EQ(l.update(600), 1) << "滞回保持 (500~1000 不降)";
+	EXPECT_EQ(l.update(480), 0) << "<500ms 退出 L1";
+	EXPECT_EQ(l.update(4500), 1) << "单步进入 (0→1, 不跳级)";
+	EXPECT_EQ(l.update(4100), 2) << ">4000ms L1→L2";
+	EXPECT_EQ(l.update(2500), 2) << "滞回保持 (2000~4000 不降)";
+	EXPECT_EQ(l.update(1900), 1) << "<2000ms L2→L1";
+	EXPECT_EQ(l.update(480), 0);
 }
 
 // ⑩ U3.6: adverse 评估窗 [win/2, win] —— 出窗 fill 剔除

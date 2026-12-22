@@ -62,10 +62,14 @@ def parse_membin(path):
 
 def write_csv(trades, csv_path):
     os.makedirs(os.path.dirname(csv_path), exist_ok=True)
-    with open(csv_path, "w") as f:
+    # 2026-12-22: 临时文件 + os.replace 原子替换 —— 消除与 MonitorBridge::appendTrade
+    # (seek-append) 交错时的 truncate 窗口/重复表头/断行竞争。
+    tmp_path = csv_path + ".tmp"
+    with open(tmp_path, "w") as f:
         f.write("code,time,direct,action,price,qty,tag,fee,barno\n")
         for code, t, direct, offset, price, qty in trades:
             f.write(f"{code},{t},{direct},{offset},{price},{qty},,0,0\n")
+    os.replace(tmp_path, csv_path)
 
 
 def main():

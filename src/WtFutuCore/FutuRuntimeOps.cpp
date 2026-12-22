@@ -29,6 +29,7 @@
 #include "RiskLiquidator.h"
 #include "RiskResumeHelper.h" // 12-06 U3.3: 恢复公共核
 #include "MonitorBridge.h"
+#include "../Share/StrUtil.hpp"
 #include "TradingState.h"
 
 namespace futu
@@ -72,6 +73,17 @@ void FutuRuntimeOps::processTradeFill(UftFutuMmStrategy& s,
     // retreat / 同侧成交熔断 / 绩效统计需要的是买/卖方向, 而非仓位方向。
     const bool isOpen = (offset == 0); // WOT: 0=OPEN, 1=CLOSE, 2=CLOSETODAY
     const bool is_buy = (isLong == isOpen);
+
+    // 2026-12-08 成交流水落盘 (GUI 成交面板, DataMgr.get_trades 契约)
+    // time 对齐 CTA 格式: date*10000 + HHMM; tag = localid (对账键, UnifiedOrderInfo 无 usertag)
+    {
+        uint64_t trade_time = (uint64_t)ctx->stra_get_date() * 10000 + (uint64_t)ctx->stra_get_time() / 100;
+        _mon_bridge.appendTrade(stdCode, isLong, isOpen, trade_time, price, vol,
+                                StrUtil::printf("%u", localid).c_str());
+    }
+    // FutuConsole 实时成交事件（无锁有界环形队列，满即丢弃不阻塞）
+    if (s._ui_bridge.isEnabled())
+        s._ui_bridge.pushTrade(stdCode, isLong, isOpen, price, vol);
 
     // 更新频率统计
     if (_risk_monitor)
@@ -396,6 +408,17 @@ void FutuRuntimeOps::processTradeFill(UftFutuMmStrategy& s,
     }
 }
 
+void FutuRuntimeOps::onCloseoutTimer(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
+{
+    auto& _coordinator = s._coordinator;
+    if (!_coordinator)
+        return;
+    // 2026-12-22: 定时器必须走墙钟 —— _exchange_time_ms 取自最后 tick, 行情静默期冻结,
+    // 若用作 now_ms 则 checkCloseoutRetry(now_ms - fail_time) 永不前进(自审发现的关键缺陷)。
+    // 墙钟为 epoch ms, 与 markCloseoutFailed/markCloseoutDraining 存储的 fail_time 同基准。
+    _coordinator->onCloseoutTimer(ctx, TimeUtils::getLocalTimeNow());
+}
+
 void FutuRuntimeOps::onChannelReady(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
 {
     auto& _channel_ready = s._channel_ready;
@@ -506,6 +529,11 @@ void FutuRuntimeOps::onChannelReady(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
                             local_net);
         }
     }
+
+    // 2026-12-22 紧急修复: position.membin 持仓已同步入 _portfolio, 立即重锚 pos_bod 并置 anchor_valid,
+    // 必须在下方恢复报价与后续 checkRisk 之前完成 (修复 intraday 重启 pos_bod=0 全额市值假日亏强平)。
+    if (_portfolio)
+        _portfolio->reanchorPosBodAfterSync();
 
     // 同步后检查风控状态
     double totalDelta = _portfolio->getTotalDelta();
@@ -623,6 +651,9 @@ void FutuRuntimeOps::onSessionBegin(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx,
     // 重置组合日内 PnL — 旧代码 realized_pnl 跨日累计, 导致"日亏损"风控
     // 用昨日亏损误判今日 IRREVERSIBLE halt.
     _portfolio->resetDailyPnl();
+    // 2026-12-22: resetDailyPnl 早于 position.membin 持仓恢复, 显式标记锚未就绪,
+    // 防止恢复出非零本地仓后被当作 BOD=0 计算全额市值日亏 (今晚 21:58 -98,810 假亏损强平实证)
+    _portfolio->markPositionRestorePending();
     // 12-06 U5-B2: 接线 PerformanceAnalyzer::resetDaily —— 原全仓零调用者,
     // _trading_days 恒 0 → Sharpe 年化因子按全历史成交数放大 (多日运行系统性
     // 高估 √天数 倍); 每 session 递增交易日计数并复位日内回撤锚
@@ -921,11 +952,12 @@ void FutuRuntimeOps::onEntrust(
                 quoter->cancelAll(_main_ctx);
         }
     } else {
-        // 软触发不 cancelAll, 维持原语义 (临时小问题, 挂单留着等下笔成功)
-        _trading_state.setQuotingPhase(QuotingPhase::ERROR);
-        _quoting_paused_since =
-            _exchange_time_ms > 0 ? _exchange_time_ms.load(std::memory_order_acquire) : TimeUtils::getLocalTimeNow();
-        WTSLogger::warn("UftFutuMmStrategy[{}] Quoting temporarily paused due to order error ({}/{})",
+        // 2026-12-22 修复: 未达 order_error_threshold 时仅计数与清死单(上方已完成),
+        // 不置全局 QuotingPhase::ERROR、不设退避时间戳 —— 原实现软触发仍 setQuotingPhase(ERROR)
+        // 导致 orderErrorThreshold(1000) 形同虚设: 1/1000 单笔拒单即关闭 canQuote 并触发
+        // 10s~60s 退避停机 (12-22 白盘实测 soft_err_pause 361 次 = Order FAILED 361 次、
+        // auto-resumed 255 次)。全局 ERROR 停机只保留给硬触发与 ORDER_RATE 独立轨道。
+        WTSLogger::warn("UftFutuMmStrategy[{}] order error below threshold, counting only (no ERROR pause) ({}/{})",
                         s.id(),
                         _order_error_count,
                         _config.order_control.order_error_threshold);

@@ -14,6 +14,14 @@
 > 键所有权表见 `AGENTS.md §19.12`；本次补录 `logging.*`、`performance.alertThrottleMs`、
 > `zombieLatch.maxHoldMs`、`spread_arbitrage.asyncExecutor.*` 四组新键。
 >
+> **2026-12-22 参数体系治理更新（本轮已上线）**：
+> - **报价参数四层优先级**（`baseSpread`/`baseQty` 字段级独立）：per-合约热参键 > per-合约静态 `contracts[].baseSpread/baseQty` > 全局热参 `base_spread/base_qty` > 全局静态 `quoting.baseSpread/baseQty`（详见 §4.4）。
+> - **区间单一规格表 `param_spec`**（`FutuConfig.h`）：`baseSpread` 统一 `[0.5, 20]` ticks、`baseQty` 统一 `(0, 100]` 手，loader / 热参 bounds / 启动交叉校验三处同一来源，废除原 loader `(0,20]` 与热参 `[0.5,20]` 矛盾。
+> - **单位显式键与别名**：`baseSpreadTicks` > `baseSpread` > `base_spread`，`baseQtyLots` > `baseQty` > `base_qty`（snake_case 兼容并打 deprecated warn）。
+> - **公共参数块复用**：支持 `params.baseParamsFile` 外部 yaml，由 C++ 层递归合并（见 §2.4 `baseParamsFile`）。
+> - **审计改为按源独立关闭**（`Source.closed`）：源名唯一化（`config.yaml@<策略id>`、`spread_arbitrage.yaml[<路径>]`），各源首次 report 后只关闭自身，不再拦截后续迟到策略源（见 §9）。
+> - **配置审计生产基线**：2026-12-22 上线后全部 7 个已加载源实测 `unknown=0 read_missing=0`；`analyzerStrongAlphaThreshold`（默认 0.3）、`inFlightTimeoutMs`（默认 120000）、`fallbackMaxTotalPosition`（默认 20.0）已显式写入生产 yaml。
+>
 > **双示例口径（2026-09-20 核对）**：**§2.1–§2.4 的"示例"列 = 回测配置（`configbt_v5.yaml`）**；
 > **§2.5 展示的是 src 样例/开发模板**（`src/WtFutuCore/config/config.yaml`，87 键，审计 present 口径见 §2.6，
 > 身份为 ag2608 开发模板）；**生产权威 = 远程 dist 配置**（R15-a 规程：禁止整文件覆盖，单键热更/sed）。
@@ -27,7 +35,7 @@
 - [§2 主配置（configbt_v5.yaml / _ec_5d.yaml）](#2-主配置)
 - [§2.5 生产配置示例（src/WtFutuCore/config/config.yaml）](#25-生产配置示例srcwtfutucorecfg)
 - [§3 模块配置 coordinator.yaml](#3-模块配置-coordinatoryaml)
-- [§4 热更新配置 hotparams.yaml（24 参数）](#4-热更新配置-hotparamsyaml)
+- [§4 热更新配置 hotparams.yaml（24 固定键 + 动态 per-合约键）](#4-热更新配置-hotparamsyaml)
 - [§5 日志配置 logcfgbt.yaml](#5-日志配置-logcfgbtyaml)
 - [§6 套利配置 spread_arbitrage.yaml](#6-套利配置-spread_arbitrageyaml)
 - [§7 死键清单（配了也不生效）](#7-死键清单)
@@ -113,6 +121,25 @@ P1-4(2026-09-19) 增补：
 | isBacktest | bool | 回测 true / **生产 false** | **false** | — | 回测开关。**缺失时 live-only 补挂在回调栈发单→mocker 迭代器失效死循环**（AGENTS §4） |
 | coordinatorConfig | string | ./coordinator.yaml | "coordinator.yaml" | — | 模块开关/参数唯一权威文件路径（:35） |
 | spreadArbitrageConfig | string | ./spread_arbitrage.yaml | 同名缺省 | — | 套利配置路径（:36） |
+| baseParamsFile | string | (未配) | ""（不配则不合并） | 文件加载失败拒绝启动 | **公共默认参数模板文件路径**（2026-12-22 新增）。启动时若存在该键，C++ 层用 `WTSCfgLoader::load_from_file` 读取外部 yaml，并与本策略 `params` 递归合并：**同名对象递归合并，数组/标量由本策略覆盖公共模板，同名键只写入一次**（不依赖内置 yamlcpp 不支持的 `<<:` 合并锚点）。相对路径相对进程工作目录解析，生产建议绝对路径。读取后记入 `baseParamsFile` 审计键 |
+
+#### monitor 节（MonSvr 文件监控桥）
+
+| 键 | 类型 | 缺省 | 说明 |
+|---|---|---|---|
+| monitor.enabled | bool | false | MonSvr 快照桥总开关（生产 true）。**2026-12-23 起异步化**：回调线程只投递轻量 POD，独立后台 writer 线程写盘，JSON/磁盘 I/O 移出策略回调；`stradata/<sid>.json` 与 `trades.csv` 文件格式不变 |
+| monitor.flushIntervalMs | uint32 | 1000 | 快照投递节流间隔 ms（内部仅时间戳比较，未到期零开销） |
+
+#### ui 节（FutuConsole P1-Lite 只读实时 UI 桥，`FutuUiBridge.h/.cpp`，2026-12-23 上线）
+
+| 键 | 类型 | 缺省 | 校验/边界 | 说明 |
+|---|---|---|---|---|
+| ui.enabled | bool | false | — | FutuConsole 实时只读桥开关（**默认 false，回测强制不启动**）。启动后经 `params.ui` 四键读取并记账，审计源 `config.yaml@<策略id>` 下 `unknown=0` |
+| ui.port | uint32 | 8721 | `0..65535`（生产固定端口） | **仅绑定 `127.0.0.1`** 的 JSON Lines TCP 端口；多策略进程内每策略独立端口（当前生产 MA `8721`、EC `8722`，避开期权 `8710`；单测用 `0` 取临时端口）。端口占用 bind 失败仅写 ERROR 日志，不影响交易启动 |
+| ui.intervalMs | uint32 | 1000 | 夹取 `[500, 5000]` ms | 快照推送周期。正常 tick 流中在 `on_tick` 尾 1Hz 节流旁写 SeqLock POD（实测 ~80ns）；**tick 静默 >300ms 时由既有 200ms 定时器以 `try_lock` 零阻塞兜底补发**，非交易时段/稀疏合约/停机时照样 1Hz 刷新 |
+| ui.token | string | `""` | 空或字符串 | 桥回环认证口令：非空时客户端须先发 `{"cmd":"auth","token":"..."}` 才收快照/事件；建议生产填写并与 middleware `futu_ui.env` 的 `WTFUTU_UI_TOKEN` 保持一致（口令保密勿外泄） |
+
+> 桥为**物理只读**：无命令队列，`auth`/`ping`/`refresh` 之外的任何写命令在 socket 上直接拒绝；接口详见 `docs/design/FUTU_UI_REVISION_2026-12-22.md` 与 `ui/futu-ui/README.md`。
 
 #### contracts[] 数组
 
@@ -123,6 +150,8 @@ P1-4(2026-09-19) 增补：
 | contracts[].maxPosition | double | 50 | -1 | — | **风控硬顶（手，position 口径）**——触发 BLOCK_SIDE/HALT/AUTO REDUCE |
 | contracts[].maxDelta | double | 50 | -1 | warn 若 >maxPosition | **单合约 delta 软限**——skew 归一化分母/block_add 阈值（delta 口径）；≤0 关单合约 skew |
 | contracts[].targetPosition | double | 0 | 0 | — | 目标持仓，超出倾向减仓 |
+| contracts[].baseSpread | double | (未配) | 0（=不覆盖） | `param_spec` `[0.5,20]` ticks | **per-合约静态基础价差**（2026-12-22 起 loader 读取）：`>0` 且区间内生效，越界（含非 0 的 `<0.5`）warn 后按 0（回退全局）处理。优先级低于 per-合约热参键 `base_spread.<code>`，高于全局热参 `base_spread`；支持别名 `baseSpreadTicks` / `base_spread` |
+| contracts[].baseQty | double | (未配) | 0（=不覆盖） | `param_spec` `(0,100]` 手 | **per-合约静态基础报单量**：规则同上；支持别名 `baseQtyLots` / `base_qty` |
 
 > 口径铁律：maxPosition 只进风控闸门；maxDelta 只进策略报价参数。二者数值可以不同
 > （_ec_5d 相等），不同时 util 缩放变化（test_inventory_delta_separation 守护）。
@@ -132,8 +161,8 @@ P1-4(2026-09-19) 增补：
 | 键 | 类型 | 回测(v5) / **生产(src)** | 缺省 | 校验 | 说明 |
 |---|---|---|---|---|---|
 | numLevels | uint32 | 回测 1 / **生产 2** | 1 | E6 [1,10] | 报价层数 |
-| baseSpread | double | 回测 2.5 / **生产 2.0** | 2.0 | E10 (0,20] ticks | 基础价差(ticks)。**热参 base_spread 可覆盖**（v5 有漂移告警属预期） |
-| baseQty | double | 回测 3.0 / **生产 10.0** | 5.0 | E11 (0,100] 手 | 义务层报单量。热参可覆盖 |
+| baseSpread | double | 回测 2.5 / **生产按策略** | 2.0 | `param_spec` **[0.5,20]** ticks | 全局基础价差(ticks)。支持别名 `baseSpreadTicks`/`base_spread`。被热参覆盖时的完整优先级见 §4.4（per-合约热参 > per-合约静态 > 全局热参 > 本键） |
+| baseQty | double | 回测 3.0 / **生产 10.0** | 5.0 | `param_spec` `(0,100]` 手 | 全局基础报单量(手)。支持别名 `baseQtyLots`/`base_qty`。优先级同上 |
 | levelQtyMultiplier | double | 0.5 | 0.7 | W4 [0.1,1.0] | 层量衰减系数（旧键名 quoting.qtyDecay 已删）。热参 level_qty_multiplier 可覆盖 |
 | levelStep | double | 1.0 | 1.0 | E7 (0,100] ticks | 层间价距 |
 | stickyThreshold | double | 回测 1.5 / **生产 2.0** | 1.0 | W5 (0,10] ticks | **顶单黏性专用**（B1 收窄语义）：价格改善 ≥ improve_retreat_ratio×sticky 才重挂。热参可覆盖 |
@@ -425,9 +454,9 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
 
 ---
 
-## 4. 热更新配置 hotparams.yaml（24 个注册参数；文件 24 键）
+## 4. 热更新配置 hotparams.yaml（24 个固定注册参数 + 动态 per-合约键）
 
-**唯一的热更文件**（实盘 watcher 1Hz；回测完全不生效）。snake_case 键名。
+**唯一的热更文件**（实盘 watcher 1Hz；回测完全不生效）。固定键为 snake_case；动态 per-合约键为 `base_spread.<stdCode>` / `base_qty.<stdCode>`（如 `base_spread.CZCE.MA705`）。
 
 > **P1-4 阶段 2 增补（2026-09-19）**：
 > - 注册表 `paramNames()`（FutuHotParamManager.h）是**稳态权威**；`applyAll` 末尾新增
@@ -443,9 +472,9 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
 
 | 键 | dist 值 | 注册默认来源 | 热路径边界[lo,hi] | 应用目标 |
 |---|---|---|---|---|
-| base_spread | 1.5 | config.quoting.baseSpread | [0.5,20] | GLFTParams + FutuQuoter |
-| base_qty | 10.0 | quoting.baseQty | [1e-6,100] | FutuQuoter |
-| level_qty_multiplier | 0.7 | quoting.levelQtyMultiplier | [0,1000](宽松,warn走复查) | FutuQuoter |
+| base_spread | 生产按 hotparams_ma/ec.yaml | config.quoting.baseSpread | `param_spec` [0.5,20] | GLFTParams + FutuQuoter（受 §4.4 四层优先级约束） |
+| base_qty | 10.0 | quoting.baseQty | `param_spec` [1e-6,100] | FutuQuoter（受 §4.4 四层优先级约束） |
+| level_qty_multiplier | 0.7 | quoting.levelQtyMultiplier | [0,1000]（宽松，warn走复查） | FutuQuoter |
 | level_step | 1.0 | quoting.levelStep | [1e-6,100] | FutuQuoter |
 | max_delta | 30 | portfolio.maxDelta | [1e-6,1e8] | Portfolio.portfolio_max_delta + Coordinator |
 | **contract_max_delta** | 30 | anchor 合约 ci.max_delta（B2） | [1e-6,1e8] | Portfolio.setContractMaxDelta **全部合约**（差异化需重启） |
@@ -482,7 +511,8 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
   此后每秒    ── watcher 全量 parse+值比对(mtime 门控已废——秒粒度丢修改);
                  变更才写共享内存+置脏; watcher 线程绝不 applyAll
 
-稳态权威链:  hotparams.yaml > 共享内存残留 > config/coordinator
+稳态权威链（固定热参键）:  hotparams.yaml 文件值 > 共享内存残留 > config/coordinator 初始化值
+  （per-合约热参键以“文件内显式存在且合法”为存在前提，见 §4.4，不看共享内存旧值残留决定生效）
 回测:        watcher 不跑、共享内存热参不生效 ⇒ 回测吃的是 config/coordinator 值!
              ⇒ 排障先看 [HOTPARAM-DRIFT] 行, 别看错权威文件
 
@@ -490,7 +520,9 @@ parse 校验规则 (FutuHotParamManager.cpp:242-338):
   文件不可载 → 整体失败(本轮跳过)
   "abc"/"true"/空串 → strtod 全串校验拒收该键 warn(atof 会静默变0, 故显式校验)
   NaN/inf/越界(bounds 表) → 拒收该键保留旧值 warn
-  未知键 → 忽略(只遍历 24 个注册名; V10-R10 起 toxicity_spread_factor 已移除)
+  固定未知键 → 不参与固定表解析(但会进 [CONFIG-AUDIT] unknown 审计! 防拼错);
+  动态键 `base_spread.<code>` / `base_qty.<code>` → 仅当 `<code>` 属于本策略 `_contract_infos`
+  且已注册为 slot 时解析校验，其余未知键审计报 UNKNOWN
   合法变更 → 写共享内存 + old->new 审计日志 + 变更计数
 
 applyAll 应用顺序 (:74-203):
@@ -508,11 +540,57 @@ crossCheckIssues 五检查项 (:349-444):
 
 1. **改文件即生效，但下一 tick 才应用**（drain 机制），且仅实盘。
 2. 单键拒收不影响其它键（逐键独立校验保留旧值）。
-3. `contract_max_delta` 应用到**全部合约**同一值；需要 per-contract 差异只能重启改 yaml。
+3. `contract_max_delta` 仍应用到**全部合约**同一值（合约差异需改 yaml 重启）；**注意报价参数 `baseSpread/baseQty` 自 2026-12-22 起已支持 per-合约热参键**，见 §4.4。
 4. 结构性参数不在热参表（autoCancel/maxOrders/orderErrorThreshold 等）——改需重启。
 5. 共享内存按**名字**注册寻址，键增删天然兼容旧布局。
 6. 回测想验证某组参数 → 直接改主配置的对应键（coordinator.yaml 或 config yaml），
    并保持 dist/hotparams.yaml 与之同步以免 drift 告警误导。
+
+### 4.4 per-合约热参键与报价参数四层优先级（2026-12-22 上线）
+
+#### 键格式与注册
+
+- 启动装配业务模块时（`registerPerContractHotParams`，先于 `registerParams` 的 `commit_param_watcher`），为策略 `contracts[]` 每个合约注册两个共享内存热参槽：
+  - `base_spread.<code>`（如 `base_spread.CZCE.MA701`）
+  - `base_qty.<code>`（如 `base_qty.CZCE.MA701`）
+  其中 `<code>` 为 `ContractInfo.code`（生产 `config.yaml` 中的合约标识，如 `CZCE.MA701`、`INE.ec2701`）。
+- 槽位独立保存共享内存值 `shmem` 与原子存在标志 `present`。`present` **只由 yaml 文件内当前是否显式存在且通过数值/边界校验决定**（`syncFromFile` 每次同步维护），绝不因共享内存残留非零初值而误判为启用。
+
+#### 四层优先级（字段级独立判定）
+
+`baseSpread` 与 `baseQty` 分开解析，同一合约可以一个字段走热参、另一个字段走静态（纯函数 `FutuHotParamManager::resolveQuotingParams`）：
+
+```
+第 1 层: per-合约热参键   —— hotparams 文件中 base_spread.<code> / base_qty.<code> 显式存在且合法(present=true, 值>0)
+第 2 层: per-合约静态配置 —— config.yaml contracts[].baseSpread / baseQty > 0（loader 已用 param_spec 过滤越界值）
+第 3 层: 全局热参键       —— hotparams 文件中 base_spread / base_qty 存在且合法（共享内存热参值）
+第 4 层: 全局静态配置     —— config.yaml quoting.baseSpread / baseQty（作为注册默认/初始回退）
+```
+
+- 固定热参 `base_spread` 仍在热参共享内存里保留最新值（无论文件中是否显式写了该键，首次 `initial applyAll` 先吃共享内存残留），但**来源标签**用 `_global_hot_in_file_bs` / `_bq` 区分它是 `global-hotparam` 还是 `global-config`。
+- **撤掉 per-合约热参**：从 yaml 中删除该键行（不要写 0 或负数——非法值会被 bounds 拒收）。下一次 1Hz `syncFromFile` 把该槽 `present` 翻为 `false` 并置 `_pending_apply`，在 `_cb_mtx` 内 `applyAll` 时自动回落到静态/全局值。
+
+#### 校验与审计
+
+- 校验与固定键完全同一精度：`strtod` 全串消费（拒 `"abc"`/`"true"`/空串/NaN/inf），区间用 `param_spec`：`baseSpread` `[0.5,20]`、`base_qty` `[1e-6,100]`。越界键打 warn 跳过，不写入该槽（若文件中该键存在但值非法，该槽 `present=false` 回退下一层）。
+- 审计 `noteReadPath`：固定 24 键照常记已读；**动态 per-合约键仅当文件内 `hp_root->has(key)` 时才记已读**——所以未配置的可选键既不报 `UNKNOWN` 也不报 `READ-MISSING`，而文件中写了未注册合约名的 `base_spread.XXX` 键仍会被审计为 `UNKNOWN` 暴露拼错。
+
+#### 生效日志与来源标签（`applyAll` 统一出口）
+
+每次应用（启动首次与热更）按 quoter 打印：
+
+```
+FutuHotParam[<策略id>] Effective <code>: baseSpread=<值>(<来源>) baseQty=<值>(<来源>)
+```
+
+来源标签取值：
+
+| 标签 | 含义 |
+|---|---|
+| `contract-hotparam` | 该字段由 hotparams 文件内的 `base_spread.<code>` / `base_qty.<code>` 决定 |
+| `contract-config` | 该字段由 `config.yaml` 的 `contracts[].baseSpread` / `baseQty` 决定 |
+| `global-hotparam` | 无该合约热参/静态覆盖，取全局热参键且文件中显式配置了 `base_spread` / `base_qty` |
+| `global-config` | 无该合约覆盖，全局热参键未在文件中显式配置（使用注册默认/静态回退值） |
 
 ---
 
@@ -601,11 +679,12 @@ crossCheckIssues 五检查项 (:349-444):
 | 症状 | 先查 |
 |---|---|
 | 回测与实盘行为不一致 | `[HOTPARAM-DRIFT]` 行（Runner.log）——差异键即分叉点；回测不吃热参 |
-| 改了 hotparams.yaml 没效果 | 是回测吗？（watcher 不跑）/ 看共享内存残留优先级 / 看 parse 拒收 warn |
+| 改了 hotparams.yaml 没效果 | 是回测吗？（watcher 不跑）/ 该合约是否被更高层 per-合约键覆盖（看 `Effective` 来源标签）/ 值是否越界被拒（搜 `out of range` warn） |
 | 毒性太敏感/太钝 | coordinator.yaml 的 adverseThreshold/vpinThreshold（不是主配置内嵌节！） |
 | 报价不动 | qphase 状态（getPhaseStr）、TOXICITY cooloff、vol EXTREME pause、spread_mult≥max×0.9 pause、义务深度不足 force_obligation |
 | 单被撤又挂反复 | sticky_threshold/improve_retreat_ratio 顶单黏性 vs staleExtensionTicks 延寿两个机制区分 |
 | HALT 后不恢复 | IRREVERSIBLE?（daily-loss/arb EMERGENCY）/ maxRecoveryCount 耗尽?/ cooldown 未过?/ D1 后下单错误只走 ERROR 自探恢复（10s×2^n≤60s） |
+| 重启后毫秒级 `LOSS_CRITICAL` `-持仓×价格×乘数` 整数强平（已修复 2026-12-22） | 历史 bug：`session begin` 早于 `membin` 加载导致 `pos_bod` 快照为 0 → 全额持仓市值被当日亏。现 `onSessionBegin` 后处于 `_pos_restore_pending`（`hasInvalidCloseBasis` 恒 true 降级 REVERSIBLE），`onChannelReady` 持仓同步后 `reanchorPosBodAfterSync` 重锚 `pos_bod`（日志 `pos_bod re-anchored after position sync`）。若见强平先查该日志是否存在及重启前是否账实背离 |
 | 撤单"消失"但交易所还在 | zombie 升级链（cancelRetryIntervalMs×cancelMaxRetries→IS_ZOMBIE→闩锁+stra_cancel_all fullCode 兜底） |
 | CSV 对比不上昨天 | **不存在逐比特判据**（splitVolume srand(time(NULL))）——用统计带 ±1.5% + 健康度指标 |
 | **"配置写了不生效"/键名拼错** | 看启动 `[CONFIG-AUDIT]` 三行：`unknown=N`（配了无读取点，多为拼错/死键）+ `read_missing=N`（代码读了但文件没配→静默用默认值）。生产口径只告警不阻断；详见 §9 |
@@ -617,14 +696,16 @@ crossCheckIssues 五检查项 (:349-444):
 
 ## 9. 配置审计与单一来源（P1-4，2026-09-19）
 
-### 9.1 四个源与读取入口
+### 9.1 审计源与读取入口（2026-12-22 更新为唯一源名 + 按源关闭）
 
-| 源文件 | 内容 | 读取入口 | 审计源名 |
+| 源文件 | 内容 | 读取入口 | 审计源名（`Source.name`） |
 |---|---|---|---|
-| 主配置（configbt_v5.yaml / dist/config.yaml） | 策略身份 + 业务参数（contracts/quoting/risk/portfolio/closeout/performance/logging/monitor/order_control） | `FutuConfigLoader::load` → `FutuMmConfig` | `config.yaml` |
-| coordinator.yaml | 模块开关 + 模块参数（含 signalAggregator/toxicity/autoCancel/zombieLatch/skewDriver） | `StrategyCoordinator::loadConfig`（**唯一解析点**）→ `CoordinatorConfig` | `coordinator.yaml` |
-| hotparams.yaml | 24 个注册热参（稳态权威，覆盖静态键） | `FutuHotParamManager`（共享内存 + watcher） | `hotparams.yaml` |
-| spread_arbitrage.yaml | 套利 pair/风控/子策略 + **asyncExecutor** | `SpreadArbitrageManager::loadConfig` | `spread_arbitrage.yaml` |
+| 主配置（`params` 节点） | 策略身份 + 业务参数（contracts/quoting/risk/portfolio/closeout/performance/logging/monitor/order_control/baseParamsFile） | `FutuConfigLoader::load`（合并 `baseParamsFile` 后登记源） | `config.yaml@<策略id>`（如 `config.yaml@futu_mm_ma_live`，多策略不再串源） |
+| coordinator yaml | 模块开关 + 模块参数 | `StrategyCoordinator::loadConfig` → `CoordinatorConfig` | `_loaded_from` 实际路径（如 `./coordinator_ma.yaml`） |
+| hotparams yaml | 24 固定热参 + 本策略动态 per-合约热参键 | `FutuHotParamManager`（`logDriftSummary` / watcher） | 文件路径（如 `hotparams_ma.yaml`） |
+| spread_arbitrage yaml | 套利 pair/风控/子策略 + `asyncExecutor` | `SpreadArbitrageManager::loadConfig` | `spread_arbitrage.yaml[<config_file 路径>]`（如 `spread_arbitrage.yaml[./spread_arbitrage_ec.yaml]`） |
+
+注：未启用 `modules.useSpreadArbitrage` 的策略（如当前 MA 纯做市）不会创建 `SpreadArbitrageManager`，因此不会有对应 `spread_arbitrage` 审计源条目，属正常现象。
 
 规则（**硬性**）：任何新增的 coordinator.yaml 读者必须走 `FutuConfigLoader`（含审计源登记）；
 `StrategyCoordinator::loadConfig` 保持唯一解析点。策略层 → 协调器的字段覆盖集中在
@@ -634,7 +715,7 @@ crossCheckIssues 五检查项 (:349-444):
 
 | 场景 | 口径 |
 |---|---|
-| 生产运行 | 每源输出 `present/read/unknown/read_missing` 统计；`unknown` 逐条 WARN；**不阻断启动** |
+| 生产运行 | **按源独立关闭（`Source.closed`）**：每源首次 `report()` 输出 `present/read/unknown/read_missing` 并关闭该源，后续迟到加载的其他策略源仍会完整审计；`_closed` 仅作 `closed()` 查询兼容，不再全局拦截 `noteRead`。已关闭源不重复报告；同名已关闭源不重复重开。`unknown` 逐条 WARN，**不阻断启动** |
 | fixture 单测 | `unknown == 0` 硬断言（`test_futu_config_audit.cpp`） |
 | BT 配置 | 同生产口径；归档死键由白名单前缀兜住（BT 夹具键已补齐，四源亦为 0） |
 

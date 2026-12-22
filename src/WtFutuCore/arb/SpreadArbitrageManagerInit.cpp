@@ -37,7 +37,8 @@ bool SpreadArbitrageManager::loadConfig(const std::string& config_file)
 
     // F-core P1-4 阶段 2(2026-09-19): 读取改走 FutuConfig 助手 —— 单一插桩点 (审计可覆盖
     //   本源), 且复用其 NaN/空串守卫 (与原局部实现等价: 原 readDouble 的 V10-P2-18 守卫已并入)。
-    ConfigAudit::instance().beginSource("spread_arbitrage.yaml", cfg);
+    // Item 6: 按策略文件路径区分审计源 (多策略按源独立 report 关闭, 不串源)
+    ConfigAudit::instance().beginSource("spread_arbitrage.yaml[" + config_file + "]", cfg);
     auto readBool = [](WTSVariant* v, const char* key, bool defVal) -> bool {
         return FutuConfig::readBool(v, key, defVal);
     };

@@ -7,6 +7,7 @@
 #include <map>
 #include "../Includes/FasterDefs.h"
 #include "FutuConfig.h"
+#include "../WTSTools/WTSLogger.h"
 #include "SpreadCalculator.h"
 
 NS_WTP_BEGIN
@@ -54,6 +55,13 @@ struct CorrelationConfig
     {
         CorrelationConfig c;
         c.window_size = FutuConfig::readUInt32(v, "windowSize", 100);
+        // M6(2026-12-07): 配 0 视为非法 → 回退缺省 100 (CorrelationManager.cpp 消费侧同值兜底,
+        // SpreadCalculator 独立缺省 200 不在本链路); 显式 WARN 暴露配置笔误。
+        if (c.window_size == 0)
+        {
+            WTSLogger::warn("CorrelationConfig: windowSize=0 invalid, fallback 100");
+            c.window_size = 100;
+        }
         c.min_correlation = FutuConfig::readDouble(v, "minCorrelation", 0.5);
         return c;
     }

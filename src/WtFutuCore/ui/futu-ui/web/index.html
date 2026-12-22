@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FutuConsole · 期货做市实时监控</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <h1>FutuConsole <span class="sub">期货做市实时监控</span></h1>
+      <span class="tag tag-ro">P1 只读</span>
+      <span class="tag tag-safe">零策略写通道</span>
+    </div>
+    <div class="top-right">
+      <span id="link-badges" class="link-badges"></span>
+      <span id="conn-mode" class="conn-mode">连接中...</span>
+      <a id="monsvr-link" class="btn-link" href="http://127.0.0.1:8080/console" target="_blank" rel="noopener">MonSvr 日级回顾 ↗</a>
+    </div>
+  </header>
+
+  <div id="global-alerts" class="alerts"></div>
+
+  <main class="container">
+    <!-- 策略状态卡 -->
+    <section id="strategy-cards" class="cards-grid"></section>
+
+    <!-- 合约报价与持仓 -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>合约盘口 · 持仓账本 · 生效报价参数</h2>
+        <div class="filters" id="strategy-filter"></div>
+      </div>
+      <div class="table-wrap">
+        <table id="contracts-table" class="data-table">
+          <thead>
+            <tr>
+              <th>策略</th>
+              <th>合约</th>
+              <th class="num">最新</th>
+              <th class="num">买一</th>
+              <th class="num">卖一</th>
+              <th class="num">盘口宽(t)</th>
+              <th class="num">昨收 preclose</th>
+              <th class="num">行情年龄</th>
+              <th class="num">账本仓</th>
+              <th class="num">影子仓</th>
+              <th class="num">pos_bod 锚</th>
+              <th class="num">日盈亏(合约)</th>
+              <th>生效 baseSpread</th>
+              <th>生效 baseQty</th>
+              <th>健康标记</th>
+            </tr>
+          </thead>
+          <tbody id="contracts-body">
+            <tr><td colspan="15" class="empty">等待上游快照...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="two-col">
+      <!-- 热参文件 vs 实际生效 -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>热参文件 / 静态配置 vs 实际生效对照</h2>
+          <span class="hint" id="yaml-mtime"></span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>策略 / 合约</th>
+                <th class="num">yaml 期望 spread</th>
+                <th class="num">实际 spread</th>
+                <th class="num">yaml 期望 qty</th>
+                <th class="num">实际 qty</th>
+                <th>一致性</th>
+              </tr>
+            </thead>
+            <tbody id="compare-body">
+              <tr><td colspan="6" class="empty">等待数据...</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="note">说明：期望列按 C++ 同一四层规则（per-合约热参 → 合约静态 → 全局热参 → 全局静态）由 yaml 与 config.yaml 只读推算；不一致时亮琥珀色，提示存在热参拒收/未同步或未知覆盖。</div>
+      </section>
+
+      <!-- 事件流 -->
+      <section class="panel">
+        <div class="panel-head">
+          <h2>实时事件流 <span id="evt-health" class="hint"></span></h2>
+          <div class="filters">
+            <select id="evt-strategy-filter">
+              <option value="ALL">全部策略</option>
+            </select>
+            <select id="evt-type-filter">
+              <option value="ALL">全部类型</option>
+              <option value="trade">成交</option>
+              <option value="phase_change">报价相位</option>
+              <option value="halt_change">停机/恢复</option>
+              <option value="closeout">Closeout</option>
+              <option value="backlog">积压等级</option>
+              <option value="basis_change">日亏基准</option>
+            </select>
+          </div>
+        </div>
+        <div class="table-wrap events-wrap">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>策略</th>
+                <th>类型</th>
+                <th>合约</th>
+                <th>内容</th>
+              </tr>
+            </thead>
+            <tbody id="events-body">
+              <tr><td colspan="5" class="empty">暂无事件（策略成交或状态变更时实时出现）</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <span>FutuConsole P1-Lite · 纯只读监控：不写参数、不发撤单、不触碰策略锁。修改热参请编辑服务器 hotparams_ma.yaml / hotparams_ec.yaml（1 秒生效）。</span>
+    <span id="footer-meta"></span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

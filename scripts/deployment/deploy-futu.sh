@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # ============================================================
 # deploy-futu.sh — 编译产物 + 配置 + 脚本 → 本地或远程部署
+# 【⚠ 布局警告】本脚本面向早期 "共享 bin/ + conf/" 部署布局（默认 ~/projects/wondertrader/futu），
+#   并非当前线上自包含目录 /home/ubuntu/projects/wondertrader/dist/WtRunnerFutu 的发布脚本！
+#   期货生产发布请按 docs/FUTU_OPS_MANUAL.md §3 执行；运维脚本同步请用同目录 sync_ops_scripts.sh。
 # ============================================================
 # 从 src/build 编译产物 + 本地生产配置，完整部署到目标环境。
 #

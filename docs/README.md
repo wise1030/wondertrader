@@ -15,3 +15,15 @@
 - [`../src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md`](../src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md)：监控 UI 操作手册
 - [`../src/WtOptionCore/ui/optiontrader-ui/README.md`](../src/WtOptionCore/ui/optiontrader-ui/README.md)：UI 中间件与前端开发说明
 - `../src/WtOptionCore/analysis/`：源码审计、专项复核、回放归因与生产上线验收记录
+
+## WtFutuCore 期货做市引擎（当前生产：MA701/MA705 + ec2612/ec2701，运行于 WtUftRunner）
+
+- [`../src/WtFutuCore/README.md`](../src/WtFutuCore/README.md)：**项目详细说明文档**（五层架构、模块职责、线程模型、单 tick 流水线、报价/订单/风控/收盘语义、构建与回测）
+- [`../src/WtFutuCore/CONFIG.md`](../src/WtFutuCore/CONFIG.md)：**参数说明文档**（逐键类型/缺省/校验区间/生效方式、固定与 per-合约热参优先级、单位别名、`baseParamsFile` 合并、配置审计规则、死键清单）
+- [`FUTU_OPS_MANUAL.md`](FUTU_OPS_MANUAL.md)（含 §9 Web 监控 UI 运维）：**期货部署运维手册**（自包含生产拓扑、crontab、1 分钟巡检、原生构建与基线钉死 SOP、发布/回滚 SOP、热参与 per-合约热参操作、账实背离应急清场流程）
+- [`FUTU_UI_REVISION_2026-12-22.md`](../src/WtFutuCore/docs/design/FUTU_UI_REVISION_2026-12-22.md)：FutuConsole Web UI 现状审计、方案对比与修订落地说明；[`../src/WtFutuCore/ui/futu-ui/README.md`](../src/WtFutuCore/ui/futu-ui/README.md)：FutuConsole P1-Lite 只读实时 UI 使用与部署说明（线上入口 `:8003`）
+- [`../scripts/deployment/`](../scripts/deployment/)：**运维脚本仓库托管目录**（`wt_restart.sh`、`channel_watchdog.sh`、`wt_runner_start.sh`、`read_position_membin.py`、`sync_ops_scripts.sh`）
+- [`../scripts/deployment/esunny_cleanup/`](../scripts/deployment/esunny_cleanup/)：易盛应急撤全部挂单与平仓对账工具（含基线隔离构建脚本与安全编排包装）
+- [`ESUNNY_INTEGRATION_STATUS_2026-12-20.md`](ESUNNY_INTEGRATION_STATUS_2026-12-20.md)：易盛通道接入与联调状态记录
+- [`CANCEL_REJECT_CONTRACT_PLAN_2026-12-20.md`](CANCEL_REJECT_CONTRACT_PLAN_2026-12-20.md)：撤单被拒框架契约与 EsunnyOrderTracker 方案
+- `../src/WtFutuCore/AGENTS.md`：历史设计裁决、上线与复盘档案（流水检索用）

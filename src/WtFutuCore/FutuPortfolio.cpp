@@ -89,6 +89,9 @@ void FutuPortfolio::onTick(const char* stdCode, wtp::WTSTickData* tick)
     // 重启后首 tick 即恢复 → 无持久化锚; data 链: ParserCTP.cpp:335 → preclose())
     if (cs->preclose <= 0 && tick->preclose() > 0)
         cs->preclose = tick->preclose();
+    // 2026-12-22: onTick 改写了 last_price/preclose 必须同步重算 daily_pnl,
+    // 否则本行到 setShadowFromEngine 之间 daily_pnl 残留旧口径读数但 preclose 已就绪(绕过 H1c 降级门)。
+    updateDailyPnL(stdCode);
 }
 
 void FutuPortfolio::markToMarket(const std::string& code, double lastPrice)
@@ -99,7 +102,11 @@ void FutuPortfolio::markToMarket(const std::string& code, double lastPrice)
     if (!cs)
         return;
 
-    cs->last_price = lastPrice;
+    // H1b 修复(2026-12-07 复核): last_price 仅正价写入, 与 onTick 写入口径(:83)一致。
+    // 此前无门 —— 上游传 0 会把有效 last_price 打回 0, updateDailyPnL 静默落入
+    // 镜像口径(第三条静默退化路径, warn 条件同样不覆盖 last_price<=0)。
+    if (lastPrice > 0)
+        cs->last_price = lastPrice;
     // UnifiedNetBook：unrealized 由引擎 profit 权威更新，markToMarket 不再重算成本簿。
     updateDailyPnL(code);
 }
@@ -122,14 +129,22 @@ void FutuPortfolio::updateDailyPnL(const std::string& code)
         cs->daily_pnl = (cs->position * cs->last_price - cs->pos_bod * cs->preclose) * cs->multiplier + cs->day_cashflow;
         return;
     }
-    if (cs->last_price > 0 && !cs->close_basis_anchor_valid && !cs->close_basis_missing_warned)
+    // H1a 修复(2026-12-07 复核): warn 条件补全 —— 原仅覆盖 !anchor_valid(pos_bod 未快照)分支,
+    // anchor_valid=true 但 preclose 恒 0(行情通道未填 PreClose 字段)时静默退化且永不告警。
+    // 两类缺失都属通道缺陷, 均须告警暴露 (一次性, 防刷屏)。
+    if (cs->last_price > 0 && !cs->close_basis_missing_warned)
     {
-        cs->close_basis_missing_warned = true;
-        WTSLogger::warn("Portfolio[{}] close-basis day anchor unavailable (preclose={} pos_bod_valid={}), "
-                        "daily_pnl falls back to engine-mirror basis",
-                        code,
-                        cs->preclose,
-                        cs->close_basis_anchor_valid);
+        const bool anchor_missing = !cs->close_basis_anchor_valid;
+        const bool preclose_missing = cs->close_basis_anchor_valid && cs->preclose <= 0;
+        if (anchor_missing || preclose_missing)
+        {
+            cs->close_basis_missing_warned = true;
+            WTSLogger::warn("Portfolio[{}] close-basis day anchor unavailable (preclose={} pos_bod_valid={}), "
+                            "daily_pnl falls back to engine-mirror basis",
+                            code,
+                            cs->preclose,
+                            cs->close_basis_anchor_valid);
+        }
     }
 
     // daily_pnl = unrealized_pnl + realized_pnl (镜像退化口径)
@@ -146,7 +161,7 @@ void FutuPortfolio::resetDailyPnl()
         cs.pos_bod = cs.position;
         cs.day_cashflow = 0.0;
         cs.preclose = 0.0;
-        cs.close_basis_anchor_valid = true; // pos_bod 已快照; preclose 到位后即生效
+        cs.close_basis_anchor_valid = _pos_sync_done; // 持仓恢复中(false)时不可视为已快照, 待 reanchorPosBodAfterSync
         cs.close_basis_missing_warned = false;
         cs.realized_pnl = 0;
         cs.unrealized_pnl = 0;
@@ -167,6 +182,30 @@ void FutuPortfolio::seedDayAnchor(const std::string& code, double preclose)
         return;
     if (cs->preclose <= 0)
         cs->preclose = preclose;
+}
+
+void FutuPortfolio::markPositionRestorePending()
+{
+    RecursiveSpinGuard _g(_lock);
+    _pos_sync_done = false;
+    _pos_restore_pending = true;
+    for (auto& cs : _contracts)
+        cs.close_basis_anchor_valid = false;
+}
+
+void FutuPortfolio::reanchorPosBodAfterSync()
+{
+    RecursiveSpinGuard _g(_lock);
+    _pos_sync_done = true;
+    _pos_restore_pending = false;
+    for (auto& cs : _contracts) {
+        cs.pos_bod = cs.position;
+        cs.close_basis_anchor_valid = true;
+        cs.close_basis_missing_warned = false;
+        updateDailyPnL(cs.code);
+        WTSLogger::info("Portfolio[{}] pos_bod re-anchored after position sync: pos_bod={} last={} preclose={} daily_pnl={:.2f}",
+                        cs.code, cs.pos_bod, cs.last_price, cs.preclose, cs.daily_pnl);
+    }
 }
 
 void FutuPortfolio::onPositionUpdate(const char* stdCode, double newPos)
@@ -312,6 +351,31 @@ bool FutuPortfolio::hasStaleCostBasis() const
     RecursiveSpinGuard _g(_lock);
     for (const auto& c : _contracts) {
         if (c.shadow_stale)
+            return true;
+    }
+    return false;
+}
+
+bool FutuPortfolio::hasInvalidCloseBasis() const
+{
+    RecursiveSpinGuard _g(_lock);
+    if (_pos_restore_pending)
+        return true; // 启动持仓恢复窗口: pos_bod 尚未按恢复后持仓重锚, 日亏基准不可信
+    for (const auto& c : _contracts) {
+        // pos_bod 已快照(anchor_valid) 但 preclose 缺失 = 通道未填 PreClose 字段(通道缺陷)。
+        // 2026-12-22: 去掉 last_price>0 门 —— 镜像日亏在首个有效价到达前即可由 position
+        // sync 就绪, 该盲区曾让失真日亏绕过 H1c 降级(12-21 09:31:08 重启后毫秒级再熔实证)。
+        if (c.close_basis_anchor_valid && c.preclose <= 0)
+            return true;
+    }
+    return false;
+}
+
+bool FutuPortfolio::hasMissingCloseBasisWithPrice() const
+{
+    RecursiveSpinGuard _g(_lock);
+    for (const auto& c : _contracts) {
+        if (c.close_basis_anchor_valid && c.preclose <= 0 && c.last_price > 0)
             return true;
     }
     return false;

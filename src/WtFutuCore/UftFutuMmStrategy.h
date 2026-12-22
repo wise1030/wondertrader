@@ -27,6 +27,7 @@
 #include "CloseoutOrchestrator.h"
 #include "ArbExecutionBridge.h"
 #include "MonitorBridge.h"
+#include "FutuUiBridge.h"
 #include <string>
 #include <vector>
 #include <memory>
@@ -87,6 +88,8 @@ struct ContractInfo
     double target_position;    // 单合约目标持仓 (默认0，超过时主动平仓)
     uint32_t close_time;       // 全天收盘时间 (HHMMSS格式，白盘收盘)
     uint32_t night_close_time; // 夜盘收盘时间 (HHMM格式，0=无夜盘，如230=02:30, 100=01:00, 2300=23:00)
+    double base_spread = 0.0;  ///< 2026-12-22 per-合约覆盖: >0 时优先于全局热参与全局 quoting.baseSpread (0=未覆盖)
+    double base_qty = 0.0;     ///< 2026-12-22 per-合约覆盖: >0 时优先于全局热参与全局 quoting.baseQty (0=未覆盖)
 };
 
 /// 期货做市策略配置
@@ -240,6 +243,15 @@ struct FutuMmConfig
         uint32_t flush_interval_ms; ///< stradata 落盘节流间隔
         Monitor() : enabled(false), flush_interval_ms(1000) {}
     } monitor;
+
+    struct Ui
+    {
+        bool enabled;               ///< FutuConsole 只读实时 UI 桥 (params.ui.enabled, 默认关, 回测强制关)
+        uint16_t port;              ///< 仅绑 127.0.0.1 端口 (MA 建议 8721, EC 建议 8722, 与期权 8710 错开)
+        uint32_t interval_ms;       ///< 快照推送周期 ms (默认 1000, 夹取 500..5000)
+        std::string token;          ///< 可选桥 token (空=回环免密; 中间件统一鉴权对外)
+        Ui() : enabled(false), port(8721), interval_ms(1000), token("") {}
+    } ui;
 };
 
 /// 期货做市策略 - 作为 UFT 策略运行
@@ -263,6 +275,9 @@ public:
     virtual void on_session_end(IUftStraCtx* ctx, uint32_t uTDate) override;
 
     virtual void on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickData* newTick) override;
+
+    /// FutuUiBridge 1Hz 节流快照组装（仅桥启用时调用，在 on_tick _cb_mtx 内执行）
+    void publishUiSnapshotIfDue(wtp::IUftStraCtx* ctx, uint64_t nowSteadyMs);
     virtual void on_order_queue(IUftStraCtx* ctx, const char* stdCode, WTSOrdQueData* newOrdQue) override;
     virtual void on_order_detail(IUftStraCtx* ctx, const char* stdCode, WTSOrdDtlData* newOrdDtl) override;
     virtual void on_transaction(IUftStraCtx* ctx, const char* stdCode, WTSTransData* newTrans) override;
@@ -425,8 +440,11 @@ private:
     /// 绩效分析器
     std::unique_ptr<PerformanceAnalyzer> _perf_analyzer;
 
-    /// 监控数据桥 (WtMonSvr GUI: stradata/funds.csv 落盘, 默认关)
+    /// 监控数据桥 (WtMonSvr GUI: stradata/funds.csv 异步落盘, 默认关)
     MonitorBridge _mon_bridge;
+
+    /// FutuConsole 只读实时 UI 桥 (127.0.0.1 JSON Lines, 默认关; 独立线程无命令通道)
+    FutuUiBridge _ui_bridge;
 
     /// 跨期价差套利管理器
     std::unique_ptr<SpreadArbitrageManager> _spread_arb_manager;
@@ -554,6 +572,9 @@ private:
 
     // 参数调优计数器
     uint32_t _tick_count; // Tick计数器
+    std::atomic<uint64_t> _ui_next_pub_ms{0};         ///< 下次快照节流 steady ms（原子：定时器无锁预读 + _cb_mtx 内更新）
+    std::atomic<uint64_t> _ui_last_tick_steady_ms{0}; ///< 最近一次 tick 的 steady ms（供静默期兜底心跳门控）
+    uint64_t _ui_last_tick_wall_ms[UI_MAX_CONTRACTS] = {}; ///< 各合约最近 tick epoch ms（索引=_contract_infos 下标）
     uint64_t _trade_log_count = 0; // 12-06 U2-6: 成交采样计数 (原 FutuRuntimeOps 函数级
                                    // static, ao/ec 双实例共享导致采样口径失真, 收编为成员)
     std::atomic<uint64_t> _exchange_time_ms{
@@ -574,7 +595,20 @@ private:
     // 热更新参数 (已拆分至 FutuHotParamManager, 架构重构 C2)
     //==========================================================================
     FutuHotParamManager _hot_mgr;
+    // 2026-12-22: 显式 per-合约报价覆盖表 (code -> (base_spread, base_qty), 仅收录 >0 的显式配置项)
+    // 生命周期随策略, 供 FutuHotParamManager::Targets 指针引用
+    std::unordered_map<std::string, std::pair<double, double>> _per_contract_quotes;
+
     FutuHotParamWatcher _hot_watcher;  // hotparams.yaml → 共享内存同步
+
+    // 2026-12-22: closeout 定时器兜底 (修正版) —— 不走 _pending_cmds 队列, timer 线程
+    // 以 try_lock 获取回调大锁 _cb_mtx 后直接执行 (与 on_tick/on_order/on_trade 严格串行,
+    // 队列零堆积, 行情与订单双静默期也 100% 执行)。
+    std::atomic<bool> _closeout_timer_stop{false};
+    std::thread _closeout_timer_thread;
+    std::atomic<wtp::IUftStraCtx*> _timer_ctx{nullptr};
+    std::atomic<uint64_t> _last_tick_wall_ms{0}; // 心跳门控: 最近一次真实 on_tick 的墙钟(epoch ms)
+    void closeoutTimerLoop();
 };
 
 } // namespace futu

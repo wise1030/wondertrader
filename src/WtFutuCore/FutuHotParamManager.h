@@ -26,6 +26,7 @@ class IUftStraCtx;
 
 namespace futu
 {
+struct ContractInfo;
 
 struct FutuMmConfig;
 class FutuQuoter;
@@ -89,7 +90,49 @@ public:
         std::unordered_map<std::string, std::unique_ptr<SignalAggregator>>* aggregators;
         StrategyCoordinator* coordinator;
         FutuPortfolio* portfolio;
+        /// 2026-12-22: 显式 per-合约覆盖表 (code -> (base_spread, base_qty)); 可为空(无 per-合约覆盖)
+        const std::unordered_map<std::string, std::pair<double, double>>* per_contract_quotes = nullptr;
     };
+
+    /// per-合约优先级解析 (纯函数可单测, Item 2/4 优先级链):
+    ///   per-合约热参键 hot_ov (>0) > per-合约静态 static_ov (>0) > 全局热参键 (global_hot_*) [> 全局静态默认(由 hot 默认值兜底)]
+    static std::pair<double, double> resolveQuotingParams(
+        const std::unordered_map<std::string, std::pair<double, double>>& static_ov,
+        const std::string& code,
+        const std::unordered_map<std::string, std::pair<double, double>>& hot_ov,
+        double global_base_spread, double global_base_qty)
+    {
+        double bs = global_base_spread;
+        double bq = global_base_qty;
+        auto apply = [&](const std::unordered_map<std::string, std::pair<double, double>>& m) {
+            auto it = m.find(code);
+            if (it != m.end()) {
+                if (it->second.first > 0) bs = it->second.first;
+                if (it->second.second > 0) bq = it->second.second;
+            }
+        };
+        apply(static_ov);
+        apply(hot_ov);
+        return {bs, bq};
+    }
+
+    /// Item 2: 注册 per-合约热参键 (base_spread.<code> / base_qty.<code>) 到共享内存 sync_param。
+    /// 须在 registerParams 之后、watcher 启动前调用 (registerParams 内 commit_param_watcher 统一提交全部键)。
+    void registerPerContractHotParams(wtp::IUftStraCtx* ctx, const std::vector<ContractInfo>& contract_infos);
+
+    /// 当前生效的 per-合约热参覆盖快照 (仅文件内显式存在且合法 >0 的键; 供来源标签与测试查询)
+    std::unordered_map<std::string, std::pair<double, double>> getActivePerContractHot() const;
+
+    /// Item 8: 指定合约字段的生效来源标签: contract-hotparam / contract-config / global-hotparam / global-config
+    /// 批量计算来源标签（每次调用只构建一次 activeHot 快照，返回字符串字面量指针零字符串堆分配，
+    /// 供 1Hz UI 快照在 _cb_mtx 内低耗使用）；非虚接口，不改变类布局。
+    void getQuotingSourceTagsBatch(
+        const std::vector<std::string>& codes,
+        const std::unordered_map<std::string, std::pair<double, double>>& static_ov,
+        std::vector<std::pair<const char*, const char*>>& outTags) const;
+
+    std::string getQuotingSourceTag(const std::string& code, bool is_spread,
+                                    const std::unordered_map<std::string, std::pair<double, double>>& static_ov) const;
 
     /// 注册热参数到共享内存 (init 阶段调用一次)
     /// @param glft_defaults 从首个 SpreadOptimizer 读取的默认 GLFT 参数
@@ -119,7 +162,20 @@ public:
     /// 越界/NaN/非数值类型 -> 跳过该键 (warn); 值合法但与共享内存相同 -> 由
     /// syncFromFile 值比对去重
     /// @return false=文件解析失败; true=out 收录全部合法 (idx,value) (可为空)
-    static bool parseHotParamFile(const char* filepath, std::vector<std::pair<uint32_t, double>>& out);
+    // Item 2: per-合约热参槽位 (启动阶段一次性创建 unique_ptr, 之后地址恒定; shmem/present 均原子读写)
+    struct PerContractHotSlot
+    {
+        std::string code;
+        bool is_spread;
+        std::string key;              // "base_spread.CZCE.MA701" / "base_qty.CZCE.MA701"
+        double* shmem = nullptr;
+        std::atomic<bool> present{false}; // 当前热参文件中是否显式存在且合法
+    };
+
+    static bool parseHotParamFile(const char* filepath, std::vector<std::pair<uint32_t, double>>& out,
+                                  const std::vector<std::unique_ptr<PerContractHotSlot>>* slots = nullptr,
+                                  std::vector<std::pair<size_t, double>>* dyn_out = nullptr,
+                                  bool* has_bs = nullptr, bool* has_bq = nullptr);
 
     //==========================================================================
     // 加固 (2026-08-24): 边界对齐后的交叉复查与启动漂移摘要
@@ -235,6 +291,10 @@ public:
 
 protected:
     HotParamEntry _hot_params[HP_COUNT];
+
+    std::vector<std::unique_ptr<PerContractHotSlot>> _per_hot_slots;
+    std::atomic<bool> _global_hot_in_file_bs{true}; // 全局热参键是否在 hot yaml 中显式配置(区分来源标签 global-config/hotparam)
+    std::atomic<bool> _global_hot_in_file_bq{true};
     std::atomic<bool> _pending_apply{false}; ///< V8-P0-1: watcher 置位, tick 线程 drain
 };
 

@@ -241,9 +241,10 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
             QuoterConfig qcfg;
             qcfg.code = ci.code;
             qcfg.num_levels = _config.quoting.num_levels;
-            qcfg.base_spread = _config.quoting.base_spread;
+            // per-合约显式覆盖优先, 未配置回退全局 (后续热参同步亦遵循同一优先级)
+            qcfg.base_spread = ci.base_spread > 0 ? ci.base_spread : _config.quoting.base_spread;
             qcfg.level_step = _config.quoting.level_step;
-            qcfg.base_qty = _config.quoting.base_qty;
+            qcfg.base_qty = ci.base_qty > 0 ? ci.base_qty : _config.quoting.base_qty;
             qcfg.level_qty_multiplier = _config.quoting.level_qty_multiplier;
             qcfg.tick_size = ci.tick_size;
             qcfg.sticky_threshold = _config.quoting.sticky_threshold;
@@ -289,7 +290,7 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
 
         for (const auto& ci : _contract_infos) {
             auto optimizer = FutuComponentFactory::createSpreadOptimizer(
-                updated_cfg, ci.code, _config.quoting.base_spread, ci.tick_size);
+                updated_cfg, ci.code, ci.base_spread > 0 ? ci.base_spread : _config.quoting.base_spread, ci.tick_size);
 
             _spread_optimizers[ci.code] = std::move(optimizer);
         }

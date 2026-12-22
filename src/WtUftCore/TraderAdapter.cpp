@@ -2320,7 +2320,9 @@ void TraderAdapter::onTraderError(WTSError* err, void* pData /* = NULL */)
 
 	// 撤单被拒统一处置（柜台无关）：先按本适配器缓存分类并转发 sink，
 	// 再走下面的 Z1 终态对账 —— Z1 行为与日志保持不变，Z1 的输入不再丢失。
-	handleCancelReject((WTSEntrustAction*)pData);
+	// 2026-12-22: 捕获处置类别 —— 已由终态记忆判为 ALREADY_TERMINAL 的撤单被拒,
+	// Z1 侧不再重复打 CANCEL-UNCONFIRMED WARN (双写去重, 12-21 实测 312 条/日冗余)。
+	const WTSCancelRejectType reject_resolved = handleCancelReject((WTSEntrustAction*)pData);
 
 	WTSEntrustAction* action = (WTSEntrustAction*)pData;
 	const char* usertag = action->getUserTag();
@@ -2372,6 +2374,15 @@ void TraderAdapter::onTraderError(WTSError* err, void* pData /* = NULL */)
 	// WOS_Canceled 假终态（"insert lost, no exchange record"），真实活单
 	// 之后成交时会被当成"已知"而静默漂移。改为 UNCONFIRMED 告警，交给
 	// 交易所回报/重试链确认；宁可多等一次终态，不伪造终态。
+	// 2026-12-22: 双写去重 —— handleCancelReject 已按 8192 有界终态记忆判为
+	// ALREADY_TERMINAL 的(撤单重复应答/迟到推送), 此处降级 DEBUG, 不再刷 WARN。
+	if (reject_resolved == WCRT_ALREADY_TERMINAL)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_DEBUG,
+			"[{}] cancel-error on terminal-seen order {} (already classified by reject contract), no-op",
+			_id.c_str(), usertag);
+		return;
+	}
 	WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
 		"[{}] CANCEL-UNCONFIRMED: cancel error for {} but order cache miss; "
 		"NOT synthesizing terminal (await exchange/order query/retry)",
@@ -2405,19 +2416,19 @@ bool TraderAdapter::isTerminalSeen(uint32_t localid) const
  *	处置只依据本适配器自己的订单缓存与已见终态记忆；适配器不解析柜台错误文本，
  *	更不得据此把「可能仍在场」升级为「已终态」。Z1 逻辑本轮不动。
  */
-void TraderAdapter::handleCancelReject(WTSEntrustAction* action)
+WTSCancelRejectType TraderAdapter::handleCancelReject(WTSEntrustAction* action)
 {
 	if (action == NULL)
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected without action payload, ignored", _id.c_str());
-		return;
+		return WCRT_UNKNOWN;
 	}
 
 	const char* usertag = action->getUserTag();
 	if (usertag == NULL || !StrUtil::startsWith(usertag, _order_pattern.c_str(), true))
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected for an order not placed by this channel, ignored", _id.c_str());
-		return;
+		return WCRT_UNKNOWN;
 	}
 
 	// usertag 必须是 pattern + "." + localid：长度与分隔符都要校验，
@@ -2426,14 +2437,14 @@ void TraderAdapter::handleCancelReject(WTSEntrustAction* action)
 	if (strlen(usertag) <= _order_pattern.size() || usertag[_order_pattern.size()] != '.')
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with malformed usertag {}, ignored", _id.c_str(), usertag);
-		return;
+		return WCRT_UNKNOWN;
 	}
 
 	uint32_t localid = strtoul(usertag + _order_pattern.size() + 1, NULL, 10);
 	if (localid == 0)
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with unparsable usertag {}, ignored", _id.c_str(), usertag);
-		return;
+		return WCRT_UNKNOWN;
 	}
 
 	// 网关可能给不出合约（例如 Esunny 的撤单应答结构里没有合约字段）：
@@ -2486,6 +2497,8 @@ void TraderAdapter::handleCancelReject(WTSEntrustAction* action)
 
 	for (auto sink : _sinks)
 		sink->on_cancel_reject(localid, stdCode.c_str(), resolved);
+
+	return resolved;
 }
 
 IBaseDataMgr* TraderAdapter::getBaseDataMgr()

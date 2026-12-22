@@ -13,6 +13,7 @@
 #include "SelfTradeCalibrator.h"    // _self_trade_calibrator->decayCalibration            // Source / OrderSubmitResult / submitSell/Buy
 #include <cmath>
 #include "../Share/TimeUtils.hpp"
+#include "../Share/fmtlib.h"
 #include "../WTSTools/WTSLogger.h"
 
 namespace futu {
@@ -196,6 +197,19 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
     _deps.risk_monitor->checkRiskLimits(_deps.portfolio, _violations_buf);
     auto& violations = _violations_buf;
 
+    // 2026-12-22: 日亏锚缺失(昨收不可得) → 显式 ERROR + 外送告警, 每日一次。
+    // 镜像口径仅供诊断, 不得作为日亏/回撤权威基准(用户裁定: 禁止 pre_settle 静默回退)。
+    if (_deps.portfolio->hasMissingCloseBasisWithPrice()) {
+        uint32_t tdate = ctx->stra_get_date();
+        if (_close_basis_alert_date != tdate) {
+            _close_basis_alert_date = tdate;
+            std::string msg = fmt::format(
+                "close-basis anchor missing (preclose=0 with valid last price): daily loss/drawdown falls back "
+                "to engine-mirror basis (untrusted); DAILY_LOSS/ARB drawdown degraded to REVERSIBLE (no force flat).");
+            _deps.risk_monitor->broadcastRiskAlert("CLOSE_BASIS_MISSING", msg);
+        }
+    }
+
     // V10-R8-a: ORDER_RATE 持续违规 → 单轨 ERROR 暂停 (策略层通用风暴护栏)。
     // 既有 ERROR 熔断依赖 on_entrust 失败计数, 而盘前/非交易时段的交易所拒单
     // (SHFE"当前状态禁止报单")走 cancel 终态通道 → 计数盲区, 08-28 实测
@@ -243,7 +257,9 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
     if (!violations.empty()) {
         RiskCategory category;
         RiskAction action = _deps.risk_monitor->determineActionWithCategory(
-            violations, category, _deps.portfolio ? _deps.portfolio->hasStaleCostBasis() : false);
+            violations, category,
+            _deps.portfolio ? _deps.portfolio->hasStaleCostBasis() : false,
+            _deps.portfolio ? _deps.portfolio->hasInvalidCloseBasis() : false);
 
         switch (action) {
         case RiskAction::HALT_TRADING: {
@@ -417,7 +433,9 @@ void RiskCoordinator::_monitorHardGatesWhileHalted(wtp::IUftStraCtx* ctx, const 
 
     RiskCategory category = RiskCategory::REVERSIBLE;
     RiskAction action = _deps.risk_monitor->determineActionWithCategory(
-        _violations_buf, category, _deps.portfolio->hasStaleCostBasis());
+        _violations_buf, category,
+        _deps.portfolio->hasStaleCostBasis(),
+        _deps.portfolio->hasInvalidCloseBasis());
     if (action != RiskAction::HALT_TRADING || category != RiskCategory::IRREVERSIBLE)
         return;
 

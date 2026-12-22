@@ -73,6 +73,7 @@ private:
         std::set<std::string> present; ///< 文件里存在的键路径 (含容器)
         std::set<std::string> read;    ///< 被读取的键路径
         size_t explicit_reads = 0;     ///< noteReadPath 计数 (注册表驱动)
+        bool closed = false;           ///< Item 6: 按源独立关闭 (取代全局 _closed 导致的迟到策略误报/漏审)
     };
 
     void walkSource(Source& src, wtp::WTSVariant* node, const std::string& prefix, int depth);

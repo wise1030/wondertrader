@@ -6,9 +6,105 @@
 #include "FutuConfig.h"
 #include "FutuConfigAudit.h" // F-core P1-4(2026-09-19): 配置读取审计
 #include "../WTSTools/WTSLogger.h"
+#include "../WTSUtils/WTSCfgLoader.h"
+#include <string>
+#include <vector>
+#include "../WTSUtils/WTSCfgLoader.h"
+#include <vector>
 
 namespace futu
 {
+
+namespace
+{
+static wtp::WTSVariant* deepCopyObj(const wtp::WTSVariant* v);
+static wtp::WTSVariant* deepCopyArr(const wtp::WTSVariant* v);
+
+static void appendChildCopy(wtp::WTSVariant* parent, const char* key, const wtp::WTSVariant* child)
+{
+    if (!parent || !child) return;
+    if (child->type() == wtp::WTSVariant::VT_Object) {
+        wtp::WTSVariant* sub = deepCopyObj(child);
+        parent->append(key, sub, false);
+    } else if (child->type() == wtp::WTSVariant::VT_Array) {
+        wtp::WTSVariant* sub = deepCopyArr(child);
+        parent->append(key, sub, false);
+    } else {
+        // 公开 append(name, str): 与 yaml_to_variant 完全相同的字符串标量存储
+        parent->append(key, child->asString().c_str());
+    }
+}
+
+static wtp::WTSVariant* deepCopyObj(const wtp::WTSVariant* v)
+{
+    wtp::WTSVariant* obj = wtp::WTSVariant::createObject();
+    if (!v) return obj;
+    for (const auto& k : v->memberNames())
+        appendChildCopy(obj, k.c_str(), v->get(k.c_str()));
+    return obj;
+}
+
+static wtp::WTSVariant* deepCopyArr(const wtp::WTSVariant* v)
+{
+    wtp::WTSVariant* arr = wtp::WTSVariant::createArray();
+    if (!v) return arr;
+    for (uint32_t i = 0; i < v->size(); i++) {
+        const wtp::WTSVariant* c = v->get(i);
+        if (!c) continue;
+        if (c->type() == wtp::WTSVariant::VT_Object) {
+            wtp::WTSVariant* sub = deepCopyObj(c);
+            arr->append(sub, false);
+        } else if (c->type() == wtp::WTSVariant::VT_Array) {
+            wtp::WTSVariant* sub = deepCopyArr(c);
+            arr->append(sub, false);
+        } else {
+            arr->append(c->asString().c_str());
+        }
+    }
+    return arr;
+}
+
+// Item 5: C++ 层 defaults 合并 (对象递归合并, 数组/标量整体覆盖, 同名键只 append 一次)
+static wtp::WTSVariant* mergeVariants(const wtp::WTSVariant* base, const wtp::WTSVariant* over)
+{
+    if (!base) return over && over->type() == wtp::WTSVariant::VT_Object ? deepCopyObj(over) : deepCopyArr(over);
+    if (!over) return base->type() == wtp::WTSVariant::VT_Object ? deepCopyObj(base) : deepCopyArr(base);
+    if (base->type() != wtp::WTSVariant::VT_Object || over->type() != wtp::WTSVariant::VT_Object) {
+        return over->type() == wtp::WTSVariant::VT_Object ? deepCopyObj(over) : deepCopyArr(over);
+    }
+
+    wtp::WTSVariant* out = wtp::WTSVariant::createObject();
+    for (const auto& k : base->memberNames()) {
+        const wtp::WTSVariant* bc = base->get(k.c_str());
+        const wtp::WTSVariant* oc = over->has(k.c_str()) ? over->get(k.c_str()) : nullptr;
+        if (oc && bc && bc->type() == wtp::WTSVariant::VT_Object && oc->type() == wtp::WTSVariant::VT_Object) {
+            wtp::WTSVariant* mc = mergeVariants(bc, oc);
+            out->append(k.c_str(), mc, false);
+        } else {
+            appendChildCopy(out, k.c_str(), oc ? oc : bc);
+        }
+    }
+    for (const auto& k : over->memberNames()) {
+        if (!base->has(k.c_str()))
+            appendChildCopy(out, k.c_str(), over->get(k.c_str()));
+    }
+    return out;
+}
+
+// Item 4: 单位显式后缀键 > camelCase 主键 > snake_case 兼容别名 (仅对存在键调 readDouble 防误报 READ-MISSING)
+static double readNamedDouble(wtp::WTSVariant* cfg, const char* ticksKey, const char* camelKey, const char* snakeKey, double defVal)
+{
+    if (ticksKey && cfg->has(ticksKey))
+        return FutuConfig::readDouble(cfg, ticksKey, defVal);
+    if (camelKey && cfg->has(camelKey))
+        return FutuConfig::readDouble(cfg, camelKey, defVal);
+    if (snakeKey && cfg->has(snakeKey)) {
+        WTSLogger::warn("FutuConfigLoader: deprecated snake_case key '{}' used, prefer '{}'", snakeKey, camelKey);
+        return FutuConfig::readDouble(cfg, snakeKey, defVal);
+    }
+    return defVal;
+}
+} // namespace
 
 bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
                             FutuMmConfig& _config,
@@ -27,7 +123,32 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
     // 读取合约配置
     //------------------------------------------------------------
     // F-core P1-4: 登记本源并开始记账 (键路径由 ConfigAudit 展开; 读取经 FutuConfig 助手自动记账)
-    ConfigAudit::instance().beginSource("config.yaml", cfg);
+    // Item 5: 支持 params.baseParamsFile 外部公共参数模板 (C++ 层合并, 不依赖 YAML << 语法;
+    // 本策略 params 中的同名键覆盖公共模板), 消除多策略公共块复制漂移。
+    wtp::WTSVariant* merged_owner = nullptr;
+    struct MergeGuard {
+        wtp::WTSVariant*& p;
+        ~MergeGuard() { if (p) p->release(); }
+    } mguard{merged_owner};
+    if (cfg->has("baseParamsFile")) {
+        const char* bf = cfg->getCString("baseParamsFile");
+        wtp::WTSVariant* base = (bf && *bf) ? WTSCfgLoader::load_from_file(bf) : nullptr;
+        if (!base) {
+            WTSLogger::error("UftFutuMmStrategy[{}] baseParamsFile '{}' load failed", id, bf ? bf : "");
+            return false;
+        }
+        merged_owner = mergeVariants(base, cfg);
+        base->release();
+        cfg = merged_owner;
+    }
+
+    // Item 6: 审计源名按策略 id 唯一化 (避免多策略共用 "config.yaml" 导致按源关闭串扰)
+    const std::string audit_src = std::string("config.yaml@") + (id ? id : "unknown");
+    ConfigAudit::instance().beginSource(audit_src, cfg);
+    if (cfg->has("baseParamsFile"))
+        ConfigAudit::instance().noteRead(cfg, "baseParamsFile");
+    if (cfg->has("baseParamsFile"))
+        ConfigAudit::instance().noteRead(cfg, "baseParamsFile");
     _config.anchor_code = cfg->getCString("anchorCode");
     ConfigAudit::instance().noteRead(cfg, "anchorCode"); // getCString 直读, 手动记账
     _config.is_backtest = readBool(cfg, "isBacktest", false);
@@ -59,6 +180,18 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
             ci.max_delta = readDouble(cfgItem, "maxDelta", -1.0);
             // 单合约目标持仓，默认0（平衡），超过时报价倾向于减仓
             ci.target_position = readDouble(cfgItem, "targetPosition", 0.0);
+            ci.base_spread = readNamedDouble(cfgItem, "baseSpreadTicks", "baseSpread", "base_spread", 0.0);
+            ci.base_qty = readNamedDouble(cfgItem, "baseQtyLots", "baseQty", "base_qty", 0.0);
+            if (ci.base_spread != 0.0 && !param_spec::inRange(ci.base_spread, param_spec::BASE_SPREAD)) {
+                WTSLogger::warn("UftFutuMmStrategy[{}] contract {} per-contract baseSpread={} out of [0.5,20], ignored",
+                                id, ci.code, ci.base_spread);
+                ci.base_spread = 0.0;
+            }
+            if (ci.base_qty != 0.0 && !param_spec::inRange(ci.base_qty, param_spec::BASE_QTY)) {
+                WTSLogger::warn("UftFutuMmStrategy[{}] contract {} per-contract baseQty={} out of (0,100], ignored",
+                                id, ci.code, ci.base_qty);
+                ci.base_qty = 0.0;
+            }
             // 初始本地持仓: 非零时同步覆盖local_net (用于单策略账户管理遗留持仓)
 
             _contract_infos.push_back(ci);
@@ -106,8 +239,9 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
     WTSVariant* cfgQuoting = cfg->get("quoting");
     if (cfgQuoting) {
         _config.quoting.num_levels = readUInt32(cfgQuoting, "numLevels", 1);
-        _config.quoting.base_spread = readDouble(cfgQuoting, "baseSpread", 2.0);
-        _config.quoting.base_qty = readDouble(cfgQuoting, "baseQty", 5.0);
+        // Item 4: 支持显式单位键 baseSpreadTicks/baseQtyLots (tick 数 / 手数) 与 snake_case 别名
+        _config.quoting.base_spread = readNamedDouble(cfgQuoting, "baseSpreadTicks", "baseSpread", "base_spread", 2.0);
+        _config.quoting.base_qty = readNamedDouble(cfgQuoting, "baseQtyLots", "baseQty", "base_qty", 5.0);
         _config.quoting.level_qty_multiplier = readDouble(cfgQuoting, "levelQtyMultiplier", 0.7);
         _config.quoting.level_step = readDouble(cfgQuoting, "levelStep", 1.0);
         _config.quoting.sticky_threshold = readDouble(cfgQuoting, "stickyThreshold", 1.0);
@@ -276,14 +410,15 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
                              _config.quoting.obligation_level);
             return false;
         }
-        if (_config.quoting.base_spread <= 0 || _config.quoting.base_spread > 20) {
+        // Item 3: 与热参 bounds/交叉校验共用 param_spec 单一规格 ([0.5, 20] 与 (0, 100])
+        if (!param_spec::inRange(_config.quoting.base_spread, param_spec::BASE_SPREAD)) {
             WTSLogger::error(
-                "UftFutuMmStrategy[{}] invalid baseSpread: {}, expected (0, 20]", id, _config.quoting.base_spread);
+                "UftFutuMmStrategy[{}] invalid baseSpread: {}, expected [0.5, 20] (param_spec)", id, _config.quoting.base_spread);
             return false;
         }
-        if (_config.quoting.base_qty <= 0 || _config.quoting.base_qty > 100) {
+        if (!param_spec::inRange(_config.quoting.base_qty, param_spec::BASE_QTY)) {
             WTSLogger::error(
-                "UftFutuMmStrategy[{}] invalid baseQty: {}, expected (0, 100]", id, _config.quoting.base_qty);
+                "UftFutuMmStrategy[{}] invalid baseQty: {}, expected (0, 100] (param_spec)", id, _config.quoting.base_qty);
             return false;
         }
         if (_config.quoting.obligation_min_qty <= 0) {
@@ -373,6 +508,22 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
             _config.monitor.enabled = readBool(cfgMon, "enabled", false);
             _config.monitor.flush_interval_ms = readUInt32(cfgMon, "flushIntervalMs", 1000);
         }
+
+    //------------------------------------------------------------
+    // FutuUiBridge (FutuConsole 只读实时 UI 桥) — 默认关, 回测强制关
+    //------------------------------------------------------------
+    {
+        WTSVariant* cfgUi = cfg->get("ui");
+        if (cfgUi) {
+            _config.ui.enabled = readBool(cfgUi, "enabled", false);
+            uint32_t p = readUInt32(cfgUi, "port", 8721);
+            _config.ui.port = static_cast<uint16_t>(p <= 65535 ? p : 8721);
+            _config.ui.interval_ms = readUInt32(cfgUi, "intervalMs", 1000);
+            if (_config.ui.interval_ms < 500) _config.ui.interval_ms = 500;
+            if (_config.ui.interval_ms > 5000) _config.ui.interval_ms = 5000;
+            _config.ui.token = FutuConfig::readString(cfgUi, "token", "");
+        }
+    }
     }
 
     return true;

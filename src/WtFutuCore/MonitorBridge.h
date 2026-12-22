@@ -2,21 +2,26 @@
  * \file MonitorBridge.h
  * \project    WtFutuCore
  *
- * \brief    监控数据桥: 定期向 generated/stradata/{straId}.json 落地
- *            资金/持仓快照, 供 wtpy WtMonSvr GUI 读取 (DataMgr 60s 轮询)。
- *            数据契约与 CtaStraBaseCtx::save_data (WtCore) 一致。
+ * \brief    监控数据桥: 向 generated/stradata/{straId}.json 与 outputs/{straId}/trades.csv
+ *            落地持仓/资金/成交流水快照, 供 wtpy WtMonSvr GUI 读取。
  *
- * 设计要点:
- * - 热路径零开销: maybeFlush 仅做时间戳比较 (~ns), 到点才真正序列化写盘
- * - 线程安全: v7.4 框架源码核实实盘 on_tick(MdSpi) 与 on_trade(TdSpi)
- *   确实并发 (原假设正确); 策略层 _cb_mtx 已串行化回调, 本锁为纵深防御
- * - 原子写: tmp + rename, 避免 DataMgr 读到半文件
+ * 2026-12-22 异步化改造 (降低策略热路径开销, 契约格式完全不变):
+ * - 原实现: on_tick 到期在回调线程内做 RapidJSON PrettyWriter + fopen/write/rename;
+ *           on_trade 逐笔在 TdSpi 线程 open/write/close 写 CSV —— 直接占用行情/交易回调时间。
+ * - 现实现: 回调线程只做 ① 1Hz 一次的轻量 POD 快照拷贝投递 / ② 逐笔 POD 入队 push_back
+ *           （无 JSON、无文件 IO、临界区仅微秒/纳秒级）; 独立 writer 线程负责序列化与写盘。
+ * - 文件格式与 WtMonSvr DataMgr 契约保持逐字段一致; 停止时 stop() 排空队列并 join 线程。
  */
 #pragma once
 
-#include <string>
-#include <stdint.h>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
 #include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "../Includes/WTSMarcos.h"
 
@@ -41,26 +46,90 @@ public:
     };
 
     MonitorBridge() = default;
+    ~MonitorBridge();               ///< 自动调用 stop() (幂等)
 
-    /// on_init 时调用: 绑定组合数据源
+    MonitorBridge(const MonitorBridge&) = delete;
+    MonitorBridge& operator=(const MonitorBridge&) = delete;
+
     void init(const char* straId, const FutuPortfolio* portfolio, const Config& cfg);
-
-    /// 热路径调用 (on_tick/on_trade 末尾): 内部节流, 到点才写盘
     void maybeFlush(wtp::IUftStraCtx* ctx);
-
-    /// on_session_end 调用: 最终落盘 + 追加 funds.csv 历史资金曲线
     void onSessionEnd(wtp::IUftStraCtx* ctx, uint32_t uTDate);
+    void appendTrade(const char* stdCode, bool isLong, bool isOpen, uint64_t curTime,
+                     double price, double qty, const char* tag);
+
+    /// 停止后台写盘线程并同步排空剩余数据（进程/策略析构前安全调用，可重复调用）
+    void stop();
 
 private:
-    void doFlush(uint32_t tdate); // 调用方须已持锁
+    static constexpr uint32_t MAX_SNAP_ITEMS = 32;
+    static constexpr size_t MAX_QUEUED_TRADES = 100000;
+
+    struct PosSnap
+    {
+        char code[32] = {};
+        double volume = 0;
+        double realized = 0;
+        double unrealized = 0;
+        double last_price = 0;
+        bool is_long = true;
+    };
+
+    struct BookSnap
+    {
+        PosSnap items[MAX_SNAP_ITEMS];
+        uint32_t count = 0;
+        double total_profit = 0;
+        double total_dynprofit = 0;
+        uint32_t tdate = 0;
+    };
+
+    struct TradeRec
+    {
+        char code[32] = {};
+        char tag[32] = {};
+        uint64_t curTime = 0;
+        double price = 0;
+        double qty = 0;
+        bool isLong = false;
+        bool isOpen = false;
+    };
+
+    struct FundsRec
+    {
+        uint32_t tdate = 0;
+        double closeprofit = 0;
+        double dynprofit = 0;
+        double fees = 0;
+    };
+
+    void captureBook(uint32_t tdate, BookSnap& out) const;
+    void writerLoop();
+    void writeBookJson(const BookSnap& s);
+    void writeTradesBatch(const std::vector<TradeRec>& batch);
     void appendFundsCsv(uint32_t tdate, double closeprofit, double dynprofit, double fees);
 
 private:
     const FutuPortfolio* _portfolio = nullptr;
     std::string _stra_id;
+    std::string _stradata_path;
+    std::string _trade_csv_path;
     Config _cfg;
-    uint64_t _last_flush_ms = 0;
+
+    std::atomic<uint64_t> _last_flush_ms{0};
+    std::atomic<bool> _stop{false};
+    bool _thread_started = false;
+
+    // 以下成员由 _mtx 保护（仅短暂拷贝/swap，写盘在锁外进行）
     std::mutex _mtx;
+    std::condition_variable _cv;
+    BookSnap _latest_snap;
+    bool _snap_pending = false;
+    std::vector<TradeRec> _trades;
+    FundsRec _funds;
+    bool _funds_pending = false;
+    uint32_t _last_tdate = 0;
+
+    std::thread _writer;
 };
 
 } // namespace futu

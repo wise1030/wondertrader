@@ -84,11 +84,26 @@ CTP 系（ParserCTP*/TraderCTP*）、CTP Mini、飞鼠等；命名规律：
 
 ## 八、测试与验证体系
 
-- `TestUnits`：GoogleTest，当前基线 113/113
-  （test_session.test_allday/test_shm.test_sharehelper 为上游平台耦合用例，
-  分别硬编码 E:\\ 共享内存路径与时区敏感断言）
-- 回测回归：`dist/WtBtFutu/_ec_5d.yaml` 全量基准（EXIT=0/0 HALT/Delta=0 判据）
-- 新增测试 .cpp 需 `cmake .` 重配置方被 GLOB 收编
+- `TestUnits`：GoogleTest，当前基线（2026-12-23，含配置治理、账锚修复与 UI 桥复核测试）291 通过 +
+  1 个历史遗留失败 `test_session.test_allday`（平台耦合断言）；`TestUnitsUft` 20/20。
+  历史 `test_shm` / `test_theta_grid` 平台耦合问题已治理；发布构建须在 Linux 原生文件系统进行。
+- 回测回归：`dist/WtBtFutu` 下全量基准（如 `configbt_v5.yaml` / `_ec_5d.yaml`，EXIT=0/0 HALT/Delta=0 + 统计带判据）
+- 新增测试 .cpp 需 `cmake .` 重配置方被 GLOB 收编；公共头布局变动须同步重编测试二进制再跑回归
+
+## 八点五、文档导航（项目介绍 / 参数说明 / 部署运维）
+
+本仓库在通用 WonderTrader 文档之外，为期货做市与期权做市维护了三类核心文档：
+
+| 类别 | 期货做市（WtFutuCore / WtUftRunner） | 期权做市（WtOptionCore） | 框架通用 |
+|---|---|---|---|
+| **项目详细介绍** | [`src/WtFutuCore/README.md`](src/WtFutuCore/README.md) | [`src/WtOptionCore/README.md`](src/WtOptionCore/README.md) | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)、`src/README.md` |
+| **参数说明文档** | [`src/WtFutuCore/CONFIG.md`](src/WtFutuCore/CONFIG.md) | [`docs/OPTION_CONFIG_GUIDE.md`](docs/OPTION_CONFIG_GUIDE.md) | — |
+| **部署运维手册** | [`docs/FUTU_OPS_MANUAL.md`](docs/FUTU_OPS_MANUAL.md) | [`docs/OPTION_OPS_MANUAL.md`](docs/OPTION_OPS_MANUAL.md) | [`docs/DEPLOY.md`](docs/DEPLOY.md)（通用编译安装） |
+
+- 完整文档索引见 [`docs/README.md`](docs/README.md)。
+- **期货运维脚本与应急工具**：统一托管于 [`scripts/deployment/`](scripts/deployment/)（`wt_restart.sh`、
+  `channel_watchdog.sh`、`wt_runner_start.sh`、`read_position_membin.py`、`sync_ops_scripts.sh`、
+  `esunny_cleanup/` 应急清场工具）。修改运维脚本先改仓库，再执行 `sync_ops_scripts.sh` 同步到线上。
 
 ## 九、目录速览
 

@@ -43,6 +43,25 @@ LD_LIBRARY_PATH=dist/monitor/cfg_validator \
 
 ---
 
+## 1.3 命名约定与双风控线（2026-12-14 事故防线）
+
+**命名约定**：
+- `riskLimits.*`（**驼峰**）= **框架限额族**（`RiskLimitsEx`：Greeks/日亏/订单/持仓限额 → **告警 + 降险失效兜底使能，永不直接 Panic**）；
+- `signals.risk[].params.*`（**下划线**）= **风控信号参数**（`Toxicity` / `PnlLimit` → 含 **Panic 执行**）。
+
+**双日亏风控线对照（调整日亏限额必须同时核对两处！）**：
+
+| 维度 | **告警线（RiskLimitsEx）** | **止损线（PnlLimitSignal）** |
+|---|---|---|
+| 配置键 | 顶层 `riskLimits.maxLossPerDay`（**驼峰**） | `signals.risk[].type=PnlLimit.params.max_daily_loss`（**下划线**） |
+| 解析位置 | `HftOptionStrategy.cpp:454,465` | `Signals/RiskSignals.cpp:159` |
+| **缺省值陷阱** | **未配置 = 100000 生效**（非关闭！） | 未配置 = 100000 生效 |
+| 触发行为 | `BREACH` **alarm-only 告警**（不停报）；置 `_limitsBreached` 使能降险失效兜底 | 组合日内亏损越限 → **PANIC 闩**（全撤+停报，B20：不跨会话） |
+| 其他消费 | 连续 severity 面板 + `QuotePipelineHost` **0.8×** PnL 链路诊断门 | 无 |
+| 梯度要求 | **告警 ≤ 止损**（推荐告警 = 止损 × 0.8，如 400000 / 500000；同值则告警无先行意义） | 与告警线保持梯度 |
+
+---
+
 ## 2. 顶层参数（`strategies.hft[].params`）
 
 | 键 | 类型 | 默认值 | 说明 |
@@ -101,7 +120,7 @@ LD_LIBRARY_PATH=dist/monitor/cfg_validator \
 | `fast_use_gamma_correction` / `fast_full_reprice_forward_step` | true / 0.0 | FAST 二阶泰勒修正 / forward 跳变全量重算阈值 |
 | `trade_shock_interval` | 60 | 成交冲击 back-away 记忆窗口（秒） |
 | `panic_blackout_interval` | 300 | panic 基础静默窗口（重复触发指数升级，上限 1800s） |
-| `risk_prem_opt` / `risk_prem_vega` | 0.0 / 0.0 | delta / vega 风险归一化容差（>0 生效，使 `pgn=±1` 对齐风险限额） |
+| `risk_prem_opt` / `risk_prem_vega` | 0.0 / 0.0 | delta / vega 风险归一化容差（>0 生效，使 `pgn=±1` 对齐风险限额）。⚠️ **勿随意收紧**：线上 `1000 / 10000` 是防逆向选择标定，放大偏移曾致“25 分钟 172 笔被动成交 + 撤单风暴”（见生产 config 注释） |
 | `wgt_exp_ddelta` | 0.0 | 分月净 delta 报价倾斜权重（`ddAdj`） |
 | `enable_teenie_pricing` | false | 最优价 ±1 tick 封顶 |
 | `min_market_depth_qty` | 0 | 最优档深度门（低于该量不报价，0=关闭） |
@@ -224,8 +243,8 @@ pricer:
 
 | type | `params`（默认值） | 说明 |
 |---|---|---|
-| `Toxicity` | `max_adverse_fills`(3)、`panic_adverse_fills`(6)、`window_sec`(60)、`recovery_sec`(300)、`widen_factor`(2.0)、`max_fill_rate_per_min`(10) | 连续逆向成交按合约加宽/升级 Panic；全局频率门加宽 |
-| `PnlLimit` | `max_daily_loss`(100000) | 组合日内亏损越限触发 Panic |
+| `Toxicity` | `max_adverse_fills`(3)、`panic_adverse_fills`(6)、`window_sec`(60)、`recovery_sec`(300)、`widen_factor`(2.0)、`max_fill_rate_per_min`(10)、`markout_sec`(1.0，2026-12-15 新增) | 连续逆向成交按合约加宽/升级 Panic；全局频率门加宽。不利判定改为**成交后 `markout_sec` 中价偏离**（买入后 mid < 成交价 / 卖出后 mid > 成交价），不再用“下一笔成交价”（单边行情中会误判正常成交） |
+| `PnlLimit` | `max_daily_loss`(100000) | 组合日内亏损越限触发 Panic（**与顶层 `riskLimits.maxLossPerDay` 双键并存，见 §1.3**） |
 
 ### 6.3 `predictor.underlying_direction`
 
@@ -252,7 +271,7 @@ predictor:
 
 | 段 | 关键键与说明 |
 |---|---|
-| `delta_hedge` | `enable`、`threshold_delta`、`target_delta`、`max_order_size`、`cooldown_sec`、`delta_per_lot`、`minHedgeQty`、`flatten_lead_seconds`(60)、`flatten_aggr_ticks`(2)、`bail_pgn`(0.8)、`bail_threshold_delta`、`inflight_timeout_sec`、`panic_fail_streak_sec`(999999)、`panic_fail_rate`(0.8) |
+| `delta_hedge` | `enable`、`threshold_delta`、`target_delta`、`max_order_size`、`cooldown_sec`、`delta_per_lot`、`minHedgeQty`、`flatten_lead_seconds`(60)、`flatten_aggr_ticks`(2)、`bail_pgn`(0.8)、`bail_threshold_delta`、`inflight_timeout_sec`、`panic_fail_streak_sec`(999999)、`panic_fail_rate`(0.8)。⚠️ **`bail_pgn > 0` 时分级生效**：低于 `bail_pgn` 常态期货对冲整体 disarm（由报价偏移管残差），`threshold_delta` 仅 legacy（`bail_pgn=0`）生效；收盘 flatten 用独立阈值 `0.5×delta_per_lot` |
 | `riskLimits` | `maxOrderSize`、`maxOrderValue`、`clearlyErroneousPercent`(0.05)、`minSellPrice`、`maxPositionPerOption`(100)、`maxTotalPosition`(1000)、`maxDelta`(1000)、`maxGamma`(100)、`maxVega`(10000，须按链调整)、`maxLossPerDay`(100000)、`maxStressLoss`(**0=关；vega 已 ×100 修正，启用前需重标定**)、`maxShortCallPerSymbol`、`maxShortPutPerSymbol`、`pnlMarkGuardEnable`、`pnlMarkGuardMaxDev`(0.02) |
 | `positionGuard` | `tolerance`(5)、`alertCooldownSec`(10)、`disableOnBreach`(true)、`staleFreezeSec`(0)、`clampLimit`(0)、`undoWindowSec`(0) |
 | `panic` | `enable_fill_price_checker`(true；**回放建议 false**，按对手价撮合必误触发) |
@@ -281,6 +300,10 @@ predictor:
 | 非 `GarchScanner` 上的 `garch_*` / `warmup_returns` / `annualization_factor` | 仅 `GarchScanner` 消费，其他 scanner 上校验器告警 |
 | `expiries[].secondaryHedgeCodes` | 注册但不入 delta 聚合 |
 | `trade_shock_ticks`（YAML 中） | **仅热参**（`SETPARAM` / `hot_params.json`），写 YAML 无效 |
+| `delta_hedge.threshold_delta`（`bail_pgn > 0` 时） | 分级模式下常态对冲被 `bail_pgn` 门控 disarm，该阈值仅 legacy（`bail_pgn=0`）生效；收盘 flatten 阈值被覆盖为 `0.5×delta_per_lot` |
+
+**易误配但非死键**：
+- `expiries[].sprd_atmvol`：是 **vega 报价价差成本参数**（`cost_vega = fees + |vega×0.5×sprd_atmvol|`），**不是** ATM vol 锚定初值！锚初值硬编码 `OptionPricer2.cpp m_defaultVolatility=0.1`，经 bootstrap/周期 re-anchor 从市场中位数动态收敛；配大 `sprd_atmvol` 只会放大报价价差成本。
 
 ---
 

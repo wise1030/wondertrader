@@ -35,7 +35,9 @@
 #include "../WTSTools/WTSLogger.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
@@ -109,13 +111,35 @@ void appendBilateralLine(const std::string& dir, uint32_t tdate, const std::stri
     std::string path = makeBilateralFilePath(dir, tdate);
     int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (fd < 0)
+    {
+        // M1 修复(2026-12-07): 写侧静默失败会使次日无 seed 文件 → 静默重新累计(读侧日志无法暴露)。
+        // 60s 限频防磁盘满场景刷屏。
+        static std::atomic<uint64_t> s_last_write_warn_ms{0};
+        uint64_t now_ms = (uint64_t)TimeUtils::getLocalTimeNow();
+        uint64_t last = s_last_write_warn_ms.load(std::memory_order_relaxed);
+        if (now_ms - last > 60000 &&
+            s_last_write_warn_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+        {
+            WTSLogger::warn("bilateral stats append failed (open errno={}), seed file may be missing next day", errno);
+        }
         return;
+    }
 
     std::string out = line;
     out.push_back('\n');
     ssize_t n = ::write(fd, out.data(), out.size());
-    (void)n;
-    ::close(fd);
+    if (n != (ssize_t)out.size())
+    {
+        static std::atomic<uint64_t> s_last_short_warn_ms{0};
+        uint64_t now_ms = (uint64_t)TimeUtils::getLocalTimeNow();
+        uint64_t last = s_last_short_warn_ms.load(std::memory_order_relaxed);
+        if (now_ms - last > 60000 &&
+            s_last_short_warn_ms.compare_exchange_strong(last, now_ms, std::memory_order_relaxed))
+        {
+            WTSLogger::warn("bilateral stats append short-write ({}/{} bytes), seed data may be incomplete", n, out.size());
+        }
+    }
+    (void)::close(fd);
 }
 
 std::unordered_map<std::string, std::string> loadLastBilateralLines(const std::string& dir, uint32_t tdate)
@@ -789,6 +813,18 @@ ProcessingResult StrategyCoordinator::processTick(
 //   例 EC(FD0900): 10:15/11:30 休息段, 15:00 归 closeout。
 //==========================================================================
 
+void StrategyCoordinator::onCloseoutTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms)
+{
+    // 2026-12-22: 定时器兜底 —— 无 tick 时推进 closeout 状态机/追价 (内部 IDLE/COMPLETED 早退)。
+    // is_trading_session 与 tick 路径同源(isOrderSubmissionAllowed, 内部已用 _wallclock_hhmm
+    // 墙钟解决休市时钟冻结问题), 杜绝收盘/休市期间空耗重试配额。
+    bool sess_ok = true;
+    if (_quoters && !_quoters->empty())
+        sess_ok = isOrderSubmissionAllowed(ctx, _quoters->begin()->first.c_str());
+    if (_closeout_orch)
+        _closeout_orch->onTimer(ctx, now_ms, sess_ok);
+}
+
 bool StrategyCoordinator::processSectionBreak(wtp::IUftStraCtx* ctx, TickContext& tc)
 {
     if (_cfg.section_break_seconds_before == 0)
@@ -1343,7 +1379,13 @@ bool StrategyCoordinator::processQuoting(wtp::IUftStraCtx* ctx, TickContext& tc,
     double spread_mult = 1.0;
     // spreadOptimizer 恒启用；仅在信号上下文缺失(sig_ctx==null)时退化为对称报价。
     // 退化价差使用配置 base_spread（来自恒存在的 SpreadOptimizer），不再硬编码 2.0。
-    double fallback_spread = tc.spread_opt ? tc.spread_opt->getParams().base_spread : 2.0;
+    // M5 修复(2026-12-07 复核): 兜底价差改用 quoter 配置值 —— 硬编码 2.0 在 spread_opt 条件化时
+    // (如未来提供 enabled 开关)即成错参照。quoter 与 spread_opt 同源按 _contract_infos 构建,
+    // 其 _cfg.base_spread 接收热参更新(hotparams)与配置装配, 是 spread_opt 之外最贴近主路径的
+    // 量纲一致来源(tick 倍数); 末级 2.0 与 QuoterConfig 缺省一致, 仅 spread_opt 与 quoter 双缺失
+    // (use_market_making=false, 报价链路不跑)时可达, 纯防御。
+    double fallback_spread = tc.spread_opt ? tc.spread_opt->getParams().base_spread
+                                           : (tc.quoter ? tc.quoter->config().base_spread : 2.0);
     double l0_bid = tc.mid - fallback_spread * tc.tick_size;
     double l0_ask = tc.mid + fallback_spread * tc.tick_size;
 
@@ -2008,21 +2050,38 @@ void StrategyCoordinator::seedBilateralStatsFromFile(uint32_t tdate)
         return;
 
     auto last_lines = loadLastBilateralLines(_cfg.bilateral_stats_log_dir, tdate);
+    // M1 修复(2026-12-07): 三种分支显式日志 —— 原全静默, "续算 vs 从零累计"两种统计基线
+    // 切换不可观测(读数与历史可比性随重启状态变化而无从追溯)。
     if (last_lines.empty())
+    {
+        WTSLogger::info("[BILATERAL] seed file not found for tdate={}, bilateral stats start fresh (no restart resume)",
+                        tdate);
         return;
+    }
 
+    uint32_t seeded = 0, parse_failed = 0, missing = 0;
     for (auto& [code, quoter] : *_quoters) {
         if (!quoter)
             continue;
         auto it = last_lines.find(code);
         if (it == last_lines.end())
+        {
+            missing++;
             continue;
+        }
 
         BilateralSeed seed = parseBilateralLine(it->second);
         if (!seed.valid)
+        {
+            parse_failed++;
+            WTSLogger::warn("[BILATERAL] seed line parse failed for {}, skipped (fresh accumulate)", code);
             continue;
+        }
         quoter->getBilateralStats().seedFrom(seed.bil, seed.ses, seed.avg, seed.smp, seed.sw, seed.inv);
+        seeded++;
     }
+    WTSLogger::info("[BILATERAL] seed resumed: {}/{} contracts seeded (missing={}, parse_failed={})",
+                    seeded, _quoters->size(), missing, parse_failed);
 }
 
 } // namespace futu

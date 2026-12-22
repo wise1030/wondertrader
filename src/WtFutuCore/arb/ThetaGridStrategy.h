@@ -77,6 +77,7 @@ private:
     
     uint64_t _death_since_us = 0; ///< 信号死亡计时（generateSignal µs 时钟）
     uint64_t _last_shadow_log_ms = 0;
+    mutable uint64_t _last_touch_warn_ms = 0; ///< M4: touch 缺失丢信号限频告警戳 (makeSignal const 内写入故 mutable)
     int _force_flat_logged_day = -1; ///< 时段门日志每日一次（防信号循环刷屏）
     int _time_block_logged_day = -1;
     uint32_t _last_wall_hms = 0;   ///< 最近 tick 墙钟 HHMMSS（shadow 日志时间列）

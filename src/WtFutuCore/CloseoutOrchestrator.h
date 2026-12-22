@@ -74,6 +74,12 @@ public:
     /// 19.35: now_ms 由 on_tick 主入口单一转换后经参数下发 (不再自转换)
     void onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick, uint64_t now_ms);
 
+    /// 2026-12-22 定时器兜底: 行情静默期仍推进 closeout 状态机 (经最小 TickContext 复用
+    /// processTrigger 的首触发/FAILED 重试, executor 快照取 portfolio 缓存盘口)。
+    /// 12-21 实证: 14:58:03 后 INE 静默 → tick 驱动追价中断 → 6 手过夜。
+    /// 仅在 closeout 非 IDLE/COMPLETED 时由上层调度, 本函数内部亦自带早退。
+    void onTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms, bool is_trading_session);
+
     /// 一次性启动 CloseoutExecutor (原 executeCloseoutHedge)
     void executeHedge(wtp::IUftStraCtx* ctx);
 
@@ -89,6 +95,10 @@ public:
     void resetSession();
 
 private:
+    /// executor 推进公共块 (onTick/onTimer 复用): 快照 bid1/ask1 取 portfolio 缓存,
+    /// tick 可为 nullptr(定时器路径: 量/涨跌停取 0, executor 价格链不依赖)。
+    void runExecutorBlock(wtp::IUftStraCtx* ctx, const wtp::WTSTickData* tick, uint64_t now_ms);
+
     static constexpr uint32_t CLOSEOUT_HEDGE_WAIT_TICKS = 2;
 
     ApplicationDeps _deps;  // 19.33: 按值切片 (消费点 _deps.xxx 零改动)
@@ -104,6 +114,8 @@ private:
     uint32_t _closeout_hedge_wait_ticks = 0;            ///< 已等待 tick 数
     std::unordered_set<uint32_t> _closeout_pending_ids; ///< closeout 对冲单 ID (兜底, 主识别走 OrderRouter)
     uint64_t _now_ms = 0; ///< v7.1: replay 时钟 (onTick 注入; mark* 与 RiskMonitor._current_time 同基准, 0=回退墙钟)
+    double _last_bid1_qty = 0; ///< 2026-12-22: 缓存最近真实盘口量, timer 快照复用(禁传0防 SWEEP 升档)
+    double _last_ask1_qty = 0;
 };
 
 } // namespace futu

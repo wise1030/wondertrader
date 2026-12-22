@@ -2,7 +2,7 @@
  * \file MonitorBridge.cpp
  * \project    WtFutuCore
  *
- * \brief    监控数据桥实现 (契约见 MonitorBridge.h)
+ * \brief    监控数据桥实现 (异步落盘版, 契约见 MonitorBridge.h)
  */
 #include "MonitorBridge.h"
 #include "FutuPortfolio.h"
@@ -18,7 +18,6 @@
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <boost/filesystem.hpp>
 
@@ -31,31 +30,100 @@ namespace
 {
 inline uint64_t steady_ms()
 {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-/// 原子写文件: tmp + rename (DataMgr 60s 轮询读, 避免半文件)
-bool write_file_atomic(const std::string& path, const char* content)
+inline void copyStrN(char* dst, size_t cap, const char* src)
+{
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = std::strlen(src);
+    if (n >= cap) n = cap - 1;
+    std::memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+bool write_file_atomic(const std::string& path, const char* content, size_t len)
 {
     std::string tmp = path + ".tmp";
-    FILE* fp = fopen(tmp.c_str(), "w");
+    FILE* fp = fopen(tmp.c_str(), "wb");
     if (fp == nullptr)
         return false;
-    fwrite(content, 1, strlen(content), fp);
+    size_t wr = fwrite(content, 1, len, fp);
     fclose(fp);
+    if (wr != len)
+    {
+        ::remove(tmp.c_str());
+        return false;
+    }
     return rename(tmp.c_str(), path.c_str()) == 0;
 }
 } // namespace
 
+MonitorBridge::~MonitorBridge()
+{
+    stop();
+}
+
 void MonitorBridge::init(const char* straId, const FutuPortfolio* portfolio, const Config& cfg)
 {
-    _stra_id = straId;
+    stop();
+    _stra_id = straId ? straId : "";
     _portfolio = portfolio;
     _cfg = cfg;
 
+    std::string genDir = WtHelper::getOutputDir(); // .../generated/outputs/
+    std::string straDir = genDir + _stra_id + "/";
+    boost::filesystem::create_directories(straDir);
+    _trade_csv_path = straDir + "trades.csv";
+
+    std::string sdDir = WtHelper::getStraDataDir();
+    _stradata_path = sdDir + _stra_id + ".json";
+
+    _stop.store(false, std::memory_order_release);
+    _last_flush_ms.store(0, std::memory_order_release);
+    _trades.clear();
+    _trades.reserve(1024);
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        _snap_pending = false;
+        _funds_pending = false;
+        _last_tdate = 0;
+    }
+
     if (_cfg.enabled)
-        WTSLogger::info("MonitorBridge[{}] enabled, flush interval {}ms", _stra_id.c_str(), _cfg.flush_interval_ms);
+    {
+        _writer = std::thread(&MonitorBridge::writerLoop, this);
+        _thread_started = true;
+        WTSLogger::info("MonitorBridge[{}] enabled (async writer thread), flush interval {}ms",
+                        _stra_id.c_str(), _cfg.flush_interval_ms);
+    }
+}
+
+void MonitorBridge::captureBook(uint32_t tdate, BookSnap& out) const
+{
+    std::memset(&out, 0, sizeof(out));
+    out.tdate = tdate;
+    if (!_portfolio) return;
+
+    for (const auto& cs : _portfolio->getAllContractsSnapshot())
+    {
+        out.total_profit += cs.shadow_realized_pnl;
+        out.total_dynprofit += cs.shadow_unrealized_pnl;
+
+        double volume = std::abs(cs.shadow_net);
+        if (volume == 0.0 || out.count >= MAX_SNAP_ITEMS)
+            continue;
+
+        PosSnap& p = out.items[out.count++];
+        copyStrN(p.code, sizeof(p.code), cs.code.c_str());
+        p.volume = volume;
+        p.realized = cs.shadow_realized_pnl;
+        p.unrealized = cs.shadow_unrealized_pnl;
+        p.last_price = cs.last_price;
+        p.is_long = (cs.shadow_net > 0);
+    }
 }
 
 void MonitorBridge::maybeFlush(wtp::IUftStraCtx* ctx)
@@ -64,16 +132,23 @@ void MonitorBridge::maybeFlush(wtp::IUftStraCtx* ctx)
         return;
 
     uint64_t now = steady_ms();
-    if (now - _last_flush_ms < _cfg.flush_interval_ms)
+    uint64_t last = _last_flush_ms.load(std::memory_order_relaxed);
+    if (now - last < _cfg.flush_interval_ms)
+        return;
+    if (!_last_flush_ms.compare_exchange_weak(last, now, std::memory_order_relaxed))
         return;
 
-    std::lock_guard<std::mutex> lock(_mtx);
-    // 双重检查: 等锁期间可能已被另一线程刷新
-    if (now - _last_flush_ms < _cfg.flush_interval_ms)
-        return;
-    _last_flush_ms = now;
+    uint32_t tdate = ctx->stra_get_date();
+    BookSnap tmp;
+    captureBook(tdate, tmp);
 
-    doFlush(ctx->stra_get_date());
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        _latest_snap = tmp;
+        _snap_pending = true;
+        if (tdate > 0) _last_tdate = tdate;
+    }
+    _cv.notify_one();
 }
 
 void MonitorBridge::onSessionEnd(wtp::IUftStraCtx* ctx, uint32_t uTDate)
@@ -81,118 +156,225 @@ void MonitorBridge::onSessionEnd(wtp::IUftStraCtx* ctx, uint32_t uTDate)
     if (!_cfg.enabled || _portfolio == nullptr)
         return;
 
-    std::lock_guard<std::mutex> lock(_mtx);
-    doFlush(uTDate);
-
-    double closeprofit = 0, dynprofit = 0;
-    for (const auto& cs : _portfolio->getAllContractsSnapshot()) {
-        closeprofit += cs.shadow_realized_pnl;
-        dynprofit += cs.shadow_unrealized_pnl;
+    // 2026-12-22: 原直接用 onSessionEnd 的 uTDate(前一日历日/会话日 20261222) 导致夜盘 23:00
+    // 落盘 tdate 倒退为上一日。优先用当前 ctx->stra_get_date()，其次用最近一次 flush 记录的交易日。
+    uint32_t tdate = uTDate;
+    if (ctx && ctx->stra_get_date() > 0)
+        tdate = ctx->stra_get_date();
+    if (tdate == 0)
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        if (_last_tdate > 0) tdate = _last_tdate;
     }
-    appendFundsCsv(uTDate, closeprofit, dynprofit, 0.0);
+
+    BookSnap tmp;
+    captureBook(tdate, tmp);
+
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        _latest_snap = tmp;
+        _snap_pending = true;
+        _funds.tdate = tdate;
+        _funds.closeprofit = tmp.total_profit;
+        _funds.dynprofit = tmp.total_dynprofit;
+        _funds.fees = 0.0;
+        _funds_pending = true;
+    }
+    _cv.notify_one();
 }
 
-void MonitorBridge::doFlush(uint32_t tdate)
+void MonitorBridge::appendTrade(const char* stdCode, bool isLong, bool isOpen, uint64_t curTime,
+                                double price, double qty, const char* tag)
+{
+    if (!_cfg.enabled || stdCode == nullptr)
+        return;
+
+    TradeRec tr;
+    copyStrN(tr.code, sizeof(tr.code), stdCode);
+    copyStrN(tr.tag, sizeof(tr.tag), tag);
+    tr.curTime = curTime;
+    tr.price = price;
+    tr.qty = qty;
+    tr.isLong = isLong;
+    tr.isOpen = isOpen;
+
+    {
+        std::lock_guard<std::mutex> lk(_mtx);
+        if (_trades.size() >= MAX_QUEUED_TRADES)
+        {
+            // 极端磁盘卡死下防无限内存增长，不阻塞交易线程
+            static thread_local uint64_t lastWarnMs = 0;
+            uint64_t now = steady_ms();
+            if (now - lastWarnMs > 5000)
+            {
+                lastWarnMs = now;
+                WTSLogger::warn("MonitorBridge[{}] trade queue full ({}), dropping trade records",
+                                _stra_id, _trades.size());
+            }
+            return;
+        }
+        _trades.push_back(tr);
+    }
+    _cv.notify_one();
+}
+
+void MonitorBridge::stop()
+{
+    if (!_thread_started)
+        return;
+    _stop.store(true, std::memory_order_release);
+    _cv.notify_one();
+    if (_writer.joinable())
+        _writer.join();
+    _thread_started = false;
+}
+
+void MonitorBridge::writerLoop()
+{
+    for (;;)
+    {
+        BookSnap snap;
+        bool hasSnap = false;
+        FundsRec funds;
+        bool hasFunds = false;
+        std::vector<TradeRec> batch;
+        batch.reserve(1024); // 锁外预分配, swap 后 _trades 继续保有容量避免生产者分配
+
+        {
+            std::unique_lock<std::mutex> lk(_mtx);
+            const uint32_t interval = _cfg.flush_interval_ms < 100 ? 100 : _cfg.flush_interval_ms;
+            if (!_stop.load(std::memory_order_acquire))
+            {
+                _cv.wait_for(lk, std::chrono::milliseconds(interval), [this] {
+                    return _stop.load(std::memory_order_acquire) || _snap_pending || _funds_pending || !_trades.empty();
+                });
+            }
+
+            if (_snap_pending) { snap = _latest_snap; _snap_pending = false; hasSnap = true; }
+            if (_funds_pending) { funds = _funds; _funds_pending = false; hasFunds = true; }
+            if (!_trades.empty()) batch.swap(_trades);
+        }
+
+        if (!batch.empty()) writeTradesBatch(batch);
+        if (hasSnap) writeBookJson(snap);
+        if (hasFunds) appendFundsCsv(funds.tdate, funds.closeprofit, funds.dynprofit, funds.fees);
+
+        if (_stop.load(std::memory_order_acquire))
+        {
+            std::lock_guard<std::mutex> lk(_mtx);
+            if (!_snap_pending && !_funds_pending && _trades.empty())
+                break;
+        }
+    }
+}
+
+void MonitorBridge::writeBookJson(const BookSnap& s)
 {
     rj::Document root(rj::kObjectType);
     rj::Document::AllocatorType& allocator = root.GetAllocator();
 
-    double total_profit = 0;
-    double total_dynprofit = 0;
-
-    // === 持仓 (契约对齐 CtaStraBaseCtx::save_data) ===
     rj::Value jPos(rj::kArrayType);
-    for (const auto& cs : _portfolio->getAllContractsSnapshot()) {
-        total_profit += cs.shadow_realized_pnl;
-        total_dynprofit += cs.shadow_unrealized_pnl;
-
-        double volume = std::abs(cs.shadow_net);
-        if (volume == 0.0)
-            continue; // GUI 也过滤 volume=0, 直接不写
-
+    for (uint32_t i = 0; i < s.count; ++i)
+    {
+        const PosSnap& cs = s.items[i];
         rj::Value pItem(rj::kObjectType);
-        pItem.AddMember("code", rj::Value(cs.code.c_str(), allocator), allocator);
-        pItem.AddMember("volume", volume, allocator);
-        pItem.AddMember("closeprofit", cs.shadow_realized_pnl, allocator);
-        pItem.AddMember("dynprofit", cs.shadow_unrealized_pnl, allocator);
+        pItem.AddMember("code", rj::Value(cs.code, allocator), allocator);
+        pItem.AddMember("volume", cs.volume, allocator);
+        pItem.AddMember("closeprofit", cs.realized, allocator);
+        pItem.AddMember("dynprofit", cs.unrealized, allocator);
         pItem.AddMember("lastentertime", 0, allocator);
         pItem.AddMember("lastexittime", 0, allocator);
         pItem.AddMember("frozen", 0.0, allocator);
         pItem.AddMember("frozendate", 0, allocator);
 
-        // 分向明细: 多空分别一条 (对冲持仓时可能双向)
         rj::Value details(rj::kArrayType);
-        auto addDetail = [&](bool isLong, double qty, double avgPrice) {
-            rj::Value dItem(rj::kObjectType);
-            dItem.AddMember("long", isLong, allocator);
-            dItem.AddMember("price", avgPrice, allocator);
-            dItem.AddMember("maxprice", 0.0, allocator);
-            dItem.AddMember("minprice", 0.0, allocator);
-            dItem.AddMember("volume", qty, allocator);
-            dItem.AddMember("opentime", (uint64_t)0, allocator);
-            dItem.AddMember("opentdate", tdate, allocator);
-            dItem.AddMember("profit", cs.shadow_unrealized_pnl, allocator);
-            dItem.AddMember("maxprofit", 0.0, allocator);
-            dItem.AddMember("maxloss", 0.0, allocator);
-            dItem.AddMember("opentag", "", allocator);
-            dItem.AddMember("openbarno", 0, allocator);
-            details.PushBack(dItem, allocator);
-        };
-        // UnifiedNetBook：仅输出净仓明细，不再暴露旧双簿成本。
-        addDetail(cs.shadow_net > 0, volume, cs.last_price);
-
+        rj::Value dItem(rj::kObjectType);
+        dItem.AddMember("long", cs.is_long, allocator);
+        dItem.AddMember("price", cs.last_price, allocator);
+        dItem.AddMember("maxprice", 0.0, allocator);
+        dItem.AddMember("minprice", 0.0, allocator);
+        dItem.AddMember("volume", cs.volume, allocator);
+        dItem.AddMember("opentime", (uint64_t)0, allocator);
+        dItem.AddMember("opentdate", s.tdate, allocator);
+        dItem.AddMember("profit", cs.unrealized, allocator);
+        dItem.AddMember("maxprofit", 0.0, allocator);
+        dItem.AddMember("maxloss", 0.0, allocator);
+        dItem.AddMember("opentag", "", allocator);
+        dItem.AddMember("openbarno", 0, allocator);
+        details.PushBack(dItem, allocator);
         pItem.AddMember("details", details, allocator);
         jPos.PushBack(pItem, allocator);
     }
     root.AddMember("positions", jPos, allocator);
 
-    // === 资金 ===
-    // total_fees 暂无分策略手续费归集 (框架未提供), 记 0
     rj::Value jFund(rj::kObjectType);
-    jFund.AddMember("total_profit", total_profit, allocator);
-    jFund.AddMember("total_dynprofit", total_dynprofit, allocator);
+    jFund.AddMember("total_profit", s.total_profit, allocator);
+    jFund.AddMember("total_dynprofit", s.total_dynprofit, allocator);
     jFund.AddMember("total_fees", 0.0, allocator);
-    jFund.AddMember("tdate", tdate, allocator);
+    jFund.AddMember("tdate", s.tdate, allocator);
     root.AddMember("fund", jFund, allocator);
 
     rj::StringBuffer sb;
     rj::PrettyWriter<rj::StringBuffer> writer(sb);
     root.Accept(writer);
 
-    std::string path = WtHelper::getStraDataDir();
-    path += _stra_id + ".json";
-    write_file_atomic(path, sb.GetString());
+    write_file_atomic(_stradata_path, sb.GetString(), sb.GetSize());
+}
+
+void MonitorBridge::writeTradesBatch(const std::vector<TradeRec>& batch)
+{
+    if (batch.empty() || _trade_csv_path.empty()) return;
+    FILE* fp = fopen(_trade_csv_path.c_str(), "ab");
+    if (!fp) return;
+
+    // 检查是否空文件需写表头
+    fseeko(fp, 0, SEEK_END);
+    off_t sz = ftello(fp);
+    if (sz == 0)
+    {
+        const char hdr[] = "code,time,direct,action,price,qty,tag,fee,barno\n";
+        fwrite(hdr, 1, sizeof(hdr) - 1, fp);
+    }
+
+    std::string out;
+    out.reserve(batch.size() * 64);
+    char line[256];
+    for (const auto& t : batch)
+    {
+        int n = std::snprintf(line, sizeof(line), "%s,%llu,%s,%s,%.10g,%.10g,%s,0,0\n",
+                              t.code, (unsigned long long)t.curTime,
+                              t.isLong ? "LONG" : "SHORT",
+                              t.isOpen ? "OPEN" : "CLOSE",
+                              t.price, t.qty, t.tag);
+        if (n > 0)
+            out.append(line, static_cast<size_t>(n < static_cast<int>(sizeof(line)) ? n : static_cast<int>(sizeof(line) - 1)));
+    }
+    if (!out.empty())
+        fwrite(out.data(), 1, out.size(), fp);
+    fclose(fp);
 }
 
 void MonitorBridge::appendFundsCsv(uint32_t tdate, double closeprofit, double dynprofit, double fees)
 {
-    // 契约对齐 DataMgr.get_funds: date,closeprofit,dynprofit,dynbalance,fee
-    std::string dir = WtHelper::getOutputDir();
-    dir += _stra_id + "/";
-    if (!StdFile::exists(dir.c_str()))
-        boost::filesystem::create_directories(dir);
-    std::string path = dir + "funds.csv";
+    if (_trade_csv_path.empty() || tdate == 0) return;
+    std::string path = _trade_csv_path.substr(0, _trade_csv_path.find_last_of('/') + 1) + "funds.csv";
 
-    // 同日重复收盘不重复追加
     FILE* fp = fopen(path.c_str(), "r");
-    if (fp != nullptr) {
+    if (fp != nullptr)
+    {
         char line[256] = {0};
         char last[256] = {0};
-        while (fgets(line, sizeof(line), fp)) {
-            if (strlen(line) > 8)
-                strcpy(last, line);
+        while (fgets(line, sizeof(line), fp))
+        {
+            if (strlen(line) > 8) strcpy(last, line);
         }
         fclose(fp);
-        uint32_t lastDate = (uint32_t)atoi(last);
-        if (lastDate == tdate)
+        if (static_cast<uint32_t>(atoi(last)) == tdate)
             return;
     }
 
     fp = fopen(path.c_str(), "a");
-    if (fp == nullptr) {
-        WTSLogger::warn("MonitorBridge[{}] open {} for append failed", _stra_id.c_str(), path.c_str());
-        return;
-    }
+    if (!fp) return;
     double dynbalance = closeprofit + dynprofit - fees;
     fprintf(fp, "%u,%.2f,%.2f,%.2f,%.2f\n", tdate, closeprofit, dynprofit, dynbalance, fees);
     fclose(fp);

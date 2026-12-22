@@ -75,6 +75,12 @@ struct ToxicityParams
             WTSLogger::warn("ToxicityParams: vpinThreshold={} invalid, fallback 0.10", p.vpin_threshold);
             p.vpin_threshold = 0.10;
         }
+        // M3 修复(2026-12-07): vpinWeight 补加载期校验 —— 原漏网(同段 adverse/vpinThreshold 均有校验),
+        // 越界值此前静默生效至运行时防御(PredictiveToxicity:211)改为 0.5, 无任何日志。
+        if (!(p.vpin_weight >= 0.0 && p.vpin_weight <= 1.0)) {
+            WTSLogger::warn("ToxicityParams: vpinWeight={} invalid, fallback 0.5", p.vpin_weight);
+            p.vpin_weight = 0.5;
+        }
         if (!(p.alpha_weight >= 0 && p.book_weight >= 0 && p.alpha_weight + p.book_weight > 0)) {
             WTSLogger::warn("ToxicityParams: alphaWeight+bookWeight invalid, fallback 0.3/0.3");
             p.alpha_weight = 0.3;

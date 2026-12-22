@@ -322,17 +322,24 @@ public:
         int level = 0; ///< 0=正常 1=跳校准/相关性/统计行 2=再跳绩效追踪
         int update(uint64_t backlog_ms)
         {
+            // 2026-12-22: 阈值上调 (500/2000 → 1000/4000, 滞回 250/1000 → 500/2000)。
+            // 依据: backlog=(wall−exchange_time)−min_offset, tick-to-quote p99 实测仅
+            // ~600us (非本地 CPU 瓶颈); 振荡源于 Esunny 仿真批量推送的时间戳滞后,
+            // 原阈值 500ms 在滞后抖动带内反复横跳 (12-21 实测 367 次 0↔1 迁移)。
             int next = level;
-            if (level == 0 && backlog_ms > 500)
+            if (level == 0 && backlog_ms > 1000)
                 next = 1;
             else if (level == 1)
-                next = (backlog_ms > 2000) ? 2 : (backlog_ms < 250 ? 0 : 1);
-            else if (level == 2 && backlog_ms < 1000)
+                next = (backlog_ms > 4000) ? 2 : (backlog_ms < 500 ? 0 : 1);
+            else if (level == 2 && backlog_ms < 2000)
                 next = 1;
             level = next;
             return level;
         }
     };
+    /// 2026-12-22: closeout 定时器兜底入口 (行情静默期推进状态机与追价)
+    void onCloseoutTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms);
+
     int setBacklog(uint64_t backlog_ms) { return _backlog_ladder.update(backlog_ms); }
     int backlogLevel() const { return _backlog_ladder.level; }
 
