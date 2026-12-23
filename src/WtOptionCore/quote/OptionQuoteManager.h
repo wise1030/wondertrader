@@ -84,6 +84,18 @@ public:
         // v6.3 (CTP 指南 p.45): CFFEX 不填 ForQuoteSysID，窗口内对该合约报价即认定回应义务；
         // true 时若已有满足义务的活跃连续 pair 在场，直接以 CoveredByContinuous 结清，避免撤换连续 pair。
         bool rfq_cffex_continuous_covers = true;
+
+        // P4.2 (参数真源收敛): 应用来自策略唯一真源（orderManager.option）的共享窗口与总开关，
+        // 并复核本地 minHold 仍严格 < 同步后 window（保持 Loader 不变量）。
+        void applyRfqSharedPolicy(double windowMs, bool enable)
+        {
+            rfq_response_window_ms = (windowMs > 0.0) ? windowMs : 5000.0;
+            enable_rfq_response = enable;
+            if (rfq_min_hold_ms < 0.0) rfq_min_hold_ms = 0.0;
+            if (rfq_min_hold_ms >= rfq_response_window_ms)
+                rfq_min_hold_ms = rfq_response_window_ms * 0.5;
+        }
+
         // ③ (live-pressure-test): swept orders are kept presumed-dead for fill
         // attribution instead of being forgotten; purge them after this TTL.
         // 0 = keep until a terminal callback arrives.
@@ -238,6 +250,13 @@ public:
         const std::string& rfqKey, RfqState state, uint32_t bidId, uint32_t askId, const char* reason)>;
     void setSendRfqQuoteFn(SendRfqQuoteFn fn) { m_sendRfqQuote = std::move(fn); }
     void setRfqStateNotifyFn(RfqStateNotifyFn fn) { m_rfqStateNotify = std::move(fn); }
+    // P4.2: 策略共享 RFQ 政策同步与 OQM 本地承接资格单一口径（非虚函数，不改 vtable）
+    void applyRfqSharedPolicy(double windowMs, bool enable) { m_cfg.applyRfqSharedPolicy(windowMs, enable); }
+    bool rfqResponseEnabled() const {
+        return m_cfg.enable_rfq_response && m_cfg.quote_style == Config::QS_PAIRED
+            && m_cfg.quoting_config_valid && static_cast<bool>(m_sendRfqQuote);
+    }
+    const Config& getConfig() const { return m_cfg; }
     using RfqGateFn = std::function<bool()>;
     void setRfqChannelReadyFn(RfqGateFn fn) { m_rfqChannelReady = std::move(fn); }
     void setRfqSendBudgetFn(RfqGateFn fn) { m_rfqSendBudget = std::move(fn); }

@@ -648,6 +648,73 @@ void testOtgResetRfqPendingAllCoversBothTables()
           && lastState["k-o2"] == RfqState::Canceled);
 }
 
+void testRfqSharedPolicyPropagationToAllOqms()
+{
+    std::printf("=== P4.2: OTG setRfqSharedPolicy covers existing & future OQMs ===\n");
+    auto grid = std::make_shared<OptionGrid>("TEST", "TEST.UNDER", nullptr, nullptr);
+    auto otg = std::make_shared<OptionTradingGrid>(grid);
+
+    auto futCfg = Harness::makeCfg(true, false);   // future 本地 initially enable=false, minHold 6000
+    futCfg.rfq_min_hold_ms = 6000.0;
+    futCfg.rfq_max_spread = 2.5;
+    otg->setFutureOQMConfig(futCfg);
+    otg->setOptionOQMConfig(Harness::makeCfg(true, false));
+
+    otg->setRfqHooks(
+        [](const std::string&, double, uint32_t, double, uint32_t, const std::string&) {
+            return std::make_pair(11u, 12u);
+        },
+        [](const std::string&, RfqState, uint32_t, uint32_t, const char*) {},
+        []() { return true; },
+        []() { return true; });
+
+    // 先建 UTD（已存在 OQM），随后再 setRfqSharedPolicy；再建 option（后续新建 OQM）
+    auto ed = std::make_shared<ExpiryData>(202612, "TEST");
+    ed->setHedgeCode("TEST.HEDGE");
+    otg->onAddExpiry(ed);
+    auto utdOm = otg->getUnderlyingTradingData("TEST.HEDGE")->getQuoteManager();
+    CHECK(utdOm != nullptr);
+    if (!utdOm) return;
+
+    otg->setRfqSharedPolicy(4000.0, true);   // master window 4000ms, enable=true
+
+    // 已存在的 future OQM：window/enable 被 master 同步，minHold 从 6000 收敛到 <4000，本地 maxSpread 保留
+    CHECK(utdOm->getConfig().rfq_response_window_ms == 4000.0);
+    CHECK(utdOm->getConfig().enable_rfq_response);
+    CHECK(utdOm->getConfig().rfq_min_hold_ms < utdOm->getConfig().rfq_response_window_ms);
+    CHECK(utdOm->getConfig().rfq_max_spread == 2.5);
+    CHECK(utdOm->rfqResponseEnabled());
+    CHECK(utdOm->submitRfq("k-fut-p", "RFQ-FP", 100.0));   // 此前因本地 enable=false 会失败，现在成功入队
+
+    // 后续新建的 option OQM（local enable=false 在创建时配置）经 applyRfqHooks 自动获得 master 政策
+    OptionInfo info1;
+    info1.code = "TEST.OPT.C9"; info1.expiry = 202612; info1.multiplier = 100;
+    auto od1 = std::make_shared<OptionData>(info1);
+    od1->setExpiryData(ed);
+    otg->onAddOption(od1);
+    auto om1 = od1->getTradingData()->getQuoteManager();
+    CHECK(om1 != nullptr);
+    if (!om1) return;
+    CHECK(om1->getConfig().rfq_response_window_ms == 4000.0);
+    CHECK(om1->getConfig().enable_rfq_response);
+    CHECK(om1->rfqResponseEnabled());
+    CHECK(om1->submitRfq("k-opt-p", "RFQ-OP", 100.0));
+
+    // 若某 OQM 自身 quoting_mode != quote（buy_sell），即使 master enable=true 也不承接（rfqResponseEnabled=false）
+    OptionQuoteManager::Config bsCfg = Harness::makeCfg(false, true);
+    OptionQuoteManager bsOm("SHFE.cu2701C70000", bsCfg);
+    bsOm.applyRfqSharedPolicy(4000.0, true);
+    bsOm.setSendRfqQuoteFn([](double, uint32_t, double, uint32_t, const std::string&) {
+        return std::make_pair(1u, 2u);
+    });
+    CHECK(!bsOm.rfqResponseEnabled());   // buy_sell 标的保持职责隔离，不因全局开关误开
+    CHECK(!bsOm.submitRfq("k-bs", "RFQ-BS", 100.0));
+
+    // rewireOqmSenders 重接后政策仍保持一致
+    otg->rewireOqmSenders();
+    CHECK(utdOm->getConfig().rfq_response_window_ms == 4000.0 && utdOm->rfqResponseEnabled());
+}
+
 void testLateFillAlwaysAccounted()
 {
     std::printf("=== late fill on a terminal old leg remains accounted ===\n");
@@ -687,6 +754,7 @@ int main()
     testRfqP41GatesAndBackoff();
     testRfqCffexContinuousCoverage();
     testOtgResetRfqPendingAllCoversBothTables();
+    testRfqSharedPolicyPropagationToAllOqms();
     testLateFillAlwaysAccounted();
     testQuoteSendFailureNoFallback();
 

@@ -375,6 +375,72 @@ static void test_rfq_config_gate()
     }
 }
 
+static void test_rfq_policy_scope_single_source()
+{
+    std::printf("=== P4.2: RFQ strategy-policy vs per-OQM scope single source ===\n");
+    // 1) 策略级 5 键在 option 下合法且生效
+    WTSVariant* o = WTSVariant::createObject();
+    o->append("quoting_mode", "quote");
+    o->append("enable_rfq_response", true);
+    o->append("rfq_max_inflight_replaces", 7.0);
+    o->append("rfq_max_responses_per_sec", 9.0);
+    o->append("rfq_response_window_ms", 6000.0);
+    o->append("rfq_warn_ms", 1800.0);
+    ParseDiagnostics do_;
+    auto oc = parseOqmConfig(o, false, do_);
+    check(do_.unknownKeys == 0 && oc.enable_rfq_response
+          && oc.rfq_max_inflight_replaces == 7 && oc.rfq_max_responses_per_sec == 9
+          && oc.rfq_response_window_ms == 6000.0 && oc.rfq_warn_ms == 1800.0,
+          "5 strategy RFQ policy keys accepted and parsed on orderManager.option");
+    o->release();
+
+    // 2) 同样 5 键放到 future 下：schema 判 5 个 unknown，Loader 另给明确 WARN，且不读取其值
+    WTSVariant* f = WTSVariant::createObject();
+    f->append("quoting_mode", "quote");
+    f->append("enable_rfq_response", true);
+    f->append("rfq_max_inflight_replaces", 99.0);
+    f->append("rfq_max_responses_per_sec", 99.0);
+    f->append("rfq_response_window_ms", 9999.0);
+    f->append("rfq_warn_ms", 1111.0);
+    ParseDiagnostics df;
+    auto fc = parseOqmConfig(f, true, df);
+    check(df.unknownKeys == 5, "5 strategy RFQ policy keys reported as unknown on orderManager.future");
+    check(!df.warnings.empty(), "future strategy RFQ policy keys emit explicit loader warning");
+    check(!fc.enable_rfq_response && fc.rfq_max_inflight_replaces == 4
+          && fc.rfq_max_responses_per_sec == 2 && fc.rfq_response_window_ms == 5000.0
+          && fc.rfq_warn_ms == 2000.0,
+          "future node does NOT read strategy-level RFQ values (keeps defaults before master sync)");
+    f->release();
+
+    // 3) future 下 5 个 OQM 本地执行参数仍合法且解析
+    WTSVariant* fl = WTSVariant::createObject();
+    fl->append("rfq_min_hold_ms", 1200.0);
+    fl->append("rfq_max_spread", 3.5);
+    fl->append("rfq_min_qty", 2.0);
+    fl->append("rfq_pair_counts_as_continuous", true);
+    fl->append("rfq_cffex_continuous_covers", false);
+    ParseDiagnostics dfl;
+    auto fcl = parseOqmConfig(fl, true, dfl);
+    check(dfl.unknownKeys == 0 && fcl.rfq_min_hold_ms == 1200.0 && fcl.rfq_max_spread == 3.5
+          && fcl.rfq_min_qty == 2.0 && fcl.rfq_pair_counts_as_continuous && !fcl.rfq_cffex_continuous_covers,
+          "per-OQM local RFQ keys remain valid on orderManager.future");
+    fl->release();
+
+    // 4) Config::applyRfqSharedPolicy 同步窗口/总开关并强制 minHold < window，且不动本地价差/数量义务
+    OptionQuoteManager::Config c;
+    c.rfq_min_hold_ms = 4500.0;
+    c.rfq_max_spread = 2.5;
+    c.rfq_min_qty = 3.0;
+    c.applyRfqSharedPolicy(3000.0, true);
+    check(c.rfq_response_window_ms == 3000.0 && c.enable_rfq_response
+          && c.rfq_min_hold_ms == 1500.0 && c.rfq_min_hold_ms < c.rfq_response_window_ms
+          && c.rfq_max_spread == 2.5 && c.rfq_min_qty == 3.0,
+          "applyRfqSharedPolicy syncs window/enable and re-clamps minHold preserving local spread/qty");
+    c.applyRfqSharedPolicy(-5.0, false);
+    check(c.rfq_response_window_ms == 5000.0 && !c.enable_rfq_response,
+          "applyRfqSharedPolicy invalid window falls back to 5000ms");
+}
+
 int main() {
     test_no_keys_safe_default();
     test_future_legacy_never_quote();
@@ -385,6 +451,7 @@ int main() {
     test_full_field_golden();
     test_unknown_key_reported();
     test_rfq_config_gate();
+    test_rfq_policy_scope_single_source();
     if (g_failures == 0) {
         std::printf("ALL OQM CONFIG LOADER TESTS PASSED\n");
         return 0;

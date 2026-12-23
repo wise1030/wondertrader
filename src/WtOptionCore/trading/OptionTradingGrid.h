@@ -89,6 +89,9 @@ public:
     /// 清空 _otg 两个真源表（m_tblOptionTradingData / m_tblUnderlyingTradingData）中所有 OQM 的
     /// 待回应 RFQ 队列（同步通知账本终态），返回去重后清理的 OQM 个数；非虚函数，不改 vtable/布局。
     size_t resetRfqPendingAll();
+    /// P4.2 (参数真源收敛): 注入策略唯一真源（orderManager.option）的共享 RFQ 窗口与总开关。
+    /// 立即应用到全部现有 OQM，并在 applyRfqHooks 中对后续新建/重接 OQM 持续生效（幂等、非虚函数）。
+    void setRfqSharedPolicy(double windowMs, bool enable);
 
     // P11: Per-instrument-type OQM config (option vs future)
     void setOptionOQMConfig(const OptionQuoteManager::Config& cfg) { m_optionOqmCfg = cfg; }
@@ -207,6 +210,9 @@ private:
     OptionQuoteManager::RfqStateNotifyFn m_rfqNotifyHook;
     std::function<bool()> m_rfqChannelReadyHook;
     std::function<bool()> m_rfqSendBudgetHook;
+    bool m_rfqSharedPolicySet = false;
+    double m_rfqSharedWindowMs = 5000.0;
+    bool m_rfqSharedEnable = false;
     void applyRfqHooks(const std::shared_ptr<OptionQuoteManager>& om);
 
     // Trading object tables.  OptionData/UnderlyingTradingData expose weak

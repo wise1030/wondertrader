@@ -611,9 +611,28 @@ size_t OptionTradingGrid::resetRfqPendingAll()
     return count;
 }
 
+void OptionTradingGrid::setRfqSharedPolicy(double windowMs, bool enable)
+{
+    m_rfqSharedPolicySet = true;
+    m_rfqSharedWindowMs = windowMs;
+    m_rfqSharedEnable = enable;
+    for (auto& kv : m_tblOptionTradingData) {
+        if (kv.second && kv.second->getQuoteManager())
+            kv.second->getQuoteManager()->applyRfqSharedPolicy(windowMs, enable);
+    }
+    for (auto& kv : m_tblUnderlyingTradingData) {
+        if (kv.second && kv.second->getQuoteManager())
+            kv.second->getQuoteManager()->applyRfqSharedPolicy(windowMs, enable);
+    }
+}
+
 void OptionTradingGrid::applyRfqHooks(const std::shared_ptr<OptionQuoteManager>& om)
 {
-    if (!om || !m_rfqSendHook) return;
+    if (!om) return;
+    // P4.2: 共享窗口与总开关以策略真源为准，覆盖 option/future 各自默认或节点残留值
+    if (m_rfqSharedPolicySet)
+        om->applyRfqSharedPolicy(m_rfqSharedWindowMs, m_rfqSharedEnable);
+    if (!m_rfqSendHook) return;
     om->setSendRfqQuoteFn([send = m_rfqSendHook, code = om->code()](
         double bidP, uint32_t bidQ, double askP, uint32_t askQ, const std::string& rfqId) {
         return send(code, bidP, bidQ, askP, askQ, rfqId);

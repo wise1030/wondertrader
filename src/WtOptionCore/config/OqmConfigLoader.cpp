@@ -104,17 +104,31 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
                                      : OptionQuoteManager::Config::QS_BUYSELL;
     cfg.enable_quote_api = effectiveQuote;
 
+    // P4.2 (2026-12-23 参数真源收敛): 5 个策略级 RFQ 政策键只读 orderManager.option；
+    // future 节点若误放这 5 个键（schema 已判 unknownKeys），这里再给出明确 WARN 且不读取其值，
+    // 避免“写了不报错却不生效”的隐性陷阱。OQM 本地执行参数仍在各自节点读取。
+    if (isFuture) {
+        for (const auto& s : schema::oqmStrategyRfqOnly()) {
+            if (node->has(s.c_str())) {
+                diag.warn(fmt::format("{} key '{}' is strategy-level RFQ policy and only read from "
+                                      "orderManager.option — remove it from orderManager.future", path, s));
+            }
+        }
+    }
+
     // 2026-12-21 P3: RFQ 配置键；quoting_mode 为唯一模式真源，buy_sell 下强制关闭自动回应。
-    cfg.enable_rfq_response = node->has("enable_rfq_response") ? node->getBoolean("enable_rfq_response") : false;
+    if (!isFuture) {
+        cfg.enable_rfq_response = node->has("enable_rfq_response") ? node->getBoolean("enable_rfq_response") : false;
+        cfg.rfq_max_inflight_replaces = node->has("rfq_max_inflight_replaces")
+            ? node->getUInt32("rfq_max_inflight_replaces") : 4;
+        cfg.rfq_max_responses_per_sec = node->has("rfq_max_responses_per_sec")
+            ? node->getUInt32("rfq_max_responses_per_sec") : 2;
+        cfg.rfq_response_window_ms = node->has("rfq_response_window_ms")
+            ? node->getDouble("rfq_response_window_ms") : 5000.0;
+        cfg.rfq_warn_ms = node->has("rfq_warn_ms") ? node->getDouble("rfq_warn_ms") : 2000.0;
+    }
     cfg.rfq_pair_counts_as_continuous = node->has("rfq_pair_counts_as_continuous")
         ? node->getBoolean("rfq_pair_counts_as_continuous") : false;
-    cfg.rfq_max_inflight_replaces = node->has("rfq_max_inflight_replaces")
-        ? node->getUInt32("rfq_max_inflight_replaces") : 4;
-    cfg.rfq_max_responses_per_sec = node->has("rfq_max_responses_per_sec")
-        ? node->getUInt32("rfq_max_responses_per_sec") : 2;
-    cfg.rfq_response_window_ms = node->has("rfq_response_window_ms")
-        ? node->getDouble("rfq_response_window_ms") : 5000.0;
-    cfg.rfq_warn_ms = node->has("rfq_warn_ms") ? node->getDouble("rfq_warn_ms") : 2000.0;
     cfg.rfq_min_hold_ms = node->has("rfq_min_hold_ms") ? node->getDouble("rfq_min_hold_ms") : 3000.0;
     cfg.rfq_max_spread = node->has("rfq_max_spread") ? node->getDouble("rfq_max_spread") : 0.0;
     cfg.rfq_min_qty = node->has("rfq_min_qty") ? node->getDouble("rfq_min_qty") : 1.0;

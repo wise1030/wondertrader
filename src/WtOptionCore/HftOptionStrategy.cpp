@@ -293,6 +293,8 @@ bool HftOptionStrategy::init(WTSVariant* cfg)
                                              true, oqmDiag);
     _optionOqmCfg = optionOqmCfg;
     _futureOqmCfg = futureOqmCfg;
+    // P4.2 (参数真源收敛): RFQ 窗口与总开关单源在 orderManager.option，同步到 future 侧 Config 并复核 minHold<window
+    _futureOqmCfg.applyRfqSharedPolicy(_optionOqmCfg.rfq_response_window_ms, _optionOqmCfg.enable_rfq_response);
     // 2026-12-10: dump the EFFECTIVE OQM send config — the YAML dup-key
     // override incident (12-10) showed the on-disk config and the loaded
     // config can silently diverge; this line makes the divergence visible
@@ -2035,6 +2037,8 @@ void HftOptionStrategy::setupCTG()
                 const double nowSec = _ctx ? _timeService.nowSeconds(_ctx) : 0.0;
                 return consumeRfqRateBudget(nowSec, _optionOqmCfg.rfq_max_responses_per_sec);
             });
+        // P4.2: 共享窗口与总开关对现有及后续新建 OQM 统一注入（单源真源 orderManager.option）
+        _otg->setRfqSharedPolicy(_optionOqmCfg.rfq_response_window_ms, _optionOqmCfg.enable_rfq_response);
     }
 
     // B17 fix: give PositionGuards a clock — without it the cooldown never
@@ -4940,14 +4944,13 @@ bool HftOptionStrategy::handleRfqCommand(const std::string& rfqKey, bool ignore,
 {
     using namespace wt_option;
     // 在 worker 线程执行（UiBridge::drainCommands）；价格由 OQM 用当前 theo/风控实时计算，拒绝浏览器传价。
-    if (!_optionOqmCfg.enable_rfq_response || _optionOqmCfg.quote_style != OptionQuoteManager::Config::QS_PAIRED) {
-        err = "RFQ response disabled (requires quoting_mode=quote + enable_rfq_response=true)";
-        return false;
-    }
+    // P4.2: 门禁按职责分层——总开关只查 orderManager.option；标的模式只查该标的所属 OQM 自身 rfqResponseEnabled()；
+    // 人工 RFQIGNORE 永远允许对非终态条目执行（不被 quote 模式或总开关挡住）。
     // F1 (UAF): transition/ignoreRfq 会使 _active 节点失效，先拷贝全部所需字段到局部变量
     std::string entryCode;
     RfqState prevState = RfqState::Received;
     uint64_t entryRecvMs = 0;
+    double entryWindowMs = 5000.0;
     {
         const auto* entry = _rfqLedger.find(rfqKey);
         if (!entry || isRfqTerminalState(entry->state)) {
@@ -4957,18 +4960,15 @@ bool HftOptionStrategy::handleRfqCommand(const std::string& rfqKey, bool ignore,
         entryCode = entry->info.stdCode;
         prevState = entry->state;
         entryRecvMs = entry->recvMs;
+        entryWindowMs = entry->windowMs;
     }
 
     const uint64_t nowMs = TimeUtils::getLocalTimeNow();
     auto* qm = findOqmForCode(entryCode.c_str());
-    if (!qm) {
-        err = "contract not managed by OQM";
-        return false;
-    }
 
     if (ignore) {
         // transition 在账本内部原子释放预算占用；不再手工自减（避免双重扣减）
-        if (!qm->ignoreRfq(rfqKey))
+        if (!qm || !qm->ignoreRfq(rfqKey))
             _rfqLedger.transition(rfqKey, RfqState::Manual, nowMs, "ignored by operator");
         WTSLogger::log_by_cat("om_quote", LL_WARN,
             "AUDIT RFQIGNORE key={} code={} state={}", rfqKey, entryCode, rfqStateName(prevState));
@@ -4976,11 +4976,24 @@ bool HftOptionStrategy::handleRfqCommand(const std::string& rfqKey, bool ignore,
         return true;
     }
 
+    if (!_optionOqmCfg.enable_rfq_response) {
+        err = "RFQ response disabled (enable_rfq_response=false in orderManager.option)";
+        return false;
+    }
+    if (!qm) {
+        err = "contract not managed by OQM";
+        return false;
+    }
+    if (!qm->rfqResponseEnabled()) {
+        err = "OQM RFQ not enabled (requires target OQM quoting_mode=quote and valid max_side_orders=1)";
+        return false;
+    }
     if (prevState == RfqState::Quoted || prevState == RfqState::Acked || prevState == RfqState::Sending) {
         err = "rfq response already in flight";
         return false;
     }
-    if (nowMs > entryRecvMs && nowMs - entryRecvMs > static_cast<uint64_t>(_optionOqmCfg.rfq_response_window_ms)) {
+    if (entryWindowMs <= 0) entryWindowMs = 5000.0;
+    if (nowMs > entryRecvMs && nowMs - entryRecvMs > static_cast<uint64_t>(entryWindowMs)) {
         err = "rfq expired";
         return false;
     }
@@ -5021,15 +5034,22 @@ void HftOptionStrategy::handleRfqOnWorker(const WTSRfqInfo& rfq)
         return;
     }
 
-    // 模式职责门禁：buy_sell 只做连续报价交易，不自动回应询价（账本仍可审计）
-    if (!_optionOqmCfg.enable_rfq_response || _optionOqmCfg.quote_style != OptionQuoteManager::Config::QS_PAIRED) {
-        _rfqLedger.transition(key, RfqState::Unsupported, nowMs, "enable_rfq_response=false or quoting_mode!=quote");
+    // P4.2 模式职责门禁（分层不串扰）：
+    // ① 策略总开关只看 orderManager.option.enable_rfq_response（关闭时只做审计，buy_sell 生产默认路径）；
+    // ② 标的承接资格只看该标的自身 OQM 的 rfqResponseEnabled()（自身 quoting_mode==quote、基数合法），
+    //    不再用期权 _optionOqmCfg.quote_style 去卡期货标的的 RFQ。
+    if (!_optionOqmCfg.enable_rfq_response) {
+        _rfqLedger.transition(key, RfqState::Unsupported, nowMs, "enable_rfq_response=false (orderManager.option)");
         return;
     }
 
     OptionQuoteManager* qm = findOqmForCode(rfq.stdCode);
     if (!qm) {
         _rfqLedger.transition(key, RfqState::Unsupported, nowMs, "contract not managed by OQM");
+        return;
+    }
+    if (!qm->rfqResponseEnabled()) {
+        _rfqLedger.transition(key, RfqState::Unsupported, nowMs, "target OQM RFQ not enabled (quoting_mode!=quote or invalid quoting cfg)");
         return;
     }
     // 切换中预算仅约束尚未 Quoted 的 RFQ；留场中的 Quoted 不占用该槽位
@@ -5039,7 +5059,7 @@ void HftOptionStrategy::handleRfqOnWorker(const WTSRfqInfo& rfq)
         return;
     }
     if (!qm->submitRfq(key, rfq.rfqId, nowSec)) {
-        _rfqLedger.transition(key, RfqState::Rejected, nowMs, "OQM RFQ queue full or duplicate");
+        _rfqLedger.transition(key, RfqState::Rejected, nowMs, "OQM RFQ queue full (>=64) or duplicate/active key");
         return;
     }
     _rfqLedger.chargeBudget(key);   // 入队成功后才记预算占用（恰好一次）
@@ -7284,7 +7304,7 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
     // P4: RFQ 逐笔快照（上限 200）与做市义务聚合
     {
         const uint64_t nowMs = UiBridge::wallMsNow();
-        const int64_t windowMs = static_cast<int64_t>(_optionOqmCfg.rfq_response_window_ms);
+        // 每条记录 remainMs 用其自身 e.windowMs（与账本 onTimeTotal 判定同一字段，严格同源）
         // P4.1 (F4/F8): 计数取账本当日单调累计，不受 4096 完成环覆盖影响
         v.rfqObligation.received = static_cast<uint32_t>(_rfqLedger.receivedTotal());
         v.rfqObligation.answered = static_cast<uint32_t>(_rfqLedger.sentTotal());
@@ -7313,7 +7333,7 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
                 rv.recvMs = e.recvMs;
                 rv.waitMs = terminal ? (e.doneMs > e.recvMs ? e.doneMs - e.recvMs : 0)
                                      : (nowMs > e.recvMs ? nowMs - e.recvMs : 0);
-                rv.remainMs = windowMs - static_cast<int64_t>(rv.waitMs);
+                rv.remainMs = static_cast<int64_t>(e.windowMs) - static_cast<int64_t>(rv.waitMs);
                 rv.bidLocalId = e.bidLocalId;
                 rv.askLocalId = e.askLocalId;
                 rv.bidPrice = e.bidPrice;

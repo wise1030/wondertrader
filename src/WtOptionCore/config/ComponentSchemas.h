@@ -174,15 +174,34 @@ inline const KeySet& oqmCommon() {
         "hard_flat_after_n_new_orders",   // T1.4 D2: real consumer OqmConfigLoader.cpp
         // 2026-12-13 S0-9 hardening: raw send-fail retry switch / cap / base backoff
         "enable_send_fail_retry", "send_fail_max_retries", "send_fail_retry_delay_ms",
-        // 2026-12-21 P3: RFQ 回应门禁、连续义务复用开关、策略级限流与回应窗口
-        "enable_rfq_response", "rfq_pair_counts_as_continuous",
-        "rfq_max_inflight_replaces", "rfq_max_responses_per_sec",
-        "rfq_response_window_ms", "rfq_warn_ms",
-        // P4.1: 最小留存时长与 RFQ 专属价差/数量义务上限
+        // RFQ 单合约/OQM 本地执行参数（orderManager.option 与 future 各自节点均有效）：
+        // 最小留存 ms、专属价差/最小量义务、连续复用开关与 CFFEX 覆盖开关
+        "rfq_pair_counts_as_continuous",
         "rfq_min_hold_ms", "rfq_max_spread", "rfq_min_qty",
-        // v6.3: CFFEX 窗口内连续报价覆盖回应义务开关（默认 true，仅 enable_rfq_response=true 时有效）
         "rfq_cffex_continuous_covers"
     };
+    return k;
+}
+
+// P4.2 (2026-12-23 参数真源收敛): 策略级 RFQ 政策参数只在 orderManager.option 注册。
+// 写在 orderManager.future 下不再被静默忽略：schema 判 unknown_key、Loader 另发明确 WARN，
+// 杜绝“future 下写了 unknown=0 但策略全局逻辑根本不读”的配置陷阱。
+inline const KeySet& oqmStrategyRfqOnly() {
+    static const KeySet k = {
+        "enable_rfq_response",
+        "rfq_max_inflight_replaces", "rfq_max_responses_per_sec",
+        "rfq_response_window_ms", "rfq_warn_ms"
+    };
+    return k;
+}
+
+// orderManager.option = OQM 公共键 + 策略级 RFQ 政策键；orderManager.future = 仅 OQM 公共键
+inline const KeySet& oqmOption() {
+    static const KeySet k = []() {
+        KeySet ks = oqmCommon();
+        for (const auto& s : oqmStrategyRfqOnly()) ks.insert(s);
+        return ks;
+    }();
     return k;
 }
 
@@ -336,7 +355,8 @@ inline const KeySet* forSection(const std::string& path) {
     if (path == "pricer.quoting") return &quoting();
     if (path == "gammascalp") return &gammaScalp();
     if (path == "orderManager") return &orderManager();
-    if (path == "orderManager.option" || path == "orderManager.future") return &oqmCommon();
+    if (path == "orderManager.option") return &oqmOption();
+    if (path == "orderManager.future") return &oqmCommon();
     if (path == "orderManager.riskFilters") return &riskFilter();
     if (path == "orderManager.riskFilters.option") return &riskFilterOption();   // Ch.19 #2
     if (path == "orderManager.riskFilters.future") return &riskFilterFuture();   // Ch.19 #2
