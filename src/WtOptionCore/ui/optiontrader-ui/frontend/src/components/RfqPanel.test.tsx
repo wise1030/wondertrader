@@ -87,6 +87,11 @@ describe('rfqShared terminal/pending/urgent sets (mirror OptionRfqLedger.h)', ()
         expect(isRfqUrgent({ state: 'Queued', remainMs: 4900, waitMs: 2100 })).toBe(true);
         expect(isRfqUrgent({ state: 'Queued', remainMs: 4900, waitMs: 100 })).toBe(false);
         expect(isRfqUrgent({ state: 'Expired', remainMs: -1, waitMs: 9999 })).toBe(false);  // terminal never urgent
+        // rfq_warn_ms（warnMs 参数）接线：自定义阈值生效，null 回退 2000，末段 remainMs<1000 恒紧急
+        expect(isRfqUrgent({ state: 'Queued', remainMs: 4900, waitMs: 1500 }, 3000)).toBe(false);
+        expect(isRfqUrgent({ state: 'Queued', remainMs: 4900, waitMs: 3100 }, 3000)).toBe(true);
+        expect(isRfqUrgent({ state: 'Queued', remainMs: 900, waitMs: 0 }, 99999)).toBe(true);
+        expect(isRfqUrgent({ state: 'Queued', remainMs: 4900, waitMs: 2100 }, null)).toBe(true);
     });
 });
 

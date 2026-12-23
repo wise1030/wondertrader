@@ -70,13 +70,17 @@ public:
         // --- RFQ 回应（2026-12-21 P3，默认关闭；仅 quoting_mode == quote 有效） ---
         bool enable_rfq_response = false;
         bool rfq_pair_counts_as_continuous = false;
-        uint32_t rfq_max_inflight_replaces = 4;    // 策略级并发切换上限（由策略层共享预算执行）
-        uint32_t rfq_max_responses_per_sec = 2;    // 策略级每秒回应预算（由策略层共享预算执行）
-        double rfq_response_window_ms = 5000.0;    // 回应截止窗口（最晚发送时间）
-        double rfq_warn_ms = 2000.0;               // 待回应预警阈值
-        double rfq_min_hold_ms = 3000.0;           // P4.1: 最小留存时长（内不因连续目标变化撤单）
-        double rfq_max_spread = 0.0;               // P4.1: RFQ 最大价差义务（0=沿用连续目标价差不额外限制）
-        double rfq_min_qty = 1.0;                  // P4.1: RFQ 最小数量义务
+        // 以下四个限额/并发参数的策略级全局值由 orderManager.option 解析（_optionOqmCfg）单源执行；
+        // 单位：计数（笔），0=不限制该预算
+        uint32_t rfq_max_inflight_replaces = 4;    // 策略级“切换中”（尚未 Quoted/终态）全局并发预算（笔，0=不限）
+        uint32_t rfq_max_responses_per_sec = 2;    // 策略级每秒实际发单预算（笔/滚动1s窗口，0=不限速）
+        // 以下时间参数单位均为毫秒（ms）
+        double rfq_response_window_ms = 5000.0;    // 回应截止窗口 ms（发送最晚窗口 & Quoted 留存窗口 & 按时率窗口）
+        double rfq_warn_ms = 2000.0;               // 待回应预警阈值 ms：waitMs > rfq_warn_ms 判紧急（[0, window)）
+        double rfq_min_hold_ms = 3000.0;           // P4.1: 最小留存时长 ms（须 < window，内除风控外不因偏离撤单）
+        // 量纲为价格绝对单位（权利金点数/元每吨，与合约报价 tick_size 同量纲），非跳数、非金额；0=不额外限制
+        double rfq_max_spread = 0.0;               // P4.1: RFQ 最大买卖价差（askPx-bidPx，价格单位；0=不额外限制）
+        double rfq_min_qty = 1.0;                  // P4.1: RFQ 每腿最小数量（手/张，每边非双边合计；Loader 收敛 >=1.0）
         // v6.3 (CTP 指南 p.45): CFFEX 不填 ForQuoteSysID，窗口内对该合约报价即认定回应义务；
         // true 时若已有满足义务的活跃连续 pair 在场，直接以 CoveredByContinuous 结清，避免撤换连续 pair。
         bool rfq_cffex_continuous_covers = true;

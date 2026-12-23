@@ -11,6 +11,7 @@ import {
   rfqFmtRate,
   rfqPxQty,
   rfqStateClass,
+  rfqWarnThresholdMs,
   summarizePendingRfqs,
 } from './rfqShared';
 import type { RfqView } from '../types';
@@ -30,7 +31,8 @@ export const RfqPanel: React.FC<Props> = ({ onNotify }) => {
   // 旧 .so 兼容：字段缺失时给空兜底，面板不崩。
   const rfqs = useMemo(() => snapshot?.rfqs ?? [], [snapshot?.rfqs]);
   const obl = snapshot?.rfqObligation ?? null;
-  const pending = useMemo(() => summarizePendingRfqs(rfqs), [rfqs]);
+  const warnMsVal = rfqWarnThresholdMs(obl?.warnMs);
+  const pending = useMemo(() => summarizePendingRfqs(rfqs, obl?.warnMs), [rfqs, obl?.warnMs]);
 
   // 命令 ack 展示：裸 CSV 无 cmdSeq（恒 0）无法精确关联，按发送时间窗消费
   // 全局 lastAckError（与 App 的 command-rejected toast 同源），失败时行内
@@ -110,7 +112,7 @@ export const RfqPanel: React.FC<Props> = ({ onNotify }) => {
               <th className="border border-gray-300 px-1 py-0.5 text-left">询价号</th>
               <th className="border border-gray-300 px-1 py-0.5">方向</th>
               <th className="border border-gray-300 px-1 py-0.5">状态</th>
-              <th className="border border-gray-300 px-1 py-0.5">已等待ms</th>
+              <th className="border border-gray-300 px-1 py-0.5" title={`超过 rfq_warn_ms=${warnMsVal}ms 红色加粗`}>已等待ms</th>
               <th className="border border-gray-300 px-1 py-0.5">剩余ms</th>
               <th className="border border-gray-300 px-1 py-0.5">买 价×量</th>
               <th className="border border-gray-300 px-1 py-0.5">卖 价×量</th>
@@ -135,7 +137,7 @@ export const RfqPanel: React.FC<Props> = ({ onNotify }) => {
                     <span className={`px-1 rounded text-[9px] font-bold ${rfqStateClass(r.state)}`}
                       title={r.reason || r.state}>{r.state}</span>
                   </td>
-                  <td className={`border border-gray-200 px-1 text-right ${r.waitMs > 2000 ? 'text-red-600 font-bold' : ''}`}>{rfqFmtMs(r.waitMs)}</td>
+                  <td className={`border border-gray-200 px-1 text-right ${r.waitMs > warnMsVal ? 'text-red-600 font-bold' : ''}`}>{rfqFmtMs(r.waitMs)}</td>
                   <td className={`border border-gray-200 px-1 text-right ${remainHot ? 'text-red-600 font-bold bg-red-50' : ''}`}>{rfqFmtMs(r.remainMs)}</td>
                   <td className="border border-gray-200 px-1 text-right" title={`bidLocalId ${r.bidLocalId || '-'}`}>{rfqPxQty(r.bidPrice, r.bidQty)}</td>
                   <td className="border border-gray-200 px-1 text-right" title={`askLocalId ${r.askLocalId || '-'}`}>{rfqPxQty(r.askPrice, r.askQty)}</td>

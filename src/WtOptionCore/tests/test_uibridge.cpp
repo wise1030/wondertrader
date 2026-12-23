@@ -229,8 +229,10 @@ int main()
     ASSERT_TRUE(json.find("\"rfqs\":[{\"rfqKey\":\"20261221|SHFE.cu2701C70000|RFQ-1\"") != std::string::npos);
     ASSERT_TRUE(json.find("\"remainMs\":4500") != std::string::npos);
     v.rfqObligation.onTimeRate = 0.5;
+    v.rfqObligation.warnMs = 1500;
     UiSnapshotBuilder::encodeSnapshot(v, "option_mm_ag", json);
     ASSERT_TRUE(json.find("\"onTimeRate\":") != std::string::npos);
+    ASSERT_TRUE(json.find("\"warnMs\":1500") != std::string::npos);
     UiEventFrame rfev;
     rfev.type = UiEventType::Rfq;
     rfev.rfqKey = rv.rfqKey;

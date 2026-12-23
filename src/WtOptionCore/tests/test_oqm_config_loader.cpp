@@ -349,6 +349,30 @@ static void test_rfq_config_gate()
               "rfq_cffex_continuous_covers=false parsed without schema unknown key");
         offNode->release();
     }
+    {
+        // rfq_warn_ms：默认 2000ms、显式值解析、越界收敛并告警
+        WTSVariant* defN = WTSVariant::createObject();
+        ParseDiagnostics d0;
+        auto c0 = parseOqmConfig(defN, false, d0);
+        check(c0.rfq_warn_ms == 2000.0, "rfq_warn_ms default 2000ms");
+        defN->release();
+
+        WTSVariant* n = WTSVariant::createObject();
+        n->append("rfq_warn_ms", 1500.0);
+        ParseDiagnostics d;
+        auto c = parseOqmConfig(n, false, d);
+        check(c.rfq_warn_ms == 1500.0, "rfq_warn_ms explicit 1500ms parsed");
+        n->release();
+
+        WTSVariant* bad = WTSVariant::createObject();
+        bad->append("rfq_response_window_ms", 5000.0);
+        bad->append("rfq_warn_ms", 6000.0);
+        ParseDiagnostics db;
+        auto cb = parseOqmConfig(bad, false, db);
+        check(cb.rfq_warn_ms == 2000.0 && !db.warnings.empty(),
+              "rfq_warn_ms >= window reset to 0.4*window with warning");
+        bad->release();
+    }
 }
 
 int main() {

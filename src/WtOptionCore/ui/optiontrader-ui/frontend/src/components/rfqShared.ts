@@ -33,9 +33,21 @@ export function isRfqPending(r: Pick<RfqView, 'state'>): boolean {
         && (r.state === 'Received' || r.state === 'Queued' || r.state === 'Sending');
 }
 
-// 紧急：待回应且 (remainMs<1000 即将超回应窗口 || waitMs>2000 已等待过久)。
-export function isRfqUrgent(r: Pick<RfqView, 'state' | 'remainMs' | 'waitMs'>): boolean {
-    return isRfqPending(r) && (r.remainMs < 1000 || r.waitMs > 2000);
+// 紧急判定阈值（ms）：末段固定 remainMs<1000；已等待过久阈值取后端下发的 rfq_warn_ms（warnMs 字段）。
+export const RFQ_URGENT_REMAIN_MS = 1000;
+export const DEFAULT_RFQ_WARN_MS = 2000;
+
+export function rfqWarnThresholdMs(warnMs?: number | null): number {
+    return warnMs != null && Number.isFinite(warnMs) && warnMs >= 0 ? warnMs : DEFAULT_RFQ_WARN_MS;
+}
+
+// 紧急：待回应且 (remainMs<1000 即将超回应窗口 || waitMs>warnMs 已等待过久)。
+export function isRfqUrgent(
+    r: Pick<RfqView, 'state' | 'remainMs' | 'waitMs'>,
+    warnMs?: number | null,
+): boolean {
+    return isRfqPending(r)
+        && (r.remainMs < RFQ_URGENT_REMAIN_MS || r.waitMs > rfqWarnThresholdMs(warnMs));
 }
 
 // 品种（product）抽取：stdCode 形如 SHFE.cu2701C70000 / CZCE.CF607C14000 /
@@ -100,11 +112,14 @@ export interface RfqPendingSummary {
     products: string[]; // 待回应品种（去重排序 — 提示音按品种 5s 节流）
 }
 
-export function summarizePendingRfqs(rfqs: RfqView[] | null | undefined): RfqPendingSummary {
+export function summarizePendingRfqs(
+    rfqs: RfqView[] | null | undefined,
+    warnMs?: number | null,
+): RfqPendingSummary {
     const pending = (rfqs ?? []).filter(isRfqPending);
     return {
         count: pending.length,
-        urgent: pending.filter(isRfqUrgent).length,
+        urgent: pending.filter(r => isRfqUrgent(r, warnMs)).length,
         products: Array.from(new Set(pending.map(r => rfqProductOf(r.stdCode)))).sort(),
     };
 }

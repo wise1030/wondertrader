@@ -29,9 +29,10 @@ export const StatusBanner: React.FC<{ onRfqClick?: () => void }> = ({ onRfqClick
     const color = STATE_COLORS[trading] ?? 'bg-gray-600';
 
     // P4 (2026-12-21): RFQ 待回应告警灯 — 无待办绿色 / 有待办黄色 /
-    // 任一待回应 remainMs<1000 或 waitMs>2000 红色。快照流（约 1Hz）驱动
+    // 任一待回应 remainMs<1000 或 waitMs>rfq_warn_ms 红色。快照流（约 1Hz）驱动
     // 提示音 re-arm；sound.rfq 内部按品种 5s 节流，隐藏 tab 静音。
-    const pending = useMemo(() => summarizePendingRfqs(snapshot?.rfqs), [snapshot?.rfqs]);
+    const warnMs = snapshot?.rfqObligation?.warnMs;
+    const pending = useMemo(() => summarizePendingRfqs(snapshot?.rfqs, warnMs), [snapshot?.rfqs, warnMs]);
     useEffect(() => {
         if (pending.count === 0) return;
         pending.products.forEach(p => sound.rfq(p));

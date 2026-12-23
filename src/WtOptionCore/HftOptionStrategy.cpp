@@ -7289,6 +7289,7 @@ void HftOptionStrategy::buildUiSnapshot(wt_option::UiSnapshotView& v)
         v.rfqObligation.received = static_cast<uint32_t>(_rfqLedger.receivedTotal());
         v.rfqObligation.answered = static_cast<uint32_t>(_rfqLedger.sentTotal());
         v.rfqObligation.onTime = static_cast<uint32_t>(_rfqLedger.onTimeTotal());
+        v.rfqObligation.warnMs = _optionOqmCfg.rfq_warn_ms;
         v.rfqObligation.expired = static_cast<uint32_t>(_rfqLedger.expiredTotal());
         v.rfqObligation.rejected = static_cast<uint32_t>(_rfqLedger.rejectedTotal());
         v.rfqObligation.blocked = static_cast<uint32_t>(_rfqLedger.blockedTotal());

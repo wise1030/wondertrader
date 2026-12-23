@@ -134,8 +134,11 @@ OptionQuoteManager::Config parseOqmConfig(WTSVariant* node, bool isFuture,
     }
     if (cfg.rfq_max_spread < 0) cfg.rfq_max_spread = 0.0;
     if (cfg.rfq_min_qty < 1.0) cfg.rfq_min_qty = 1.0;
-    if (cfg.rfq_warn_ms < 0 || cfg.rfq_warn_ms >= cfg.rfq_response_window_ms)
+    if (cfg.rfq_warn_ms < 0 || cfg.rfq_warn_ms >= cfg.rfq_response_window_ms) {
+        diag.warn(fmt::format("{} rfq_warn_ms({}) must be in [0, rfq_response_window_ms={}) — reset to 0.4*window",
+                              path, cfg.rfq_warn_ms, cfg.rfq_response_window_ms));
         cfg.rfq_warn_ms = cfg.rfq_response_window_ms * 0.4;
+    }
 
     if (effectiveQuote && cfg.max_side_orders != 1) {
         cfg.quoting_config_valid = false;

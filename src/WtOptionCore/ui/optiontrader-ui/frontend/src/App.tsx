@@ -23,7 +23,8 @@ const Shell: React.FC = () => {
   const [tab, setTab] = useState<'grid' | 'trades' | 'analysis' | 'rfq'>('grid');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   // P4: RFQ 待回应角标（Tab 按钮 + 告警灯共用同一快照字段推导）。
-  const rfqPendingCount = useMemo(() => summarizePendingRfqs(snapshot?.rfqs).count, [snapshot?.rfqs]);
+  const rfqWarnMs = snapshot?.rfqObligation?.warnMs;
+  const rfqPendingCount = useMemo(() => summarizePendingRfqs(snapshot?.rfqs, rfqWarnMs).count, [snapshot?.rfqs, rfqWarnMs]);
 
   const notify = useCallback((message: string, type: 'info' | 'error') => {
     const id = Date.now() + Math.random();
