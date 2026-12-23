@@ -296,3 +296,25 @@ onPushOrder 剩余量单源记账 / onPushTrade 成交 / 撤单 AlreadyPending �
 - 4 日回放 `exit=0`、`hard=0`、`default.golden` **56 行零 diff**；
 - ASan/UBSan（`-fno-omit-frame-pointer`）：含 OTG 重置用例的 `test_quote_pair_lifecycle` 全通过；链接 ASan 版 `libWtOptionCore.so` 的独立驱动覆盖 RFQ 洪峰配额（精确 512）与 4096 满队列溢出计数（4096 接收 + 4 drop + stop 全量排空 4097 条交付）通过、零 Sanitizer 报告；
 - 前端 `npm run check`（`tsc -b` + vitest **48/48** + `ts-only=0`）通过。
+
+---
+
+## 11. P4.2 RFQ 参数作用域与读取真源收敛（2026-12-23）
+
+> 针对参数审计发现的“`orderManager.future` 下同名键 schema 放行却被静默忽略、`rfq_response_window_ms` 双处读取不一致、标的承接被期权 `quote_style` 绑架、`submitRfq` 开关拒绝误标 `Rejected: queue full`、UI `remainMs` 与账本 `onTimeTotal` 窗口字段不统一”五项耦合陷阱，从代码契约上根治（而非仅靠文档提醒）。生产默认 `buy_sell` + `enable_rfq_response=false` 完全不变。
+
+### （1）收敛后的契约与实现
+1. **Schema 硬分层**（`ComponentSchemas.h`）：拆出 `oqmStrategyRfqOnly()`（`enable_rfq_response`、`rfq_response_window_ms`、`rfq_max_inflight_replaces`、`rfq_max_responses_per_sec`、`rfq_warn_ms`）仅并入 `oqmOption()`（`orderManager.option`）；`orderManager.future` 用 `oqmCommon()`，只含 5 个 OQM 本地键（`rfq_min_hold_ms`、`rfq_max_spread`、`rfq_min_qty`、`rfq_pair_counts_as_continuous`、`rfq_cffex_continuous_covers`）。这 5 个策略键写在 `orderManager.future` 下会判 `unknown_key`（`unknownKeys` 计入）并被 `OqmConfigLoader` 再发明确 WARN（提示移到 `orderManager.option`），且 **Loader 不读取其值**。已全量扫描仓库 51 个受跟踪 `.yaml`，无一在 `future` 下使用这些键，零迁移成本。
+2. **窗口与总开关单源同步注入**：
+   - `OptionQuoteManager::Config::applyRfqSharedPolicy(windowMs, enable)` 统一写入窗口与总开关并复核 `minHold < window`（越界收敛 `0.5*window`）；策略在解析 `_optionOqmCfg`/`_futureOqmCfg` 后立即对 `_futureOqmCfg` 同步，并在 `setupCTG` 通过新增非虚函数 `OptionTradingGrid::setRfqSharedPolicy` 注入所有现有 OQM，同时由 `applyRfqHooks`（新建 OQM、`setRfqHooks`、`rewireOqmSenders` 共用路径）持续应用到后续新建 OQM。本地 `minHold` 与 `maxSpread` 等在满足 `< window` 时保持不变。
+   - UI `buildUiSnapshot` 逐行 `remainMs` 改为用 `e.windowMs` 计算（与账本 `onTimeTotal` 判定字段完全一致）；人工 `RFQRESPOND` 超时判断也改用迁移前拷出的 `entryWindowMs`。
+3. **门禁分层与原因分类准确化**：
+   - `OptionQuoteManager::rfqResponseEnabled()` 单一口径判定标的 OQM 是否承接（`enable && quote_style==QS_PAIRED && quoting_config_valid && m_sendRfqQuote`）；
+   - `handleRfqOnWorker` 先查策略总开关（关 → `Unsupported` `enable_rfq_response=false (orderManager.option)`），再查 OQM 是否存在，再查 `rfqResponseEnabled()`（不满足 → `Unsupported` `target OQM RFQ not enabled...`），再查切换预算（`BlockedByRateLimit`），最后 `submitRfq`（失败仅对应真实队列满 ≥64/重复/同活跃 key，`Rejected` reason 改为 `OQM RFQ queue full (>=64) or duplicate/active key`）。**标的不再被期权 `quote_style` 额外门禁串扰**（总开关本身仍受 `orderManager.option` 须 `quoting_mode: quote` 的 Loader 安全规则约束）；
+   - `handleRfqCommand`：人工 `RFQIGNORE` 移至模式/总开关门禁之前执行（非终态条目始终可人工停止/结清）；人工 `RFQRESPOND` 依次检查策略总开关 + 目标 OQM `rfqResponseEnabled()`。
+
+### （2）测试与回归门禁
+- `test_oqm_config_loader` 新增 `test_rfq_policy_scope_single_source`（option 侧 5 键 `unknown=0` 生效、future 侧 5 键 `unknown=5` 且 WARN 且不读取、future 本地 5 键合法、`applyRfqSharedPolicy` 收敛 `minHold` 保留本地价差/数量）；原有 `test_config_schema`、`test_oqm_config_loader` 通过；
+- `test_quote_pair_lifecycle` 新增 `testRfqSharedPolicyPropagationToAllOqms`（先建 UTD OQM 后设 master 政策、后建 option OQM 经 `applyRfqHooks` 自动同步、`rewireOqmSenders` 后仍保持、本地 `minHold=6000` 在 master `4000` 下收敛且 `maxSpread=2.5` 保留、`buy_sell` OQM 不承接）；
+- Linux ext4 全链 Release 重编（含 `run_config_validator`、全部 `test_*`）通过：定向 59/59、`TestUnits` **340 通过仅 1 条既有 `test_session.test_allday`**、`TestUnitsUft` **20/20**、`ctest` **30/30**、ABI **124/124**、4 日回放 `default.golden` 零 diff；ASan/UBSan 下 `test_quote_pair_lifecycle` 与 `test_oqm_config_loader` 全部通过；
+- 端到端 `run_config_validator` 实测：按手册 §5.3.5 示例组装的 `params` 输出 **`errors=0 warnings=0 unknown=0 deprecated=0`**（退出码 0）；把 5 个策略键改放到 `orderManager.future` 后输出 **`errors=0 warnings=5 unknown=5 deprecated=0`**（5 键全部报出，但注意该工具在 WARN 级 `unknown` 下**退出码仍为 0**，已同步在配置指南 §1.2/§5.3.1 提醒脚本必须检查摘要文本而非只看退出码）。

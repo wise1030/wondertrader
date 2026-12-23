@@ -1,6 +1,6 @@
 # WtOptionCore 策略配置说明文档
 
-- **适用代码基线**：`43ae9587` 及以后（2026-12-13 生产上线版本）；原生报价 / RFQ 参数章节（§5.1、§5.3、§5.4）已按 **2026-12-23 `master` 代码（P4.1 + v6.3 + 终审修复）**逐项核对更新（**代码入库不等于远程已部署**，线上是否开启以实际发布产物与线上 `config.yaml` 为准，生产默认 `buy_sell` 且 RFQ 自动回应关闭）
+- **适用代码基线**：`43ae9587` 及以后（2026-12-13 生产上线版本）；原生报价 / RFQ 参数章节（§5.1、§5.3、§5.4）已按 **2026-12-23 `master` 代码（P4.1 + v6.3 + P4.2 参数真源收敛）**逐项核对更新（**代码入库不等于远程已部署**，线上是否开启以实际发布产物与线上 `config.yaml` 为准，生产默认 `buy_sell` 且 RFQ 自动回应关闭）
 - **适用进程**：`WtRunner`（`strategies.hft[]` → `OptionStraFact.OptionMM`）/ `WtBtRunner`（`hft.strategy.params`）
 - **配套文档**：引擎原理见 [`src/WtOptionCore/README.md`](../src/WtOptionCore/README.md)；发布与排障见 [`docs/OPTION_OPS_MANUAL.md`](OPTION_OPS_MANUAL.md)
 - **受控生产模板**：[`src/WtOptionCore/config/option_strategy_prod_cu.yaml`](../src/WtOptionCore/config/option_strategy_prod_cu.yaml)
@@ -35,6 +35,8 @@ LD_LIBRARY_PATH=dist/monitor/cfg_validator \
   dist/monitor/cfg_validator/run_config_validator /tmp/params.yaml
 # 要求输出：[CONFIG-VALIDATION] errors=0 warnings=0 unknown=0 deprecated=0
 ```
+
+> **退出码陷阱（实测确认）**：`run_config_validator` 返回码 `res.ok()` 只看 `errorCount == 0`；`unknown_key` 在 `ConfigValidator` 中属于 **WARN**（计 `warnings` 与 `unknown`），因此出现 `unknown=5` 时**进程退出码仍为 0**！发布脚本与人工检查必须核对摘要行文本（或 `grep` 确认 `warnings=0 unknown=0`），**不能只判断 `$? == 0`**。P4.2 把错位写在 `orderManager.future` 下的 5 个策略级 RFQ 键判为 `unknown_key`（`unknown=5`），正是靠 `unknown` 计数和启动横幅被 SOP 拦下。
 
 - **必需段**：`pricer`、`expiries`、`orderManager` 三段头必须存在（`ConfigValidator::validateStructure`）。漏写段头会把后续键静默降级到上一段，直接报 `CONFIG-STRUCTURE ... MISSING`。
 - **`orderManager` 缺键 / 空段语义（以现行 `OqmConfigLoader` 为准）**：无论 `option`/`future` 子节点缺失还是写成 `{}`，只要**未显式写 `quoting_mode` 且未显式写任何 legacy 键（`quote_style` / `enable_quote_api`）**，`parseOqmConfig` 一律给安全默认 **`buy_sell`（`quote_style` 派生为 buy_sell、`enable_quote_api=false`）**，`max_position` 期权 `50`、期货 `10`，**不再是**早期文档所写的“期权默认 paired”。但在启动强校验下 `ConfigValidator::validateStructure` 要求 `orderManager` 段头存在，整段漏写会直接报 `CONFIG-STRUCTURE ... MISSING`（不要依赖容错删除段头）。
@@ -226,18 +228,26 @@ pricer:
 
 ### 5.3 RFQ 询价回应参数（`orderManager.{option,future}.rfq_*`，P3–P4.1 + v6.3）
 
-> **当前状态**：本节描述 `master` 代码（2026-12-23）行为。**生产默认不开启 RFQ 自动回应**：`enable_rfq_response` 默认 `false`，且仅当 `quoting_mode == "quote"`（派生 `QS_PAIRED`）时才有效。以下全部 `rfq_*` 键均**仅启动读取（非 `SETPARAM` 热参，不写入 `hot_params.json`）**，修改后必须重启策略进程生效；盘中紧急停止请用 `STOP`/`PANIC` 或 UI 的“忽略”按钮，不要改 YAML 后不重启以为已停。
+> **当前状态**：本节描述 `master` 代码（2026-12-23 **P4.2 参数真源收敛后**）行为。**生产默认不开启 RFQ 自动回应**：`enable_rfq_response` 默认 `false`（策略级总开关仅在 `orderManager.option.quoting_mode == "quote"` 下生效）。以下全部 `rfq_*` 键均**仅启动读取（非 `SETPARAM` 热参，不写入 `hot_params.json`）**，修改后必须重启策略进程生效；盘中紧急停止请用 `STOP`/`PANIC` 或 UI 的“忽略”按钮，不要改 YAML 后不重启以为已停。
 
-#### 5.3.1 参数作用域与读取真源（最容易配错的一点）
+#### 5.3.1 参数作用域与单一真源契约（P4.2 收敛后：写错位置直接报错，不再静默忽略）
 
-同一批 `rfq_*` 键在 `orderManager.option` 和 `orderManager.future` 下都**通过 schema 校验（`unknown=0`）**，但代码有两层读取方：
+P4.2 起 10 个 `rfq_*` 键按职责硬分为两组，由 Schema 严格区分（`ComponentSchemas::oqmOption()` 与 `oqmCommon()`）：
 
-1. **策略全局逻辑（`_optionOqmCfg`）只读 `orderManager.option` 节点**：`HftOptionStrategy.cpp` 中 `_optionOqmCfg = parseOqmConfig(omCfg->get("option"), false)`。
-   - 策略 RFQ 总开关 `enable_rfq_response`（`handleRfqOnWorker` / 人工 `handleRfqCommand` 第一道门禁）、`rfq_max_inflight_replaces`、`rfq_max_responses_per_sec`、`rfq_warn_ms` 以及账本/UI 的 `rfq_response_window_ms` 都取自 **`orderManager.option`**。
-   - 因此：**把这四个键（`rfq_max_inflight_replaces`/`rfq_max_responses_per_sec`/`rfq_warn_ms` 及总开关）只写在 `orderManager.future` 下不会起作用**（schema 不报错但运行时忽略）。若要开启 RFQ 自动回应（哪怕只想回应期货标的询价），也必须先在 `orderManager.option` 打开 `enable_rfq_response: true`。
-2. **每个 OQM 本地仲裁逻辑读各自节点 `m_cfg`**：期权 OQM 读 `orderManager.option`，期货 OQM 读 `orderManager.future`。`rfq_min_hold_ms`、`rfq_max_spread`、`rfq_min_qty`、`rfq_pair_counts_as_continuous`、`rfq_cffex_continuous_covers` 以及 OQM 本地的窗口计时均从各自节点取。
-3. **双处读取的参数 `rfq_response_window_ms`**：策略层（按时率 `onTimeTotal` 窗口、UI `remainMs`、人工 `RFQRESPOND` 超时检查）读 `orderManager.option`；OQM 本地（过期禁发队列清理、活跃 RFQ pair 留存窗口）读各自节点。**若给期货 OQM 单独配置 RFQ，两处 `rfq_response_window_ms` 必须写成同一个值**，否则会出现 UI 剩余时间/按时率口径与 OQM 实际撤单时点不一致。
-4. **期货 RFQ 生效的完整条件**：`orderManager.option.enable_rfq_response=true`（策略门禁）**且** `orderManager.future.enable_rfq_response=true`（OQM 本地 `submitRfq` 门禁）**且**对应 OQM `quoting_mode: "quote"` 且 `max_side_orders: 1`（`quoting_config_valid=true`）。
+1. **策略级 RFQ 政策（5 键，仅注册在 `orderManager.option` schema）**：
+   - 键清单：`enable_rfq_response`（策略总开关）、`rfq_response_window_ms`（全局回应窗口）、`rfq_max_inflight_replaces`（全局切换并发预算）、`rfq_max_responses_per_sec`（全局每秒发单预算）、`rfq_warn_ms`（全局 UI 预警阈值）。
+   - **单源保证**：策略只从 `orderManager.option` 读取并执行这 5 个值；随后通过 `OptionTradingGrid::setRfqSharedPolicy` 把**窗口与总开关同步注入到所有现有及后续新建 OQM**（`applyRfqHooks`/`rewireOqmSenders` 路径全覆盖），并强制复核每个 OQM 的 `rfq_min_hold_ms < 同步后窗口`（不满足自动收敛为 `0.5*window`）。
+   - **窗口指标同源**：账本 `onTimeTotal`、UI 每行 `remainMs` 与人工 `RFQRESPOND` 超时判断统一使用账本条目自己的 `windowMs`（与同步给 OQM 的窗口同一个 master 值），不存在“UI 窗口与 OQM 窗口不同”的偏差。
+   - **错位即显式失败**：若把这 5 个键写到 **`orderManager.future`** 下，Schema 会将其判为 **`unknown_key`**（如 5 个全写则 `unknownKeys=5`、`[CONFIG-VALIDATION] ... unknown=5 warnings=...`），同时 `OqmConfigLoader` 额外打印明确 WARN（指出该键只能写在 `orderManager.option` 请删除），且 **Loader 不读取其值**。上线 SOP `unknown=0 warnings=0` **摘要文本**门禁与启动校验横幅会立即拦截（注意 `run_config_validator` 此时退出码仍为 0，见 §1.2 退出码说明），**不再出现“写进 future 静默不生效”**。
+2. **OQM 本地执行参数（5 键，在 `orderManager.option` 与 `orderManager.future` 各自节点均可配置）**：
+   - 键清单：`rfq_min_hold_ms`（最小留存 ms，因价格尺度/品种流动性不同可分别调）、`rfq_max_spread`（最大价差，价格绝对单位，因不同品种 `tick_size` 不同而分侧配置）、`rfq_min_qty`（每腿最小手数）、`rfq_pair_counts_as_continuous`（活跃 RFQ pair 留场复用开关）、`rfq_cffex_continuous_covers`（CFFEX 连续覆盖开关）。
+   - 期权 OQM 从 `orderManager.option` 读，期货/标的 OQM 从 `orderManager.future` 读，互不干扰（`setRfqSharedPolicy` 只同步窗口与总开关，不覆盖这 5 个本地参数）。
+3. **自动回应生效的完整条件（分层清晰、不串扰）**：
+   - 策略总闸门：`orderManager.option.enable_rfq_response = true` **且 `orderManager.option.quoting_mode = "quote"`**（Loader 保留安全规则：若 `orderManager.option` 不是 `quote`，会强制把 `enable_rfq_response` 改回 `false` 并 WARN；`buy_sell` 下只做账本审计）。
+   - 标的自身承接资格（`OptionQuoteManager::rfqResponseEnabled()`）：该标的所属 OQM 已同步 `enable=true`、**自身 `quoting_mode = "quote"`**（`quote_style == QS_PAIRED`）、`max_side_orders == 1`（`quoting_config_valid=true`）且发单回调已绑定。
+     - 标的 OQM 不满足自身承接条件时，策略记 **`Unsupported`** 并写明原因（`target OQM RFQ not enabled...`），**不再**进入 `submitRfq` 失败后误报为 `Rejected: OQM queue full`；
+     - `submitRfq` 返回 false 现在只对应真实队列原因（队列满 64 / 重复或同活跃 `rfqKey`），reason 同步修正为 `OQM RFQ queue full (>=64) or duplicate/active key`。
+4. **人工命令分层**：`RFQRESPOND` 要求上述“策略总闸门 + 标的自身承接资格”均满足；`RFQIGNORE` 只要账本条目非终态即可执行（不再被 `quote` 模式门禁提前拦截，找不到 OQM 时也照常把账本结清为 `Manual` 终态）。
 
 #### 5.3.2 量纲与单位速查（严禁混用）
 
@@ -257,13 +267,13 @@ pricer:
 
 | 键 | 类型 | 默认值 | 单位 | Loader 收敛 / 边界规则 | 精确运行时行为（含双柜台差异） |
 |---|---|---|---|---|---|
-| `enable_rfq_response` | bool | `false` | — | `quoting_mode != "quote"`（派生 `buy_sell`）时**强制改回 `false` 并 WARN** | 全局总开关只读 **`orderManager.option`**；OQM `submitRfq` 另查各自节点本键。关闭时入站询价仍入账本审计并立即标 `Unsupported` 终态，绝不自动发单；人工 `RFQRESPOND`/`RFQIGNORE` 同样被拒绝（总开关门禁） |
-| `rfq_response_window_ms` | double | `5000` | **ms** | `<=0` → 重置为 `5000` | ① 待回应队列从 `recvTimeSec` 起超过本窗口 → `Expired` 出队禁发；② 人工 `RFQRESPOND` 超过窗口报错拒绝；③ `rfq_pair_counts_as_continuous=false` 时活跃 RFQ pair 的留存参考窗口（见该键）；④ 按时率 `onTimeTotal` 判定窗口（`sentMs - recvMs <= windowMs`） |
-| `rfq_min_hold_ms` | double | `3000` | **ms** | `<0`→`0`；`>= window`→`0.5*window` 并 WARN | 读取各自 OQM 节点。RFQ pair 发出后 `heldMs = (now - sentTime)*1000 < rfq_min_hold_ms` 期间，**除风控/报价腿硬拦截（`blockBid`/`blockAsk`）外，不因连续报价目标价量变化（`!same`）撤单**，防止刚回应即撤导致不被交易所认定 |
+| `enable_rfq_response` | bool | `false` | — | **仅 `orderManager.option` schema 注册**（放 `future` 判 `unknown_key` + WARN）；`orderManager.option` 自身非 `quote` 时**强制改回 `false` 并 WARN** | 策略总开关：关闭时所有入站询价只入账本审计并标 `Unsupported` 终态（reason `enable_rfq_response=false (orderManager.option)`），绝不自动发单，人工 `RFQRESPOND` 亦拒绝（`RFQIGNORE` 对非终态仍可执行）；开启后各标的由自身 OQM `rfqResponseEnabled()` 决定是否承接 |
+| `rfq_response_window_ms` | double | `5000` | **ms** | **仅 `orderManager.option` schema 注册**；`<=0` → 重置为 `5000`；经 `setRfqSharedPolicy` 同步注入全部现有与新建 OQM | **唯一窗口真源**：① OQM 待回应队列超窗 → `Expired`（各 OQM 本地窗口已被同步为此值）；② 人工 `RFQRESPOND` 超窗拒绝（按账本 `entry.windowMs`）；③ `rfq_pair_counts_as_continuous=false` 时活跃 RFQ pair 留存参考窗口（同值）；④ 按时率 `onTimeTotal` 与 UI `remainMs` 共用账本 `entry.windowMs` 严格同源 |
+| `rfq_min_hold_ms` | double | `3000` | **ms** | `<0`→`0`；`>= window`→`0.5*window` 并 WARN；**master window 同步注入时若仍 `>= window` 再次自动收敛为 `0.5*window`** | 读取各自 OQM 节点（option/future 可分别设）。RFQ pair 发出后 `heldMs < rfq_min_hold_ms` 期间，**除风控/报价腿硬拦截（`blockBid`/`blockAsk`）外，不因连续报价目标价量变化（`!same`）撤单**，防止刚回应即撤导致不被交易所认定 |
 | `rfq_pair_counts_as_continuous` | bool | `false` | — | — | 读取各自 OQM 节点。作用于**活跃 RFQ pair** 且当前目标价量与场内完全相同（`same`）、未触发风控拦截时：为 `false` 时若 `heldMs > rfq_response_window_ms`（此处 `heldMs` 从** RFQ pair 发出时刻**起算，非从询价接收时刻起算）则撤旧回落连续报价；为 `true` 时继续留场视同连续报价义务。若目标已偏离（`!same`），本开关不保护，过 `minHold` 后撤旧 |
-| `rfq_max_inflight_replaces` | uint32 整数 | `4` | 笔（切换中） | `getUInt32`（负数不建议写）；`0` = **不限制** | **只读 `orderManager.option`**。全策略共享“切换中”预算（账本 `budgetCharged` 单源计数）：自动新询价若超出预算直接记 **`BlockedByRateLimit` 终态**（不排队）；人工 `RFQRESPOND` 未占用预算且超预算时返回错误拒绝。进入 `Quoted` 或任意终态自动释放 |
-| `rfq_max_responses_per_sec` | uint32 整数 | `2` | 笔 / 滚动 1s | `0` = **不限速** | **只读 `orderManager.option`**。OQM 真正调用发单出口前由 `m_rfqSendBudget`（`consumeRfqRateBudget`）检查；预算不足时**保留在队列下一拍重试**（不丢弃、不误标 `BlockedByRateLimit` 终态），直到预算释放或窗口到期 `Expired`。CFFEX 连续覆盖不发新单，不消耗本预算 |
-| `rfq_warn_ms` | double | `2000` | **ms** | 须在 `[0, window)`，越界重置为 `0.4*window` 并 WARN | **只读 `orderManager.option`**。下发快照 `rfqObligation.warnMs`；前端紧急判定 = `isRfqPending(state) && (remainMs < 1000 \|\| waitMs > rfq_warn_ms)`（`remainMs<1000` 末段 1s 为固定规则），同时驱动 RFQ 表“已等待ms”列红色加粗阈值、RFQ Tab 红色紧急计数与 `StatusBanner` 红/黄灯切换（2026-12-23 起正式接线，此前仅解析未消费） |
+| `rfq_max_inflight_replaces` | uint32 整数 | `4` | 笔（切换中） | **仅 `orderManager.option` schema 注册**（放 `future` 判 `unknown_key`）；`0` = **不限制** | **单源在 `orderManager.option`**。全策略共享“切换中”预算（账本 `budgetCharged` 单源计数）：自动新询价若超出预算直接记 **`BlockedByRateLimit` 终态**（不排队）；人工 `RFQRESPOND` 未占用预算且超预算时返回错误拒绝。进入 `Quoted` 或任意终态自动释放 |
+| `rfq_max_responses_per_sec` | uint32 整数 | `2` | 笔 / 滚动 1s | **仅 `orderManager.option` schema 注册**；`0` = **不限速** | **单源在 `orderManager.option`**。OQM 真正调用发单出口前由 `m_rfqSendBudget`（`consumeRfqRateBudget`）检查；预算不足时**保留在队列下一拍重试**（不丢弃、不误标 `BlockedByRateLimit` 终态），直到预算释放或窗口到期 `Expired`。CFFEX 连续覆盖不发新单，不消耗本预算 |
+| `rfq_warn_ms` | double | `2000` | **ms** | **仅 `orderManager.option` schema 注册**；须在 `[0, window)`，越界重置为 `0.4*window` 并 WARN | **单源在 `orderManager.option`**。下发快照 `rfqObligation.warnMs`；前端紧急判定 = `isRfqPending(state) && (remainMs < 1000 \|\| waitMs > rfq_warn_ms)`（`remainMs<1000` 末段 1s 为固定规则），同时驱动 RFQ 表“已等待ms”列红色加粗阈值、RFQ Tab 红色紧急计数与 `StatusBanner` 红/黄灯切换（2026-12-23 起正式接线，此前仅解析未消费） |
 | `rfq_max_spread` | double | `0.0` | 价格绝对单位（非跳数） | `<0`→`0`（不额外限制） | 读取各自 OQM 节点。发送专用 RFQ pair 前检查 `askPx - bidPx <= rfq_max_spread (+1e-9)`（当 `>0` 时），不满足直接记 **`BlockedByRisk`**（不发出、不重试）；CFFEX 连续覆盖判定时对**在场连续 pair 的实际最优买卖价差**也做同样检查（覆盖场景下若 live 价差不满足则回落走专用 RFQ pair 流程） |
 | `rfq_min_qty` | double | `1.0` | 每腿手/张 | `<1.0`→`1.0`（最低 1 手/腿） | 读取各自 OQM 节点。校验实际发送（或覆盖判定的在场连续 pair 剩余）每腿数量 `>= rfq_min_qty`；不满足记 `BlockedByRisk` 或令 CFFEX 覆盖不成立（转专用 RFQ pair 流程） |
 | `rfq_cffex_continuous_covers` | bool | `true` | — | — | 读取各自 OQM 节点，**仅对合约代码前缀为 `CFFEX.` 的 OQM 生效**（其他交易所不触发连续覆盖，仍走专用 `quoteInsertRfq`）。为 `true` 且已有健康活跃连续 pair（双腿活跃、无撤单/拒单/关仓进行中、非 `presumedDead`、通道就绪、无风控拦截且价量满足上面两项义务）时，直接记终态 **`CoveredByContinuous`**：不撤换连续 pair、不发新单、不占每秒预算，账本写 `sentMs` 并立即进完成环；为 `false` 或无合规连续 pair 时回落专用 `quoteInsertRfq`（CFFEX 在 wire 上 `ForQuoteSysID` 留空，同样满足窗口内报价认定） |
@@ -274,7 +284,7 @@ pricer:
 
 - **15 个账本状态（`RfqState`）**：
   - 非终态 5 个：`Received`（接收占位）、`Queued`（在 OQM 待回应队列）、`Sending`（人工优先处理排队中；注意 `Sending` 也仅表示排队待发送）、`Quoted`（已发出回应 pair 在场）、`Acked`（预留枚举，当前生产路径不主动发射，发出后保持 `Quoted` 直至终态）；
-  - 终态 10 个（`isRfqTerminalState=true`）：`Filled`（回应 pair 含成交且双腿已终态）、`Canceled`（撤单/重置清空/人工忽略撤单完成）、`Rejected`（回应 pair 被拒终态或 OQM 入队失败）、`Expired`（窗口到期未发出）、`Unsupported`（未开开关/非 quote 模式/无对应 OQM/网关 `quoteInsertRfq` 同步返回失败）、`BlockedByRisk`（风控或价差/数量义务拦截）、`BlockedByRateLimit`（**仅**切换中全局并发预算耗尽）、`Overflow`（单合约队列超 64 条溢出审计）、`Manual`（人工忽略结清）、`CoveredByContinuous`（CFFEX 由健康在场连续报价窗口覆盖结清）。
+  - 终态 10 个（`isRfqTerminalState=true`）：`Filled`（回应 pair 含成交且双腿已终态）、`Canceled`（撤单/重置清空/人工忽略撤单完成）、`Rejected`（回应 pair 被拒终态或 OQM 队列满/重复拒绝入队）、`Expired`（窗口到期未发出）、`Unsupported`（策略总开关未开 / 目标 OQM 非 quote 或基数不合法 / 无对应 OQM / 网关 `quoteInsertRfq` 同步返回失败）、`BlockedByRisk`（风控或价差/数量义务拦截）、`BlockedByRateLimit`（**仅**切换中全局并发预算耗尽）、`Overflow`（单合约队列超 64 条溢出审计）、`Manual`（人工忽略结清）、`CoveredByContinuous`（CFFEX 由健康在场连续报价窗口覆盖结清）。
 - **容量上限**：单合约待处理队列上限 `kMaxPerContract = 64`（超限记 `Overflow`）；完成环上限 `kMaxCompleted = 4096`；账本 `activeCount`（非终态条目）不会无限膨胀；UI 快照逐笔数组最多输出 **200 条**（活跃非终态优先，再按接收时间倒序补完成记录）。当日指标计数（`received/sent/onTime/expired/rejected/blocked`）是**按交易日重置的单调累计值**，不受 4096 完成环淘汰影响，跨交易日 `rollDay` 清零。
 - **前端终态按钮规则**：只有非终态且属于 `Received / Queued / Sending`（`isRfqPending`）的行才显示“回应 / 忽略”按钮；`Quoted`/`Acked` 已有回应在途或留场，不再显示按钮。
 
@@ -296,10 +306,13 @@ orderManager:
     rfq_max_spread: 0.0            # 价格绝对单位（非跳数）；0=不额外限制
     rfq_min_qty: 1                 # 每腿手/张；>=1
     rfq_cffex_continuous_covers: true  # 仅 CFFEX 生效
-  # 若期货标的 OQM 也参与 RFQ：除下面本节点键外，仍需上面 option 总开关开启，且 option 侧 rfq_response_window_ms 与此处保持一致
+  # 期货标的若也要承接 RFQ：自身须为 quoting_mode: quote（勿在 future 下写上面 5 个策略级键，否则判 unknown）；
+  # 下面只写标的 OQM 本地执行参数（可选），buy_sell 下未来 OQM 不承接（target OQM 记 Unsupported）
   future:
-    quoting_mode: buy_sell         # 生产当前建议保持 buy_sell（buy_sell 下 future 的 RFQ 会被强制关闭）
-    enable_rfq_response: false
+    quoting_mode: buy_sell         # 生产当前建议保持 buy_sell
+    rfq_min_hold_ms: 3000          # OQM 本地参数：允许写在 future，单位 ms
+    rfq_max_spread: 0.0            # OQM 本地参数：价格绝对单位（按期货品种 tick_size 单独设）
+    rfq_min_qty: 1                 # OQM 本地参数：每腿手数
 ```
 
 ### 5.4 网关 RFQ 参数（`tdtraders.yaml` / 主配置 `traders:` 条目中 `module: TraderCTP` 或 `TraderEsunny` 项内）

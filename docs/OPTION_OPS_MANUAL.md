@@ -290,7 +290,8 @@ $SSH "set -e
 | `RiskSource risk_limits_ex BREACH: max_loss_per_day` | **告警线**（alarm-only）越限——顶层 `riskLimits.maxLossPerDay` 未配或与止损线脱节 | 核对 §1.3 双风控线表；修改后重启并核对 `Risk limits effective` 日志行（勿只改 `PnlLimit.max_daily_loss`） |
 | `Auto-panic triggered by market risk signal` + `Toxicity <code> adverse_fills=6` | **毒性流保护**（60s 窗口单合约连续 6 笔不利成交，夜盘流动性差/单边行情易触发） | 属正常环境保护，约 300s（`recovery_sec`）自动恢复；**不要立即反复 RESUME**（状态未过期会立即再 Panic）；频繁误触发再评估上调 `panic_adverse_fills` |
 | debug 日志 `iv=-1.0000 / -2.0000 / -3.0000` | **IV 求解哨兵**（`OptionPricer2::computeImpliedValues`）：`-1`=无盘口/远期或期限无效/单边盘口；`-2`=双边盘口但买卖 IV 价差 ≥ `bid_offer_vol_spread_cap`；`-3`=IV 求解抛异常（价格越出无套利边界） | 非垃圾内存；未启用远月（流动性差、宽价差）大量出现属预期；启用月若出现 `-2/-3` 需检查盘口质量与求解输入 |
-| RFQ 全部 `Unsupported`（开启期望不符） | ① `orderManager.option.enable_rfq_response` 未开或不在 `orderManager.option`（只配在 `future` 无效）；② 对应 OQM `quoting_mode` 非 `quote` 被 Loader 强制关；③ 合约无对应 OQM（`contract not managed by OQM`）；④ 网关 `quoteInsertRfq` 同步返回非 0（询价号超 20 字符/通道未就绪在 `TraderAdapter` 前被拦） | 看 reason 字符串区分四种原因；核对 `Effective OQM cfg` 日志里 `option`/`future` 的 `quoting_mode`；检查合约是否在策略 `expiries`/标的管理范围 |
+| RFQ 全部 `Unsupported`（开启期望不符） | ① 策略总开关未开（`reason: enable_rfq_response=false (orderManager.option)`：`option` 的 `enable_rfq_response` 未开或其自身 `quoting_mode` 非 `quote` 被强制关闭；若写进了 `future` 节点会直接报 `unknown` 而不生效）；② 目标标的自身 OQM 非 `quote` 或基数非法（`reason: target OQM RFQ not enabled...`）；③ 合约无对应 OQM（`contract not managed by OQM`）；④ 网关 `quoteInsertRfq` 同步返回非 0（reason `gateway quoteInsertRfq unsupported or failed`） | 按 `reason` 前缀对号入座：①核对 `orderManager.option` 的 `quoting_mode: quote` 与 `enable_rfq_response: true`；②把该标的 OQM 自身 `quoting_mode` 设为 `quote`（`max_side_orders: 1`）；若启动报 `orderManager.future` 含策略级 `rfq_*` unknown，把 5 个策略键移到 `orderManager.option` 下 |
+| RFQ 启动报 `unknown_key`（`orderManager.future` 下 `rfq_response_window_ms`/`rfq_warn_ms`/`rfq_max_*`/`enable_rfq_response`） | **P4.2 契约保护**：这 5 个是策略级参数，只允许写在 `orderManager.option`；放在 `orderManager.future` 会被 Schema 判 `unknown`（`unknown=5`）并由 Loader 打印明确 WARN（值不被读取） | 把错放在 `orderManager.future` 的该键剪切到 `orderManager.option`（已存在同名值时先合并确认，勿留重复键）；`orderManager.future` 下只保留 `rfq_min_hold_ms`/`rfq_max_spread`/`rfq_min_qty`/`rfq_pair_counts_as_continuous`/`rfq_cffex_continuous_covers` 本地键 |
 | RFQ 批量 `BlockedByRateLimit` | `rfq_max_inflight_replaces` 切换中全局并发预算耗尽（`orderManager.option` 下值过小或设置后残留异常） | 这是自动入队即拒终态（区别于每秒限速的留队重试）；核对 `rfq_max_inflight_replaces` 配置值（`0`=不限）与切换耗时；预算在进 `Quoted` 或终态即释放 |
 | RFQ 批量 `Expired` / 留队迟迟不发 | ① 通道未就绪 `m_rfqChannelReady=false`（队列保留直到窗口到期，**不会**误标 `Unsupported`）；② `rfq_max_responses_per_sec` 每秒预算不足留队重试；③ 双边报价风控 `blockBid/blockAsk` 未解除（风控块则直接 `BlockedByRisk`）或目标价无效 | 先查 TD `channelReady` 与报价风控门禁；核对 `rfq_response_window_ms`（ms，非秒）是否被误写成几十毫秒 |
 | RFQ 刚发出又撤掉 / 留场时间不对 | `rfq_min_hold_ms` 内受保护不撤（除风控）；过 `minHold` 后若连续目标偏离（`!same`）撤旧；若目标 `same` 但 `rfq_pair_counts_as_continuous=false` 且 `heldMs > rfq_response_window_ms`（从 pair 发出时刻起算）也撤旧回落 | 核对 `rfq_min_hold_ms`（默认 3000ms）与 `rfq_response_window_ms`（默认 5000ms）的配比及 `rfq_pair_counts_as_continuous` 预期；调整须重启 |
@@ -357,7 +358,9 @@ UI 命令面板或 CommandBus 支持（详见 UI 手册）：
    - 同批发布后在休市窗口重启；核对 `Effective OQM cfg` 日志 `option: quoting_mode=quote valid=1`、UI `continuousPairs` 与原生报价在场正常、子单撤单/终态/成交归因无异常（CTP 重点观察 DCE 期货 / CFFEX 期权只首笔 `OnRtnQuote` 下子单状态跟踪是否正常；Esunny 重点观察合并 `OnRtnOffer` 与子单去重、成交量不回退）；
    - 验收通过后再进入阶段 2；若连续原生报价本身存在稳定性问题，立即按 §8.3 回退 `buy_sell`，不得带病开 RFQ。
 3. **阶段 2：小预算开启单标的 RFQ 自动回应**
-   - 在灰度标的所在 OQM 节点及 **`orderManager.option`** 中按 §5.3 配置：首轮建议保守值 `rfq_max_inflight_replaces: 1`、`rfq_max_responses_per_sec: 1`；`rfq_response_window_ms` 取 **P5 实测窗口（且不得小于交易所认定义务窗口要求，默认示例 5000ms 仅作起点）**，`rfq_min_hold_ms` 设为满足交易所最小留存认定的时长（且 Loader 强制 `< rfq_response_window_ms`，不足会被收敛）；
+   - **按 P4.2 分层契约配置**（详见 [`OPTION_CONFIG_GUIDE.md` §5.3.1](OPTION_CONFIG_GUIDE.md)）：
+     - 5 个策略级参数只写在 **`orderManager.option`**（**不要写进 `orderManager.future`**，否则判 `unknown`）：`enable_rfq_response: true`（同时 `orderManager.option.quoting_mode` 须为 `quote`）、`rfq_max_inflight_replaces: 1`、`rfq_max_responses_per_sec: 1`（首轮保守各 1）、`rfq_response_window_ms`（P5 实测窗口，默认示例 5000ms 仅起点，OQM 本地窗口会自动同步该值无需各处重复写）、`rfq_warn_ms`（默认 2000ms）；
+     - 参与回应的标的 OQM 自身须设 `quoting_mode: quote`（`max_side_orders: 1`）；`rfq_min_hold_ms`（最小留存 ms）与 `rfq_max_spread`/`rfq_min_qty` 等本地义务参数写在**对应 OQM 所在节点**（`orderManager.option` 或 `orderManager.future` 均可，窗口会自动对齐 master 且同步时复核 `minHold < window`）；
    - 按交易所设 `rfq_max_spread`（**先换算为价格绝对单位**：`跳数 × tick_size`，例如 CFFEX 10 跳×0.2 点=`2.0`）和 `rfq_min_qty`（每腿手数）；若开 CFFEX 且已确认窗口内新报价口径，按需设 `rfq_cffex_continuous_covers`；
    - CTP 若含 DCE/CZCE：在 `tdtraders.yaml` 对应 `TraderCTP` 条目加网关配置（**范围收敛到策略管理合约**）：
      ```yaml
@@ -383,7 +386,7 @@ UI 命令面板或 CommandBus 支持（详见 UI 手册）：
 - **`rfq_*` 与 `quoting_mode` 都不是 `SETPARAM` 热参**，`hot_params.json` 也不会存它们。盘中仅修改磁盘上的 `config.yaml` **不会立即生效**：
   - **盘中立即止血（无需重启进程）**：用命令面板 `PANIC`（熔断全撤停报，风险最小）或 `STOP`（停报价）/`QMODES,<code>,off`（单合约停报价）暂停相关合约报价；对单笔不想要系统回应的询价可在 RFQ 面板点“忽略”（或 `RFQIGNORE,<rfqKey>`，停止该 `rfqKey` 自动回应并撤其在场 RFQ pair）。通道异常时若出现 `CancelStuck`，按保守冻结原则处理，不要反复强撤或伪造终态。
   - **休市 / 维护窗口永久回退配置**：
-    1. 若只退回“不开 RFQ 但保留连续原生 quote”：将 `orderManager.option.enable_rfq_response`（及 `future` 同名键）改为 `false`，休市重启进程生效；
+    1. 若只退回“不开 RFQ 但保留连续原生 quote”：将 **`orderManager.option.enable_rfq_response`** 改为 `false`（只有这一处需要改；`orderManager.future` 下不要放 `enable_rfq_response` 等同名策略键，否则触发 `unknown` 校验告警），休市重启进程生效；
     2. 若连连续原生报价也回退：将 `quoting_mode` 改回 `"buy_sell"`（Loader 会自动把 `enable_rfq_response` 强制 `false` 并 WARN），同时把 `tdtraders.yaml` 里 `md_rfq_enabled` 改回 `false`（避免关闭策略后仍维持无用途的 MD 订阅会话）；
     3. 若是二进制整体回滚：严格按 **§4 回滚 SOP** 整套回滚同批 `WtRunner` + `libWtOptionCore.so` + `libTraderCTP.so`（+ `libTraderEsunny.so`）等文件并重启，禁止只回滚其中一个 `.so` 造成 vtable/ABI 混配；
     4. 回滚前核对持仓、未成交挂单与 PnL 快照交叉校验（`generated/pnl_checkpoint_<tdate>.json` / `journals/` 含故障期间真实成交，回滚二进制不回滚成交）。
