@@ -102,6 +102,25 @@ deploy/
     *   复制 `config.yaml` 到 `config/` 并根据实盘环境修改账户、行情源信息。
     *   配置 `logcfg.yaml` 设置日志级别和输出路径。
 
+### 期权原生报价 / RFQ 模块部署补充（WtOptionCore，2026-12-23 核对）
+
+> 详细参数表与灰度/回滚流程见 [`OPTION_CONFIG_GUIDE.md` §5.3–5.4](OPTION_CONFIG_GUIDE.md) 与 [`OPTION_OPS_MANUAL.md` §3、§8](OPTION_OPS_MANUAL.md)。以下仅列部署文件、动态库命名与 ABI 边界要点。
+
+1. **ABI 同批部署（红线）**：询价与原生报价改动涉及 `ITraderApi.h`（`quoteInsertRfq`）、`IHftStraCtx.h`（`stra_quote_rfq`）、`HftStrategyDefs.h`（`on_rfq`）尾置虚函数与 `OptionQuoteManager.h`/`OptionRfqLedger.h` 等头布局。必须在 **Linux ext4 原生文件系统全量重编**，并**同批替换**：
+   - `WtRunner`（内嵌静态链接 `WtCore` 的 `TraderAdapter` 等）与启用的 `hft/libWtOptionCore.so`；
+   - 活动交易插件 `traders/libTraderCTP.so`（或对应目录）、`traders/libTraderEsunny.so` 等；
+   - 禁止只替换 `libWtOptionCore.so` 而沿用旧 `WtRunner` 或旧 `libTraderCTP.so`（vtable/类布局错位会导致崩溃或假阴性）。改动公共头后还须重编全部 `test_*` 再跑测试，且发布构建前 `test_esunny_*` 等非默认测试目标需显式指定构建。
+2. **柜台 SDK 动态库文件名与存放目录（`dlopen` 路径硬规则）**：`TraderCTP`/`TraderEsunny` 均按 `getBinDir()`（**`libTrader*.so` 自身所在目录**，不是进程 CWD）+ 库基名 + `.so` 加载（Linux `wrap_module(..., "")` **不加 `lib` 前缀**）：
+   - CTP TD：`thosttraderapi_se.so`（默认 `ctpmodule="thosttraderapi_se"`）；
+   - CTP MD 询价会话（仅 `md_rfq_enabled: true` 时）：**`thostmduserapi_se.so`**（无前缀 `lib`！默认 `md_rfq_module="thostmduserapi_se"`）——必须与 **`libTraderCTP.so` 放在同一目录**（例如都在 `dist/WtRunnerOption/traders/`，而不是只放在运行根目录）；
+   - Esunny TD：默认 **`libdstartradeapi.so`**（默认 `esunnymodule="libdstartradeapi"`）——必须与 `libTraderEsunny.so` 同目录；
+   - 所有 `.so` 部署后跑 `ldd <so> | grep 'not found'` 确认为空；库基名参数（`ctpmodule`/`md_rfq_module`/`esunnymodule`）**只填基名**，不要写目录路径或 `.so` 后缀。
+3. **配置与参数校验范围**：
+   - 策略 `params`（含 `orderManager.{option,future}.rfq_*`）用同批构建的 `run_config_validator`（目标在 `src/WtOptionCore/CMakeLists.txt`）+ 同批 `libWtOptionCore.so` 校验，要求 `errors=0 warnings=0 unknown=0 deprecated=0`；
+   - 网关 `tdtraders.yaml` 中的 `md_rfq_*` **不在** `run_config_validator` 范围内，用 `OPTION_CONFIG_GUIDE.md` §5.4 自检脚本核对键名，YAML 重复键另用 `check_yaml_dupkeys.py` 检查；
+   - **安全默认**：`enable_rfq_response` 默认 `false` 且仅 `quoting_mode: "quote"` 下有效；`md_rfq_enabled` 默认 `false`；未获做市报价权限与授权灰度前生产保持 `buy_sell`。
+4. **监控 UI 发布**：前端在 `src/WtOptionCore/ui/optiontrader-ui/frontend` 执行 `npm ci --offline && npm run check && npm run build`（`npm run check` 内含 `tsc -b` + vitest + `check_protocol_sync.py` 协议同步校验；根 `tsconfig.json` 是 project references 壳，**裸 `npx tsc --noEmit` 不会检查任何文件**，必须 `tsc -b`）。UiBridge 默认仅监听回环 `127.0.0.1:8710`，middleware 对外 `:8002`（token 鉴权），只重启 middleware 不影响交易进程。
+
 ---
 
 ## 4. 运维指南 (Operations)

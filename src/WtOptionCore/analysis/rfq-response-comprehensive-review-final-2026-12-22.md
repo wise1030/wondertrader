@@ -285,8 +285,10 @@ onPushOrder 剩余量单源记账 / onPushTrade 成交 / 撤单 AlreadyPending �
    - 根因：`HftOptionStrategy::resetRfqSessionState` 原先遍历 `_grid->getAllOptions()`（`OptionData` 内是 `weak_ptr` `m_tradingData`）加 `_otg->getAllUnderlyingTradingData()`，而 `findOqmForCode` 与 `setRfqHooks` 的真源是 `_otg` 的 `m_tblOptionTradingData` 和 `m_tblUnderlyingTradingData`。若某 OQM 仅存在于 `_otg` 表中（或 `OptionData` 已提前绑定 `TradingData` 导致 `onAddOption` 提前 return 未入库等不一致场景），其 `m_rfqQueue` 不会被清空，但 `_rfqLedger` 预算却被 `resetBudgetTracking()` 清掉，造成账本与 OQM 队列状态分叉（残留 RFQ 后续仍可能被发出）。
    - 修复：新增 `OptionTradingGrid::resetRfqPendingAll()`（非虚函数，不改布局/vtable），按指针去重遍历 `_otg` 两个真源表调用各 OQM `resetRfqPending()`（同步通知 `Canceled` 终态给账本）；策略层再并上 `_grid` 弱引用兜底遍历（`resetRfqPending` 幂等）。补充 `testOtgResetRfqPendingAllCoversBothTables` 单测覆盖 2 个期权 OQM + 1 个 UTD OQM（全部清空、`Canceled` 通知到位、零误发单）。
 
-### （3）附带卫生改进
+### （3）附带卫生改进与参数死键治理（2026-12-23 文档复核追加）
 - `HftOptionStrategy::on_rfq` 在 AEP 入队失败（队列满/停止）时与 AEP 内部日志一致增加 **5s CAS 节流**，避免极端询价风暴在回报回调线程刷大量重复 `LL_ERROR`。
+- **参数审计发现 `rfq_warn_ms` 原为零运行时消费者的死参数**：Loader 解析并收敛 `[0, window)` 后无其他代码读取，UI 紧急预警硬编码 `waitMs > 2000`。本次将其接入快照 `rfqObligation.warnMs` 并下发前端，统一用于 `RfqPanel`“已等待ms”标红与紧急计数、`StatusBanner` 紧急灯（紧急判定 = `isRfqPending && (remainMs < 1000 || waitMs > rfq_warn_ms)`），并在 Loader 越界收敛时补 WARN；仅 `orderManager.option.rfq_warn_ms` 生效（已补 `test_uibridge`/`test_oqm_config_loader`/vitest 用例）。
+- **运维/配置/部署文档同步更新**：修正 `docs/OPTION_CONFIG_GUIDE.md`、`docs/OPTION_OPS_MANUAL.md`、`docs/DEPLOY.md`、`docs/README.md`、`README.md`、`src/WtOptionCore/README.md`、UI `USER-MANUAL.md` 中缺失的原生报价/RFQ 说明与过时默认值（如缺键安全默认 `buy_sell`、`cancel_ack_timeout_ms=5000ms`），补全量纲（ms vs s、价格绝对单位 vs 跳数、每腿手数 vs 双边合计）、`orderManager.option` 策略级 RFQ 真源、`md_rfq_*` 网关校验盲区、SDK `.so` 无前缀命名与同目录要求、灰度与回退 SOP；并修正运维手册 `QMODE` 单合约命令笔误为 `QMODES,<code>,<mode>`。
 
 ### （4）本轮复核最终验证（Linux ext4 全新构建目录 `/root/build/rfq_final`，基线含 `4971b064`）
 - 全链 Release 构建（Runners、`WtCore`/`WtUftCore`/`WtBtCore`/`WtOptionCore`/`WtFutuCore`、全部活动插件、全部 `test_*`、`TestUnits`/`TestUnitsUft`）通过；

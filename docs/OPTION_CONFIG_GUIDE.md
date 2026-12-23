@@ -1,6 +1,6 @@
 # WtOptionCore 策略配置说明文档
 
-- **适用代码基线**：`43ae9587` 及以后（2026-12-13 生产上线版本）
+- **适用代码基线**：`43ae9587` 及以后（2026-12-13 生产上线版本）；原生报价 / RFQ 参数章节（§5.1、§5.3、§5.4）已按 **2026-12-23 `master` 代码（P4.1 + v6.3 + 终审修复）**逐项核对更新（**代码入库不等于远程已部署**，线上是否开启以实际发布产物与线上 `config.yaml` 为准，生产默认 `buy_sell` 且 RFQ 自动回应关闭）
 - **适用进程**：`WtRunner`（`strategies.hft[]` → `OptionStraFact.OptionMM`）/ `WtBtRunner`（`hft.strategy.params`）
 - **配套文档**：引擎原理见 [`src/WtOptionCore/README.md`](../src/WtOptionCore/README.md)；发布与排障见 [`docs/OPTION_OPS_MANUAL.md`](OPTION_OPS_MANUAL.md)
 - **受控生产模板**：[`src/WtOptionCore/config/option_strategy_prod_cu.yaml`](../src/WtOptionCore/config/option_strategy_prod_cu.yaml)
@@ -37,7 +37,8 @@ LD_LIBRARY_PATH=dist/monitor/cfg_validator \
 ```
 
 - **必需段**：`pricer`、`expiries`、`orderManager` 三段头必须存在（`ConfigValidator::validateStructure`）。漏写段头会把后续键静默降级到上一段，直接报 `CONFIG-STRUCTURE ... MISSING`。
-- **`orderManager` 空段语义**：写 `orderManager: {}` 会调用 `parseOqmConfig` 的审计安全默认（期权 `paired/quote_api=true/max_pos=50`，期货 `buy_sell/quote_api=false/max_pos=10`）；**整段删除**则退回结构体裸默认（期货变 `paired/quote_api=true/max_pos=50`），两者不等价。
+- **`orderManager` 缺键 / 空段语义（以现行 `OqmConfigLoader` 为准）**：无论 `option`/`future` 子节点缺失还是写成 `{}`，只要**未显式写 `quoting_mode` 且未显式写任何 legacy 键（`quote_style` / `enable_quote_api`）**，`parseOqmConfig` 一律给安全默认 **`buy_sell`（`quote_style` 派生为 buy_sell、`enable_quote_api=false`）**，`max_position` 期权 `50`、期货 `10`，**不再是**早期文档所写的“期权默认 paired”。但在启动强校验下 `ConfigValidator::validateStructure` 要求 `orderManager` 段头存在，整段漏写会直接报 `CONFIG-STRUCTURE ... MISSING`（不要依赖容错删除段头）。
+- **`run_config_validator` 的覆盖范围**：它只接收策略 `params:` 子树 YAML，校验 OQM / pricer / signals / scanners；**不校验网关 `tdtraders.yaml`（`traders` 列表）里的参数**。网关参数（如 §5.4 的 `md_rfq_*`）由 `libTraderCTP.so` 用 `params->has()` 自读，**拼错键名会静默忽略且不报 `unknown`**，须用 §5.4 的自检脚本单独核对。
 - **报价器子树覆盖**：`pricer:` 子树存在时优先于根级同名旧键（如 `pricerType` 弃用回退）。
 - **`signals.strict`**（默认 `true`）：任一 `enable: true` 的 alpha 信号创建失败即整体关闭 alpha（fail-explicit），绝不静默回落 legacy。
 
@@ -194,32 +195,188 @@ pricer:
 
 ### 5.1 `option` / `future` OQM 参数
 
-| 键 | 期权默认 / 期货默认 | 说明 |
-|---|---|---|
-| `enable_quote_api` | true / false | 组合报价 API；期货合约即使设 true 也会被 `OrderGateway` 拆为普通报单 |
-| `quote_style` | `"paired"` / `"buy_sell"` | 非法值告警并回退 `buy_sell` |
-| `max_side_orders` | 1 / 1 | 每方向最大在途订单层数（含 cancelPending） |
-| `max_position` | 50 / 10 | 单合约持仓上限（配 `check_potential_position`） |
-| `time_in_force_ms` | 45000 / 45000 | 挂单 TTL（毫秒）；静止批次由 `OQM::expireTtl` 只撤不发 |
-| `avoid_trade` | false / false | tracker 与 desired 全等时跳过 |
-| `check_potential_position` | false / true | 潜在持仓检查 |
-| `wait_for_cancels` | false / false | 有未确认撤单时暂停发新单 |
-| `cancel_ack_timeout_ms` / `cancel_max_retries` | 2000 / 3 | 撤单确认看门狗与重发次数（耗尽 `cancelAll` 并冻结合约） |
-| `presumed_dead_ttl_sec` | 10.0 | swept 单超过该秒数未终态告警 `unknown-live` |
-| `max_cancels_allowed` / `cancel_buffer` / `cancel_soft_max` | 0 / 0 / 0 | 日撤单硬顶（0=不限）/ 安全余量 / 软告警 |
-| `reject_max_new_orders` / `hard_flat_after_n_new_orders` | -1 / 0 | 拒单阶梯（Tier1 拒发新单 / Tier2 撤双边硬平） |
-| `reject_release_sec` | 300.0 | 无新拒单自动解除 REJECT-ONLY 的静默秒数（0=永久锁存） |
-| `hard_flat_after_n_fills` | 0 | 成交 N 笔后硬平（0=关） |
-| `cautious_flipping` / `scale_factor` / `min_intra_update_period_ms` | false / 1.0 / 0 | 防翻仓 / 运行时缩量 / 最小改单间隔 |
-| `enable_offset_guard` | false | 平仓方向按可平量截断 |
-| **`enable_send_fail_retry`** | **true / true** | 原始发送失败（网关返回 0 且无回调）自动重试开关 |
-| **`send_fail_max_retries`** | **5 / 5** | 失败轮次上限（同一批双边失败计 1 轮；耗尽暂停至报价变化或 session 重置） |
-| **`send_fail_retry_delay_ms`** | **400 / 400** | 基准退避毫秒（指数 `×2^min(streak-1,4)`，上限 16×） |
+| 键 | 期权默认 / 期货默认 | 量纲/单位 | 说明 |
+|---|---|---|---|
+| `quoting_mode` | 未配置且无旧键时 → `"buy_sell"` | 字符串（大小写敏感） | **唯一报价路由权威**：`"quote"` 原生双边报价 / `"buy_sell"` 普通双腿报单；`"quote"` 要求 `max_side_orders == 1`（否则 `quoting_config_valid=false` 并 WARN，`OQM::updateOrders` 阻断新开报价及 RFQ pair 发出，撤单/平仓不受影响） |
+| `enable_quote_api` | 仅在另一 legacy 键存在时参与推导（默认镜像 true / false） | bool | ⚠️ legacy 旧键；`quoting_mode` 存在时仅做冲突比对（以 `quoting_mode` 为准并 WARN），运行期路由不读它 |
+| `quote_style` | legacy 推导内缺省 `"paired"`（期权）/ `"buy_sell"`（期货） | 字符串（仅小写 `paired`/`buy_sell`） | ⚠️ legacy 旧键；仅在无 `quoting_mode` 且有 legacy 键时参与推导；**两个旧键都不写 → `buy_sell`**；期货仅写 `quote_style: paired` + `enable_quote_api: true` 而无 `quoting_mode` 仍强制回落 `buy_sell` 并 WARN |
+| `max_side_orders` | 1 / 1 | 层数（整数） | 每方向最大在途订单层数（含 cancelPending） |
+| `max_position` | 50 / 10 | 手/张（整数） | 单合约持仓上限（配 `check_potential_position`） |
+| `time_in_force_ms` | 45000 / 45000 | **毫秒（ms）** | 挂单 TTL；静止批次由 `OQM::expireTtl` 只撤不发 |
+| `avoid_trade` | false / false | bool | tracker 与 desired 全等时跳过 |
+| `check_potential_position` | false / true | bool | 潜在持仓检查 |
+| `wait_for_cancels` | false / false | bool | 有未确认撤单时暂停发新单 |
+| `cancel_ack_timeout_ms` / `cancel_max_retries` | 5000 / 3（`cancel_max_retries` 单位次） | **毫秒（ms）** / 次 | 撤单确认看门狗超时（2026-12-20 起由 2000 上调为 5000）与重发次数上限（耗尽后保守冻结；丢终态不自动解冻） |
+| `cancel_retry_backoff` | 2.0 / 2.0 | 无量纲倍数 | 撤单重试退避倍数：第 k 次等待 `base × backoff^(k-1)`（`1.0`=固定间隔） |
+| `presumed_dead_ttl_sec` | 10.0 / 10.0 | **秒（s）** | swept 单超过该秒数未终态告警 `unknown-live` |
+| `max_cancels_allowed` / `cancel_buffer` / `cancel_soft_max` | 0 / 0 / 0 | 笔（整数） | 日撤单硬顶（0=不限）/ 安全余量 / 软告警 |
+| `reject_max_new_orders` / `hard_flat_after_n_new_orders` | -1 / 0 | 笔（整数，-1 特殊阈值） | 拒单阶梯（Tier1 拒发新单 / Tier2 撤双边硬平） |
+| `reject_release_sec` | 300.0 / 300.0 | **秒（s）** | 无新拒单自动解除 REJECT-ONLY 的静默秒数（0=永久锁存） |
+| `hard_flat_after_n_fills` | 0 | 笔（整数） | 成交 N 笔后硬平（0=关） |
+| `cautious_flipping` / `scale_factor` / `min_intra_update_period_ms` | false / 1.0 / 0（三者相同） | bool / 无量纲比例 / **毫秒（ms）** | 防翻仓 / 运行时缩量系数 / 最小改单间隔 |
+| `enable_offset_guard` | false / false | bool | 平仓方向按可平量截断 |
+| **`enable_send_fail_retry`** | **true / true** | bool | 原始发送失败（网关返回 0 且无回调）自动重试开关 |
+| **`send_fail_max_retries`** | **5 / 5** | 轮次（整数） | 失败轮次上限（同一批双边失败计 1 轮；耗尽暂停至报价变化或 session 重置） |
+| **`send_fail_retry_delay_ms`** | **400 / 400** | **毫秒（ms）** | 基准退避毫秒（指数 `×2^min(streak-1,4)`，上限 16×） |
 
 ### 5.2 `orderManager.riskFilters.{option,future}`
 
 `enabled`（默认 false）、`max_order_size`（100）、`max_order_size_reject`（false=截断/true=拒绝）、`min_sell_price`（0.0001）、`max_position`（0=关）、`max_position_mode`（0=REJECT/1=ALLOW/2=MODIFY）、`max_cancel_soft`（100）、`max_cancel_hard`（200）、`max_new_orders_hard_flat`（100）、`max_new_orders_reject`（200）；期权侧另有 `max_open_per_expiry_day`。
 执行顺序：`MaxOrderSize → MinSellPrice → MaxPosition → MaxCancel → MaxNewOrders`，REJECT 短路。
+
+### 5.3 RFQ 询价回应参数（`orderManager.{option,future}.rfq_*`，P3–P4.1 + v6.3）
+
+> **当前状态**：本节描述 `master` 代码（2026-12-23）行为。**生产默认不开启 RFQ 自动回应**：`enable_rfq_response` 默认 `false`，且仅当 `quoting_mode == "quote"`（派生 `QS_PAIRED`）时才有效。以下全部 `rfq_*` 键均**仅启动读取（非 `SETPARAM` 热参，不写入 `hot_params.json`）**，修改后必须重启策略进程生效；盘中紧急停止请用 `STOP`/`PANIC` 或 UI 的“忽略”按钮，不要改 YAML 后不重启以为已停。
+
+#### 5.3.1 参数作用域与读取真源（最容易配错的一点）
+
+同一批 `rfq_*` 键在 `orderManager.option` 和 `orderManager.future` 下都**通过 schema 校验（`unknown=0`）**，但代码有两层读取方：
+
+1. **策略全局逻辑（`_optionOqmCfg`）只读 `orderManager.option` 节点**：`HftOptionStrategy.cpp` 中 `_optionOqmCfg = parseOqmConfig(omCfg->get("option"), false)`。
+   - 策略 RFQ 总开关 `enable_rfq_response`（`handleRfqOnWorker` / 人工 `handleRfqCommand` 第一道门禁）、`rfq_max_inflight_replaces`、`rfq_max_responses_per_sec`、`rfq_warn_ms` 以及账本/UI 的 `rfq_response_window_ms` 都取自 **`orderManager.option`**。
+   - 因此：**把这四个键（`rfq_max_inflight_replaces`/`rfq_max_responses_per_sec`/`rfq_warn_ms` 及总开关）只写在 `orderManager.future` 下不会起作用**（schema 不报错但运行时忽略）。若要开启 RFQ 自动回应（哪怕只想回应期货标的询价），也必须先在 `orderManager.option` 打开 `enable_rfq_response: true`。
+2. **每个 OQM 本地仲裁逻辑读各自节点 `m_cfg`**：期权 OQM 读 `orderManager.option`，期货 OQM 读 `orderManager.future`。`rfq_min_hold_ms`、`rfq_max_spread`、`rfq_min_qty`、`rfq_pair_counts_as_continuous`、`rfq_cffex_continuous_covers` 以及 OQM 本地的窗口计时均从各自节点取。
+3. **双处读取的参数 `rfq_response_window_ms`**：策略层（按时率 `onTimeTotal` 窗口、UI `remainMs`、人工 `RFQRESPOND` 超时检查）读 `orderManager.option`；OQM 本地（过期禁发队列清理、活跃 RFQ pair 留存窗口）读各自节点。**若给期货 OQM 单独配置 RFQ，两处 `rfq_response_window_ms` 必须写成同一个值**，否则会出现 UI 剩余时间/按时率口径与 OQM 实际撤单时点不一致。
+4. **期货 RFQ 生效的完整条件**：`orderManager.option.enable_rfq_response=true`（策略门禁）**且** `orderManager.future.enable_rfq_response=true`（OQM 本地 `submitRfq` 门禁）**且**对应 OQM `quoting_mode: "quote"` 且 `max_side_orders: 1`（`quoting_config_valid=true`）。
+
+#### 5.3.2 量纲与单位速查（严禁混用）
+
+| 参数/字段 | 正确单位 / 量纲 | 常见误配警示 |
+|---|---|---|
+| `rfq_response_window_ms` / `rfq_min_hold_ms` / `rfq_warn_ms` | **毫秒（ms）** | 不要写成秒（如想配 5 秒写 `5000` 不是 `5`）；注意 `rfq_min_hold_ms` 必须 **严格 `<`** `rfq_response_window_ms` |
+| `md_rfq_batch_interval_ms`（网关） | **毫秒（ms）** | 与下面带 `_sec` 的网关键区分 |
+| `md_rfq_periodic_sec`（网关） | **秒（s）** | 键名后缀是 `_sec`，填 `300` 即 5 分钟，不是 300ms |
+| `rfq_max_responses_per_sec` | **笔 / 滚动 1 秒窗口**（次/s） | 按 `nowSec - front >= 1.0s` 滑动窗口清理计数，不是按自然秒整点清零；`0` 表示不限速（不是禁发） |
+| `rfq_max_inflight_replaces` | **笔（整数计数）** | 统计的是**切换中（`budgetCharged=true`，即尚未进入 `Quoted` 或终态）**的全局并发条目数，**不是**场内留场的 RFQ pair 总数（进入 `Quoted` 或终态即释放槽位）；`0` 表示不限制 |
+| `rfq_max_spread` | **价格绝对单位**（权利金点数 / 元每吨，与合约报价 `tick_size` 同量纲） | **不是 tick 跳数**，也**不是**每手权利金金额（不乘合约乘数）。例：`tick_size=0.2` 点、允许最多 10 跳价差 → 应填 `2.0` 而不是 `10`；`0` = 不额外限制价差上限 |
+| `rfq_min_qty` | **每腿手数 / 张数**（合约单位，非双边合计、非金额） | `bidQty` 与 `askQty` **各自**都须 `>= rfq_min_qty`（比较的是经风控/持仓/scale 调整后的实际发送手数）；Loader 强制下限 `>=1.0`，填非整数（如 `1.5`）等价于要求整数手数 `>=2`（向上取整效果） |
+| UI `responseRate` / `onTimeRate` | 无量纲小数 `[0, 1]`（UI 显示为百分比） | `responseRate = sentTotal / receivedTotal`；`onTimeRate = onTimeTotal / receivedTotal`；分母 `receivedTotal` 是当日入账的全部新询价（含被记 `Unsupported` 的非管理合约/未开开关记录） |
+| UI `waitMs` / `remainMs` / `p50Ms` / `p95Ms` | **毫秒（ms）** | `waitMs` 对已发出未终态记录为自接收至当前的毫秒数；`remainMs = rfq_response_window_ms - waitMs`（可为负） |
+
+#### 5.3.3 全键参考表（Schema 与 Loader 均已注册）
+
+| 键 | 类型 | 默认值 | 单位 | Loader 收敛 / 边界规则 | 精确运行时行为（含双柜台差异） |
+|---|---|---|---|---|---|
+| `enable_rfq_response` | bool | `false` | — | `quoting_mode != "quote"`（派生 `buy_sell`）时**强制改回 `false` 并 WARN** | 全局总开关只读 **`orderManager.option`**；OQM `submitRfq` 另查各自节点本键。关闭时入站询价仍入账本审计并立即标 `Unsupported` 终态，绝不自动发单；人工 `RFQRESPOND`/`RFQIGNORE` 同样被拒绝（总开关门禁） |
+| `rfq_response_window_ms` | double | `5000` | **ms** | `<=0` → 重置为 `5000` | ① 待回应队列从 `recvTimeSec` 起超过本窗口 → `Expired` 出队禁发；② 人工 `RFQRESPOND` 超过窗口报错拒绝；③ `rfq_pair_counts_as_continuous=false` 时活跃 RFQ pair 的留存参考窗口（见该键）；④ 按时率 `onTimeTotal` 判定窗口（`sentMs - recvMs <= windowMs`） |
+| `rfq_min_hold_ms` | double | `3000` | **ms** | `<0`→`0`；`>= window`→`0.5*window` 并 WARN | 读取各自 OQM 节点。RFQ pair 发出后 `heldMs = (now - sentTime)*1000 < rfq_min_hold_ms` 期间，**除风控/报价腿硬拦截（`blockBid`/`blockAsk`）外，不因连续报价目标价量变化（`!same`）撤单**，防止刚回应即撤导致不被交易所认定 |
+| `rfq_pair_counts_as_continuous` | bool | `false` | — | — | 读取各自 OQM 节点。作用于**活跃 RFQ pair** 且当前目标价量与场内完全相同（`same`）、未触发风控拦截时：为 `false` 时若 `heldMs > rfq_response_window_ms`（此处 `heldMs` 从** RFQ pair 发出时刻**起算，非从询价接收时刻起算）则撤旧回落连续报价；为 `true` 时继续留场视同连续报价义务。若目标已偏离（`!same`），本开关不保护，过 `minHold` 后撤旧 |
+| `rfq_max_inflight_replaces` | uint32 整数 | `4` | 笔（切换中） | `getUInt32`（负数不建议写）；`0` = **不限制** | **只读 `orderManager.option`**。全策略共享“切换中”预算（账本 `budgetCharged` 单源计数）：自动新询价若超出预算直接记 **`BlockedByRateLimit` 终态**（不排队）；人工 `RFQRESPOND` 未占用预算且超预算时返回错误拒绝。进入 `Quoted` 或任意终态自动释放 |
+| `rfq_max_responses_per_sec` | uint32 整数 | `2` | 笔 / 滚动 1s | `0` = **不限速** | **只读 `orderManager.option`**。OQM 真正调用发单出口前由 `m_rfqSendBudget`（`consumeRfqRateBudget`）检查；预算不足时**保留在队列下一拍重试**（不丢弃、不误标 `BlockedByRateLimit` 终态），直到预算释放或窗口到期 `Expired`。CFFEX 连续覆盖不发新单，不消耗本预算 |
+| `rfq_warn_ms` | double | `2000` | **ms** | 须在 `[0, window)`，越界重置为 `0.4*window` 并 WARN | **只读 `orderManager.option`**。下发快照 `rfqObligation.warnMs`；前端紧急判定 = `isRfqPending(state) && (remainMs < 1000 \|\| waitMs > rfq_warn_ms)`（`remainMs<1000` 末段 1s 为固定规则），同时驱动 RFQ 表“已等待ms”列红色加粗阈值、RFQ Tab 红色紧急计数与 `StatusBanner` 红/黄灯切换（2026-12-23 起正式接线，此前仅解析未消费） |
+| `rfq_max_spread` | double | `0.0` | 价格绝对单位（非跳数） | `<0`→`0`（不额外限制） | 读取各自 OQM 节点。发送专用 RFQ pair 前检查 `askPx - bidPx <= rfq_max_spread (+1e-9)`（当 `>0` 时），不满足直接记 **`BlockedByRisk`**（不发出、不重试）；CFFEX 连续覆盖判定时对**在场连续 pair 的实际最优买卖价差**也做同样检查（覆盖场景下若 live 价差不满足则回落走专用 RFQ pair 流程） |
+| `rfq_min_qty` | double | `1.0` | 每腿手/张 | `<1.0`→`1.0`（最低 1 手/腿） | 读取各自 OQM 节点。校验实际发送（或覆盖判定的在场连续 pair 剩余）每腿数量 `>= rfq_min_qty`；不满足记 `BlockedByRisk` 或令 CFFEX 覆盖不成立（转专用 RFQ pair 流程） |
+| `rfq_cffex_continuous_covers` | bool | `true` | — | — | 读取各自 OQM 节点，**仅对合约代码前缀为 `CFFEX.` 的 OQM 生效**（其他交易所不触发连续覆盖，仍走专用 `quoteInsertRfq`）。为 `true` 且已有健康活跃连续 pair（双腿活跃、无撤单/拒单/关仓进行中、非 `presumedDead`、通道就绪、无风控拦截且价量满足上面两项义务）时，直接记终态 **`CoveredByContinuous`**：不撤换连续 pair、不发新单、不占每秒预算，账本写 `sentMs` 并立即进完成环；为 `false` 或无合规连续 pair 时回落专用 `quoteInsertRfq`（CFFEX 在 wire 上 `ForQuoteSysID` 留空，同样满足窗口内报价认定） |
+
+> **关联必填约束**：`quoting_mode: "quote"` 时 `max_side_orders` 必须为 `1`（其他值置 `quoting_config_valid=false` 并 WARN，阻断新开报价与 RFQ 发出）；原生报价为严格双边，单腿/零手会被策略或网关本地拒绝且不回落普通腿。
+
+#### 5.3.4 RFQ 状态、账本容量与指标口径速查
+
+- **15 个账本状态（`RfqState`）**：
+  - 非终态 5 个：`Received`（接收占位）、`Queued`（在 OQM 待回应队列）、`Sending`（人工优先处理排队中；注意 `Sending` 也仅表示排队待发送）、`Quoted`（已发出回应 pair 在场）、`Acked`（预留枚举，当前生产路径不主动发射，发出后保持 `Quoted` 直至终态）；
+  - 终态 10 个（`isRfqTerminalState=true`）：`Filled`（回应 pair 含成交且双腿已终态）、`Canceled`（撤单/重置清空/人工忽略撤单完成）、`Rejected`（回应 pair 被拒终态或 OQM 入队失败）、`Expired`（窗口到期未发出）、`Unsupported`（未开开关/非 quote 模式/无对应 OQM/网关 `quoteInsertRfq` 同步返回失败）、`BlockedByRisk`（风控或价差/数量义务拦截）、`BlockedByRateLimit`（**仅**切换中全局并发预算耗尽）、`Overflow`（单合约队列超 64 条溢出审计）、`Manual`（人工忽略结清）、`CoveredByContinuous`（CFFEX 由健康在场连续报价窗口覆盖结清）。
+- **容量上限**：单合约待处理队列上限 `kMaxPerContract = 64`（超限记 `Overflow`）；完成环上限 `kMaxCompleted = 4096`；账本 `activeCount`（非终态条目）不会无限膨胀；UI 快照逐笔数组最多输出 **200 条**（活跃非终态优先，再按接收时间倒序补完成记录）。当日指标计数（`received/sent/onTime/expired/rejected/blocked`）是**按交易日重置的单调累计值**，不受 4096 完成环淘汰影响，跨交易日 `rollDay` 清零。
+- **前端终态按钮规则**：只有非终态且属于 `Received / Queued / Sending`（`isRfqPending`）的行才显示“回应 / 忽略”按钮；`Quoted`/`Acked` 已有回应在途或留场，不再显示按钮。
+
+#### 5.3.5 配置示例（仅作字段结构示范；开启前须完成 P5 权限与报价权限验证）
+
+```yaml
+# strategies.hft[0].params.orderManager
+orderManager:
+  option:
+    quoting_mode: quote            # 注意：这会把期权连续报价从 buy_sell 切为原生 quote，灰度必须单标的验证
+    max_side_orders: 1
+    enable_rfq_response: true      # 策略 RFQ 总开关（只在此处生效）
+    rfq_max_inflight_replaces: 2   # 笔；切换中全局并发（Quoted 后释放）
+    rfq_max_responses_per_sec: 2   # 笔 / 滚动 1s；0=不限速
+    rfq_response_window_ms: 5000   # ms；<=0 会重置 5000
+    rfq_min_hold_ms: 3000          # ms；必须 < rfq_response_window_ms
+    rfq_warn_ms: 2000              # ms；[0, window)，UI 预警阈值
+    rfq_pair_counts_as_continuous: false
+    rfq_max_spread: 0.0            # 价格绝对单位（非跳数）；0=不额外限制
+    rfq_min_qty: 1                 # 每腿手/张；>=1
+    rfq_cffex_continuous_covers: true  # 仅 CFFEX 生效
+  # 若期货标的 OQM 也参与 RFQ：除下面本节点键外，仍需上面 option 总开关开启，且 option 侧 rfq_response_window_ms 与此处保持一致
+  future:
+    quoting_mode: buy_sell         # 生产当前建议保持 buy_sell（buy_sell 下 future 的 RFQ 会被强制关闭）
+    enable_rfq_response: false
+```
+
+### 5.4 网关 RFQ 参数（`tdtraders.yaml` / 主配置 `traders:` 条目中 `module: TraderCTP` 或 `TraderEsunny` 项内）
+
+> **校验盲区提醒**：以下参数由 `libTraderCTP.so` / `libTraderEsunny.so` 的 `init(params)` 自行用 `params->has()` / `getBoolean()` 读取，**不经过 `run_config_validator` 与 `ComponentSchemas`**。拼错键名会被**静默忽略并使用默认值**，修改后必须重启进程生效（非热参）。
+>
+> **动态库命名与目录硬规则**：`ctpmodule`（默认 `"thosttraderapi_se"`）、`md_rfq_module`（默认 `"thostmduserapi_se"`）、`esunnymodule`（默认 `"libdstartradeapi"`）均**只填库基名**（不带目录、不带 `.so` 后缀），插件内部执行 `getBinDir() + wrap_module(name, "") + ".so"`：
+> - `getBinDir()` 是**该 `libTrader*.so` 自身所在目录**（通过 `dladdr` 解析，不是进程工作目录，也不是 `LD_LIBRARY_PATH`）；
+> - Linux 下 `wrap_module(..., "")` **不自动加 `lib` 前缀**：
+>   - CTP TD：`thosttraderapi_se.so`；CTP MD 询价会话：**`thostmduserapi_se.so`**（无前缀 `lib`）；
+>   - Esunny TD：默认 `esunnymodule="libdstartradeapi"` 拼出 **`libdstartradeapi.so`**；
+> - 因此 **`thostmduserapi_se.so` 必须与 `libTraderCTP.so` 放在同一目录**（例如 `dist/WtRunnerOption/traders/` 下两者都要有），`libdstartradeapi.so` 必须与 `libTraderEsunny.so` 同目录。放在运行根目录而 `libTrader*.so` 在 `traders/` 子目录会导致 `dlopen` 失败！
+
+#### 5.4.1 CTP `TraderCTP` 网关参数
+
+**原生报价/报价撤单现有参数**：`quoting_mode` 之外的网关接口行为由 `quoteInsert`（连续报价 `ForQuoteSysID` 留空）与 `quoteInsertRfq`（RFQ 回应）在插件内区分；`quoteInsertRfq` 校验 `rfqId` 非空且长度 `<21`（`TThostFtdcOrderSysIDType = char[21]`）。
+
+**分交易所 `ForQuoteSysID` 与询价下发通道（官方指南 V3.5 p.27/p.44/p.45）**：
+- SHFE / CFFEX：询价走 **TD 免订阅直推**（`TraderCTP::OnRtnForQuoteRsp` 上抛，需做市权限账号登录 TD）；
+- DCE / CZCE：询价走 **MD**，必须先调用 `SubscribeForQuoteRsp` 订阅才会下发（由下面 `md_rfq_*` 控制的独立 `CtpMdRfqSession` 承担）；
+- `ForQuoteSysID` 填写规则：`DCE`/`CZCE` 填写收到的 `ForQuoteSysID`；`CFFEX` 默认不填（wire 留空，按时间窗内是否报价认定）；其余交易所默认填，可用 `rfq_omit_forquotesysid_exchanges` 覆盖。
+
+| 参数键 | 类型 | 默认值 | 单位 / 量纲 | 收敛与精确说明 |
+|---|---|---|---|---|
+| `md_rfq_enabled` | bool | `false` | — | **MD 询价会话总开关，默认关闭**。`false` 时完全不创建 MD API/连接/线程，生产 `buy_sell` 零影响。为 `true` 但 `md_rfq_front` 为空时会话不启动并打 `LL_WARN`，绝不从 TD 端口猜 MD 端口 |
+| `md_rfq_front` | string 或 string 数组 | 空 | MD 前置 URL（字符串） | 例：`"tcp://...:端口"` 或 `["tcp://..."]`（字符串也可逗号分隔）。这是 **MD 前置地址**（可参考 `tdparsers.yaml` 中 CTP 行情 `front`，如 SimNow `:30011`），不是 TD 的 `:30001` |
+| `md_rfq_module` | string | `"thostmduserapi_se"` | 库基名 | 仅填基名 → 加载 `<libTraderCTP.so 目录>/thostmduserapi_se.so`（无前缀 `lib`） |
+| `md_rfq_exchanges` | string（CSV） | `"DCE,CZCE"` | 交易所代码列表 | 大小写不敏感并去重（统一转大写）。**仅当 `md_rfq_instruments` 为空时**按这些交易所从基础数据枚举合约；置空字符串会回退默认 `DCE,CZCE`。默认不含 INE/GFEX（V3.5 指南未列，需实测后再加） |
+| `md_rfq_instruments` | string（CSV）或 string 数组 | 空 | 合约代码列表 | 支持 `"DCE.m2605-C-3000"` 或裸码（自动剥离首个 `.` 前缀并去空白去重）。**非空时优先于交易所枚举且完全不依赖基础数据快照**，生产建议用它精确列出 OQM 管理的合约以收敛订阅范围 |
+| `md_rfq_products` | string（CSV）或 string 数组 | 空（不过滤） | 品种代码列表 | 大小写不敏感，支持裸品种 `"m"` 或带交易所 `"DCE.m"`（也可 `"CZCE.AP"`）。仅在交易所枚举分支生效（`md_rfq_instruments` 非空时不再按品种过滤显式列表） |
+| `md_rfq_options_only` | bool | `false` | — | 为 `true` 时交易所枚举分支仅保留期权合约（`commInfo->isOption()`）；`md_rfq_instruments` 显式列表不受此过滤 |
+| `md_rfq_batch_size` | int | `1000` | **合约条数 / 批**（非手数） | `SubscribeForQuoteRsp` 单次调用合约数，内部钳制到整数区间 **`[1, 2000]`** |
+| `md_rfq_batch_interval_ms` | int | `1000` | **毫秒（ms）** | 相邻订阅批次之间的限速间隔，内部钳制 `>=0`。默认 1s/批以规避 CTP 前置流控；返回非 0（如 `-2` 流控）会按内置重试参数重试 |
+| `md_rfq_periodic_sec` | int | `300` | **秒（s）** | 周期重订阅间隔（覆盖盘中新上市合约）；**`<=0` 关闭周期重订阅**（仅登录/重连时订阅）。注意单位是**秒**，不是毫秒 |
+| `rfq_omit_forquotesysid_exchanges` | string（CSV）或 string 数组 | `"CFFEX"` | 交易所代码列表 | 在 wire 上豁免填写 `ForQuoteSysID` 的交易所集合（大小写不敏感）。**显式配置时整体替换默认集合**：设为 `"CFFEX,SHFE"` 会两者都不填；设为 `""`（空串）则**不豁免任何交易所**（CFFEX 也会填，须谨慎用于验证对照） |
+
+**内置常量（未开放为 YAML 键，写在 YAML 里无效）**：空合约列表重试间隔 `emptyListRetryMs=2000ms`（内部下限 10ms）、单批订阅失败额外重试上限 `subRetryMax=3` 次、流控重试间隔 `subRetryIntervalMs=1000ms`。
+
+**防呆自检脚本（上线前在本地改完 `tdtraders.yaml` 后运行）**：
+
+```bash
+python3 - <<'PY'
+import yaml
+known = {
+    # 原有字段（按现场实际字段增减本集合）
+    'active','id','module','savedata','riskmon','front','broker','appid','authcode',
+    'user','pass','quick','ctpmodule','flowdir',
+    # RFQ / MD 会话合法键
+    'md_rfq_enabled','md_rfq_front','md_rfq_module','md_rfq_exchanges','md_rfq_instruments',
+    'md_rfq_products','md_rfq_options_only','md_rfq_batch_size','md_rfq_batch_interval_ms',
+    'md_rfq_periodic_sec','rfq_omit_forquotesysid_exchanges',
+}
+doc = yaml.safe_load(open('dist/WtRunnerOption/tdtraders.yaml'))
+for t in doc.get('traders', []):
+    if 'CTP' in str(t.get('module', '')):
+        unknown = sorted(set(t) - known)
+        rfq = {k: v for k, v in t.items() if k.startswith('md_rfq') or k == 'rfq_omit_forquotesysid_exchanges'}
+        print(t.get('id'), 'unknown_keys=', unknown, 'rfq_cfg=', rfq)
+        assert not unknown, f"unrecognized keys in {t.get('id')}: {unknown}"
+PY
+```
+
+> **YAML 类型严格注意（对照 `TraderCTP.cpp` 读取代码）**：
+> - **仅支持字符串**（`params->getCString`）：`md_rfq_exchanges`——写成 YAML 数组会取到空串并回退默认 `"DCE,CZCE"`，请写 `"DCE,CZCE"` 形式字符串；
+> - **字符串或数组均可**（`readListParam`）：`md_rfq_front`、`md_rfq_products`、`md_rfq_instruments`、`rfq_omit_forquotesysid_exchanges`；
+> - **布尔强烈建议写 YAML 原生 `true`/`false`（不加引号）**：`WTSVariant::asBoolean` 对字符串只把 `"true"`/`"yes"`（不区分大小写）判为真，其余字符串（如 `"1"`、`"on"`）都会判为 **false**（`"false"` 字符串虽碰巧也是 false，但 `"1"`/`"on"` 这类常见写法会被静默当成关闭）；
+> - **整数数值**：`md_rfq_batch_size`、`md_rfq_batch_interval_ms`、`md_rfq_periodic_sec` 写整数（不带单位后缀，如 `1000`）。
+
+#### 5.4.2 Esunny `TraderEsunny` 询价说明（无 `md_rfq_*` 参数）
+
+- 易盛询价**只在交易接口通知流下发**：`IDstarTradeSpi::OnRtnEnquiry`（行情接口 `DstarQuoteApi` 没有询价接口，也不存在 `md_rfq_*` 参数——在 `TraderEsunny` 上配 `md_rfq_*` 完全无效）。
+- 生产 `TraderEsunny` 在 `Init` 前固定调用 `SetSubscribeStartId(-1)`（从最新流号开始订阅，**不重放历史询价**），未调用 `SetRealTimeDataFilter`（默认 `0` 不过滤），无需按合约订阅即由服务端推送。
+- 载荷归一化规则（`TraderEsunny::OnRtnEnquiry`）：
+  - `EnquiryNo`（`char[21]` 系统号字符串）原样拷贝为 `rfqId`（严禁转整数丢前导零）；长度 `<64`；
+  - `ContractNo` 通过合约快照映射 `getExchangeOf` 查交易所：`exchg` 为空（合约快照尚未建立）时打 `LL_WARN` 并**跳过**，绝不拼接无交易所裸码上抛；命中后 `stdCode` 优先取基础数据 `getFullCode()`，否则 `exchg + "." + toFrameworkCode(...)`；
+  - `Direct` 映射到 `WTSRfqInfo.direct`（与 UI 徽标一致）：`'B'`→`66`（买方向）、`'S'`→`83`（卖方向）、**`'N'`（`DSTAR_API_DIRECT_ALL`）或未知→`0`（双边）**；当前首版 `direct` 仅作展示/审计元数据，OQM 双边回应不据 `direct` 改为单腿发单（原生报价始终双边）。
+- 回应报价：`quoteInsertRfq` 使用 `ReqOfferInsertNew` 并填字符串 `EnquiryNo`，`ReplaceId = DSTAR_API_REPLACE_NORMAL(0)`；`EnquiryNo` 长度必须 `<21` 且非空，否则同步返回 `-1`（OQM 标 `Unsupported`，若通道仍 ready 则记 RFQ 独立退避 0.5s 下拍重试——注：OQM 收到 `ids={0,0}` 且通道仍 ready 时会标 `Unsupported` 终态出队，不会再重试同一笔，只有通道不 ready 时才保留队列退避）。
 
 ---
 

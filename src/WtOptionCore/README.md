@@ -105,7 +105,7 @@ Worker 线程 (唯一状态写者)
 
 | 组件 | 文件 | 职责 |
 |------|------|------|
-| OptionAsyncEventProcessor | OptionAsyncEventProcessor.h/.cpp | 双队列（MD SPSC + Trader mutex）、优先级桶排序、tick 按合约去重、overflow 有界背压、trader 每批 256/1024 保底配额、control 类事件（Session/Channel/Entrust/Timer/Custom）豁免容量门永不丢弃、shutdown drain、`on_batch_complete` 始终执行、批级异常兜底、session-end 队列指标（日志 + `outputs_bt/aep_metrics.csv` sidecar）；**回测专用 `aepInline` 内联模式**（`isBacktestContext` RTTI 硬门禁 + `thread_local` 重入保护 + `_inline_mtx` 跨线程串行化，生产误配直接拒绝） |
+| OptionAsyncEventProcessor | OptionAsyncEventProcessor.h/.cpp | MD SPSC + Trader mutex + **独立 RFQ 有界队列（`kMaxRfqQueue=4096`）**；tick 按合约去重、overflow 有界背压、trader 每批 256 保底配额、**RFQ 独立预留每拍 `kRfqBatchQuota=64` 配额**（2026-12-23 终审修复：不受 trader 配额打满影响，洪峰下不被饿死，`events` 上限 `BATCH_CAPACITY=1024`）、RFQ 溢出显式 drop 计数与 5s 节流日志、control 类事件（`isControl` = Session/Channel/Entrust/Custom/Timer/CancelReject，**Rfq 刻意不纳入 isControl** 而走独立 4096 有界队列）豁免容量门、shutdown drain、`on_batch_complete` 始终执行（正常无异常批内）、批级异常兜底、session-end 队列指标（日志 + `outputs_bt/aep_metrics.csv` sidecar）；**回测专用 `aepInline` 内联模式**（`isBacktestContext` RTTI 硬门禁 + `thread_local` 重入保护 + `_inline_mtx` 跨线程串行化，生产误配直接拒绝） |
 | SingleFlightTaskRunner | SingleFlightTaskRunner.h | 昂贵任务（曲线拟合 `AsyncVolFitter`、压力测试 `AsyncStress`）单飞执行，过期快照直接丢弃 |
 | LatencyHistogram | LatencyHistogram.h | tick→quote 延迟直方图，batch 日志输出 p50/p95/p99/p99.9 |
 | OptionTimeService | OptionTimeService.h | 连续单调事件时钟：晚盘（>20:00）→ 早盘（<20:00）跨午夜推进 24h；**任意显著回退（两端非同在 >20:00 夜盘窗口）亦判跨日**，修复纯日盘品种（CFFEX/ETF）15:00→次日 09:30 时钟倒退导致 EMA 全天冻结的 P0 缺陷；session 边界 `reset()` 保留时间轴 |
@@ -288,14 +288,18 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 ### Worker batch 处理顺序
 
 ```
-1. on_session (begin/end)                    5. on_order
-2. on_channel (ready/lost)                   6. on_timer (fit 调度/盘中停复/超时重算)
-3. on_position (broker 持仓)                 7. on_tick_batch → per-tick 快照更新
-4. on_trade (fill)                           8. on_batch_complete（始终执行）
-                                                ├─ position sync / PnlTracker
-                                                ├─ computeValues（_underlyingChanged || _needsRefresh）
-                                                ├─ CTG refresh → OQM updateOrders → 下单
-                                                └─ attribute publish / scanner
+批次入队组装（worker_loop）：trader 队列（≤kTraderBatchQuota=256） → RFQ 独立队列（≤kRfqBatchQuota=64，独立预留）
+                             → MD overflow → MD SPSC ring（补至 BATCH_CAPACITY=1024）
+批内 dispatchEvents 分发顺序：
+1. bk_trader 严格按入队 FIFO 依次调用：on_session / on_channel / on_position / on_trade / on_order /
+   on_entrust / on_cancel_reject / **on_rfq（worker 内拷贝入账本与 OQM 队列）**
+2. on_timer（fit 调度 / 盘中停复 / 超时重算）
+3. on_tick_batch → per-tick 快照更新
+4. on_batch_complete（无异常时执行）
+     ├─ position sync / PnlTracker
+     ├─ computeValues（_underlyingChanged || _needsRefresh）
+     ├─ CTG refresh → OQM updateOrders（内部含 RFQ 意图仲裁 processRfqArbitration） → 下单
+     └─ attribute publish / scanner
 ```
 
 ### 关键设计决策
@@ -446,9 +450,9 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 
 | 字段 | 默认（option / future） | 说明 |
 |------|------|------|
-| **quoting_mode** | 未配置→按旧键推导 | `"quote" \| "buy_sell"`，**唯一路由权威**（2026-12-17 起）。显式声明时旧键冲突会告警且以 `quoting_mode` 为准 |
-| enable_quote_api | true / false | ⚠️ legacy 旧键（仅在未声明 `quoting_mode` 时参与推导） |
-| quote_style | "paired" / "buy_sell" | ⚠️ legacy 旧键（未知值告警并回退 `buy_sell`） |
+| **quoting_mode** | 未配置且无 legacy 键时 → `buy_sell`（两者） | `"quote" \| "buy_sell"`（大小写敏感），**唯一路由权威**（2026-12-17 起）。显式声明时旧键冲突会告警且以 `quoting_mode` 为准；`quote` 要求 `max_side_orders=1`（否则 `quoting_config_valid=false` 阻断新开报价与 RFQ 发出） |
+| enable_quote_api | legacy 推导内缺省 true（期权）/ false（期货） | ⚠️ legacy 旧键（仅在未声明 `quoting_mode` 且存在 legacy 键时参与推导；缺省 style 下期权显式 `enable_quote_api: true` 会推为 `quote`） |
+| quote_style | legacy 推导内缺省 `"paired"`（期权）/ `"buy_sell"`（期货） | ⚠️ legacy 旧键（仅小写 `paired`/`buy_sell` 合法，非法值告警；无 `quoting_mode` 且无 legacy 键时直接安全默认 `buy_sell`） |
 | avoid_trade | false | tracker 与 desired 双边全等时跳过 |
 | check_potential_position | false / true | 潜在持仓上限检查（配 `max_position`） |
 | max_side_orders / max_position | 1 / 50（期货 10） | 每方向最大订单层数 / 单合约持仓上限 |
@@ -472,7 +476,20 @@ TraderAdapter 回调线程 / 回测 replayer      ShareManager 监控线程     
 | `quoting_mode: buy_sell` | 普通报单双腿 | 普通报单双腿 |
 | 仅旧键 `quote_style: paired` + `enable_quote_api: true` | 原生 quote | **回落 `buy_sell` 并 WARN**（P1-2：deb6abee 之前能力门强制期货走普通报单，未声明 `quoting_mode` 不得静默改变路由） |
 | 仅旧键 `quote_style: buy_sell` | 普通报单 | 普通报单 |
-| 两者都无 | 期权按旧默认（paired+api=true） | 普通报单 |
+| 仅旧键 `enable_quote_api: true`（未写 `quote_style`） | 原生 quote（legacy 默认 style 为 `paired`） | 普通报单 `buy_sell`（legacy 默认 style 为 `buy_sell`） |
+| **`quoting_mode` 与旧键都不写 / 空对象 `{}` / 缺失节点** | **普通报单 `buy_sell`**（现行 Loader 安全默认，2026-12-23 按 `OqmConfigLoader` 校正） | **普通报单 `buy_sell`** |
+
+#### RFQ 询价回应与原生报价（P1–P4.1 + v6.3；默认关闭）
+
+- **链路**：`TraderCTP`（SHFE/CFFEX 走 TD 免订阅 `OnRtnForQuoteRsp`；DCE/CZCE 走可选独立 `CtpMdRfqSession` MD `SubscribeForQuoteRsp`，默认 `md_rfq_enabled=false`）/ `TraderEsunny`（交易通知流 `OnRtnEnquiry`，行情接口无询价接口）→ `ITraderSpi::onRtnRfq(WTSRfqInfo*)`（尾置虚函数）→ `TraderAdapter` 按 `channelId|day|stdCode|rfqId` 有界去重 → `HftStraContext::on_rfq` → AEP **独立有界队列（4096）** → worker `handleRfqOnWorker` 写 `OptionRfqLedger` 并 `OQM::submitRfq` → OQM `processRfqArbitration`（复用 `PairState`/撤单/终态机，不建第三套状态机）→ `IHftStraCtx::stra_quote_rfq`（尾置，默认 `{0,0}`）→ `TraderAdapter::quoteRfq` → `ITraderApi::quoteInsertRfq`（尾置，**默认 `-1` 失败关闭**）。
+- **模式与义务参数要点（全量量纲与作用域表见 [`docs/OPTION_CONFIG_GUIDE.md` §5.3 / §5.4](../../docs/OPTION_CONFIG_GUIDE.md)）**：
+  - 自动回应要求 **`quoting_mode: quote` + `enable_rfq_response: true`**（后者策略总门禁读 `orderManager.option`；期货 OQM 本地还要 `orderManager.future` 也开）；`buy_sell` 下只入账本审计并标 `Unsupported`；
+  - 时间量纲全为 **ms**（`rfq_response_window_ms=5000`、`rfq_min_hold_ms=3000`（强制 `<window`）、`rfq_warn_ms=2000`（UI `waitMs > rfq_warn_ms` 或 `remainMs < 1000` 判紧急，已下发 `rfqObligation.warnMs` 生效））；
+  - 预算量纲为**笔**（`rfq_max_inflight_replaces=4`：仅计切换中未 `Quoted`/终态的并发，进 `Quoted` 即释放，`0` 不限；`rfq_max_responses_per_sec=2`：滚动 1s 发单预算，留队重试不丢弃，`0` 不限速）；
+  - 义务量纲：`rfq_max_spread` 为**价格绝对单位**（与 `tick_size` 同量纲，**非跳数、非金额**，`0` 不限）；`rfq_min_qty` 为**每腿手/张数**（≥1，不满足判 `BlockedByRisk`）；
+  - **CFFEX 规则（v6.3）**：wire 不填 `ForQuoteSysID`；默认 `rfq_cffex_continuous_covers=true` 且有健康活跃连续 pair 满足义务时直接记终态 `CoveredByContinuous`（不撤换、不发新、不占每秒预算，立即进完成环），否则发专用 RFQ pair（wire 同样不填 `ForQuoteSysID`）；`DCE/CZCE` 必填 `ForQuoteSysID`（`rfq_omit_forquotesysid_exchanges` 默认 `"CFFEX"`）；
+  - **预算与重置守恒**：预算占用 `budgetCharged` 由账本单源维护、幂等加释放；会话开始/断链 `resetRfqSessionState` 清 `_otg` 双真源表 + `_grid` 兜底全部 OQM 待回应队列并同步账本终态（2026-12-23 修复漏清 `_otg` 期权 OQM 问题）；
+  - 网关价格维度与生产边界：回应价格由策略 worker 实时理论价与风控计算（UI 拒绝传价）；原生报价始终严格双边、无普通单腿回落。设计全文见 [`analysis/native-quote-and-rfq-fullchain-design-2026-12-21.md`](analysis/native-quote-and-rfq-fullchain-design-2026-12-21.md)（v6.3 §0.7）与终审报告 [`analysis/rfq-response-comprehensive-review-final-2026-12-22.md`](analysis/rfq-response-comprehensive-review-final-2026-12-22.md)。
 
 `EXPIRYENABLE` 是**热开关，不持久**：重启后回到 config 的 `enable` 值。2026-12-20 起新增
 全 expiry 静默看门狗（`checkAllExpiriesSilent`）——可报价区间且交易状态为 Normal 时，若没有任何

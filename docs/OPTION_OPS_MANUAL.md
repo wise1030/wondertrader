@@ -1,6 +1,6 @@
 # WtOptionCore 项目运维手册
 
-- **适用版本**：`fc4793a5` / 生产构建 `43ae9587`（2026-12-13 起）
+- **适用版本**：`fc4793a5` / 生产构建 `43ae9587`（2026-12-13 起，§7 为历史线上备忘）；**原生报价与 RFQ 运维章节（§2.2 增补行、§5 增补行、§6 增补命令、§8 专章）按 2026-12-23 `master` 代码（P4.1 + v6.3 + 终审修复）编写——相关代码在 `master` 中默认关闭 RFQ 自动回应，未经同批发布与 P5 授权灰度前，线上仍为 `buy_sell` 基线**
 - **生产主机**：`ubuntu@129.211.5.54`
 - **项目根目录**：`/home/ubuntu/projects/wondertrader`（下文记为 `$ROOT`）
 - **配套文档**：配置说明见 [`docs/OPTION_CONFIG_GUIDE.md`](OPTION_CONFIG_GUIDE.md)；UI 操作见 [`src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md`](../src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md)
@@ -104,6 +104,9 @@ grep -hE "ConfigDiagnostics summary|Effective OQM cfg|Alpha mode:|session begin|
 | 组合 delta | **看含期货腿的组合口径**（收盘 `HedgeSessionEnd: netDelta≈0`）；盘中 ±20~30 为 v3 分级+收盘 flatten 的正常带宽 | 误把期权裸 delta（+30，已由期货 -6 对冲）当未对冲敞口而收紧偏移参数 |
 | 双风控线 | 启动 `Risk limits effective` 的 `maxLossPerDay` 与 `signals.risk.PnlLimit.max_daily_loss` 成梯度（告警 ≤ 止损） | 只改一处（另一处静默走缺省 100000 或旧值） |
 | 节假日表 | 启动 `Holiday table loaded: ... latest 20271007`（覆盖当年+次年） | latest 年份早于当前+1 年（唯一节假日源，影响远期 T） |
+| RFQ 询价账本（未开自动回应） | `buy_sell` 下收到询价只在账本记 `Unsupported`（reason 含 `enable_rfq_response=false`），**零 RFQ pair 发单**，UI `RFQ` 面板只作审计 | 未开开关却出现 `RFQ pair sent` 或报价日志里非预期 `ReqQuoteInsert`（立即查 `quoting_mode`/`enable_rfq_response`） |
+| RFQ 回应义务（灰度开启后） | UI `RFQ` 面板：`回应率`/`按时率` 符合灰度目标，`超时(expired)`/`被拒(rejected)`/`拦截(blocked)` 无异常突增，`RFQ活跃` 与 `continuousPairs` 合理；`om_quote` 日志偶发正常覆盖/回应记录 | `RFQ enqueue failed/dropped` 或 `AEP RFQ queue full`（队列超 4096 溢出丢询价）；`onTimeRate` 持续低于阈值；`BlockedByRisk` 因 `rfq_max_spread`/`rfq_min_qty` 单位配错而批量触发 |
+| RFQ 网关与回声一致性 | 无 `ForQuoteSysID echo mismatch` / `EnquiryNo echo mismatch` 硬错误；CTP MD 会话无 `MD login failed` / `SubscribeForQuoteRsp batch failed` | 任何 `echo mismatch`（先保留真实订单跟踪并核对柜台回报，切勿手工伪造终态）；`OnRtnEnquiry skipped: unknown exchange` 持续出现（合约快照映射未就绪） |
 
 ---
 
@@ -121,15 +124,18 @@ REV=$(git rev-parse --short HEAD)
 rm -rf ~/wt_rel_src ~/build/wt_rel_$REV && mkdir -p ~/wt_rel_src
 git archive HEAD src | tar -x -C ~/wt_rel_src --strip-components=1
 cmake ~/wt_rel_src -B ~/build/wt_rel_$REV -DCMAKE_BUILD_TYPE=Release
-# 注意：WtRunner/WtUftRunner 的 post-build 会复制可选插件，须先构建插件依赖再构建 Runner（或全量默认构建）
-cmake --build ~/build/wt_rel_$REV --target ParserUDP ParserCTP ParserEsunny TraderCTP TraderCTPMini TraderCTPOpt TraderEsunny WtDataStorage WtMsgQue WtRiskMonFact -j6
-cmake --build ~/build/wt_rel_$REV --target WtRunner WtUftRunner WtBtRunner WtOptionCore WtFutuCore WtHftStraFact WtUftCore WtBtCore TestUnits TestUnitsUft -j6
+# 注意：WtRunner/WtUftRunner 的 post-build 会复制可选插件，须先构建完整插件依赖再构建 Runner，
+# 否则报 Error copying file ".../libTraderXTP.so"（2026-12-22/23 多次复现，非代码问题）
+cmake --build ~/build/wt_rel_$REV --target ParserUDP ParserCTP ParserEsunny TraderCTP TraderCTPMini TraderCTPOpt TraderEsunny TraderXTP TraderFemas TraderMocker WtExeFact WtDataStorage WtDataStorageAD WtMsgQue WtRiskMonFact -j6
+TEST_TARGETS=$(grep -oiP 'add_executable\(\Ktest_\w+' ~/wt_rel_src/WtOptionCore/CMakeLists.txt | tr '\n' ' ')
+# 改动 OptionQuoteManager.h / OptionRfqLedger.h / UiSnapshotView.h 等公共头后必须同步重编全部 test_* 再跑（防 ABI 不同步假阳性）
+cmake --build ~/build/wt_rel_$REV --target WtRunner WtUftRunner WtBtRunner WtOptionCore WtFutuCore WtHftStraFact WtUftCore WtBtCore TestUnits TestUnitsUft run_config_validator $TEST_TARGETS -j6
 (cd ~/build/wt_rel_$REV/WtOptionCore && ctest --output-on-failure -j4)   # 须全部通过
 python3 scripts/check_abi_headers.py ~/wt_rel_src/WtOptionCore          # 仅覆盖 WtOptionCore .h 闭包
 # 凡改动 Includes/ITraderApi.h、IHftStraCtx.h、HftStrategyDefs.h、WtCore/TraderAdapter.h：
 # 必须补 nm -DC / vtable 槽位抽查，并同批部署 WtRunner / WtUftRunner 与全部活动 Trader*.so（禁止只换 libWtOptionCore.so）
 
-(cd src/WtOptionCore/ui/optiontrader-ui/frontend && npm run check && npm run build)      # tsc -b + vitest + 协议同步 + 打包
+(cd src/WtOptionCore/ui/optiontrader-ui/frontend && npm ci --offline && npm run check && npm run build)   # tsc -b（非裸 tsc --noEmit）+ vitest + 协议同步 + 打包
 ```
 
 ### 3.2 配置增量合并（严禁用本地模板盲覆盖线上配置）
@@ -230,6 +236,21 @@ $SSH "set -e
 - [ ] `8710` / `8002` 端口 LISTEN，UI 带 token 可打开且快照龄期正常；
 - [ ] 启动后无 `PANIC` / `ERROR` / 段错误。
 
+**原生报价 / RFQ 插件与 SDK 动态库同批核对（涉及 RFQ 或报价接口发布时必查）**：
+
+- **同批文件范围**：本次 RFQ 链路改动了 `ITraderApi.h`（`quoteInsertRfq`）、`IHftStraCtx.h`（`stra_quote_rfq`）、`HftStrategyDefs.h`（`on_rfq`）、`OptionQuoteManager.h`/`OptionRfqLedger.h` 等布局。部署必须**同批替换** `WtRunner`（含静态链接的 `WtCore`）、`hft/libWtOptionCore.so`、`traders/libTraderCTP.so`（以及启用的 `libTraderEsunny.so`/`libTraderCTPOpt.so`），严禁只换 `libWtOptionCore.so`。
+- **SDK 动态库文件名与目录**：
+  - `libTraderCTP.so` 位于 `dist/WtRunnerOption/traders/` 时，同目录必须有 **`thosttraderapi_se.so`**（TD）和 **`thostmduserapi_se.so`**（MD，注意**没有 `lib` 前缀**，MD 询价会话默认按这个名字经 `dlopen` 加载）；
+  - `libTraderEsunny.so` 同目录必须有 **`libdstartradeapi.so`**（有 `lib` 前缀，默认 `esunnymodule` 拼出）；
+  - 检查命令示例：
+    ```bash
+    ls -l dist/WtRunnerOption/traders/{libTraderCTP.so,thosttraderapi_se.so,thostmduserapi_se.so}
+    ldd dist/WtRunnerOption/traders/thostmduserapi_se.so | grep 'not found' && echo "MISSING DEP" || echo "SDK ldd OK"
+    ```
+- **校验器同批**：`dist/monitor/cfg_validator/run_config_validator` 必须与它旁边的 `libWtOptionCore.so` 同批更新（`run_config_validator` 在 `src/WtOptionCore` 构建目录产出，拷贝时连同 `.so` 一起替换）。
+- **旧插件隔离**：远程 `traders/`、`parsers/` 下历史 `.so` 备份/旧插件不要直接散落在活动加载目录（或确认扩展名非 `.so` 不被扫描），备份统一放 `dist/backup/<TAG>/`。
+- 若本次发布**仅做二进制升级而不开启 RFQ**，保持线上 `quoting_mode` / `orderManager` 配置不变，验收时确认 `buy_sell` 下行为与升级前完全一致（4 日回放 `default.golden` 零 diff 是代码侧基线）。
+
 ---
 
 ## 4. 回滚 SOP
@@ -269,6 +290,14 @@ $SSH "set -e
 | `RiskSource risk_limits_ex BREACH: max_loss_per_day` | **告警线**（alarm-only）越限——顶层 `riskLimits.maxLossPerDay` 未配或与止损线脱节 | 核对 §1.3 双风控线表；修改后重启并核对 `Risk limits effective` 日志行（勿只改 `PnlLimit.max_daily_loss`） |
 | `Auto-panic triggered by market risk signal` + `Toxicity <code> adverse_fills=6` | **毒性流保护**（60s 窗口单合约连续 6 笔不利成交，夜盘流动性差/单边行情易触发） | 属正常环境保护，约 300s（`recovery_sec`）自动恢复；**不要立即反复 RESUME**（状态未过期会立即再 Panic）；频繁误触发再评估上调 `panic_adverse_fills` |
 | debug 日志 `iv=-1.0000 / -2.0000 / -3.0000` | **IV 求解哨兵**（`OptionPricer2::computeImpliedValues`）：`-1`=无盘口/远期或期限无效/单边盘口；`-2`=双边盘口但买卖 IV 价差 ≥ `bid_offer_vol_spread_cap`；`-3`=IV 求解抛异常（价格越出无套利边界） | 非垃圾内存；未启用远月（流动性差、宽价差）大量出现属预期；启用月若出现 `-2/-3` 需检查盘口质量与求解输入 |
+| RFQ 全部 `Unsupported`（开启期望不符） | ① `orderManager.option.enable_rfq_response` 未开或不在 `orderManager.option`（只配在 `future` 无效）；② 对应 OQM `quoting_mode` 非 `quote` 被 Loader 强制关；③ 合约无对应 OQM（`contract not managed by OQM`）；④ 网关 `quoteInsertRfq` 同步返回非 0（询价号超 20 字符/通道未就绪在 `TraderAdapter` 前被拦） | 看 reason 字符串区分四种原因；核对 `Effective OQM cfg` 日志里 `option`/`future` 的 `quoting_mode`；检查合约是否在策略 `expiries`/标的管理范围 |
+| RFQ 批量 `BlockedByRateLimit` | `rfq_max_inflight_replaces` 切换中全局并发预算耗尽（`orderManager.option` 下值过小或设置后残留异常） | 这是自动入队即拒终态（区别于每秒限速的留队重试）；核对 `rfq_max_inflight_replaces` 配置值（`0`=不限）与切换耗时；预算在进 `Quoted` 或终态即释放 |
+| RFQ 批量 `Expired` / 留队迟迟不发 | ① 通道未就绪 `m_rfqChannelReady=false`（队列保留直到窗口到期，**不会**误标 `Unsupported`）；② `rfq_max_responses_per_sec` 每秒预算不足留队重试；③ 双边报价风控 `blockBid/blockAsk` 未解除（风控块则直接 `BlockedByRisk`）或目标价无效 | 先查 TD `channelReady` 与报价风控门禁；核对 `rfq_response_window_ms`（ms，非秒）是否被误写成几十毫秒 |
+| RFQ 刚发出又撤掉 / 留场时间不对 | `rfq_min_hold_ms` 内受保护不撤（除风控）；过 `minHold` 后若连续目标偏离（`!same`）撤旧；若目标 `same` 但 `rfq_pair_counts_as_continuous=false` 且 `heldMs > rfq_response_window_ms`（从 pair 发出时刻起算）也撤旧回落 | 核对 `rfq_min_hold_ms`（默认 3000ms）与 `rfq_response_window_ms`（默认 5000ms）的配比及 `rfq_pair_counts_as_continuous` 预期；调整须重启 |
+| CTP DCE/CZCE 收不到询价（SHFE 正常） | 官方规则：DCE/CZCE 走 **MD `SubscribeForQuoteRsp`**，未开 `md_rfq_enabled` 或未订阅该合约；或 `thostmduserapi_se.so` 放错目录/`md_rfq_front` 写成 TD 地址/拼错 `md_rfq_*` 键名被静默忽略 | 按 [`OPTION_CONFIG_GUIDE.md` §5.4](OPTION_CONFIG_GUIDE.md) 跑键名自检脚本；确认 `thostmduserapi_se.so`（无前缀 `lib`）与 `libTraderCTP.so` 同目录；查日志 `[CtpMdRfqSession] MD RFQ session logined` 和 `RFQ subscription pass done` |
+| `RFQ ForQuoteSysID echo mismatch` / `RFQ EnquiryNo echo mismatch`（`LL_ERROR`） | 柜台报价回报中的询价号与发送时记录不一致（柜台映射异常/串号）；CFFEX 已豁免比对（wire 不填） | **不要清状态或强平伪造终态**：代码保持真实订单跟踪、不自动解冻，立即收集前后 `QuoteRef`/`userTag`/`Reference` 日志联系券商核查回报映射 |
+| `[TraderEsunny] OnRtnEnquiry skipped: unknown exchange`（`WARN`） | `DstarApiEnquiryField` 不带交易所字段，`ContractNo` 尚未在合约快照 `m_mapContractExchg` 建立映射 | 确认启动时合约快照（`OnRspContract`）已完成；偶发启动早期几条可接受（不伪造裸码路由），盘中持续出现则查 Esunny 合约表同步 |
+| `AEP RFQ queue full` / UI `Overflow` 状态激增 | AEP `_rfq_queue` 超 4096 丢弃（5s 节流日志）或单合约 RFQ 超 64 条记 `Overflow` | 查是否有异常询价风暴或 worker 被长任务阻塞（同时看 `batchP99` / `mdOverflow`）；立即评估暂停该品种报价保护 |
 
 ---
 
@@ -277,10 +306,14 @@ $SSH "set -e
 UI 命令面板或 CommandBus 支持（详见 UI 手册）：
 
 - `STOP` / `RESUME` / `PANIC`：停报价（保留撤单）/ 恢复 / 熔断；
-- `QMODE,<code>,<on|off|close|auto>`、`QMODEE,<expiry>,<mode>`：单合约 / 单到期月报价模式；
+- `QMODE,<mode>`（全局报价模式，`on/off/close/auto`）、`QMODES,<code>,<mode>`（**单合约**报价模式，如 `QMODES,SHFE.cu2612C100000,off`；旧写法 `QMODE,<code>,...` 是错的，会被判参数个数不足拒绝）、`QMODEE,<expiry>,<mode>`（单到期月报价模式）；
 - `FUTQMODE,<code|ALL>,<on|off>`：期货对冲腿报价开关（`off` 会同步撤销该腿挂单）；
 - `ORDER,<code>,<B|S>,<price>,<qty>`、`CANCEL,<code>`、`CANCELONE,<localid>`：手动下单/撤单；
-- `SETPARAM,<key>,<value>`：热参修改（写入 `hot_params.json` 并记 `param_audit.log`）。
+- `SETPARAM,<key>,<value>`：热参修改（写入 `hot_params.json` 并记 `param_audit.log`；**RFQ `rfq_*` 配置不在热参白名单，`SETPARAM` 修改无效**）；
+- `RFQRESPOND,<rfqKey>`、`RFQIGNORE,<rfqKey>`：人工优先回应 / 忽略单笔询价（`<rfqKey>` 为完整身份键 `交易日|stdCode|rfqId`，含 `|` 分隔符，无逗号）：
+  - `RFQRESPOND`：要求 RFQ 已入账且未终态、`orderManager.option` 已开 RFQ 与 quote 模式、在窗口内、全局切换预算未满；将 OQM 队列中该笔置顶（`prioritizeRfq`），**价格由策略 worker 用当前实时理论价/风控计算，命令不接受外部价格参数**；
+  - `RFQIGNORE`：从待回应队列移除该笔；若对应活跃 RFQ pair 在场则发撤单（等待真实终态，绝不伪造），并记账本 `Manual` 终态与 `AUDIT RFQIGNORE` 日志；
+  - JSON 方式（供直连 `UiBridge` `127.0.0.1:8710` 的脚本使用）：`{"cmd":"rfq_respond","rfqKey":"<完整rfqKey>","cmdSeq":1001}` / `{"cmd":"rfq_ignore","rfqKey":"<完整rfqKey>","cmdSeq":1002}`，桥内转线格式并回 `ack`（直连桥时 `ack.cmdSeq` 等于原 `cmdSeq` 可精确关联）。**若经过浏览器 middleware，middleware 会把 `cmdSeq` 重编为其自身单调序号**（前端按钮因此仍走裸 CSV 并按时间窗提示错误），桥会拒绝 `rfqKey` 含逗号/换行/制表符或长度 `>200` 的请求。
 
 ---
 
@@ -292,3 +325,65 @@ UI 命令面板或 CommandBus 支持（详见 UI 手册）：
 - **风控/标定冻结项**：`risk_prem_opt=1000`、`bail_pgn=0.8`、`Toxicity panic_adverse_fills=6` 维持不动（±20~30 盘中 delta 为设计稳态，勿收紧偏移参数）；
 - **holidays.json**：线上 302 条覆盖至 `20271007`；本地仓库 `dist/common/holidays.json` 与 `src/WtOptionCore/replay/replay_common/holidays.json` 已补齐 2026–2027 共 302 条（2026-12-15）；
 - 若后续开启 `riskLimits.maxStressLoss`：注意压力测试 vega 腿已修正 ×100，需按新量纲重新标定阈值。
+
+---
+
+## 8. RFQ 询价回应与原生报价灰度运维专章（2026-12-23 新增）
+
+### 8.1 生产安全基线与分交易所通道速查
+
+- **默认基线**：策略 `buy_sell`（普通双腿报单）+ `orderManager.option.enable_rfq_response: false`；即便券商把询价推过来，策略也只入 `OptionRfqLedger` 审计并标 `Unsupported`，**不发任何 RFQ 回应单**。`maxLossPerDay=500000` 等风控参数不因开 RFQ 调整。
+- **柜台通道对照（代码已完成部分与外部依赖分开看）**：
+
+| 柜台 / 交易所 | 询价下发通道 | 代码接收实现 | 报价接口与 `ForQuoteSysID`/`EnquiryNo` | 上线前外部确认 |
+|---|---|---|---|---|
+| CTP：SHFE / CFFEX | **TD 免订阅直推** | `TraderCTP::OnRtnForQuoteRsp`（已接入 `onRtnRfq`） | `ReqQuoteInsert`：DCE/CZCE 规则外默认填 `ForQuoteSysID`；**CFFEX 不填**（按时间窗报价认定） | 做市权限账号登录 TD 权限已开通（券商确认） |
+| CTP：DCE / CZCE | **MD `SubscribeForQuoteRsp`** | 独立 `CtpMdRfqSession`（`TraderCTP` 内建，默认关） | 同上，`DCE/CZCE` **必须填** `ForQuoteSysID` | 券商允许做市账号同时开独立第二个 MD 会话订阅询价 |
+| CTP：INE / GFEX | V3.5 官方指南未列 | 默认 `md_rfq_exchanges` 不含二者；TD 收到则 TD 路径也可接 | 默认填 `ForQuoteSysID`（可参数覆盖） | **必须先授权窗口实测/券商书面确认走 TD 还是 MD** |
+| Esunny（各交易所） | **交易接口通知流 `OnRtnEnquiry`**（非行情接口） | `TraderEsunny::OnRtnEnquiry`（已接入 `onRtnRfq`） | `ReqOfferInsertNew` 填字符串 `EnquiryNo`，`ReplaceId=0` | 易盛交易席位报价权限与做市报价权限确认 |
+
+- **CFFEX 特殊规则**：CFFEX 不依据 `ForQuoteSysID` 统计，而按“询价发出后交易所指定时间窗内是否对该合约报价”认定（官方指南举例 1 分钟，具体秒数以交易所现行规则为准）。本代码默认 `rfq_cffex_continuous_covers: true`（有健康活跃连续 pair 满足义务时直接记 `CoveredByContinuous` 不切换 pair）；若券商/交易所确认要求窗口内必须有**新发出的报价动作**，置 `rfq_cffex_continuous_covers: false` 即可逐笔发出 CFFEX 专用报价 pair（wire 上 `ForQuoteSysID` 仍为空）。另注意 CFFEX 期权报价只保证首笔 `OnRtnQuote`，后续状态以子单 `OnRtnOrder` 为准（框架现状一致）。
+
+### 8.2 分阶段灰度 SOP（严格顺序，不得跳步）
+
+> **前置硬条件**：独立测试/灰度账号与授权维护窗口；券商做市报价权限与席位书面确认；完成步骤 A/B 授权 Probe；CFFEX/DCE/CZCE 的窗口秒数、`ForQuoteSysID` 口径、`riskmon` 撤销/报价频率限制已标定。全程保持 `maxLossPerDay=500000` 等既有风控线不动。
+
+1. **阶段 0：只观测审计（当前生产默认形态）**
+   - 保持 `buy_sell` + `enable_rfq_response: false` 不变（但需部署已包含网关接收的发布版本并确认券商实际向该账号推送询价）；
+   - 在交易时段观察 UI `RFQ` 面板：`收到(received)` 是否按预期增长、记录是否全部干净地标为 `Unsupported`（reason `enable_rfq_response=false`）、`direct`（`0`/`66`/`83`）与 `stdCode` 是否全部正确映射到预期交易所合约；
+   - 验收点：连续一个完整交易日**零自动回应单**、无非预期 `Unsupported` 原因（特别是 `contract not managed by OQM` 比例过高说明网关收进了大量非策略管理合约询价，需在网关侧收敛或评估口径）、无 `RFQ enqueue failed/dropped`。
+2. **阶段 1：单品种切连续 `quoting_mode: quote`（先验证连续原生报价本身，不开 RFQ 回应）**
+   - 仅对灰度标的在 `orderManager.option` 配 `quoting_mode: quote`、`max_side_orders: 1`，保持 `enable_rfq_response: false`；确认 `run_config_validator` `errors=0 warnings=0 unknown=0`；
+   - 同批发布后在休市窗口重启；核对 `Effective OQM cfg` 日志 `option: quoting_mode=quote valid=1`、UI `continuousPairs` 与原生报价在场正常、子单撤单/终态/成交归因无异常（CTP 重点观察 DCE 期货 / CFFEX 期权只首笔 `OnRtnQuote` 下子单状态跟踪是否正常；Esunny 重点观察合并 `OnRtnOffer` 与子单去重、成交量不回退）；
+   - 验收通过后再进入阶段 2；若连续原生报价本身存在稳定性问题，立即按 §8.3 回退 `buy_sell`，不得带病开 RFQ。
+3. **阶段 2：小预算开启单标的 RFQ 自动回应**
+   - 在灰度标的所在 OQM 节点及 **`orderManager.option`** 中按 §5.3 配置：首轮建议保守值 `rfq_max_inflight_replaces: 1`、`rfq_max_responses_per_sec: 1`；`rfq_response_window_ms` 取 **P5 实测窗口（且不得小于交易所认定义务窗口要求，默认示例 5000ms 仅作起点）**，`rfq_min_hold_ms` 设为满足交易所最小留存认定的时长（且 Loader 强制 `< rfq_response_window_ms`，不足会被收敛）；
+   - 按交易所设 `rfq_max_spread`（**先换算为价格绝对单位**：`跳数 × tick_size`，例如 CFFEX 10 跳×0.2 点=`2.0`）和 `rfq_min_qty`（每腿手数）；若开 CFFEX 且已确认窗口内新报价口径，按需设 `rfq_cffex_continuous_covers`；
+   - CTP 若含 DCE/CZCE：在 `tdtraders.yaml` 对应 `TraderCTP` 条目加网关配置（**范围收敛到策略管理合约**）：
+     ```yaml
+     # dist/WtRunnerOption/tdtraders.yaml -> traders: 下对应 module: TraderCTP 条目内追加（示例）
+     md_rfq_enabled: true                 # YAML 原生布尔，不加引号
+     md_rfq_front: "tcp://<MD前置IP>:<端口>"  # MD 前置地址（字符串），非 TD 地址
+     md_rfq_exchanges: "DCE,CZCE"         # 字符串！不是数组
+     md_rfq_instruments: ["<原生合约代码1>", "<原生合约代码2>"]  # 可选；非空时优先于按交易所枚举，精确收敛范围
+     # 若不写 md_rfq_instruments，建议至少写品种白名单收敛：
+     # md_rfq_products: "m,c"
+     # 可选覆盖默认值（一般无需改）：
+     # md_rfq_batch_size: 1000            # 合约条数/批 [1,2000]
+     # md_rfq_batch_interval_ms: 1000     # 毫秒，批间间隔
+     # md_rfq_periodic_sec: 300           # 秒！周期重订阅秒数，<=0 关闭
+     ```
+     保存后运行 §5.4 自检脚本确认 `unknown_keys=[]`，确认 `thostmduserapi_se.so` 与 `libTraderCTP.so` 同目录，`tdtraders.yaml` 通过重复键检查。
+   - 休市重启后验收：`[CtpMdRfqSession] MD RFQ session logined` → `RFQ subscription pass done: N instruments`（核对 `N` 与预期管理合约数一致！如果 `N` 远大于预期说明漏配 `md_rfq_instruments`/`md_rfq_products` 导致全所枚举）；盘中观察首笔 RFQ：状态从 `Queued` → `Quoted`（发出后 `minHold` 内不撤）、`bidLocalId/askLocalId` 与 OQM 挂单一致、账本预算占用回落（后续新 RFQ 能继续进入切换）、`responseRate`/`onTimeRate` 合理、零 `echo mismatch`。
+4. **阶段 3：逐步放量**
+   - 只有在小预算连续多日稳定、回报无丢终态（遵守既有保守冻结原则，不自动查询/解冻/合成终态）、交易所义务完成率达标后，才逐步放宽 `rfq_max_inflight_replaces` / `rfq_max_responses_per_sec` 与品种范围。
+
+### 8.3 回退与应急 SOP（重要：配置键非热参！）
+
+- **`rfq_*` 与 `quoting_mode` 都不是 `SETPARAM` 热参**，`hot_params.json` 也不会存它们。盘中仅修改磁盘上的 `config.yaml` **不会立即生效**：
+  - **盘中立即止血（无需重启进程）**：用命令面板 `PANIC`（熔断全撤停报，风险最小）或 `STOP`（停报价）/`QMODES,<code>,off`（单合约停报价）暂停相关合约报价；对单笔不想要系统回应的询价可在 RFQ 面板点“忽略”（或 `RFQIGNORE,<rfqKey>`，停止该 `rfqKey` 自动回应并撤其在场 RFQ pair）。通道异常时若出现 `CancelStuck`，按保守冻结原则处理，不要反复强撤或伪造终态。
+  - **休市 / 维护窗口永久回退配置**：
+    1. 若只退回“不开 RFQ 但保留连续原生 quote”：将 `orderManager.option.enable_rfq_response`（及 `future` 同名键）改为 `false`，休市重启进程生效；
+    2. 若连连续原生报价也回退：将 `quoting_mode` 改回 `"buy_sell"`（Loader 会自动把 `enable_rfq_response` 强制 `false` 并 WARN），同时把 `tdtraders.yaml` 里 `md_rfq_enabled` 改回 `false`（避免关闭策略后仍维持无用途的 MD 订阅会话）；
+    3. 若是二进制整体回滚：严格按 **§4 回滚 SOP** 整套回滚同批 `WtRunner` + `libWtOptionCore.so` + `libTraderCTP.so`（+ `libTraderEsunny.so`）等文件并重启，禁止只回滚其中一个 `.so` 造成 vtable/ABI 混配；
+    4. 回滚前核对持仓、未成交挂单与 PnL 快照交叉校验（`generated/pnl_checkpoint_<tdate>.json` / `journals/` 含故障期间真实成交，回滚二进制不回滚成交）。

@@ -63,8 +63,10 @@ UDP 组播分发、快照+增量合成、K线合成器；落盘为 wt 数据文�
 
 ## 五、网关（Parser*/Trader* 对）
 
-CTP 系（ParserCTP*/TraderCTP*）、CTP Mini、飞鼠等；命名规律：
+CTP 系（ParserCTP*/TraderCTP*）、CTP Mini、飞鼠、易盛（ParserEsunny/TraderEsunny）等；命名规律：
 `Parser*`=行情接入，`Trader*`=交易通道，各自实现框架标准接口后即插即用。
+
+- **原生报价与询价回应（RFQ，代码已入 `master`、默认关闭）**：`TraderCTP` 与 `TraderEsunny` 支持原生双边报价（`quoteInsert`/`quoteInsertRfq`）及询价回调（CTP：SHFE/CFFEX TD 免订阅 `OnRtnForQuoteRsp`，DCE/CZCE 可选独立 MD 会话 `CtpMdRfqSession` 订阅；Esunny：交易通知流 `OnRtnEnquiry`）。策略侧默认 `buy_sell` 且 `enable_rfq_response=false`（仅 `quoting_mode: quote` 可开启自动回应；CFFEX 不填 `ForQuoteSysID`、DCE/CZCE 必填）。参数单位与网关配置见 [`docs/OPTION_CONFIG_GUIDE.md`](docs/OPTION_CONFIG_GUIDE.md) §5.3–5.4。
 
 ## 六、运行器与工具
 
@@ -101,6 +103,7 @@ CTP 系（ParserCTP*/TraderCTP*）、CTP Mini、飞鼠等；命名规律：
 | **部署运维手册** | [`docs/FUTU_OPS_MANUAL.md`](docs/FUTU_OPS_MANUAL.md) | [`docs/OPTION_OPS_MANUAL.md`](docs/OPTION_OPS_MANUAL.md) | [`docs/DEPLOY.md`](docs/DEPLOY.md)（通用编译安装） |
 
 - 完整文档索引见 [`docs/README.md`](docs/README.md)。
+- **原生报价 / RFQ 专项设计（期权）**：[`src/WtOptionCore/analysis/native-quote-and-rfq-fullchain-design-2026-12-21.md`](src/WtOptionCore/analysis/native-quote-and-rfq-fullchain-design-2026-12-21.md)（v6.3 §0.7 官方 SDK 勘误）；全链路终审与历次修复记录见 [`src/WtOptionCore/analysis/rfq-response-comprehensive-review-final-2026-12-22.md`](src/WtOptionCore/analysis/rfq-response-comprehensive-review-final-2026-12-22.md)（§8–§10）。
 - **期货运维脚本与应急工具**：统一托管于 [`scripts/deployment/`](scripts/deployment/)（`wt_restart.sh`、
   `channel_watchdog.sh`、`wt_runner_start.sh`、`read_position_membin.py`、`sync_ops_scripts.sh`、
   `esunny_cleanup/` 应急清场工具）。修改运维脚本先改仓库，再执行 `sync_ops_scripts.sh` 同步到线上。

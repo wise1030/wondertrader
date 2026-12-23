@@ -7,11 +7,15 @@
 - [`ARCHITECTURE.md`](ARCHITECTURE.md)：WonderTrader 整体架构与模块划分
 - [`DEPLOY.md`](DEPLOY.md)：通用编译、安装与部署指南
 
-## WtOptionCore 期权做市引擎（当前生产版本：2026-12-13）
+## WtOptionCore 期权做市引擎（生产基线见运维手册 §7；文档含原生报价 / RFQ v6.3 代码口径，2026-12-23 更新）
 
-- [`../src/WtOptionCore/README.md`](../src/WtOptionCore/README.md)：引擎详细说明（架构、核心模块、IV 定价链路、线程模型、性能模型、回放验证、构建测试）
-- [`OPTION_CONFIG_GUIDE.md`](OPTION_CONFIG_GUIDE.md)：**策略配置说明文档**（加载链路、校验门禁、全键参考、死键黑名单、热参覆盖规则、三类场景示例、Batch A/B 灰度开关）
-- [`OPTION_OPS_MANUAL.md`](OPTION_OPS_MANUAL.md)：**项目运维手册**（生产拓扑、crontab、日常巡检、标准发布 SOP、回滚 SOP、常见故障处置、线上状态备忘）
+> 原生报价与 RFQ 相关代码已合并 `master`，**默认关闭（`buy_sell` + `enable_rfq_response=false` + `md_rfq_enabled=false`）**；线上实际运行版本以发布记录与线上配置为准，不要把文档更新等同于已上线开启。
+
+- [`../src/WtOptionCore/README.md`](../src/WtOptionCore/README.md)：**引擎项目详细说明**（架构、核心模块、IV 定价链路、线程模型与 AEP 队列配额/RFQ 独立队列、原生报价与 RFQ 链路与参数要点、性能模型、回放验证、构建测试）
+- [`OPTION_CONFIG_GUIDE.md`](OPTION_CONFIG_GUIDE.md)：**策略与网关参数说明文档**（加载链路、校验门禁与校验范围盲区、全键参考与默认值、`orderManager` 报价真值表、**§5.3 RFQ 参数量纲/作用域真源/边界收敛、§5.4 CTP/Esunny 网关 RFQ 参数与自检脚本**、死键黑名单、热参覆盖规则、三类场景示例、Batch A/B 灰度开关）
+- [`OPTION_OPS_MANUAL.md`](OPTION_OPS_MANUAL.md)：**项目部署运维手册**（生产拓扑、crontab、日常巡检含 RFQ 指标、标准发布 SOP 含插件同批与 SDK `.so` 目录核对、回滚 SOP、常见故障处置含 RFQ 专项、人工 `RFQRESPOND/RFQIGNORE` 命令、**§8 RFQ 灰度启用与回退 SOP**、历史线上状态备忘）
+- [`../src/WtOptionCore/analysis/native-quote-and-rfq-fullchain-design-2026-12-21.md`](../src/WtOptionCore/analysis/native-quote-and-rfq-fullchain-design-2026-12-21.md)：原生报价与 RFQ 全链路设计文档（最新权威口径见 **v6.3 §0.7**：CTP 按交易所 TD/MD 分流、`ForQuoteSysID` 分交易所填写、CFFEX 窗口认定、Esunny `OnRtnEnquiry` 机制）
+- [`../src/WtOptionCore/analysis/rfq-response-comprehensive-review-final-2026-12-22.md`](../src/WtOptionCore/analysis/rfq-response-comprehensive-review-final-2026-12-22.md)：RFQ 最终复核报告及历次修复落实记录（§8 P4.1、§9 v6.3、§10 终审二次复核 AEP 防饿死/双源表重置修复）
 - [`../src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md`](../src/WtOptionCore/ui/optiontrader-ui/docs/USER-MANUAL.md)：监控 UI 操作手册
 - [`../src/WtOptionCore/ui/optiontrader-ui/README.md`](../src/WtOptionCore/ui/optiontrader-ui/README.md)：UI 中间件与前端开发说明
 - `../src/WtOptionCore/analysis/`：源码审计、专项复核、回放归因与生产上线验收记录

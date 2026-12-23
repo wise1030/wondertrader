@@ -44,12 +44,12 @@ ssh -N -o ServerAliveInterval=30 -L 8002:127.0.0.1:8002 ubuntu@129.211.5.54
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│ 状态横幅（交易状态色块/灯/session倒计时/快照龄期）            │
+│ 状态横幅（交易状态色块/RFQ待回应灯/session倒计时/快照龄期）    │
 │ 希腊条 + PnL 条（组合希腊值 / 当前/已实现/成交额）              │
 │ 健康卡（连接/批延迟/AEP计数/drop计数/TPS/报单统计）           │
 │ 到期选择(F1–F8) │ 到期摘要(fwd/atmVol/books/fit) │ 对冲腿     │
 ├────────────────────────────────────────────────────────────┤
-│ [Grid] [Trades] [Analysis]                                  │
+│ [Grid] [Trades] [Analysis] [RFQ]（RFQ 有待办时带红色角标）    │
 ├────────────────────────────────────────────────────────────┤
 │ 命令面板（Refresh/STOP/RESUME/PANIC/qmode/Hot params/日志）   │
 └────────────────────────────────────────────────────────────┘
@@ -70,6 +70,7 @@ ssh -N -o ServerAliveInterval=30 -L 8002:127.0.0.1:8002 ubuntu@129.211.5.54
 | (reason) | 进入该状态的原因（如 `session_stop`、`hotcmd_stop`） |
 | channel 灯 | 交易通道（TD）就绪状态 |
 | underlying 灯 | 标的行情有效（收到有效 tick） |
+| `RFQ 待回应` 灯 / 按钮 | 无待办显示绿灯 + `RFQ 待回应: 0`；有待回应显示黄灯按钮；任一待回应满足紧急条件（`remainMs < 1000ms` 或 `waitMs > rfq_warn_ms`）时变红色闪烁按钮并显示 `⚠紧急数`，**点击可直达 RFQ 页**。有待回应期间按品种播放提示音（`sound.rfq` 每品种 5s 节流、浏览器标签页隐藏时静音） |
 | PANICKED 徽标 | 风控熔断中 |
 | session stop in m:ss | 距本节收盘撤单线的倒计时（无本节时隐藏） |
 | 右侧 age | 快照龄期（middleware 注入）；**>3s 变红** 意味着数据链路异常 |
@@ -219,6 +220,12 @@ ack / 错误 / 快照 / fills / 拒绝 等事件倒序滚动显示（保留 200 
 | `{"cmd":"cancel_all"}` | `CANCELALL` | 全撤活单 |
 | `{"cmd":"set_param","key":...,"value":...}` | `SETPARAM,<key>,<value>` | 热参白名单 + 范围/收窄校验（支持 `key:YYYYMM` 分月参数） |
 | `{"cmd":"reset_param","key":...}` | `PARAMRESET,<key>` | 删除单个热参覆盖 |
+| `{"cmd":"rfq_respond","rfqKey":"...","cmdSeq":N}` | `RFQRESPOND,<rfqKey>` | 人工优先回应询价（策略实时定价，拒绝传价）；含 `cmdSeq` 时走 JSON 精确 ack 关联（注意浏览器 middleware 会重编 `cmdSeq`，见表下说明） |
+| `{"cmd":"rfq_ignore","rfqKey":"...","cmdSeq":N}` | `RFQIGNORE,<rfqKey>` | 人工忽略询价（停止该笔自动回应，在场则撤 pair 并记审计） |
+
+**RFQ 命令的两点协议细节**：
+- **线格式（裸 CSV）**：`RFQRESPOND,<rfqKey>`、`RFQIGNORE,<rfqKey>`。`<rfqKey>` 是完整身份键 `交易日|stdCode|rfqId`（如 `20261222|SHFE.cu2701C70000|FQ001`，`day` 与 `rfqId` 之间用 `|` 连接、无逗号）。前端 RFQ 页按钮目前发送的是**裸 CSV**，因此桥回 ack 的 `cmdSeq` 恒为 `0`，前端无法按序号关联（见下方 §11 的红条提示规则）。
+- **JSON 方式与 `cmdSeq`**：向 `UiBridge`（`127.0.0.1:8710`）直接发送 JSON `{"cmd":"rfq_respond","rfqKey":"...","cmdSeq":1001}` 时，桥内翻译为线格式并回带 `cmdSeq:1001` 的 ack（直连桥脚本可按 `cmdSeq` 精确配对）。桥会拒绝 `rfqKey` 缺失、长度 `>200` 或含 `,`/`\r`/`\n`/`\t` 的请求并回 `ok:false`。若经过浏览器 middleware，middleware 会把带 `cmdSeq` 的浏览器 JSON `cmdSeq` 统一重编为中间件单调序号再发给桥，前端对 ACK 仍只记日志不按浏览器原序号配对（见 §8 首段）。
 
 REST 入口：`POST /api/param`（body `{"key":"...","value":...}`，需 token cookie），由中间件分配 `cmdSeq` 并等待策略 ack（2.5s 超时）。
 
@@ -252,3 +259,61 @@ REST 入口：`POST /api/param`（body `{"key":"...","value":...}`，需 token c
 | 改 max_tps 不生效 | 确认 ack ok；生效于**下一个 TPS 窗口**；`share_domain` 部署走共享内存 |
 | 想临时开放写命令 | 服务器配置 `params.ui.readonly:false` 并重启策略；**验证后立即恢复 true** |
 | 服务进程 | 策略 `WtRunner`（dist/WtRunnerOption）；UI `start_ui.sh [start\|stop]`（~/projects/wondertrader/src/WtOptionCore/ui/optiontrader-ui） |
+
+---
+
+## 11. RFQ 询价回应面板与人工接管说明（2026-12-23 新增）
+
+> 位置：顶部标签页第 4 个 **`RFQ`**（与 `Grid` / `Trades` / `Analysis` 并列；各 Tab 常驻挂载仅隐藏切换，切走再切回不会清空表格状态）。参数配置、量纲与单位见 [`docs/OPTION_CONFIG_GUIDE.md` §5.3](../../../../../docs/OPTION_CONFIG_GUIDE.md)，灰度与回退 SOP 见 [`docs/OPTION_OPS_MANUAL.md` §8](../../../../../docs/OPTION_OPS_MANUAL.md)。
+
+### 11.1 顶部义务摘要 chips（全部直接来自后端快照 `rfqObligation`）
+
+| chip | 字段 | 量纲/含义 |
+|---|---|---|
+| `待回应 N (紧急 M)` | 前端按快照 `rfqs` 过滤 `isRfqPending`（`Received`/`Queued`/`Sending`） | 待回应条数 `N`；其中 `remainMs < 1000ms` 或 `waitMs > rfq_warn_ms` 的为紧急数 `M`（`M>0` 时红底闪烁，`M=0` 黄底）。未开启自动回应时后端直接把新询价置 `Unsupported` 终态，不显示为待回应 |
+| `收到` | `received`（当日 `receivedTotal`） | 当日已入账的新询价总笔数（整数笔，跨交易日清零；含因未开开关/非管理合约而标 `Unsupported` 的记录） |
+| `已回应` | `answered`（当日 `sentTotal`） | 当日实际发出回应的笔数（含 CFFEX `CoveredByContinuous` 连续覆盖笔数；同一笔只计首次，重复状态迁移不重复计数） |
+| `按时` | `onTime`（当日 `onTimeTotal`） | 其中在窗口内发出（`sentMs - recvMs <= rfq_response_window_ms`）的笔数 |
+| `回应率` | `responseRate` | `answered / received`（百分比显示，`received=0` 时为 null 显示 `-` 兜底） |
+| `按时率` | `onTimeRate` | `onTime / received`（百分比显示） |
+| `超时` | `expired` | 窗口到期未发出的笔数（红色警示条件：`>0`） |
+| `被拒` | `rejected` | 拒绝类笔数（`Rejected` + `Unsupported`；红色警示条件：`>0`） |
+| `拦截` | `blocked` | 风控/限流/溢出拦截笔数（`BlockedByRisk` + `BlockedByRateLimit` + `Overflow`；`Manual` 忽略不计入此项） |
+| `p50` / `p95` | `p50Ms` / `p95Ms` | 已发出回应（`sentMs > 0`）延迟 `sentMs - recvMs` 的 P50 / P95 分位数，单位 **ms**（无已发出记录显示 `-`） |
+| `连续报价` | `continuousPairs` | 当前持有连续报价 pair 的 OQM 个数（去重统计在场 OQM） |
+| `RFQ活跃` | `rfqActivePairs` | 当前有活跃 RFQ pair（`hasActiveRfqPair()`）的 OQM 个数 |
+| 右侧 `(readonly — 人工命令已禁用)` | `readonly` | 策略配置 `ui.readonly=true` 时显示，回应/忽略按钮同时禁用 |
+
+> **关于 CFFEX `CoveredByContinuous` 的指标呈现**：CFFEX 由连续覆盖结清时也会记 `sentMs` 并计入 `已回应(answered)` 与 `按时(onTime)`（因为它完成了交易所回应义务，而非发了一笔新 pair），行状态显示绿色 `CoveredByContinuous`，原因列写明 `covered by live continuous quote (CFFEX window rule)`。
+
+### 11.2 逐笔表格列含义（最多展示后端快照给出的 200 条，非终态优先、再按接收时间倒序）
+
+| 列 | 内容 | 高亮 / 提示 |
+|---|---|---|
+| `合约` | `stdCode`（如 `SHFE.cu2701C70000`） | 等宽字体 |
+| `询价号` | `rfqId`（柜台原始询价号字符串） | 鼠标悬停显示完整 `rfqKey` 与接收时间（本地时区 `HH:MM:SS`） |
+| `方向` | `direct` 映射：`0`→`双边`（蓝字），`66('B')`→`买`（绿字），`83('S')`→`卖`（红字），其它未知值兜底显示 `双边` | CTP 询价无方向字段恒为 `0`；Esunny `'N'`/`未知` 归一化为 `0`。当前仅展示/审计，不改双边报价性质 |
+| `状态` | `rfqStateName(state)` 字符串 | 颜色见 §11.3，悬停显示 `reason` 或状态名 |
+| `已等待ms` | `waitMs`（ms） | 超过 **`rfq_warn_ms`**（后端 `rfqObligation.warnMs` 下发，默认 2000ms）红色加粗（表头悬停显示当前阈值） |
+| `剩余ms` | `remainMs = rfq_response_window_ms - waitMs`（ms） | `<1000` 变红加粗并浅红底（已超窗口时为负值） |
+| `买 价×量` / `卖 价×量` | 回应价量（尚未出单时字段为 `0`/`null`，统一显示 `-`） | 行内 hover 提示 `bidLocalId`/`askLocalId` |
+| `reason` | 最近一次状态迁移原因 | 列宽截断，完整内容悬停查看 |
+| `操作` | 仅待回应（`isRfqPending`：`Received`/`Queued`/`Sending`）显示 `回应` / `忽略` 两个按钮 | `readonly` 或未连接时禁用；其余状态（含 `Quoted` 留场中）不显示按钮 |
+
+### 11.3 状态徽标配色速查（`rfqStateClass`）
+
+| 颜色 | 状态 |
+|---|---|
+| 绿色 `bg-green-600`（已回应/成交/窗口覆盖） | `Quoted`（回应 pair 已发在场）、`Acked`（预留，生产不主动发射）、`Filled`（含成交且 pair 终态）、**`CoveredByContinuous`**（CFFEX 由在场连续报价覆盖结清，属终态） |
+| 黄色 `bg-yellow-400`（待回应队列中） | `Received`、`Queued`、`Sending`（`Sending` 表示人工优先入队待发送，仍是非终态待回应） |
+| 红色 `bg-red-600`（失败/未达成终态） | `Expired`（超窗口未发出）、`Rejected`（被拒/OQM 入队拒绝）、`Unsupported`（模式/开关/合约/网关不支持）、`BlockedByRisk`（风控或价差/最小量义务拦截）、`BlockedByRateLimit`（切换中全局并发预算耗尽）、`Overflow`（单合约队列超 64 溢出） |
+| 灰色（取消/人工） | `Canceled`（浅灰 `bg-gray-400`：撤单终态/重置清空）、`Manual`（深灰 `bg-gray-500`：人工忽略） |
+
+### 11.4 `回应` / `忽略` 按钮的前端行为与限制
+
+1. **不弹价格框、绝不传价**：点击 `回应` 弹出 `window.confirm` 二次确认框（文案明确提示“The strategy worker prices from live theo/risk — the browser never sends a price”）；确认后发送 `RFQRESPOND,<完整rfqKey>`。点击 `忽略` 同理发送 `RFQIGNORE,<完整rfqKey>`。策略端 `handleRfqCommand` 用 OQM 当前理论价与风控生成价量。
+2. **前置条件与拒绝场景**：桥未连接或 readonly 时按钮禁用（若被强制触发也只弹本地提示、不发送）。后端接受 `RFQRESPOND` 前会校验：策略 `orderManager.option` 开启 RFQ 且 quote 模式、账本存在该 `rfqKey` 且**非终态**、未处于 `Quoted`/`Acked`/`Sending`、未超过 `rfq_response_window_ms`、全局切换预算 `rfq_max_inflight_replaces` 未满、且该笔仍在 OQM 待回应队列（可 `prioritizeRfq` 置顶）。不满足时在 ack 中回错误原因（如 `rfq expired`、`global RFQ inflight budget exhausted`、`rfq not in pending queue` 等）。
+3. **失败提示红条的精确规则**（因按钮走裸 CSV，`ack.cmdSeq=0` 无法精确配对）：
+   - 前端记录发送时间 `at`，消费全局 `lastAckError` 时只接受 `lastAckError.ms` 落在 `[at - 500ms, at + 10000ms]` 时间窗内的报错；
+   - 匹配上则在面板上方显示红底错误条 `RFQRESPOND/RFQIGNORE <rfqId> failed — <ack.err>`，**8 秒后自动消失**，并在发送成功提交浏览器命令时发一条本地 toast（注意 toast 表示命令已交给 WS 发出，不代表策略一定执行成功，需结合 ack 红条/状态变化确认）。
+4. **账本只保留近 200 条 UI 展示**：出现大量历史 RFQ 时，较早的非活跃终态记录可能被 200 条展示上限截断（不影响账本当日累计指标 `received`/`answered` 等）；完整逐笔历史应以策略审计日志与柜台回报为准。
