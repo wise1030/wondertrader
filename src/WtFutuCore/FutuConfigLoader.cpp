@@ -159,7 +159,6 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
     {
         _config.coordinator_config = readString(cfg, "coordinatorConfig", "");
         _config.spread_arbitrage_config = readString(cfg, "spreadArbitrageConfig", "");
-        _config.hotparams_file = readString(cfg, "hotparamsFile", "hotparams.yaml");
     }
 
     // 读取合约列表
@@ -508,22 +507,41 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
             _config.monitor.enabled = readBool(cfgMon, "enabled", false);
             _config.monitor.flush_interval_ms = readUInt32(cfgMon, "flushIntervalMs", 1000);
         }
+    }
 
     //------------------------------------------------------------
-    // FutuUiBridge (FutuConsole 只读实时 UI 桥) — 默认关, 回测强制关
+    // FutuUiBridge (FutuConsole 桥) — 默认关, 回测强制关
     //------------------------------------------------------------
     {
+        _config.ui.enabled = true; // 默认开启监控桥（回测强制关）；显式 ui.enabled:false 才关单策略桥
+        _config.ui.port = 0;       // 未显式配置 ui.port 时默认 0 = OS 分配空闲回环端口（多品种不撞端口）
         WTSVariant* cfgUi = cfg->get("ui");
         if (cfgUi) {
-            _config.ui.enabled = readBool(cfgUi, "enabled", false);
-            uint32_t p = readUInt32(cfgUi, "port", 8721);
-            _config.ui.port = static_cast<uint16_t>(p <= 65535 ? p : 8721);
+
+            _config.ui.enabled = readBool(cfgUi, "enabled", true);
+            uint32_t p = readUInt32(cfgUi, "port", 0);
+            _config.ui.port = static_cast<uint16_t>(p <= 65535 ? p : 0);
             _config.ui.interval_ms = readUInt32(cfgUi, "intervalMs", 1000);
             if (_config.ui.interval_ms < 500) _config.ui.interval_ms = 500;
             if (_config.ui.interval_ms > 5000) _config.ui.interval_ms = 5000;
             _config.ui.token = FutuConfig::readString(cfgUi, "token", "");
         }
     }
+
+    //------------------------------------------------------------
+    // 热参内核配置 (params.hotparam)：controlEnabled / restorePersisted / allowRiskHotUpdate / stateDir / controlToken
+    //------------------------------------------------------------
+    {
+        WTSVariant* cfgHp = cfg->get("hotparam");
+        if (cfgHp) {
+            _config.hotparam.controlEnabled = readBool(cfgHp, "controlEnabled", false);
+            _config.hotparam.restorePersisted = readBool(cfgHp, "restorePersisted", true);
+            _config.hotparam.allowRiskHotUpdate = readBool(cfgHp, "allowRiskHotUpdate", false);
+            _config.hotparam.stateDir = FutuConfig::readString(cfgHp, "stateDir", "generated/param_store");
+            if (_config.hotparam.stateDir.empty())
+            _config.hotparam.stateDir = "generated/param_store";
+            _config.hotparam.controlToken = FutuConfig::readString(cfgHp, "controlToken", "");
+        }
     }
 
     return true;

@@ -1,4 +1,4 @@
-/* FutuConsole P1-Lite 只读前端 — 纯原生 JS，无外部 CDN，1Hz WS + 2s HTTP 兜底 */
+/* FutuConsole 前端（实时监控 + 热参工作台）— 纯原生 JS，无外部 CDN，1Hz WS + 2s HTTP 兜底 */
 (function () {
   "use strict";
 
@@ -81,8 +81,11 @@
       return '<span class="pill">' + linkDot(s.status) + esc(s.label) + " <span style='color:var(--muted)'>" + esc(s.status) + "</span></span>";
     }).join("");
     $("link-badges").innerHTML = badges;
-    if (st.monsvrUrl) {
-      $("monsvr-link").href = st.monsvrUrl;
+    const tag = $("hp-mode-tag");
+    if (tag) {
+      const anyCtrl = (st.strategies || []).some(function (x) { return !!x.param_control; });
+      tag.textContent = anyCtrl ? "热参 UI 可控 (命令通道)" : "热参只读模式 (写开关未开)";
+      tag.className = "tag " + (anyCtrl ? "tag-safe" : "tag-ro");
     }
   }
 
@@ -90,6 +93,12 @@
     const out = [];
     (st.strategies || []).forEach(function (s) {
       const name = s.label;
+      if (s.status === "sid_mismatch" || s.sid_mismatch) {
+        const mm = s.sid_mismatch || {};
+        out.push('<div class="alert-bar red">⛔ ' + esc(name) + " 桥身份不匹配（期望 sid=" + esc(mm.expected || "?") +
+          "，实际桥 sid=" + esc(mm.actual || "?") + "）——已隔离其数据展示并拒绝对它写热参，请立即检查 config.yaml 的 ui.port 是否与其它策略填重/填错。</div>");
+        return;
+      }
       if (s.status !== "connected" || !s.snapshot) {
         out.push('<div class="alert-bar amber">⚠ ' + esc(name) + " 上游桥链路未就绪（状态: " + esc(s.status) +
           "）—— 若进程正在重启属短暂现象；持续未恢复请检查策略日志与 ui.port 配置。页面展示的是最近一次缓存快照。</div>");
@@ -161,19 +170,28 @@
         '</div>' +
       '</div>';
     });
-    $("strategy-cards").innerHTML = cards.join("");
+    const inactiveHtml = (st.inactiveStrategies || []).map(function (x) {
+      return '<div class="scard scard-inactive"><div class="scard-top"><div class="scard-title">' + esc(x.label) +
+        ' <span class="sid">' + esc(x.sid) + '</span></div><span class="phase-pill pill-gray">' + esc(x.reason || "未启用") + '</span></div>' +
+        '<div class="hint" style="font-size:12px;padding:10px 0">该策略在 config.yaml 中存在，但当前未运行或未接入桥（仅作配置态展示，不参与实时告警与热参写入）。</div></div>';
+    });
+    $("strategy-cards").innerHTML = cards.join("") + inactiveHtml.join("");
   }
 
   function renderStrategyFilter(st) {
-    const labels = (st.strategies || []).map(function (s) { return s.label; });
-    const html = ['<button class="fbtn' + (stratFilter === "ALL" ? " active" : "") + '" data-s="ALL">全部</button>']
-      .concat(labels.map(function (l) {
-        return '<button class="fbtn' + (stratFilter === l ? " active" : "") + '" data-s="' + esc(l) + '">' + esc(l) + "</button>";
+    const arr = st.strategies || [];
+    const labels = arr.map(function (s) { return s.label; });
+    if (stratFilter !== "ALL" && labels.indexOf(stratFilter) < 0) stratFilter = "ALL"; // 品种下线后自修正筛选器
+    const html = ['<button class="fbtn' + (stratFilter === "ALL" ? " active" : "") + '" data-s="ALL">全部 (' + arr.length + ')</button>']
+      .concat(arr.map(function (s) {
+        return '<button class="fbtn' + (stratFilter === s.label ? " active" : "") + '" data-s="' + esc(s.label) + '">' + linkDot(s.status) + esc(s.label) + "</button>";
       })).join("");
     $("strategy-filter").innerHTML = html;
 
     const sel = $("evt-strategy-filter");
-    const cur = sel.value || "ALL";
+    let cur = sel.value || "ALL";
+    if (cur !== "ALL" && labels.indexOf(cur) < 0) cur = "ALL";
+    evtLabelFilter = cur;
     sel.innerHTML = '<option value="ALL">全部策略</option>' + labels.map(function (l) {
       return '<option value="' + esc(l) + '"' + (cur === l ? " selected" : "") + ">" + esc(l) + "</option>";
     }).join("");
@@ -226,67 +244,17 @@
     $("contracts-body").innerHTML = rows.length ? rows.join("") : '<tr><td colspan="15" class="empty">无匹配合约快照</td></tr>';
   }
 
-  function validRange(v, lo, hi) {
-    const n = Number(v);
-    return v !== null && v !== undefined && isFinite(n) && n >= lo && n <= hi;
-  }
-
-  function renderCompare(st) {
-    const y = st.yaml || { hotparams: {}, static_config: {} };
-    const rows = [];
-    let latestMtime = 0;
-    (st.strategies || []).forEach(function (s) {
-      if (stratFilter !== "ALL" && s.label !== stratFilter) return;
-      const hp = (y.hotparams || {})[s.label] || {};
-      const sid = s.snapshot ? s.snapshot.sid : null;
-      const stCfg = (y.static_config || {})[sid] || {};
-      const stC = stCfg.contracts || {};
-      if (hp.mtime_ms && hp.mtime_ms > latestMtime) latestMtime = hp.mtime_ms;
-
-      const cs = (s.snapshot && s.snapshot.contracts) ? s.snapshot.contracts : [];
-      if (!cs.length) {
-        // 无快照时也列出 yaml 文件已配 per-合约键供参考
-        Object.keys(hp.per_contract || {}).forEach(function (code) {
-          const pc = hp.per_contract[code];
-          rows.push("<tr><td>" + esc(s.label) + " / " + esc(code) + " (仅yaml)</td><td class='num'>" + fmtNum(pc.base_spread) +
-            "</td><td class='num'>-</td><td class='num'>" + fmtNum(pc.base_qty) + "</td><td class='num'>-</td><td><span class='mark mark-warn'>未连接</span></td></tr>");
-        });
-        return;
-      }
-
-      cs.forEach(function (c) {
-        const pc = (hp.per_contract || {})[c.code] || {};
-        const sc = stC[c.code] || {};
-        // 与 C++ resolveQuotingParams + param_spec 同规则的期望计算
-        let expBs, expBsSrc;
-        if (validRange(pc.base_spread, 0.5, 20)) { expBs = Number(pc.base_spread); expBsSrc = "contract-hotparam"; }
-        else if (validRange(sc.baseSpread, 1e-9, 1e9) && Number(sc.baseSpread) >= 0.5 && Number(sc.baseSpread) <= 20) { expBs = Number(sc.baseSpread); expBsSrc = "contract-config"; }
-        else if (validRange(hp.base_spread, 0.5, 20)) { expBs = Number(hp.base_spread); expBsSrc = "global-hotparam"; }
-        else { expBs = stCfg.baseSpread != null ? Number(stCfg.baseSpread) : null; expBsSrc = "global-config"; }
-
-        let expBq, expBqSrc;
-        if (validRange(pc.base_qty, 1e-6, 100)) { expBq = Number(pc.base_qty); expBqSrc = "contract-hotparam"; }
-        else if (validRange(sc.baseQty, 1e-6, 100)) { expBq = Number(sc.baseQty); expBqSrc = "contract-config"; }
-        else if (validRange(hp.base_qty, 1e-6, 100)) { expBq = Number(hp.base_qty); expBqSrc = "global-hotparam"; }
-        else { expBq = stCfg.baseQty != null ? Number(stCfg.baseQty) : null; expBqSrc = "global-config"; }
-
-        const hasBaseline = expBs !== null && expBq !== null;
-        const bsOk = expBs === null || Math.abs(Number(c.base_spread) - expBs) < 1e-6;
-        const bqOk = expBq === null || Math.abs(Number(c.base_qty) - expBq) < 1e-6;
-        const bothOk = hasBaseline && bsOk && bqOk;
-
-        rows.push("<tr>" +
-          "<td>" + esc(s.label) + " / " + esc(c.code) + "</td>" +
-          "<td class='num" + (bsOk ? "" : " cell-mismatch") + "'>" + fmtNum(expBs) + srcBadge(expBsSrc) + "</td>" +
-          "<td class='num'>" + fmtNum(c.base_spread) + "</td>" +
-          "<td class='num" + (bqOk ? "" : " cell-mismatch") + "'>" + fmtNum(expBq) + srcBadge(expBqSrc) + "</td>" +
-          "<td class='num'>" + fmtNum(c.base_qty) + "</td>" +
-          "<td>" + (!hasBaseline ? '<span class="mark">基准缺失</span>' : (bothOk ? '<span class="mark mark-ok">一致</span>' : '<span class="mark mark-warn">存在偏差</span>')) + "</td>" +
-        "</tr>");
-      });
-    });
-    $("yaml-mtime").textContent = latestMtime ? ("yaml 文件 mtime: " + hhmmss(latestMtime) + " (5s 刷新只读缓存)") : "读取 yaml 中...";
-    $("compare-body").innerHTML = rows.length ? rows.join("") : '<tr><td colspan="6" class="empty">暂无合约</td></tr>';
+  function renderWatchdogAlerts(st) {
+    const items = (st.watchdogAlerts || []).slice().reverse();
+    $("wd-count").textContent = items.length ? ("最近 " + Math.min(items.length, 30) + " 条 / 共缓存 " + items.length + " 条") : "";
+    const now = Date.now();
+    const recent = items.filter(function (x) { return x.ts && now - x.ts < 10 * 60 * 1000; });
+    $("wd-top-alert").innerHTML = recent.length
+      ? '<div class="alert-bar amber" style="margin:8px 14px 0">⚠ 最近 10 分钟内有 ' + recent.length + ' 条巡检看门狗告警，最新：' + esc(recent[0].message) + '</div>'
+      : "";
+    $("wd-alerts-body").innerHTML = items.length ? items.slice(0, 30).map(function (x) {
+      return "<tr><td>" + esc(hhmmss(x.ts)) + "</td><td style='font-family:var(--mono);font-size:12px'>" + esc(x.message) + "</td></tr>";
+    }).join("") : '<tr><td colspan="2" class="empty">暂无巡检看门狗告警（本机巡检脚本正常时无输出）</td></tr>';
   }
 
   function renderEvents(st) {
@@ -325,8 +293,10 @@
     renderCards(lastState);
     renderStrategyFilter(lastState);
     renderContracts(lastState);
-    renderCompare(lastState);
     renderEvents(lastState);
+    renderWatchdogAlerts(lastState);
+    renderHpHeaderBar();
+    if (activeView === "hotparam") renderHotParamAll(false);
     $("footer-meta").textContent = "最后更新: " + hhmmss(lastState.ts);
   }
 
@@ -402,8 +372,7 @@
     if (lastState) {
       renderStrategyFilter(lastState);
       renderContracts(lastState);
-      renderCompare(lastState);
-    }
+      }
   });
   $("evt-type-filter").addEventListener("change", function (e) {
     evtTypeFilter = e.target.value;
@@ -413,6 +382,900 @@
     evtLabelFilter = e.target.value;
     if (lastState) renderEvents(lastState);
   });
+
+  // ==================== 热参工作台模块 ====================
+  const BAD_NUM = "\u0000BADNUM";
+  let activeView = "monitor";
+  let hpLabel = null;
+  let hpSelectedSid = null;
+  let hpLastFocusFixedAt = 0;
+  let hpLastFocusPcAt = 0;
+  let hpActionBusy = false;
+  let hpFixedDraft = {};   // key -> 用户输入字符串（防 1Hz WS 覆盖正在编辑的内容）
+  let hpPcDraft = {};      // "base_spread.CZCE.MA701" -> 用户输入字符串
+  let hpUnlocked = false;
+  let hpAutoTried = false;
+  let hpAuditItems = [];
+  let hpLastAuditFetch = 0;
+  let hpLastPresetFetch = 0;
+  const hpLagSince = {};
+  let modalResolver = null;
+  let hpModalPreviewOnly = false;
+
+  const HP_GROUP_ORDER = ["报价基础", "报价保护与粘性", "信号权重", "GLFT 波动模型", "敞口软限"];
+
+  function showToast(msg, isErr) {
+    const el = $("hp-toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.className = "hp-toast " + (isErr ? "hp-toast-err" : "hp-toast-ok");
+    el.style.display = "block";
+    clearTimeout(el._timer);
+    el._timer = setTimeout(function () { el.style.display = "none"; }, isErr ? 8000 : 4500);
+  }
+
+  async function hpApi(path, method, body) {
+    const headers = {};
+    const m = method || "GET";
+    if (m !== "GET") {
+      headers["Content-Type"] = "application/json";
+      const tok = $("hp-ctrl-token").value || sessionStorage.getItem("wtfutu_ctrl_tok") || "";
+      if (tok) headers["X-WT-Control-Token"] = tok;
+    }
+    try {
+      const r = await fetch(new URL(path, document.baseURI).toString(), {
+        method: m,
+        credentials: "same-origin",
+        headers: headers,
+        body: body ? JSON.stringify(body) : undefined
+      });
+      let data = null;
+      try { data = await r.json(); } catch (e) {
+        return { ok: false, code: "http_" + r.status, message: "HTTP " + r.status + "（响应非 JSON，检查网络/反代）" };
+      }
+      if (data && data.ok === undefined && data.detail) {
+        return { ok: false, code: "http_" + r.status, message: String(data.detail) };
+      }
+      return data || { ok: false, code: "empty", message: "空响应" };
+    } catch (e) {
+      return { ok: false, code: "net_error", message: "网络请求失败: " + (e && e.message ? e.message : e) };
+    }
+  }
+
+  function hpStrategySid(x) {
+    if (!x) return null;
+    return (x.param_state && x.param_state.sid) || (x.snapshot && x.snapshot.sid) || x.sid || null;
+  }
+
+  function hpTargetRef(x) {
+    return hpStrategySid(x) || x.sid || x.label; // 优先把唯一 sid 传给后端定位，彻底防 label 重排误写
+  }
+
+  function hpSelectedStrategy() {
+    if (!lastState || !lastState.strategies || !lastState.strategies.length) return null;
+    const arr = lastState.strategies;
+    let s = null;
+    if (hpSelectedSid) {
+      s = arr.find(function (x) { return hpStrategySid(x) === hpSelectedSid || x.sid === hpSelectedSid; }) || null;
+    } else if (hpLabel) {
+      s = arr.find(function (x) { return x.label === hpLabel; }) || null;
+    }
+    if (!s) {
+      const hadExplicit = !!(hpSelectedSid || hpLabel);
+      const ma = arr.find(function (x) { return x.label === "MA"; });
+      s = ma || arr[0];
+      hpSelectedSid = hpStrategySid(s);
+      hpLabel = s.label;
+      hpFixedDraft = {}; hpPcDraft = {}; hpAuditItems = [];
+      if (hadExplicit && activeView === "hotparam") {
+        showToast("原选中策略已下线或移除，已切换为 " + s.label + "（" + hpTargetRef(s) + "）", false);
+      }
+    } else {
+      hpLabel = s.label;
+    }
+    return s;
+  }
+
+  function setView(v) {
+    activeView = v;
+    $("view-monitor").style.display = v === "monitor" ? "" : "none";
+    $("view-hotparam").style.display = v === "hotparam" ? "" : "none";
+    $("tab-monitor").className = "fbtn" + (v === "monitor" ? " active" : "");
+    $("tab-hp").className = "fbtn" + (v === "hotparam" ? " active" : "");
+    if (v === "hotparam") {
+      hpAutoTryUnlock();
+      loadAudit(true);
+      loadPresets(true);
+      renderHotParamAll(true);
+    }
+  }
+
+  function hpCtrlToken() {
+    return $("hp-ctrl-token").value || sessionStorage.getItem("wtfutu_ctrl_tok") || "";
+  }
+
+  function hpActor() {
+    const a = ($("hp-actor").value || "").trim();
+    return a || "web";
+  }
+
+  async function tryUnlock(silent) {
+    const tok = hpCtrlToken();
+    if (!tok) {
+      if (!silent) showToast("请先输入写口令再解锁", true);
+      return false;
+    }
+    const res = await hpApi("api/params/verify", "POST", {});
+    if (res && res.ok) {
+      hpUnlocked = true;
+      try { sessionStorage.setItem("wtfutu_ctrl_tok", tok); } catch (e) {}
+      $("hp-unlock-state").textContent = "已解锁 ✓";
+      $("hp-unlock-state").style.color = "var(--green)";
+      if (!silent) showToast("写口令验证通过，热参工作台已解锁", false);
+      return true;
+    }
+    hpUnlocked = false;
+    $("hp-unlock-state").textContent = "解锁失败";
+    $("hp-unlock-state").style.color = "var(--red)";
+    if (!silent) showToast("解锁失败: " + ((res && (res.message || res.detail)) || "口令错误或服务器未配置写口令"), true);
+    return false;
+  }
+
+  function hpAutoTryUnlock() {
+    if (hpAutoTried || hpUnlocked) return;
+    hpAutoTried = true;
+    let saved = "";
+    try { saved = sessionStorage.getItem("wtfutu_ctrl_tok") || ""; } catch (e) {}
+    if (saved) {
+      $("hp-ctrl-token").value = saved;
+      tryUnlock(true);
+    }
+  }
+
+  function renderHpHeaderBar() {
+    // 仅顶栏标签由 renderHeader 更新；避免非热参页做多余 DOM 操作
+  }
+
+  function fmtDiffText(items) {
+    if (!items || !items.length) return "-";
+    const parts = [];
+    for (let i = 0; i < Math.min(items.length, 3); ++i) {
+      const d = items[i];
+      const k = d.key || d.param || "?";
+      parts.push(k + ": " + fmtNum(d.old, 4) + "→" + fmtNum(d.new, 4));
+    }
+    return parts.join("; ") + (items.length > 3 ? " 等 " + items.length + " 项" : "");
+  }
+
+  function actionLabel(a) {
+    const m = {
+      set_params: "设置参数", reset_to_base: "恢复基线", undo_last: "撤销上一批",
+      restore_state: "状态回滚/恢复", init: "启动初始化"
+    };
+    return m[a] || (a || "-");
+  }
+
+  async function loadAudit(force) {
+    const now = Date.now();
+    if (!force && now - hpLastAuditFetch < 5000) return;
+    hpLastAuditFetch = now;
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const ref = hpTargetRef(s);
+    const res = await hpApi("api/params/audit?label=" + encodeURIComponent(ref) + "&limit=50", "GET");
+    // 防切换策略期间返回串台
+    const cur = hpSelectedStrategy();
+    if (!cur || cur.label !== lb) return;
+    if (res && res.ok) {
+      hpAuditItems = res.items || [];
+      renderHpAudit();
+    } else if (force) {
+      $("hp-audit-hint").textContent = "（" + ((res && res.message) || "读取失败") + "）";
+    }
+  }
+
+  function renderHpAudit() {
+    const tbody = $("hp-audit-body");
+    if (!tbody) return;
+    $("hp-audit-hint").textContent = hpAuditItems.length ? ("共显示最近 " + hpAuditItems.length + " 条（来自策略后台落盘 audit.jsonl）") : "（暂无记录）";
+    if (!hpAuditItems.length) {
+      tbody.innerHTML = '<tr><td colspan="8" class="empty">暂无审计记录</td></tr>';
+      return;
+    }
+    tbody.innerHTML = hpAuditItems.map(function (it, idx) {
+      const ver = it.version || 0;
+      const canRb = ver >= 1 && it.action !== "init";
+      return "<tr>" +
+        "<td class='num'>v" + esc(ver) + "</td>" +
+        "<td>" + esc(hhmmss(it.ts)) + "</td>" +
+        "<td>" + esc(actionLabel(it.action)) + "</td>" +
+        "<td>" + esc(it.by || "") + "</td>" +
+        "<td>" + esc(it.actor || "") + "</td>" +
+        "<td title='" + esc(it.reason || "") + "'>" + esc((it.reason || "").slice(0, 40)) + "</td>" +
+        "<td>" + esc(fmtDiffText(it.diff)) + "</td>" +
+        "<td>" + (canRb ? '<button class="fbtn btn-xs" data-rb-ver="' + esc(ver) + '" type="button">恢复到此版本</button>' : '<span class="hint">初始态</span>') + "</td>" +
+      "</tr>";
+    }).join("");
+  }
+
+  async function loadPresets(force) {
+    const now = Date.now();
+    if (!force && now - hpLastPresetFetch < 10000) return;
+    hpLastPresetFetch = now;
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const ref = hpTargetRef(s);
+    const res = await hpApi("api/params/presets?label=" + encodeURIComponent(ref), "GET");
+    const cur = hpSelectedStrategy();
+    if (!cur || cur.label !== lb) return; // 切品种后慢响应不覆盖新策略下拉
+    const sel = $("hp-preset-select");
+    if (!sel) return;
+    const prev = sel.value;
+    if (res && res.ok && Array.isArray(res.items)) {
+      if (!res.items.length) {
+        sel.innerHTML = '<option value="">（presets/ 下暂无 yaml 套参）</option>';
+      } else {
+        sel.innerHTML = res.items.map(function (it) {
+          const tag = it.scope === "common" ? "" : (" [" + it.scope + "]");
+          return '<option value="' + esc(it.name) + '">' + esc(it.name + tag) + "</option>";
+        }).join("");
+        if (prev && res.items.some(function (it) { return it.name === prev; })) sel.value = prev;
+      }
+    }
+  }
+
+  function collectFixedValues() {
+    const s = hpSelectedStrategy();
+    const ps = s && s.param_state;
+    if (!ps) return { values: {}, error: "无 param_state" };
+    const specMap = {};
+    (ps.params || []).forEach(function (it) { specMap[it.key] = it; });
+    const values = {};
+    const keys = Object.keys(hpFixedDraft);
+    for (const k of keys) {
+      const raw = String(hpFixedDraft[k]).trim();
+      if (hpFixedDraft[k] === BAD_NUM) return { values: {}, error: "参数 " + k + " 的数字格式无效或不完整（请重新输入完整数字，或清空该输入框）" };
+      if (raw === "") return { values: {}, error: "参数 " + k + " 输入为空（不想修改请清空输入框）" };
+      const v = Number(raw);
+      if (!isFinite(v)) return { values: {}, error: "参数 " + k + " 不是有效数字: " + raw };
+      const sp = specMap[k];
+      if (sp && (v < sp.lo || v > sp.hi)) {
+        return { values: {}, error: "参数 " + k + "=" + v + " 超出允许范围 [" + sp.lo + ", " + sp.hi + "]" };
+      }
+      values[k] = v;
+    }
+    return { values: values, error: null };
+  }
+
+  function collectAllDraftValues() {
+    const a = collectFixedValues();
+    if (a.error) return a;
+    const values = Object.assign({}, a.values);
+    const s = hpSelectedStrategy();
+    const ps = s && s.param_state;
+    for (const k of Object.keys(hpPcDraft)) {
+      const raw = String(hpPcDraft[k]).trim();
+      if (raw === "") continue; // 合约覆盖留空表示本次不改该字段（清空覆盖请用「清除该合约覆盖」按钮）
+      if (hpPcDraft[k] === BAD_NUM) return { values: {}, error: "合约覆盖参数 " + k + " 的数字格式无效/不完整" };
+      const v = Number(raw);
+      if (!isFinite(v) || v <= 0) return { values: {}, error: "合约覆盖参数 " + k + " 必须是 >0 的有效数字: " + raw };
+      values[k] = v;
+    }
+    return { values: values, error: null };
+  }
+
+  function countDraftDirty() {
+    return Object.keys(hpFixedDraft).length + Object.keys(hpPcDraft).length;
+  }
+
+  function clearDraft() {
+    hpFixedDraft = {};
+    hpPcDraft = {};
+    renderHpTables();
+  }
+
+  function openConfirmModal(opts) {
+    // opts: { title, dryRes, defaultReason, note, allowZeroDiff, sid }
+    if (modalResolver) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      modalResolver = resolve;
+      hpModalPreviewOnly = !!opts.previewOnly;
+      const dry = opts.dryRes || {};
+      $("hp-modal-title").textContent = opts.title || "确认执行热参变更";
+      const verStr = dry.version !== undefined ? ("当前策略版本 v" + dry.version) : "";
+      const diffTotal = (dry.diff_total !== undefined) ? dry.diff_total : ((dry.diff || []).length);
+      $("hp-modal-meta").textContent = (opts.sid ? ("目标 sid: " + opts.sid + " · ") : "") + verStr + " · 变更键数 " + diffTotal + " 项 · 预览于 " + hhmmss(Date.now());
+      const warns = dry.warnings || [];
+      $("hp-modal-warns").innerHTML = warns.map(function (w) {
+        return '<div class="alert-bar amber">⚠ 量纲/交叉复查提示（非硬拒）：' + esc(w) + "</div>";
+      }).join("");
+      $("hp-modal-note").textContent = opts.note || (dry.diff_total === 0 ? "预览结果：与当前状态一致（0 项差异）。" : "");
+
+      const diffArr = dry.diff || [];
+      $("hp-modal-diff-body").innerHTML = diffArr.length ? diffArr.map(function (d) {
+        return "<tr><td style='color:var(--accent)'>" + esc(d.full_key || d.key) + "</td>" +
+          "<td class='num'>" + fmtNum(d.old, 6) + "</td>" +
+          "<td class='num' style='color:var(--green)'>" + fmtNum(d.new, 6) + "</td></tr>";
+      }).join("") : '<tr><td colspan="3" class="empty">无值变化（或 dry-run 未返回逐项 diff）</td></tr>';
+
+      $("hp-modal-actor").value = ($("hp-actor").value || "").trim() || "web";
+      let defR = opts.defaultReason || "";
+      if (!defR) defR = ($("hp-reason").value || "").trim();
+      if (!defR) defR = opts.fallbackReason || "UI 热参工作台调参";
+      $("hp-modal-reason").value = defR;
+      $("hp-modal-reason-err").style.display = "none";
+
+      const okBtn = $("hp-modal-ok");
+      if (hpModalPreviewOnly) {
+        okBtn.disabled = false;
+        okBtn.textContent = "关闭预览（未修改任何参数）";
+      } else {
+        okBtn.disabled = (dry.diff_total === 0 && !opts.allowZeroDiff);
+        if (okBtn.disabled) okBtn.textContent = "无参数变更，无需执行";
+        else okBtn.textContent = "确认执行（原子一批生效）";
+      }
+
+      $("hp-modal-mask").style.display = "flex";
+      setTimeout(function () { $("hp-modal-reason").focus(); }, 50);
+    });
+  }
+
+  function closeModal(val) {
+    $("hp-modal-mask").style.display = "none";
+    const r = modalResolver;
+    modalResolver = null;
+    if (r) r(val);
+  }
+
+  // 通用：dry-run 预览 -> 弹窗确认 old→new 与 reason -> 正式执行
+  async function runWithPreview(opts) {
+    if (hpActionBusy) { showToast("已有预览/确认流程正在进行，请先处理或关闭当前弹窗", true); return; }
+    hpActionBusy = true;
+    try {
+      const selS = hpSelectedStrategy();
+      const targetSid = selS ? (hpStrategySid(selS) || selS.sid || "") : "";
+      // opts: { title, note, defaultReason, fallbackReason, send: async (dryRun, reason, actor) => res, onSuccess }
+      const actor = ($("hp-actor").value || "").trim() || "web";
+      const defaultReason = opts.defaultReason || ($("hp-reason").value || "").trim() || opts.fallbackReason || "UI 调参";
+      const dry = await opts.send(true, defaultReason || "(dry-run)", actor);
+      if (!dry || !dry.ok) {
+        if (dry && (dry.code === "bad_control_token" || dry._httpStatus === 403)) hpUnlocked = false;
+        showToast("预览未通过 [" + ((dry && dry.code) || "?") + "] " + ((dry && (dry.message || dry.detail)) || "失败"), true);
+        return;
+      }
+      const conf = await openConfirmModal({
+        title: opts.title, dryRes: dry, defaultReason: defaultReason, sid: targetSid,
+        note: opts.note, allowZeroDiff: opts.allowZeroDiff
+      });
+      if (!conf) return;
+      const res = await opts.send(false, conf.reason, conf.actor);
+      if (res && res.ok) {
+        if (!opts.keepDraft) { hpFixedDraft = {}; hpPcDraft = {}; }
+        const applyUs = (res.apply_us !== undefined && res.apply_us !== null) ? (" · 锁内耗时 " + Number(res.apply_us).toFixed(1) + "µs") : "";
+        const chgNote = (res.changed === false && !res.dry_run) ? "（值无变化，幂等跳过）" : ("（变更 " + (res.diff_total || 0) + " 项）");
+        showToast("已生效 v" + res.version + chgNote + applyUs, false);
+        if (lastState) renderHotParamAll(true);
+        loadAudit(true);
+        if (opts.onSuccess) opts.onSuccess(res);
+      } else {
+        showToast("执行被拒绝 [" + ((res && res.code) || res && res._httpStatus || "?") + "] " + ((res && (res.message || res.detail)) || "失败"), true);
+        loadAudit(true);
+      }
+  
+    } finally {
+      hpActionBusy = false;
+    }
+  }
+
+  function hpCountOverrides(s) {
+    const ps = s && s.param_state;
+    if (!ps) return -1;
+    let n = 0;
+    (ps.params || []).forEach(function (it) { if (it.overridden) n++; });
+    (ps.per_contract || []).forEach(function (pc) {
+      if ((pc.base_spread || {}).overridden) n++;
+      if ((pc.base_qty || {}).overridden) n++;
+    });
+    return n;
+  }
+
+  function switchHpStrategyObj(target) {
+    if (!target) return;
+    const ns = hpStrategySid(target);
+    const nl = target.label;
+    if (nl === hpLabel && ns === hpSelectedSid) return;
+    hpSelectedSid = ns;
+    hpLabel = nl;
+    hpFixedDraft = {}; hpPcDraft = {}; hpAuditItems = [];
+    renderHotParamAll(true);
+    loadPresets(true);
+  }
+
+  function switchHpLabel(lb) {
+    if (!lastState || !lb) return;
+    const t = (lastState.strategies || []).find(function (x) { return x.label === lb; });
+    if (t) switchHpStrategyObj(t);
+  }
+
+  function renderHpStatusAndUnlock() {
+    const s = hpSelectedStrategy();
+    const bar = $("hp-status-bar");
+    const alerts = $("hp-alerts");
+    if (!s) { bar.innerHTML = '<span class="pill">暂无策略</span>'; return; }
+
+    // 策略选择按钮（动态按当前策略列表生成：品种数不限，附带状态点与覆盖项数）
+    const arrAll = lastState.strategies || [];
+    $("hp-strategy-filter").innerHTML = arrAll.map(function (x) {
+      const ovN = hpCountOverrides(x);
+      const ovBadge = ovN > 0 ? '<span class="ov-mini ov-has">' + ovN + "项覆盖</span>" : '<span class="ov-mini">基线</span>';
+      return '<button class="fbtn hp-lbl-btn' + (s.label === x.label ? " active" : "") + '" data-hp-label="' + esc(x.label) + '" type="button">' +
+        linkDot(x.status) + esc(x.label) + ovBadge + "</button>";
+    }).join("");
+
+    // 多品种总览横条（一眼看全部品种版本/落盘/覆盖规模，点卡片直接切换编辑目标；保持单策略原子批边界）
+    const ovStrip = $("hp-overview-strip");
+    if (ovStrip) {
+      ovStrip.innerHTML = arrAll.map(function (x) {
+        const ps0 = x.param_state;
+        const ovN = hpCountOverrides(x);
+        const verTxt = ps0 ? ("v" + ps0.version + " / 盘 v" + ps0.persisted_version) : ("桥 " + x.status);
+        const ovTxt = ovN < 0 ? "参数状态未就绪" : (ovN === 0 ? "无显式覆盖" : ovN + " 项显式覆盖");
+        const ovCls = ovN > 0 ? "ov-amber" : (ovN === 0 ? "ov-green" : "ov-gray");
+        return '<div class="hp-ov-card' + (x === s ? " selected" : "") + '" data-hp-ov-label="' + esc(x.label) + '">' +
+          '<div class="hp-ov-top"><span class="hp-ov-title">' + linkDot(x.status) + esc(x.label) + '</span><span class="hp-ov-sid">' + esc((x.snapshot && x.snapshot.sid) || (ps0 && ps0.sid) || "") + "</span></div>" +
+          '<div class="hp-ov-meta">' + esc(verTxt) + '</div>' +
+          '<div class="hp-ov-ov ' + ovCls + '">' + esc(ovTxt) + "</div>" +
+        "</div>";
+      }).join("");
+    }
+
+    const ps = s.param_state || null;
+    const pills = [];
+    if (ps) {
+      if (ps.persisted_version >= ps.version) {
+        delete hpLagSince[s.label];
+        pills.push('<span class="pill" style="border-color:rgba(34,197,94,.5)"><span class="dot g"></span>策略 ' + esc(s.label) + ' · 版本 v' + ps.version + ' · 已落盘 v' + ps.persisted_version + '</span>');
+      } else {
+        const now = Date.now();
+        if (!hpLagSince[s.label]) hpLagSince[s.label] = now;
+        const lagMs = now - hpLagSince[s.label];
+        const bad = lagMs > 2000;
+        pills.push('<span class="pill"><span class="dot ' + (bad ? "r" : "a") + '"></span>策略 ' + esc(s.label) + ' · 版本 v' + ps.version +
+          ' / 已落盘 v' + ps.persisted_version + (bad ? ' (落盘滞后 ' + Math.round(lagMs / 1000) + 's 告警!)' : ' (追赶中)') + '</span>');
+      }
+      pills.push('<span class="pill">锁内刷新耗时 last ' + fmtFixed(ps.last_apply_us, 1) + ' µs / max ' + fmtFixed(ps.max_apply_us, 1) + ' µs</span>');
+      pills.push('<span class="pill">can_undo: ' + (ps.can_undo ? "是" : "否") + '</span>');
+      const uBtn = $("hp-btn-undo");
+      if (uBtn) {
+        uBtn.textContent = ps.undo_is_redo ? "Redo 重做（恢复撤回前）" : "Undo 撤销上一批";
+        uBtn.title = ps.undo_is_redo
+          ? "上一批操作是撤销；再次点击将把参数恢复回撤回前的值（单级内存快照翻转）"
+          : "单级内存回退：退回紧邻上一批正式变更；跨重启或更早历史请用下方版本回滚";
+      }
+      pills.push('<span class="pill">策略 controlEnabled: ' + (ps.control_enabled ? "true" : "false") + '</span>');
+    } else {
+      pills.push('<span class="pill"><span class="dot a"></span>尚未收到策略 param_state</span>');
+    }
+    bar.innerHTML = pills.join("");
+
+    const al = [];
+    if (s.status === "sid_mismatch" || s.sid_mismatch) {
+      const mm2 = s.sid_mismatch || {};
+      al.push('<div class="alert-bar red">⛔ 桥身份不匹配（期望 sid=' + esc(mm2.expected || "?") + '，实际=' + esc(mm2.actual || "?") + '）——已隔离显示且后端拒绝对它写热参，请修正 ui.port。</div>');
+    } else if (s.status !== "connected") {
+      al.push('<div class="alert-bar amber">⚠ 策略 ' + esc(s.label) + ' 桥链路状态为 ' + esc(s.status) + '（未连接时写请求不会执行）。</div>');
+    }
+    if (!ps) {
+      al.push('<div class="alert-bar amber">⚠ 未收到策略 param_state：策略可能尚未重启到新热参内核（legacy 模式），本工作台暂不可写。</div>');
+    } else if (!ps.control_enabled) {
+      al.push('<div class="alert-bar amber">⚠ 策略 ' + esc(s.label) + ' 当前 params.hotparam.controlEnabled=false（或未通过桥下发）——本页可查看当前参数，写操作会被策略拒绝。</div>');
+    }
+    if (lastState && lastState.control_configured === false) {
+      al.push('<div class="alert-bar red">⛔ 中间件服务器未配置 WTFUTU_CONTROL_TOKEN，写接口按 fail-closed 拒绝；请运维在 futu_ui.env 配置写口令并重启 futu-ui 中间件。</div>');
+    }
+    alerts.innerHTML = al.join("");
+  }
+
+  function renderHpTables() {
+    const s = hpSelectedStrategy();
+    const ps = s && s.param_state;
+    const fbody = $("hp-params-body");
+    const pbody = $("hp-pc-body");
+    if (!ps) {
+      fbody.innerHTML = '<tr><td colspan="7" class="empty">暂无策略热参状态</td></tr>';
+      pbody.innerHTML = '<tr><td colspan="7" class="empty">暂无合约参数</td></tr>';
+      return;
+    }
+
+    // 用户正在输入框里编辑/聚焦时，不重建 tbody（防 1Hz WS 抢焦点/光标跳动）；未聚焦输入框正常刷新显示
+    const activeEl = document.activeElement;
+    const nowMsR = Date.now();
+    const editingFixed = (activeEl && fbody.contains(activeEl)) || (nowMsR - hpLastFocusFixedAt < 1200);
+    const editingPc = (activeEl && pbody.contains(activeEl)) || (nowMsR - hpLastFocusPcAt < 1200);
+
+    const items = ps.params || [];
+    const specMap = {};
+    items.forEach(function (it) { specMap[it.key] = it; });
+
+    if (!editingFixed) {
+      const groups = [];
+      HP_GROUP_ORDER.forEach(function (g) { groups.push(g); });
+      items.forEach(function (it) {
+        const g = it.group || "其他";
+        if (groups.indexOf(g) < 0) groups.push(g);
+      });
+      const rows = [];
+      groups.forEach(function (g) {
+        const gItems = items.filter(function (it) { return (it.group || "其他") === g; });
+        if (!gItems.length) return;
+        rows.push('<tr class="group-row"><td colspan="7">' + esc(g) + "</td></tr>");
+        gItems.forEach(function (it) {
+          const k = it.key;
+          const inDraft = Object.prototype.hasOwnProperty.call(hpFixedDraft, k);
+          const draftVal = inDraft ? hpFixedDraft[k] : ""; // 留空=不修改，填了=本批提交
+          const numVal = Number(draftVal);
+          const outRange = (draftVal === BAD_NUM) || (draftVal !== "" && (!isFinite(numVal) || numVal < it.lo || numVal > it.hi));
+          const dirty = draftVal !== "";
+          const diffBase = Math.abs(Number(it.value) - Number(it.base)) > 1e-12;
+          let badge = '<span class="mark mark-ok">基线</span>';
+          if (it.overridden) badge = '<span class="mark mark-warn">显式覆盖</span>';
+          else if (diffBase) badge = '<span class="mark">值同基线外</span>';
+
+          const riskLocked = it.risk_tier && !ps.allow_risk;
+          const disabledAttr = riskLocked ? " disabled" : "";
+          const lockBadge = riskLocked ? '<span class="mark mark-warn" title="risk_tier=1 敞口软限；需 allowRiskHotUpdate=true 才可热写">风控锁</span>' : "";
+          const canReset = (it.overridden || diffBase) && !riskLocked;
+          rows.push('<tr class="' + (dirty ? "row-dirty" : "") + '">' +
+            "<td><span style='color:var(--accent)'>" + esc(k) + "</span>" + lockBadge + "</td>" +
+            "<td class='num' style='font-weight:600'>" + fmtNum(it.value, 6) + "</td>" +
+            "<td class='num'>" + fmtNum(it.base, 6) + "</td>" +
+            "<td>" + badge + "</td>" +
+            "<td><input type='number' step='any' placeholder='不修改（当前 " + esc(fmtNum(it.value, 6)) + "）' class='hp-input" + (outRange ? " inp-err" : "") + "' data-hp-fixed='" + esc(k) + "' value='" + esc(draftVal) + "'" + disabledAttr + " /></td>" +
+            "<td class='hint'>" + esc(it.unit || "-") + " · [" + it.lo + ", " + it.hi + "]</td>" +
+            "<td><button class='fbtn btn-xs' data-reset-fixed='" + esc(k) + "' type='button'" + (canReset ? "" : " disabled") + ">恢复基线</button></td>" +
+          "</tr>");
+        });
+      });
+      fbody.innerHTML = rows.join("");
+    }
+
+    if (!editingPc) {
+      const pcs = ps.per_contract || [];
+      pbody.innerHTML = pcs.length ? pcs.map(function (pc) {
+        const code = pc.code;
+        const bs = pc.base_spread || {};
+        const bq = pc.base_qty || {};
+        const kbs = "base_spread." + code;
+        const kbq = "base_qty." + code;
+        const bsDraft = Object.prototype.hasOwnProperty.call(hpPcDraft, kbs) ? hpPcDraft[kbs] : "";
+        const bqDraft = Object.prototype.hasOwnProperty.call(hpPcDraft, kbq) ? hpPcDraft[kbq] : "";
+        const anyOv = bs.overridden || bq.overridden;
+        const dirty = (bsDraft !== "") || (bqDraft !== "");
+        return '<tr class="' + (dirty ? "row-dirty" : "") + '">' +
+          "<td style='color:var(--accent)'>" + esc(code) + "</td>" +
+          "<td class='num'>" + fmtNum(bs.value, 6) + "<div class='hint'>清覆盖回落: " + fmtNum(bs.fallback, 4) + "</div></td>" +
+          "<td><input type='number' step='any' class='hp-input' placeholder='不修改（当前 " + esc(bs.value) + "）' data-hp-pc='" + esc(kbs) + "' value='" + esc(bsDraft) + "' /></td>" +
+          "<td class='num'>" + fmtNum(bq.value, 6) + "<div class='hint'>清覆盖回落: " + fmtNum(bq.fallback, 4) + "</div></td>" +
+          "<td><input type='number' step='any' class='hp-input' placeholder='不修改（当前 " + esc(bq.value) + "）' data-hp-pc='" + esc(kbq) + "' value='" + esc(bqDraft) + "' /></td>" +
+          "<td>" + (anyOv ? '<span class="mark mark-warn">有合约覆盖</span>' : '<span class="mark mark-ok">回落生效</span>') + "</td>" +
+          "<td><button class='fbtn btn-xs' data-reset-pc='" + esc(code) + "' type='button'" + (anyOv ? "" : " disabled") + ">清除该合约覆盖</button></td>" +
+        "</tr>";
+      }).join("") : '<tr><td colspan="7" class="empty">无合约信息</td></tr>';
+    }
+
+    const dirtyN = countDraftDirty();
+    $("hp-dirty-count").textContent = dirtyN > 0 ? ("待提交: " + dirtyN + " 项") : "";
+  }
+
+  function renderHotParamAll(force) {
+    if (!lastState) return;
+    renderHpStatusAndUnlock();
+    renderHpTables();
+    loadPresets(false);
+    if (force) loadAudit(true);
+  }
+
+  // 工作台按钮与事件绑定（全部在初始化时绑定一次，使用事件委托抗 innerHTML 更新）
+  $("tab-monitor").addEventListener("click", function () { setView("monitor"); });
+  $("tab-hp").addEventListener("click", function () { setView("hotparam"); });
+  $("hp-btn-unlock").addEventListener("click", function () { tryUnlock(false); });
+
+  $("hp-actor").addEventListener("input", function () {
+    try { localStorage.setItem("wtfutu_actor", $("hp-actor").value); } catch (e) {}
+  });
+  try {
+    const savedActor = localStorage.getItem("wtfutu_actor");
+    if (savedActor) $("hp-actor").value = savedActor;
+  } catch (e) {}
+
+  $("hp-params-body").addEventListener("focusin", function () { hpLastFocusFixedAt = Date.now(); });
+  $("hp-pc-body").addEventListener("focusin", function () { hpLastFocusPcAt = Date.now(); });
+
+  $("hp-strategy-filter").addEventListener("click", function (e) {
+    const b = e.target.closest("button[data-hp-label]");
+    if (!b || !lastState) return;
+    const t = (lastState.strategies || []).find(function (x) { return x.label === b.getAttribute("data-hp-label"); });
+    if (t) switchHpStrategyObj(t);
+  });
+  $("hp-overview-strip").addEventListener("click", function (e) {
+    const card = e.target.closest("[data-hp-ov-label]");
+    if (!card || !lastState) return;
+    const t = (lastState.strategies || []).find(function (x) { return x.label === card.getAttribute("data-hp-ov-label"); });
+    if (t) switchHpStrategyObj(t);
+  });
+
+  $("hp-params-body").addEventListener("input", function (e) {
+    const inp = e.target;
+    if (!inp || !inp.getAttribute) return;
+    const k = inp.getAttribute("data-hp-fixed");
+    if (!k) return;
+    const badFmt = !!(inp.validity && inp.validity.badInput);
+    if (badFmt) hpFixedDraft[k] = BAD_NUM;
+    else if (inp.value.trim() === "") delete hpFixedDraft[k];
+    else hpFixedDraft[k] = inp.value;
+    const s = hpSelectedStrategy();
+    const ps = s && s.param_state;
+    const it = ps && (ps.params || []).find(function (x) { return x.key === k; });
+    const numV = Number(inp.value);
+    const hasContent = badFmt || inp.value.trim() !== "";
+    const bad = badFmt || (hasContent && (!isFinite(numV) || (it && (numV < it.lo || numV > it.hi))));
+    inp.classList.toggle("inp-err", bad);
+    const tr = inp.closest("tr");
+    if (tr) tr.classList.toggle("row-dirty", hasContent);
+    $("hp-dirty-count").textContent = countDraftDirty() > 0 ? ("待提交: " + countDraftDirty() + " 项") : "";
+  });
+
+  $("hp-pc-body").addEventListener("input", function (e) {
+    const inp = e.target;
+    if (!inp || !inp.getAttribute) return;
+    const k = inp.getAttribute("data-hp-pc");
+    if (!k) return;
+    const badFmt = !!(inp.validity && inp.validity.badInput);
+    if (badFmt) hpPcDraft[k] = BAD_NUM;
+    else if (inp.value.trim() === "") delete hpPcDraft[k];
+    else hpPcDraft[k] = inp.value;
+    inp.classList.toggle("inp-err", badFmt);
+    const tr = inp.closest("tr");
+    if (tr) {
+      const pair = tr.querySelectorAll("[data-hp-pc]");
+      let anyNonEmpty = false;
+      pair.forEach(function (el) { if ((el.validity && el.validity.badInput) || el.value.trim() !== "") anyNonEmpty = true; });
+      tr.classList.toggle("row-dirty", anyNonEmpty);
+    }
+    $("hp-dirty-count").textContent = countDraftDirty() > 0 ? ("待提交: " + countDraftDirty() + " 项") : "";
+  });
+
+  $("hp-params-body").addEventListener("click", function (e) {
+    const b = e.target.closest("button[data-reset-fixed]");
+    if (!b || b.disabled) return;
+    const key = b.getAttribute("data-reset-fixed");
+    const selS = hpSelectedStrategy();
+    if (!selS) return;
+    const targetRef = hpTargetRef(selS);
+    runWithPreview({
+      title: "恢复参数到静态基线: " + key,
+      fallbackReason: "UI 单键恢复基线: " + key,
+      note: "该键（仅该全局键）将回落 config/coordinator 静态基线值，并清除其显式覆盖标记；其它键不变。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/reset", "POST", { label: targetRef, keys: [key], dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-pc-body").addEventListener("click", function (e) {
+    const b = e.target.closest("button[data-reset-pc]");
+    if (!b || b.disabled) return;
+    const code = b.getAttribute("data-reset-pc");
+    const selS = hpSelectedStrategy();
+    if (!selS) return;
+    const targetRef = hpTargetRef(selS);
+    const keys = ["base_spread." + code, "base_qty." + code];
+    runWithPreview({
+      title: "清除合约覆盖: " + code,
+      fallbackReason: "清除合约覆盖 " + code,
+      note: "清除 " + code + " 的 base_spread/base_qty 合约覆盖，回落到静态合约配置或当前全局生效值；不影响其它合约与全局键。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/reset", "POST", { label: targetRef, keys: keys, dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-btn-discard").addEventListener("click", clearDraft);
+
+  $("hp-btn-preview").addEventListener("click", async function () {
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    const col = collectAllDraftValues();
+    if (col.error) { showToast(col.error, true); return; }
+    if (!Object.keys(col.values).length) { showToast("当前没有修改任何参数（先在输入框改动数值）", true); return; }
+    const dry = await hpApi("api/params/set", "POST", {
+      label: targetRef, values: col.values, dry_run: true, reason: "(dry-run 预览)", actor: ($("hp-actor").value || "web")
+    });
+    if (!dry || !dry.ok) {
+      showToast("预览失败: " + ((dry && (dry.message || dry.code)) || "未知错误"), true);
+      return;
+    }
+    await openConfirmModal({
+      title: "预览变更（仅预览，关闭即不执行）",
+      previewOnly: true,
+      dryRes: dry,
+      defaultReason: ($("hp-reason").value || "").trim() || "UI 批量调参",
+      note: "这是纯预览：点「确认执行」才会正式生效，点「取消」不改任何参数。"
+    });
+  });
+
+  $("hp-btn-apply").addEventListener("click", function () {
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    const col = collectAllDraftValues();
+    if (col.error) { showToast(col.error, true); return; }
+    if (!Object.keys(col.values).length) { showToast("当前没有修改任何参数（请先在输入框修改数值）", true); return; }
+    runWithPreview({
+      title: "提交批量热参变更（策略 " + lb + "）",
+      note: "整批原子生效（同一执行器一次性试算+交叉校验+刷组件+回读校验）。若任一键越界或区间倒置，整批拒绝、零部分生效。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/set", "POST", { label: targetRef, values: col.values, dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-btn-undo").addEventListener("click", function () {
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    runWithPreview({
+      title: "Undo 撤销上一批正式变更（策略 " + lb + "）",
+      note: "使用内存中保存的上一批状态快照恢复（不重新读取文件），也会产生一次新版本与新审计。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/undo", "POST", { label: targetRef, dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-btn-reset-all").addEventListener("click", function () {
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    runWithPreview({
+      title: "【重要】全部恢复静态基线（策略 " + lb + "）",
+      note: "警告：将清除所有全局显式覆盖和所有 per-合约覆盖，全部 24 项回落 config/coordinator 静态基线（例如 max_delta 回到 config 静态值而非此前热参值）。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/reset", "POST", { label: targetRef, keys: [], dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-btn-clear-pc").addEventListener("click", function () {
+    const s = hpSelectedStrategy();
+    if (!s || !s.param_state) return;
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    const keys = [];
+    (s.param_state.per_contract || []).forEach(function (pc) {
+      if ((pc.base_spread || {}).overridden) keys.push("base_spread." + pc.code);
+      if ((pc.base_qty || {}).overridden) keys.push("base_qty." + pc.code);
+    });
+    if (!keys.length) { showToast("当前没有任何合约级覆盖", false); return; }
+    runWithPreview({
+      title: "清除全部合约级覆盖（保留全局键设置）",
+      note: "将清除以下合约覆盖键：" + keys.join(", ") + "。全局 base_spread/base_qty 等固定键不受影响。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/reset", "POST", { label: targetRef, keys: keys, dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-btn-preset-reload").addEventListener("click", function () { loadPresets(true); });
+
+  $("hp-btn-preset-apply").addEventListener("click", function () {
+    const s = hpSelectedStrategy();
+    const name = $("hp-preset-select").value;
+    if (!s || !name) { showToast("请先选择可用套参（服务器 presets/ 目录）", true); return; }
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    runWithPreview({
+      title: "套用场景套参: " + name,
+      fallbackReason: "preset:" + name,
+      note: "套参文件被动读取一次并转成 set_params 批执行（仅修改套参文件里列出的键）。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/preset", "POST", { label: targetRef, preset: name, dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-btn-export").addEventListener("click", async function () {
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const res = await hpApi("api/params/export?label=" + encodeURIComponent(hpTargetRef(s)), "GET");
+    if (!res || !res.ok) { showToast("导出失败: " + ((res && res.message) || ""), true); return; }
+    const blob = new Blob([res.yaml], { type: "text/yaml;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = res.filename || ("params_" + s.label + ".yaml");
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    showToast("已导出当前生效参数 YAML: " + a.download, false);
+  });
+
+  $("hp-btn-import").addEventListener("click", function () {
+    $("hp-import-file").value = "";
+    $("hp-import-file").click();
+  });
+
+  $("hp-import-file").addEventListener("change", function () {
+    const f = $("hp-import-file").files && $("hp-import-file").files[0];
+    if (!f) return;
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    const reader = new FileReader();
+    reader.onload = function () {
+      const content = String(reader.result || "");
+      runWithPreview({
+        title: "导入参数包文件: " + f.name,
+        fallbackReason: "导入参数包 " + f.name,
+        note: "文件只在本次请求被读取一次并转成 set_params 批，绝不启动文件监听。可先核对下方 old→new 差异再确认。",
+        send: function (dry, reason, actor) {
+          return hpApi("api/params/import", "POST", { label: targetRef, content: content, dry_run: dry, reason: reason, actor: actor });
+        }
+      });
+    };
+    reader.readAsText(f, "utf-8");
+  });
+
+  $("hp-btn-audit-reload").addEventListener("click", function () { loadAudit(true); });
+
+  $("hp-audit-body").addEventListener("click", function (e) {
+    const b = e.target.closest("button[data-rb-ver]");
+    if (!b) return;
+    const ver = parseInt(b.getAttribute("data-rb-ver"), 10);
+    if (!ver || ver < 1) return;
+    const s = hpSelectedStrategy();
+    if (!s) return;
+    const lb = s.label;
+    const targetRef = hpTargetRef(s);
+    runWithPreview({
+      title: "回滚恢复到版本 v" + ver + " 的参数状态（策略 " + lb + "）",
+      fallbackReason: "回滚到 v" + ver + " 状态",
+      allowZeroDiff: false,
+      note: "从本地 history/v_" + ver + ".json 读取当时覆盖集合并全量原子替换当前覆盖集合（未列出的当前覆盖会清回静态基线）；执行后版本号递增（不会倒退版本号）。",
+      send: function (dry, reason, actor) {
+        return hpApi("api/params/rollback", "POST", { label: targetRef, version: ver, dry_run: dry, reason: reason, actor: actor });
+      }
+    });
+  });
+
+  $("hp-modal-cancel").addEventListener("click", function () { closeModal(null); });
+  $("hp-modal-mask").addEventListener("click", function (e) {
+    if (e.target === $("hp-modal-mask")) closeModal(null);
+  });
+  $("hp-modal-ok").addEventListener("click", function () {
+    if (hpModalPreviewOnly) { closeModal(null); return; }
+    const reason = ($("hp-modal-reason").value || "").trim();
+    if (!reason) {
+      $("hp-modal-reason-err").style.display = "block";
+      $("hp-modal-reason").focus();
+      return;
+    }
+    closeModal({ actor: ($("hp-modal-actor").value || "").trim() || "web", reason: reason });
+  });
+
+  setInterval(function () {
+    if (activeView === "hotparam" && lastState) {
+      loadAudit(false);
+      renderHpStatusAndUnlock(); // 更新 persisted 追赶滞后计时告警
+    }
+  }, 5000);
 
   startHttpPoll();
   connectWs();

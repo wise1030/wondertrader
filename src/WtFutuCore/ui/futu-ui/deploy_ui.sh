@@ -36,7 +36,7 @@ TMP_TGZ="$(mktemp /tmp/futu_ui_deploy.XXXXXX.tgz)"
 trap 'rm -f "$TMP_TGZ"' EXIT
 
 tar -czf "$TMP_TGZ" -C "$SCRIPT_DIR" \
-  middleware/main.py middleware/futu_ui_client.py middleware/monsvr_proxy.py middleware/requirements.txt \
+  middleware/main.py middleware/futu_ui_client.py middleware/requirements.txt \
   web/index.html web/app.js web/styles.css \
   start_ui.sh README.md
 
@@ -50,6 +50,4 @@ else
   echo "Files synced to $HOST:$DEST (middleware NOT restarted)."
 fi
 
-echo "Reminder: monsvr_proxy.py runs inside MonSvr (NOT futu-ui middleware)."
-echo "If monsvr_proxy.py was changed, apply on target via: ssh $HOST 'sudo systemctl restart wt-monitor-turtle.service'"
-echo "(Restart futu-ui middleware alone does NOT reload code already loaded inside MonSvr.)"
+echo "FutuConsole middleware files deployed (MonSvr reverse proxy not used)."

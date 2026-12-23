@@ -38,7 +38,6 @@ def extract_source_keys():
     keys = {
         "config": set(),       # FutuConfigLoader.cpp 读取的主配置键
         "coordinator": set(),  # StrategyCoordinator.cpp 读取的协调器键
-        "hotparams": set(),    # FutuHotParamManager.cpp 注册的热参数键
     }
 
     # FutuConfigLoader.cpp - config.yaml 顶层及嵌套键
@@ -56,12 +55,6 @@ def extract_source_keys():
         for m in re.finditer(r'"([a-zA-Z_][a-zA-Z0-9_]*)"', content):
             keys["coordinator"].add(m.group(1))
 
-    # FutuHotParamManager.cpp - hotparams.yaml 键 (snake_case)
-    hot = SRC_DIR / "FutuHotParamManager.cpp"
-    if hot.exists():
-        content = hot.read_text(encoding="utf-8")
-        for m in re.finditer(r'"([a-zA-Z_][a-zA-Z0-9_]*)"', content):
-            keys["hotparams"].add(m.group(1))
 
     return keys
 
@@ -174,12 +167,6 @@ def main():
         src_keys["coordinator"],
         args.strict,
     )
-    errors += check_file(
-        "hotparams.yaml",
-        CONFIG_EXAMPLES / "hotparams.yaml",
-        src_keys["hotparams"],
-        args.strict,
-    )
 
     # 检查 dist 目录示例
     print("\n[2] dist 目录示例")
@@ -187,12 +174,12 @@ def main():
         if not dist_dir.exists():
             continue
         print(f"\n--- {dist_dir.name} ---")
-        for cfg in ["config.yaml", "coordinator.yaml", "hotparams.yaml"]:
+        for cfg in ["config.yaml", "coordinator.yaml"]:
             filepath = dist_dir / cfg
-            key_type = "hotparams" if cfg == "hotparams.yaml" else ("coordinator" if cfg == "coordinator.yaml" else "config")
+            key_type = "coordinator" if cfg == "coordinator.yaml" else "config"
             errors += check_file(cfg, filepath, src_keys[key_type], args.strict)
 
-    # 命名风格检查 (仅 hotparams 应为 snake_case)
+    # 命名风格检查（config/coordinator 应 camelCase）
     print("\n[3] 命名风格检查")
     for cfg in ["config.yaml", "coordinator.yaml"]:
         filepath = CONFIG_EXAMPLES / cfg

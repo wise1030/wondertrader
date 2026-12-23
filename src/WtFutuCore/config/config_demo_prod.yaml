@@ -128,6 +128,12 @@ strategies:
         hotQuoteEnabled: true
         hotQuoteSampleEvery: 10
       coordinatorConfig: ./coordinator.yaml
+      hotparam:
+        controlEnabled: false       # 热参 UI/CLI 写总开关（默认关；开启须同时配置非空 controlToken）
+        restorePersisted: true      # 重启从 generated/param_store JSON 快照恢复
+        allowRiskHotUpdate: false   # 默认禁 set_params 直写 max_delta / contract_max_delta
+        stateDir: generated/param_store
+        controlToken: ""           # 独立写口令（生产部署配置强随机串，勿提交真实口令到仓库）
       spreadArbitrageConfig: ./spread_arbitrage.yaml
       monitor:
         enabled: true
@@ -229,7 +235,6 @@ strategies:
       logging:
         hotQuoteEnabled: true
         hotQuoteSampleEvery: 10
-      hotparamsFile: hotparams_ec.yaml
       coordinatorConfig: ./coordinator_ec.yaml
       spreadArbitrageConfig: ./spread_arbitrage_ec.yaml
       monitor:

@@ -7,7 +7,7 @@
 #                            [不承载任何模块开关]
 #   coordinator.yaml        = 模块开关(唯一权威) + 信号/毒性/GLFT 模块参数
 #   spread_arbitrage.yaml   = 套利子系统(pair 配置/风控/子策略参数)
-#   hotparams.yaml          = 运行时热更新参数(共享内存同步)
+#   运行期热参（UI/CLI 命令）由策略自写 generated/param_store/hotparam_state_<sid>.json 持久化并在重启恢复，不使用热参 yaml
 # ============================================================
 
 basefiles:
@@ -221,5 +221,10 @@ strategies:
         # 外部配置文件引用
         # ========================================================
         coordinatorConfig: ./coordinator.yaml
+        hotparam:
+          controlEnabled: false       # 热参 UI/CLI 写总开关（默认关；开启须同时配置非空 controlToken）
+          restorePersisted: true      # 重启从 generated/param_store JSON 快照恢复
+          allowRiskHotUpdate: false   # 默认禁 set_params 直写 max_delta / contract_max_delta
+          stateDir: generated/param_store
+          controlToken: ""           # 独立写口令（生产部署配置强随机串，勿提交真实口令到仓库）
         spreadArbitrageConfig: ./spread_arbitrage.yaml
-        hotparamsFile: hotparams.yaml   # 19.36: per-strategy 热参文件 (双策略部署)

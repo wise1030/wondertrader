@@ -3,31 +3,36 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FutuConsole · 期货做市实时监控</title>
+  <title>FutuConsole · 期货做市监控与热参</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
       <span class="logo-dot"></span>
-      <h1>FutuConsole <span class="sub">期货做市实时监控</span></h1>
-      <span class="tag tag-ro">P1 只读</span>
-      <span class="tag tag-safe">零策略写通道</span>
+      <h1>FutuConsole <span class="sub">期货做市监控与热参</span></h1>
+      <span class="tag tag-safe">交易/撤单零写通道</span>
+      <span id="hp-mode-tag" class="tag tag-ro">热参状态读取中</span>
     </div>
     <div class="top-right">
       <span id="link-badges" class="link-badges"></span>
       <span id="conn-mode" class="conn-mode">连接中...</span>
-      <a id="monsvr-link" class="btn-link" href="http://127.0.0.1:8080/console" target="_blank" rel="noopener">MonSvr 日级回顾 ↗</a>
     </div>
   </header>
 
   <div id="global-alerts" class="alerts"></div>
 
-  <main class="container">
-    <!-- 策略状态卡 -->
+  <div class="view-tabs-wrap">
+    <div class="view-tabs">
+      <button id="tab-monitor" class="fbtn active" type="button">实时监控</button>
+      <button id="tab-hp" class="fbtn" type="button">热参工作台</button>
+    </div>
+  </div>
+
+  <!-- ==================== 实时监控视图（保持原只读监控面板） ==================== -->
+  <main id="view-monitor" class="container">
     <section id="strategy-cards" class="cards-grid"></section>
 
-    <!-- 合约报价与持仓 -->
     <section class="panel">
       <div class="panel-head">
         <h2>合约盘口 · 持仓账本 · 生效报价参数</h2>
@@ -61,76 +66,245 @@
       </div>
     </section>
 
-    <div class="two-col">
-      <!-- 热参文件 vs 实际生效 -->
-      <section class="panel">
-        <div class="panel-head">
-          <h2>热参文件 / 静态配置 vs 实际生效对照</h2>
-          <span class="hint" id="yaml-mtime"></span>
+    <section class="panel">
+      <div class="panel-head">
+        <h2>实时事件流 <span id="evt-health" class="hint"></span></h2>
+        <div class="filters">
+          <select id="evt-strategy-filter">
+            <option value="ALL">全部策略</option>
+          </select>
+          <select id="evt-type-filter">
+            <option value="ALL">全部类型</option>
+            <option value="trade">成交</option>
+            <option value="phase_change">报价相位</option>
+            <option value="halt_change">停机/恢复</option>
+            <option value="closeout">Closeout</option>
+            <option value="backlog">积压等级</option>
+            <option value="basis_change">日亏锚</option>
+          </select>
         </div>
-        <div class="table-wrap">
-          <table class="data-table compact">
-            <thead>
-              <tr>
-                <th>策略 / 合约</th>
-                <th class="num">yaml 期望 spread</th>
-                <th class="num">实际 spread</th>
-                <th class="num">yaml 期望 qty</th>
-                <th class="num">实际 qty</th>
-                <th>一致性</th>
-              </tr>
-            </thead>
-            <tbody id="compare-body">
-              <tr><td colspan="6" class="empty">等待数据...</td></tr>
-            </tbody>
-          </table>
-        </div>
-        <div class="note">说明：期望列按 C++ 同一四层规则（per-合约热参 → 合约静态 → 全局热参 → 全局静态）由 yaml 与 config.yaml 只读推算；不一致时亮琥珀色，提示存在热参拒收/未同步或未知覆盖。</div>
-      </section>
+      </div>
+      <div class="table-wrap events-wrap">
+        <table class="data-table compact">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>策略</th>
+              <th>类型</th>
+              <th>合约</th>
+              <th>内容</th>
+            </tr>
+          </thead>
+          <tbody id="events-body">
+            <tr><td colspan="5" class="empty">暂无事件（策略成交或状态变更时实时出现）</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
-      <!-- 事件流 -->
-      <section class="panel">
-        <div class="panel-head">
-          <h2>实时事件流 <span id="evt-health" class="hint"></span></h2>
-          <div class="filters">
-            <select id="evt-strategy-filter">
-              <option value="ALL">全部策略</option>
-            </select>
-            <select id="evt-type-filter">
-              <option value="ALL">全部类型</option>
-              <option value="trade">成交</option>
-              <option value="phase_change">报价相位</option>
-              <option value="halt_change">停机/恢复</option>
-              <option value="closeout">Closeout</option>
-              <option value="backlog">积压等级</option>
-              <option value="basis_change">日亏基准</option>
-            </select>
+    <section class="panel" id="wd-alerts-panel">
+      <div class="panel-head">
+        <h2>巡检 / 看门狗告警 <span id="wd-count" class="hint"></span></h2>
+        <span class="hint">由服务器本地 watchdog 与合约同步脚本直接推送到本面板（不经第三方服务）</span>
+      </div>
+      <div id="wd-top-alert"></div>
+      <div class="table-wrap events-wrap">
+        <table class="data-table compact">
+          <thead><tr><th style="width:160px">时间</th><th>告警内容</th></tr></thead>
+          <tbody id="wd-alerts-body">
+            <tr><td colspan="2" class="empty">暂无巡检看门狗告警</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== 热参工作台视图 ==================== -->
+  <main id="view-hotparam" class="container" style="display:none">
+    <section class="panel">
+      <div class="panel-head hp-head-wrap">
+        <h2>热参工作台 <span class="hint">UI 主入口 · 每策略独立原子批 · JSON 快照自持久化（品种自动发现）</span></h2>
+        <div class="filters" id="hp-strategy-filter"></div>
+      </div>
+      <div id="hp-overview-strip" class="hp-ov-strip"></div>
+      <div id="hp-status-bar" class="hp-status-bar">
+        <span class="pill">选择策略加载中...</span>
+      </div>
+      <div id="hp-alerts"></div>
+
+      <div class="hp-unlock-grid">
+        <div class="hp-field">
+          <label for="hp-ctrl-token">写口令 (controlToken，独立于查看口令)</label>
+          <div class="hp-inline">
+            <input id="hp-ctrl-token" type="password" autocomplete="off" placeholder="输入写口令后点击解锁" />
+            <button id="hp-btn-unlock" class="fbtn" type="button">解锁写权限</button>
+            <span id="hp-unlock-state" class="hp-unlock-state">未解锁</span>
           </div>
         </div>
-        <div class="table-wrap events-wrap">
-          <table class="data-table compact">
-            <thead>
-              <tr>
-                <th>时间</th>
-                <th>策略</th>
-                <th>类型</th>
-                <th>合约</th>
-                <th>内容</th>
-              </tr>
-            </thead>
-            <tbody id="events-body">
-              <tr><td colspan="5" class="empty">暂无事件（策略成交或状态变更时实时出现）</td></tr>
-            </tbody>
-          </table>
+        <div class="hp-field">
+          <label for="hp-actor">操作人（写入审计日志）</label>
+          <input id="hp-actor" type="text" maxlength="48" placeholder="操作人标识，如 zhangsan" />
         </div>
-      </section>
-    </div>
+        <div class="hp-field hp-field-wide">
+          <label for="hp-reason">操作原因（正式生效必填，写入审计与快照；可在确认弹窗中修改）</label>
+          <input id="hp-reason" type="text" maxlength="200" placeholder="填写本次调参原因，如：波动放大临时加宽报价" />
+        </div>
+      </div>
+      <div class="note">安全模型：需同时满足 ① 已登录查看页 cookie ② 写口令通过校验 ③ 策略 params.hotparam.controlEnabled=true 且桥 controlToken 一致。策略侧先在 _cb_mtx 内刷完组件并回读校验通过后才返回 ok；dry-run 预览绝不改状态。每次正式变更自动原子落盘 JSON 快照（重启恢复）并写审计 jsonl。</div>
+    </section>
+
+    <!-- 固定参数批量编辑 -->
+    <section class="panel">
+      <div class="panel-head hp-head-wrap">
+        <h2>全局热参（24 项固定键）<span class="hint">留空=不修改；只把填入新值的行组成一个原子批提交</span></h2>
+        <div class="hp-actions">
+          <span id="hp-dirty-count" class="hint"></span>
+          <button id="hp-btn-discard" class="fbtn" type="button">清空待提交输入</button>
+          <button id="hp-btn-preview" class="fbtn" type="button">预览选中变更 (dry-run)</button>
+          <button id="hp-btn-apply" class="fbtn fbtn-primary" type="button">提交执行变更</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table compact hp-table">
+          <thead>
+            <tr>
+              <th>参数</th>
+              <th class="num">当前生效值</th>
+              <th class="num">静态基线值</th>
+              <th>覆盖状态</th>
+              <th style="width:190px">改为新值（留空=不修改）</th>
+              <th>单位 / 允许范围</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="hp-params-body">
+            <tr><td colspan="7" class="empty">进入本页后自动加载参数状态...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- 场景套参与批量操作 -->
+    <section class="panel">
+      <div class="panel-head hp-head-wrap">
+        <h2>套参 · 撤销 · 恢复基线 · 参数包导入导出</h2>
+      </div>
+      <div class="hp-toolbar">
+        <div class="hp-inline">
+          <span class="hint">场景套参：</span>
+          <select id="hp-preset-select"><option value="">（无可用套参文件）</option></select>
+          <button id="hp-btn-preset-reload" class="fbtn" type="button" title="重新扫描服务器 presets 目录">刷新</button>
+          <button id="hp-btn-preset-apply" class="fbtn fbtn-primary" type="button">预览并套用套参</button>
+        </div>
+        <div class="hp-inline">
+          <button id="hp-btn-undo" class="fbtn" type="button">Undo 撤销上一批</button>
+          <button id="hp-btn-reset-all" class="fbtn fbtn-danger" type="button">全部恢复基线</button>
+        </div>
+        <div class="hp-inline">
+          <button id="hp-btn-export" class="fbtn" type="button">导出参数 YAML</button>
+          <button id="hp-btn-import" class="fbtn" type="button">导入参数包 (yaml/json)</button>
+          <input id="hp-import-file" type="file" accept=".yaml,.yml,.json,.txt" style="display:none" />
+        </div>
+      </div>
+      <div class="note">说明：套参文件放在服务器 <code>dist/WtRunnerFutu/presets/&lt;MA|EC|通用&gt;/&lt;名称&gt;.yaml</code>（扁平 key: value），读取后转成普通 set_params 批走同一执行器，绝不监听文件；「全部恢复基线」会清除全部全局覆盖与全部 per-合约覆盖并回落 config/coordinator 静态基线（含 protect_ticks 等静态配置原值）；回滚/导入也是一次新版本与新审计记录。</div>
+    </section>
+
+    <!-- per-合约覆盖 -->
+    <section class="panel">
+      <div class="panel-head hp-head-wrap">
+        <h2>per-合约报价覆盖（base_spread.&lt;code&gt; / base_qty.&lt;code&gt;）</h2>
+        <div class="hp-actions">
+          <button id="hp-btn-clear-pc" class="fbtn" type="button">清除全部合约覆盖</button>
+        </div>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table compact hp-table">
+          <thead>
+            <tr>
+              <th>合约</th>
+              <th class="num">spread 当前生效</th>
+              <th>spread 合约覆盖值</th>
+              <th class="num">qty 当前生效</th>
+              <th>qty 合约覆盖值</th>
+              <th>状态</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="hp-pc-body">
+            <tr><td colspan="7" class="empty">等待合约参数...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="note">合约覆盖输入框留空表示「不在本次批量中修改该项」。点「清除该合约覆盖」立即回落到输入框上方提示的回落值（静态合约配置 &gt; 当前全局生效值）。优先级：合约覆盖 &gt; 合约静态配置 &gt; 全局生效值。</div>
+    </section>
+
+    <!-- 审计与回滚 -->
+    <section class="panel">
+      <div class="panel-head hp-head-wrap">
+        <h2>审计流水与版本回滚（最近 50 条） <span id="hp-audit-hint" class="hint"></span></h2>
+        <div class="hp-actions">
+          <button id="hp-btn-audit-reload" class="fbtn" type="button">刷新审计</button>
+        </div>
+      </div>
+      <div class="table-wrap events-wrap">
+        <table class="data-table compact">
+          <thead>
+            <tr>
+              <th>版本</th>
+              <th>时间</th>
+              <th>动作</th>
+              <th>来源</th>
+              <th>操作人</th>
+              <th>原因</th>
+              <th>变更摘要 (old → new)</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="hp-audit-body">
+            <tr><td colspan="8" class="empty">暂无审计数据</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   </main>
 
   <footer class="footer">
-    <span>FutuConsole P1-Lite · 纯只读监控：不写参数、不发撤单、不触碰策略锁。修改热参请编辑服务器 hotparams_ma.yaml / hotparams_ec.yaml（1 秒生效）。</span>
+    <span>FutuConsole · 行情/交易/撤单通道零写权限；行情与交易通道零写权限；热参通过「热参工作台」或本地应急 CLI（dist/monitor/hotparam_cli.py）写入策略统一执行器，JSON 快照自持久化并在重启时自动恢复。</span>
     <span id="footer-meta"></span>
   </footer>
+
+  <!-- 二次确认弹窗（dry-run diff 预览 + 操作人/原因确认） -->
+  <div id="hp-modal-mask" class="modal-mask" style="display:none">
+    <div class="modal-box" role="dialog" aria-modal="true">
+      <div class="modal-title" id="hp-modal-title">确认执行</div>
+      <div id="hp-modal-meta" class="modal-meta"></div>
+      <div id="hp-modal-warns" class="modal-warns"></div>
+      <div id="hp-modal-note" class="note" style="border:none;padding:6px 0"></div>
+      <div class="table-wrap modal-diff-wrap">
+        <table class="data-table compact">
+          <thead><tr><th>参数键</th><th class="num">old（当前）</th><th class="num">new（目标）</th></tr></thead>
+          <tbody id="hp-modal-diff-body"></tbody>
+        </table>
+      </div>
+      <div class="hp-modal-form">
+        <div class="hp-field">
+          <label for="hp-modal-actor">操作人</label>
+          <input id="hp-modal-actor" type="text" maxlength="48" />
+        </div>
+        <div class="hp-field hp-field-wide">
+          <label for="hp-modal-reason">操作原因（必填）</label>
+          <input id="hp-modal-reason" type="text" maxlength="200" placeholder="必填：说明本次为什么改" />
+          <div id="hp-modal-reason-err" style="color:var(--red);font-size:11px;display:none;margin-top:4px">请填写非空操作原因</div>
+        </div>
+      </div>
+      <div class="modal-btns">
+        <button id="hp-modal-cancel" class="fbtn" type="button">取消</button>
+        <button id="hp-modal-ok" class="fbtn fbtn-primary" type="button">确认执行（组件生效后回执）</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="hp-toast" class="hp-toast" style="display:none"></div>
 
   <script src="app.js"></script>
 </body>

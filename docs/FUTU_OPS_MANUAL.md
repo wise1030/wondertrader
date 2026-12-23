@@ -31,8 +31,9 @@
 ├── coordinator_ma.yaml          # MA 策略模块配置（coordinatorConfig）
 ├── coordinator_ec.yaml          # EC 策略模块配置
 ├── coordinator.yaml             # 历史/ao 默认 coordinator（ao 当前未启用）
-├── hotparams_ma.yaml            # MA 策略热参数文件（1Hz watcher）
-├── hotparams_ec.yaml            # EC 策略热参数文件
+├── generated/param_store/       # 热参新内核自管存储：hotparam_state_<sid>.json（重启权威快照）、
+│   │                          #   hotparam_audit_<sid>.jsonl（审计流水）、<sid>/history/v_<version>.json（最近50版本）
+│   └── presets/                 # 场景套参 yaml（被动一次性读取，绝不监听）
 ├── spread_arbitrage_ec.yaml     # EC 跨期套利配置（启用套利时加载）
 ├── spread_arbitrage_ma.yaml     # MA 套利配置文件（当前 MA 为纯做市 useSpreadArbitrage 关闭，不加载、不进审计）
 ├── libWtUftCore.so              # UFT 引擎库
@@ -53,8 +54,8 @@
 
 | 策略 id | 状态（`config.yaml`） | 合约 / `anchorCode` | 主要配置文件 | 时段要点 |
 |---|---|---|---|---|
-| `futu_mm_ma_live` | `active: true` | `CZCE.MA701`（anchor）/ `CZCE.MA705` | `coordinator_ma.yaml`、`hotparams_ma.yaml` | 夜盘 21:00–23:00；closeout `nightMinutesBefore: 2` → **22:58** 触发平仓，完成后暂停报价至 23:00 |
-| `futu_mm_ec_live` | `active: true` | `INE.ec2701`（anchor）/ `INE.ec2612` | `coordinator_ec.yaml`、`hotparams_ec.yaml`、`spread_arbitrage_ec.yaml` | 仅日盘/相应 INE 时段（按交易所 session 表） |
+| `futu_mm_ma_live` | `active: true` | `CZCE.MA701`（anchor）/ `CZCE.MA705` | `coordinator_ma.yaml` | 夜盘 21:00–23:00；closeout `nightMinutesBefore: 2` → **22:58** 触发平仓，完成后暂停报价至 23:00 |
+| `futu_mm_ec_live` | `active: true` | `INE.ec2701`（anchor）/ `INE.ec2612` | `coordinator_ec.yaml`、`spread_arbitrage_ec.yaml` | 仅日盘/相应 INE 时段（按交易所 session 表） |
 | `futu_mm_ao_live` | `active: false` | `SHFE.ao2701`（anchor）/ `SHFE.ao2612` | `coordinator.yaml` | 2026-12-07 起停用（SimNow ErrorID=75 封禁史 / 易盛测试行情源无 AO 供给）。其旧 `position.membin` 留有停用前残留簿记，**不影响线上**，恢复须另行评审 |
 
 **账户共享与账簿边界（用户裁定，勿当 bug 改）**：
@@ -120,7 +121,7 @@ grep -E "CONFIG-AUDIT.*(unknown=[1-9]|read_missing=[1-9])|HOTPARAM-CHECK|registe
 
 **正常基线特征**：
 - `pgrep -x -c WtUftRunner` = `1`；
-- `[CONFIG-AUDIT] tag=startup` 覆盖当前活跃源：`./coordinator_ec.yaml`、`./coordinator_ma.yaml`、`config.yaml@futu_mm_ec_live`、`config.yaml@futu_mm_ma_live`、`hotparams_ec.yaml`、`hotparams_ma.yaml`、`spread_arbitrage.yaml[./spread_arbitrage_ec.yaml]`（共 7 条；MA 未加载 `spread_arbitrage_ma.yaml` 故无其条目属正常），全部 `unknown=0 read_missing=0`；
+- `[CONFIG-AUDIT] tag=startup` 覆盖当前活跃源：`./coordinator_ec.yaml`、`./coordinator_ma.yaml`、`config.yaml@futu_mm_ec_live`、`config.yaml@futu_mm_ma_live`、`spread_arbitrage.yaml[./spread_arbitrage_ec.yaml]`（共 5 个源；MA 未加载 `spread_arbitrage_ma.yaml` 故无其条目属正常），全部 `unknown=0 read_missing=0`；
 - 启动日志有 `pos_bod re-anchored after position sync`（持仓恢复后重锚成功标志）；
 - 22:58 后 MA 出现 `CLOSEOUT_COMPLETED` 与 `Night session closeout completed, holding quoting paused until night close 2300` 属正常行为，不是故障。
 
@@ -141,7 +142,7 @@ grep -E "CONFIG-AUDIT.*(unknown=[1-9]|read_missing=[1-9])|HOTPARAM-CHECK|registe
    - 仅改策略实现（`src/WtFutuCore/*.cpp` 内部逻辑）：只需替换 `uft/libWtFutuCore.so`。
    - 改动 `WtUftCore` 源码（类布局未变）：替换 `libWtUftCore.so` 并按需同批构建测试。
    - 改动 `Includes/` 接口、虚函数、`TraderAdapter` 成员布局：必须同树重编并**成对部署** `WtUftRunner` 主程序 + `libWtUftCore.so`（+ 对应插件），严禁只换其一。
-6. **配置严禁整文件用本地模板盲盖线上**：线上 `config.yaml`、`coordinator_*.yaml`、`hotparams_*.yaml` 为生产权威；本地 `src/WtFutuCore/config/` 只是样例。改配置只按单键增量合并并 diff 确认。
+6. **配置严禁整文件用本地模板盲盖线上**：线上 `config.yaml`、`coordinator_*.yaml` 为生产静态配置权威；本地 `src/WtFutuCore/config/` 只是样例。改配置只按单键增量合并并 diff 确认。
 7. **绝不并行开同账号交易会话查持仓**：在 Runner 运行时另开 Esunny 交易查询程序会互踢交易通道。只读核对本地账用 `read_position_membin.py`；需要柜台查询必须停 Runner 后用 `esunny_cleanup`（见 §6.4）。
 
 ### 3.2 标准构建与单测步骤（WSL 原生构建环境）
@@ -195,45 +196,123 @@ bash /home/ubuntu/projects/wondertrader/dist/monitor/wt_restart.sh
 
 ---
 
-## 4. 参数修改 SOP（热参 vs 重启）
+## 4. 参数修改 SOP（UI 主导热参 · JSON 快照持久化 · CLI 后备）
 
-参数逐键完整说明见 [`../src/WtFutuCore/CONFIG.md`](../src/WtFutuCore/CONFIG.md)。本节给运维常用操作速查。
+> **当前唯一热参模型**：**FutuConsole 热参工作台 UI 主导 + 策略自管 JSON 快照持久化 + 本地应急 CLI 后备（共用同一执行器）**。
+> 旧方案（`hotparams_*.yaml` watcher、`sync_param` 共享内存输入、`FutuHotParamWatcher`、`hotparamsFile` 配置键、yaml 种子导入、回退开关 `legacyFileWatcher`）**已在代码与配置中彻底删除下线，无任何回退开关或双轨逻辑**。
+> - **静态 `config.yaml`（quoting 等）仍是基线**，改静态参数需重启；重启时默认从 JSON 快照恢复覆盖项（`restorePersisted`）。
+> - **回测只走静态配置**：不读快照、不启动写盘线程。
 
-### 4.1 报价参数（`baseSpread` / `baseQty`）四层优先级（2026-12-22 起）
+参数逐键范围见 [`../src/WtFutuCore/CONFIG.md`](../src/WtFutuCore/CONFIG.md)。设计定稿与延迟测算见
+[`../src/WtFutuCore/docs/design/FUTU_HOTPARAM_REDESIGN_2026-12-23.md`](../src/WtFutuCore/docs/design/FUTU_HOTPARAM_REDESIGN_2026-12-23.md)。
 
-对某个合约的 `baseSpread` 和 `baseQty` **分别独立**按以下顺序取第一个有效值：
+### 4.1 报价参数四层优先级（运行态）
+
+对某合约的 `base_spread` 和 `base_qty` **分别独立**取：
 
 ```
-1. per-合约热参键（hotparams_<策略>.yaml 内 base_spread.<code> / base_qty.<code>，文件中显式存在且合法时生效）
-2. per-合约静态配置（config.yaml 中 contracts[].baseSpread / baseQty，>0 且在参数规格区间内生效）
-3. 全局热参键（hotparams_<策略>.yaml 内 base_spread / base_qty，文件中存在且合法时生效）
-4. 全局静态配置（config.yaml 中 quoting.baseSpread / baseQty）
+1. per-合约显式覆盖（UI/CLI 设置的 base_spread.<code> / base_qty.<code>，存于当前内存与 JSON 快照 per_contract 段）
+2. per-合约静态配置（config.yaml contracts[].baseSpread / baseQty）
+3. 全局热参当前值（含 UI/CLI 覆盖的全局 base_spread / base_qty）
+4. 全局静态配置（config.yaml quoting.baseSpread / baseQty）
 ```
 
-- **参数规格区间（`param_spec` 单一来源）**：`baseSpread` 统一 `[0.5, 20]` ticks；`baseQty` 统一 `(0, 100]` 手。静态 loader、热参解析、启动交叉校验同一口径，不再出现“静态允许 0.3 热参拒绝”的矛盾。
-- **键名单位与别名**：`baseSpreadTicks` > `baseSpread` > `base_spread`；`baseQtyLots` > `baseQty` > `base_qty`（推荐 camelCase / 显式单位后缀，snake_case 兼容但启动打 deprecated warn）。
-- **热参来源标签**：每次热参应用后日志打印 `FutuHotParam[<策略id>] Effective <合约>: baseSpread=..(来源) baseQty=..(来源)`，来源四值：
-  `contract-hotparam`（per-合约热参键）/ `contract-config`（per-合约静态）/ `global-hotparam`（全局热参键在文件中）/ `global-config`（全局热参键不在文件中，回落全局静态）。
+- **边界单一来源**：24 个热参键范围统一在 `FutuHotParamLive.cpp::hotLiveSpecs()`（旧解析器也引用同表）。`base_spread` 为 `param_spec` `[0.5, 20]` ticks，`base_qty` 为 `(0, 100]` 手。
+- **来源标签真实化**：`contract-hotparam`（当前有合约覆盖）/ `contract-config`（无覆盖但有合约静态）/ `global-hotparam`（全局键有显式覆盖）/ `global-config`（全局未覆盖）。直接反映内存权威状态，不再受文件残留影响。
+- **快照防“遮蔽 config”设计**：快照 `fixed` 段**只写被显式覆盖的键**（`overridden=1`）。未被覆盖的键在重启时仍跟随最新 `config.yaml` 静态基线——不像期权全局键 `PARAMRESET` 不支持导致永久压死 config。
+- **静态基线哨兵说明**：线上 `config.yaml` 静态 `protect_ticks` 若为 `-1`，回落静态基线时允许恢复 `-1`（静态原语义）；但显式 UI/CLI 热写 `protect_ticks` 必须 `>=0.5`（防静默关保护）。
 
-### 4.2 常用修改场景
+### 4.2 配置项 `params.hotparam`（策略 params 下，共 5 个键）
 
-| 需求 | 操作 | 生效方式 | 验证 |
-|---|---|---|---|
-| 临时调整某策略全局报价基数（不改合约特例） | 改 `hotparams_ma.yaml` 或 `hotparams_ec.yaml` 中 `base_spread` / `base_qty` | **热更**，1s 内 watcher 读取、下一 tick 在 `_cb_mtx` 内应用（仅实盘） | `grep "Effective" /tmp/wt_uft_cron_restart.log \| tail` |
-| 临时只调某个合约（如 `CZCE.MA705`）价差，不动其他合约 | 在对应 `hotparams_*.yaml` 顶层加一行 `base_spread.CZCE.MA705: 2.5` | **热更**（约 1s） | 日志出现 `hot param 'base_spread.CZCE.MA705' ... -> 2.5` 与 `baseSpread=2.5(contract-hotparam)` |
-| 撤掉某合约热参特例，恢复全局/静态控制 | 从 `hotparams_*.yaml` **删除** `base_spread.<code>` 这一行（不是设 0；0 或越界值会被判非法拒收并保持旧值，但文件 key 仍在时标签语义会受 present 影响，故**删行最干净**） | **热更**（下一次 1Hz 同步 `present=false` 后自动回落） | 看到 `Effective ... baseSpread=3(global-hotparam)` 或 `(...contract-config)` |
-| 长期固化某合约报价参数默认值 | 改 `config.yaml` 对应策略 `params.contracts[]` 加 `baseSpread`/`baseQty`（需重启）；或写入静态全局 `quoting`（需重启） | 重启进程生效（注意：若热参文件里仍有同名热参键，**热参会继续覆盖静态值**，先看来源标签！） | 重启后核对 `Effective` 与来源 |
-| 多策略复用一段公共默认参数 | 在公共 yaml 文件写默认块，策略 `params` 顶层加 `baseParamsFile: /绝对路径/defaults.yaml` | 启动时 C++ 层递归合并（对象合并、数组/标量整体覆盖；不依赖 YAML `<<` 锚点）。相对路径按进程工作目录解析，建议用绝对路径 | 启动审计 `baseParamsFile` 已读、合并后参数符合预期 |
+| 键 | 默认 | 作用 |
+|---|---|---|
+| `controlEnabled` | `false` | 策略侧热参写总开关；线上已开 `true`（仍需独立 `controlToken` 双口令） |
+| `controlToken` | `""` | 桥 `admin_auth` 独立写口令；`controlEnabled=true` 而它为空时**fail-closed 拒绝开写** |
+| `restorePersisted` | `true` | 重启是否从 `generated/param_store/hotparam_state_<sid>.json`（或 `.bak`）恢复；`false` 则忽略快照回静态基线并把旧快照改名 `.bak` |
+| `allowRiskHotUpdate` | `false` | 是否允许 `set_params` 直接写 `risk_tier=1` 参数（`max_delta`、`contract_max_delta`）。`false` 时直接 set 会被拒 `risk_forbidden`；但 **恢复基线/Undo/回滚** 这类显式恢复操作放行（以便清理历史遗留 `max_delta` 差异），且全部有 diff 预览/审计 |
+| `stateDir` | `generated/param_store` | 快照、审计、history 存储目录（相对 Runner 工作目录） |
 
-### 4.3 改配置后的审计确认（防“配了没生效/拼错键名”）
+> UI 与中间件的写口令：`futu_ui.env`（0600）里的 `WTFUTU_CONTROL_TOKEN` 与策略 `params.hotparam.controlToken` 设为同一强随机串。
+> 中间件 HTTP 写接口要求浏览器同时满足：有效查看 cookie + 请求头 `X-WT-Control-Token`（前端解锁后存在 tab 级 sessionStorage）；
+> 中间件到策略桥另有独立 `writer_client` 长连接先 `auth` 再 `admin_auth`，与行情监控长连接物理隔离（写口令配错绝不影响行情监控）。
 
-- 启动读取的静态参数改动必须重启并查 `[CONFIG-AUDIT]`：
-  - `unknown > 0`：文件里写了但代码没读（键名拼错、层级放错、或新增了文件键却忘了在代码读）→ 立即逐条看 `[CONFIG-AUDIT] ... UNKNOWN key` WARN 修正。
-  - `read_missing > 0`：代码读了但文件里没有（会静默回落默认值）→ 把期望显式值写进对应 yaml，消除歧义。
-- 审计按源独立关闭（`Source.closed`）：每个源首次 `report()` 后只关闭自身，后续加载的其他策略/文件源仍会完整审计；同名已关闭源不会重复重开。
-- 可选的 `base_spread.<code>` 热参键**只在文件里存在时**才计为已读，因此未配置它们不会报 `read_missing`。
-- **回测不跑热参 watcher**：回测验证报价参数请直接改回测 yaml 的 `quoting` / `contracts[]`，不要依赖 `hotparams.yaml`。
-- 热参持久化目前维持 **yaml 单一权威**（监控 UI 回写 yaml 的 v1.1 方案搁置，不要指望 UI 面板改静态配置落盘）。
+### 4.3 常用操作：UI 热参工作台（首选）
+
+公网入口：`http://129.211.5.54:8080/?token=<查看口令>` → 点击顶部「**热参工作台**」页签（或直连 `:8003` 需安全组放行/SSH 隧道）。
+
+1. **解锁写权限**：输入写口令（`controlToken`）点「解锁写权限」（验证通过后仅存当前浏览器 tab 的 `sessionStorage`，关 tab 即失效）；填「操作人」。
+2. **修改参数**：在「全局热参」表或「per-合约报价覆盖」表修改数值——输入框**默认留空（`留空=不修改`），占位提示显示当前生效值**；只有填了新值的行会亮琥珀色并计入「待提交 N 项」。可多行一起改（未提交前 1Hz 推送不会覆盖已填或正在聚焦的输入框），然后点「**提交执行变更**」；改错想重填点「清空待提交输入」。
+3. **预览与确认**：系统自动先做 **dry-run**（绝不改状态）弹出 `old → new` 差异与交叉复查 WARN 提示，确认原因非空后点「确认执行」。
+4. **确认语义**：策略在 `_cb_mtx` 内完成 刷组件 + **组件回读校验** 后才返回 `ok:true`（若回读不一致自动回滚并报错）；页签顶部显示 `v<内存版本> · 已落盘 v<落盘版本>` 与 `锁内耗时 last/max µs`。版本与落盘版本号不一致超过 2 秒会亮红告警。
+5. **常备按钮**：「恢复基线」（单键，支持全局与合约键）、「Undo 撤销上一批」（上一批为 Undo 时按钮自动变为「Redo 重做」）、「全部恢复基线」（二次确认弹窗列出全部差异）、「Undo/回滚」表内「恢复到此版本」（读 `history/v_<version>.json` 全量原子恢复，版本号继续递增不倒退）、「导出参数 YAML」「导入参数包」。
+
+### 4.4 常用操作：应急本地 CLI（不经 Web，直连策略桥）
+
+部署在 `/home/ubuntu/projects/wondertrader/dist/monitor/hotparam_cli.py`（源码 `scripts/deployment/hotparam_cli.py`，已加入 `sync_ops_scripts.sh`）。
+**在服务器本地执行**；自动从 `config.yaml` 和 `futu_ui.env` 读取查看 token 与写口令，**无需在命令行手敲口令**（支持 `--label MA` / `--label EC` 或完整策略 id）。
+
+```bash
+C="python3 /home/ubuntu/projects/wondertrader/dist/monitor/hotparam_cli.py"
+
+# 1) 查看当前生效热参、静态基线、覆盖状态、版本/落盘版本与锁内微秒耗时（只读）
+$C show --label MA
+$C show --label EC --json | head -40
+
+# 2) 先 dry-run 预览（不生效、不需要 reason）
+$C set --label MA base_spread=4.0 --dry-run
+
+# 3) 正式批量改（必须带 --reason；同批原子生效，任一越界整批拒）
+$C set --label MA base_spread=4.0 base_spread.CZCE.MA701=2.8 --reason "波动放大临时加宽" --actor ops
+
+# 4) 误改撤回上一批 / 单键恢复基线 / 全部恢复基线
+$C undo --label MA --reason "撤回上一步"
+$C reset --label MA --keys base_spread,phi --reason "恢复两项基线"
+$C reset --label MA --all --reason "全部恢复静态基线"
+
+# 5) 回滚到指定历史版本 v12（读 generated/param_store/<sid>/history/v_12.json，产生新版本）
+$C rollback --label MA --version 12 --reason "回滚到 v12"
+
+# 6) 导出当前生效参数（格式与旧 hotparams yaml 完全兼容，可直接用于回测粘贴或回退旧版 .so）与导入参数包
+$C export --label MA -o /tmp/ma_params.yaml
+$C import --label MA /tmp/ma_params.yaml --dry-run
+$C import --label MA /tmp/ma_params.yaml --reason "导入参数包"
+```
+
+CLI 退出码：`0` 成功；`1` 本地参数/用法/文件错误；`2` 策略业务拒绝（看输出 `code`/`message`）；`3` 连接或认证失败；`4` ack 超时（若超时，先 `show` 核对 `version` 再决定是否重试，防重发）。
+
+
+### 4.6 重启/清场安全铁律（2026-12-23 13:30 事故复盘后强制纪律）
+
+1. **严禁在交易时段边界（午休复开 13:30、早盘 09:00、10:30 段恢复）携带场内残留挂单重启 Runner**：Esunny 仿真柜台在午休等非连续时段会以 `85002` 拒绝撤单，旧单一旦在停机到重启的几秒空窗成交，新进程本地 `position.membin` 不包含这批成交，会造成**本地账本与柜台净仓背离**，并在错误库存下继续报单放大风险。
+2. 标准安全重启窗口优先级：**15:00 收盘清场后 > 既定 08:40/20:40 非交易时段 cron > 其它时段（严禁未对账裸重启）**。
+3. 任何非标准重启必须走完「四步对账闸」，任何一步不过绝不启动 Runner：
+   - ① 停 `WtUftRunner` 并确认 `pgrep -x WtUftRunner` 为空（防与清理工具会话互踢）；
+   - ② 确认柜台处于接受撤单状态后执行 `run_cleanup.sh --mode cancel --yes`（或需要清敞口时经人工授权用 `--mode clean`）；
+   - ③ 再跑一次只读 `run_cleanup.sh --mode check`，确认 **`initial working orders = 0`** 且用 `read_position_membin.py` 核对**本地账本净仓 == 柜台净仓**（`CANCEL_OK` 只代表当前无挂单，不代表原挂单未成交，必须以③的持仓对比为准）；
+   - ④ 本地账本落后/超前时先在停机下归档旧 `position.membin`（移入 `dist/backup/` 不删除）对齐后再启动。
+4. 故障形态识别：策略日志出现成片的 `Order FAILED ... ErrCode:20018`（保证金/资金不足）并伴随策略显示持仓远小于 `[TraderEsunny] ... position updated` 时，说明本地库存账本小于柜台实仓，应立即停 Runner 保护（不动持仓）并排查重启前后是否发生了未入账成交。
+
+### 4.5 静态固化与配置审计注意事项
+
+- **把调好的热参固化为静态默认（让基线也跟过来）**：先从工作台/CLI 导出 YAML，把对应值写入 `config.yaml` 静态 `quoting` / `contracts[].baseSpread`（需维护窗口重启）。重启前若想清掉热参覆盖让静态值直接接管，执行「全部恢复基线」或临时把 `params.hotparam.restorePersisted: false` 重启一次（推荐用前者干净）。
+- **改 yaml 为什么不生效排查**：在默认 live 模式下，改 `hotparams_*.yaml` 本来就不生效！运行态生效参数看 `hotparam_state_<sid>.json` 与 `hotparam_cli.py show --label`。若历史包袱太重想清掉快照回基线，用 UI「全部恢复基线」（保留 `restorePersisted=true` 更省心）或配置 `restorePersisted: false` 重启一次。
+- **FutuConsole 多品种自动发现与上下线（2026-12-23 UI 复核改进）**：
+  - 页面与中间件已**彻底移除「yaml 静态种子 / 配置对照」面板**及 `hotparams_*.yaml` 后台轮询/WS `yaml` 字段（yaml 已退出热更，不再在 UI 出现对照噪音）；「实时事件流」改为整行展示。
+  - 中间件默认开启 `WTFUTU_AUTO_DISCOVER=1`（线上 `futu_ui.env` 的 `WTFUTU_BRIDGES` 已置空，避免 env 写死品种），每 `WTFUTU_DISCOVER_INTERVAL_SEC` 秒（默认 **8 秒**）自动读取主 `config.yaml` 中 `active: true` 且 `params.ui.enabled: true` 的 UFT 策略并并入/下线桥连接，**无需改 env、无需重启中间件**。
+  - 新品种接入条件（配置侧一次配好，需重启 Runner 使策略桥监听生效）：① 策略 `active: true` ② `params.ui.enabled: true` ③ `params.ui.port` 分配唯一回环端口（如 8723，避开 8721/8722/8710）④ 配 `params.ui.token`（桥认证自动读取该策略自己的 token，不再要求所有策略共用同一 token）⑤ `params.hotparam` 同 MA/EC 模式（要开 UI 写则配 `controlEnabled: true` 与相同 `controlToken`）。
+  - **品种标签规则**（中间件与 `hotparam_cli.py --label` 完全同源）：`params.ui.label` 显式配置 > `anchorCode` 品种字母大写（如 `CZCE.MA701→MA`、`INE.ec2701→EC`、`SHFE.ag2606→AG`）> 策略 `id` 非通用段。把 `active` 改为 `false` 或 `ui.enabled` 改为 `false` 并重启 Runner 后，中间件会在 8 秒内自动断开并移除该品种卡片。
+  - **多品种安全护栏（第二轮 UI 对抗性复核补强，已上线）**：
+  1. **config 半写/损坏不拆连接**：自动发现读取 `config.yaml` 失败、非字典结构或 `strategies.uft` 非列表时，本轮**跳过对齐、完整保留现有全部桥连接与状态**（绝不把解析失败当成“全部品种下线”）。只有解析出合法的 `uft` 列表（含合法空列表）才按列表增删连接。另外显式写在 env `WTFUTU_BRIDGES` 里的条目是“钉住项”，不受 config `active:false` 下线（线上已置空，纯 config 驱动）。
+  2. **桥 sid 身份核验与隔离（防端口填错改错品种）**：中间件连接某端口后核对桥上来的 `hello.sid` 是否等于该策略在 `config.yaml` 里的 `id`。若不一致（比如把 MA 的 `ui.port` 误填成 EC 的 8722）：条目立即置红 `sid_mismatch`，**不缓存对方快照/参数状态、页面顶部红条告警、所有 HTTP 写请求返回 409 `sid_mismatch` 拒绝发送**。写连接 `on_frame` 为空操作（参数回执由客户端内部按 `cmd_seq` 解 Future），杜绝写连接旁路绕过 SID 隔离。
+  3. **前端按 `sid` 选择目标和发请求**：选中品种与 POST/GET 参数请求目标以唯一 `sid` 定位（`label` 仅用于显示）；确认弹窗 meta 明示 `目标 sid` 与预览时间。两个策略重名标签发生重排或原品种下线时，不会把旧 label 自动认领成另一个策略。
+  4. **CLI 端口与 sid 双保护**：`hotparam_cli.py` 对未配置 `params.ui.port` 的目标策略**不再默认回落 8721**（报错退出码 1，需显式 `--port`）；连接后先核对桥 `hello.sid` 与目标策略 `id` 是否一致，不一致直接退出码 3 中止（不发送 `admin_auth`、不发送任何写命令）。
+  5. **数字输入 `badInput` 防呆**：`type=number` 输入 `-`/`1e` 等半截格式时浏览器 `value` 为空但 `validity.badInput=true`——前端识别为非法格式标红并拦截提交提示，绝不误判为“留空不修改”。
+  6. **焦点与流程互斥**：输入框间点击切换有 1.2s 焦点宽限期（不会被 1Hz 重渲染吞掉点击）；`runWithPreview` 有全局互斥锁与单弹窗保护（连点不会并发跑两条预览/确认流）。
+  7. **写口令错误精确提示与慢重试**：桥返回 `control_disabled`（策略写开关未开）与 `bad_token`（服务器与策略写口令不一致）在 HTTP 错误信息中明确区分；`bad_token` 时写连接按固定 30s 慢重试，不频繁刷连接。
+- **多品种 UI 交互**：监控页策略卡片与筛选按钮按当前品种列表动态生成（品种下线自动清理失效筛选态，策略卡片自适应网格排列）；热参工作台顶部有**全品种概览横条**（每张卡显示品种状态点、版本/已落盘版本、显式覆盖项数，点击卡片即切换编辑目标），品种切换按钮也带覆盖计数徽标。**编辑仍按单个策略独立原子批执行**（各策略有各自的 `_cb_mtx` 与快照，不拼跨策略假原子事务；在确认弹窗里每次明确显示目标策略）。
+- **`[CONFIG-AUDIT]` 源数量变化属正常**：旧模式把 `hotparams_ma.yaml` / `hotparams_ec.yaml` 注册为审计源（共 7 源）；新 live 模式不再读取它们作为运行态配置源（不调用 `logDriftSummary`），所以启动审计源为 **5 源**（`config.yaml@futu_mm_ma_live` 与 `config.yaml@futu_mm_ec_live` 两个 config 源 + 两个 coordinator 源 + EC 的 `spread_arbitrage` 源），全部应为 `unknown=0 read_missing=0`。
+- **每日 cron `wt_restart.sh`（08:40 / 20:40）重启会自动保留 UI 热参**：默认 `restorePersisted: true` 使新进程从 `hotparam_state_<sid>.json` 恢复（日志 `restored_from_snapshot=true`），不再依赖 共享内存残留（`hotparams_*.yaml` 文件与共享内存通道已删除）。若某次维护确需全部回到静态基线重启，先在工作台点「全部恢复基线」，或临时把 `restorePersisted` 改为 `false` 重启一次（用完改回 `true`）。
+- **回测不加载任何运行态热参**：回测 `is_backtest=true` 时新内核强制纯静态基线，不读 `hotparam_state`、不读 legacy yaml 种子、不启动写盘线程。仿真调到的好参数用于回测：先 `export` 导出扁平 YAML，把对应值放进回测 yaml 的静态 `quoting` / `contracts[]`（或手动一次性在回测 yaml 中合并，**不要**在回测路径依赖热参文件）。
 
 ---
 
@@ -254,9 +333,23 @@ bash /home/ubuntu/projects/wondertrader/dist/monitor/wt_restart.sh
 若回滚涉及 `libWtUftCore.so` 或 `WtUftRunner`（类布局变更同批发布），必须将同批二进制一起还原，严禁跨批混用。
 若回滚跨了配置结构变更，同时还原对应 `config.yaml` / `coordinator_*.yaml` 的 `.bak` 备份（单文件还原后 diff 确认）。
 
+**回滚到旧版热参模型（2026-12-23 之前的 `libWtFutuCore.so`）时**：旧 `.so` 只认 `hotparams_*.yaml`（无 `legacyFileWatcher` 开关概念）。需先从归档目录恢复旧热参文件、再把当前生效参数导出到对应 `hotparams_*.yaml`，同时还原归档目录（如 `dist/backup/retired_hotparams_20261223_125640/`）里的旧 `config.yaml` 备份（去掉旧 `.so` 不认识的 `params.hotparam` 键以避免审计 unknown 告警），然后替换旧 `.so` 并重启。仅作极端回退预案，不属于当前运行路径：
+```bash
+D=/home/ubuntu/projects/wondertrader/dist/WtRunnerFutu
+# 当前 Runner 运行时只读导出当前生效参数备用（平格式与旧 hotparams yaml 兼容）：
+python3 /home/ubuntu/projects/wondertrader/dist/monitor/hotparam_cli.py export --label MA -o /tmp/old_ma_hotparams.yaml
+python3 /home/ubuntu/projects/wondertrader/dist/monitor/hotparam_cli.py export --label EC -o /tmp/old_ec_hotparams.yaml
+# 停 Runner 后把 /tmp/old_*.yaml 放到 $D/hotparams_ma.yaml 与 $D/hotparams_ec.yaml，并按上面说明还原 config/.so 再启动
+# 然后再按上面步骤还原旧 .so 并 wt_restart.sh（旧 .so 会忽略 config.yaml 里多出的 hotparam 块，仅审计打 unknown 提示，不影响交易）。
+```
+
 ### 5.2 热参误改回滚
 
-`hotparams_*.yaml` 是 1Hz 热读文件：直接恢复误改行（或删除误加的 `base_spread.<code>` 行）即可秒级回落，无需重启；通过 `Effective` 日志确认值与来源已恢复。
+**无需重启，三选一（优先级从高到低）**：
+1. **Undo 上一批**：UI 热参工作台点「Undo 撤销上一批」，或 CLI `hotparam_cli.py undo --label MA --reason "撤回误改"`（直接用内存快照回退，最快、零文件读取）；
+2. **单键/合约恢复基线**：UI 行内点「恢复基线」，或 CLI `reset --label MA --keys base_spread,phi --reason "..."`；
+3. **回滚到指定历史版本**：UI 审计表对应版本点「恢复到此版本」，或 CLI `rollback --label MA --version <N> --reason "..."`。
+以上操作都是命令执行器原子批，组件刷完并回读校验后才返回 ok，同时原子写新快照与审计，无需重启 Runner。
 
 ---
 
@@ -384,75 +477,62 @@ crontab -l | grep -E "wt_restart|watchdog|update_contracts"
 
 ---
 
-## 9. Web 监控 UI（FutuConsole `:8003` 盘中实时 + MonSvr `:8080` 日级回顾）
+## 9. Web 监控 UI（FutuConsole 独立 `:8080` 单入口 · 原 MonSvr 已下线）
 
-2026-12-23 00:00 起上线**双 UI 分工**（对比设计与取舍见 `src/WtFutuCore/docs/design/FUTU_UI_REVISION_2026-12-22.md`）：
+### 9.1 当前拓扑与公网入口
 
-| 系统 | 地址入口 | 角色与适用场景 | 鉴权 |
-|---|---|---|---|
-| **FutuConsole P1-Lite**（本次新增，仓库 `src/WtFutuCore/ui/futu-ui/`） | **首选公网入口（免改安全组）**：`http://129.211.5.54:8080/futu/?token=<口令>`（挂在已放行的 MonSvr 8080 的 `/futu` 子路径下；首次种 cookie 后跳干净 URL，后续直接开 `http://129.211.5.54:8080/futu/`）。**直连入口（需安全组放行）**：`http://129.211.5.54:8003/?token=<口令>`（须腾讯云安全组放行 TCP 8003，或 SSH 隧道 `-L 8003:127.0.0.1:8003`） | **盘中实时只读**：1Hz 快照（非交易时段也照常刷新）、合约盘口/持仓/昨收、生效报价参数与四种来源标签、日亏口径徽标（`昨收锚`/`镜像口径`）、preclose 与行情年龄、热参文件 vs 实际生效偏差对照、实时成交与状态变更事件流 | 桥 `127.0.0.1:8721/8722` token 认证；中间件 `HttpOnly` cookie token |
-| **MonSvr**（原有） | `http://<host>:8080/console`（也可从 FutuConsole 右上角一键跳转） | **日级回顾**：历史资金曲线、持仓/成交/回合/绩效查询、日志与文件浏览、MonSvr 通知面板 | MonSvr 内置 `/mgr/login` 账号会话 |
+- **唯一 Web UI：FutuConsole**（仓库 `src/WtFutuCore/ui/futu-ui/`），中间件直接监听 **`0.0.0.0:8080`**（腾讯云安全组早已放行 8080，不再需要任何反向代理）。
+- **公网访问入口**：
+  - 首选：`http://129.211.5.54:8080/?token=<查看口令>`（首次种 HttpOnly Cookie 后 302 跳回干净的 `/`）；
+  - 历史书签 `http://129.211.5.54:8080/futu/?token=...`：内置 302 重定向自动跳回 `/` 根路径（先种 Cookie 再跳根）。
+  - 本机直连 `http://127.0.0.1:8080/`。`8003` 已不再监听。
+- **原期货 MonSvr（`runMonSvr.py` / `:8080/console`）已彻底退役**：
+  - systemd 单元 `wt-monitor-turtle.service`（名字带 turtle 但实为期货 MonSvr）已执行 **`systemctl stop` + `systemctl disable`**（`inactive` / `disabled`，开机不再自启）。
+  - 曾注入 `runMonSvr.py` 的 `/futu` 反代代码块已清除；`monsvr_proxy.py` 与 `patch_monsvr_futu_proxy.py`（仓库与服务器部署副本）已删除/归档至 `dist/backup/retired_monsvr_<TS>/`。
+  - 页面上已无任何 `MonSvr 日级回顾` 链接、`MONSVR_URL` 配置或 `monsvrUrl` 字段。
+- **不动其它监控**：`:8081` 的 CTA turtle 监控（`wt-turtle-monitor.service`）、`:8002` 的期权监控、`:8710` 的期权策略桥均保持原样运行，互不影响。
+- **巡检告警无缝接管（不停告警通道）**：
+  - 原期货巡检脚本 `channel_watchdog.sh`（cron 每 2 分钟）和 `wt_update_contracts.sh`（08:25/20:25）都向 `http://127.0.0.1:8080/wd/alert` POST `{"message": "..."}`。
+  - FutuConsole 中间件**原生提供 `/wd/alert`**：强制校验对端 IP 必须回环（非回环返回 403 `localhost only`，与原 MonSvr 完全一致），无需 Cookie，返回 `{"result":0}`。因此巡检脚本**零修改继续工作**，告警内容在 FutuConsole「实时监控」页底部的「**巡检 / 看门狗告警**」面板实时显示（最近 10 分钟内有告警时顶部亮琥珀色提醒）。
+- **鉴权（三层）**：
+  1. 查看口令 `WTFUTU_UI_TOKEN`（`futu_ui.env`，0600）：种 HttpOnly Cookie，保护除 `/wd/alert`（仅回环）外的全部 HTTP 与 WS 路径；非回环监听无此口令拒绝启动。
+  2. 热参写口令 `WTFUTU_CONTROL_TOKEN`（`futu_ui.env`）：HTTP 写接口要求请求头 `X-WT-Control-Token`（前端「解锁写权限」后存 tab 级 sessionStorage）。
+  3. 策略桥侧：`auth`（各策略 `ui.token`）+ `admin_auth`（各策略 `params.hotparam.controlToken`）。
 
-### 9.1 关键目录、配置与密钥
+### 9.2 多品种动态显示（不固定两个策略）
 
-- **Middleware 永久部署目录**：`/home/ubuntu/projects/wondertrader/dist/monitor/futu-ui/`
-  （`start_ui.sh`、`middleware/`、`web/`、`futu_ui.env`、`logs/middleware.log`、`logs/guard.log`）。
-- **密钥文件（不进 `ps` 命令行）**：`dist/monitor/futu-ui/futu_ui.env`（权限 `0600`）。查看口令：
-  `cat /home/ubuntu/projects/wondertrader/dist/monitor/futu-ui/futu_ui.env`（Ubuntu 同机运维用户可读）。
-  它必须与策略 `config.yaml` 中各活跃策略 `params.ui.token` 保持一致；若改 token，两处同步修改并重启 Runner 与 middleware。
-- **策略配置**：`config.yaml` 中 `futu_mm_ma_live` 与 `futu_mm_ec_live` 的 `params.ui`（MA `port: 8721`、EC `port: 8722`，`enabled: true`，`intervalMs: 1000`，`token`）。回测强制不开桥。
-- **端口清单**：`8003`（middleware，对外）、`8721`/`8722`（策略桥，**只应监听 `127.0.0.1`**——若发现绑到 `0.0.0.0` 属异常立即检查版本）。
+- **三层如实呈现 `config.yaml` 策略状态**：
+  1. **运行中的活跃策略桥**：在「实时监控」显示实时卡片，在「热参工作台」可切换调参；
+  2. **`config.yaml` 中存在但未接入活桥的策略**（如 `active: false` 的 `futu_mm_ao_live`，或桥未运行）：在「实时监控」卡片网格中以**灰色虚线「未启用 / 桥未运行」卡片**明确列出（显示原因，不触发琥珀告警，不可写热参）——一眼看到全部配置品种而不只是活跃个数；
+  3. **自动发现（每 8 秒）**：
+     - **首选读取桥自注册文件** `generated/param_store/ui_bridges.json`（策略启动桥成功后自写 `{sid, port, pid, anchor_code}`，middleware 按 `pid` 存活过滤、按 `port` 去重）——连接的是桥**真实绑定端口**；
+     - **config 显式 `ui.port` 补充**：`config.yaml` 中 `active:true` 且未显式设 `ui.enabled:false` 并写了 `ui.port` 的策略也会并入发现（未显式 `ui.enabled` 时也视为启用）。
+- **C++ 侧零配置自动开桥与防端口撞车**（新 `.so` 起生效）：
+  - `params.ui.enabled` **默认 `true`**（仅显式 `ui.enabled:false` 或回测时不启桥）；
+  - `params.ui.port` **默认 `0`（操作系统自动分配空闲回环端口）**——以后在 `config.yaml` 新增一个活跃品种时**完全不用配置 `ui` 块或手工挑端口**，只要 `active:true` 且没写 `ui.enabled:false` 就会自动起桥、自动写入 `ui_bridges.json`、自动被中间件接入显示！
+  - 写热参权限仍须该策略 `params.hotparam.controlEnabled: true` 且配置与服务器一致的 `controlToken`（默认 fail-closed）。
 
-### 9.2 启停、升级与自检
+### 9.3 启停、升级与自检
 
 ```bash
 MU=/home/ubuntu/projects/wondertrader/dist/monitor/futu-ui
 
-# 1) 中间件启停（只操作 uvicorn main:app，绝不碰 WtUftRunner）
-bash $MU/start_ui.sh status
-bash $MU/start_ui.sh restart
-bash $MU/start_ui.sh logs
-
-# 2) 升级中间件或前端静态文件（在开发机仓库执行；只同步文件并重启 UI，不动 Runner）
+bash $MU/start_ui.sh status|restart|logs
+# 升级中间件或前端（在开发机仓库执行；绝不触碰 WtUftRunner 或任何其它监控）
 SSHPASS='密码' src/WtFutuCore/ui/futu-ui/deploy_ui.sh
-# 只更新前端 HTML/JS/CSS 时也可 deploy 后无需重启（静态文件每次请求实时读取）
 
-# 3) 健康自检（不带 cookie 直接打 /api/health 会 403，先 ?token= 拿 cookie）
-#    简单方法：直接看本机连接数与日志确认两个桥在线：
-tail -20 $MU/logs/middleware.log
-ss -ltn | grep -E ":(8721|8722) "   # 期望看到 127.0.0.1:8721 和 127.0.0.1:8722
+# 进程守护：cron */2 运行 futu_ui_guard.sh（脚本会先 source futu_ui.env，按其中 LISTEN_PORT=8080 判活拉起）
+bash /home/ubuntu/projects/wondertrader/dist/monitor/futu_ui_guard.sh
+ss -tln | grep ":8080 "        # 期望只有 FutuConsole 中间件在听
+systemctl is-active wt-monitor-turtle.service   # 期望 inactive
+systemctl is-enabled wt-monitor-turtle.service  # 期望 disabled
 ```
 
-策略桥重启（Runner 重启）时，middleware 会自动指数退避重连（1s→30s），**不需要跟着重启 middleware**。`futu_ui_guard.sh` 每 2 分钟由 cron 检查 `:8003`，只负责拉起 UI 中间件。
+- 策略 Runner 重启时，中间件的监控连接与写连接各自按 1s→30s 退避自动重连（写口令 `bad_token` 固定 30s 慢重试），**不需要重启中间件**。
+- 注意：若手动停掉 UI 中间件做维护，先临时注释 crontab 的 `futu_ui_guard.sh` 行，防每 2 分钟被拉起。
 
-> **维护注意**：① 若需长时间手动停掉 UI 中间件做维护，先临时注释 crontab 中 `futu_ui_guard.sh` 行，否则 guard 每 2 分钟会把它拉回来；② 改 `futu-ui` 自身 Python 代码跑 `src/WtFutuCore/ui/futu-ui/deploy_ui.sh`（自动重启 UI 中间件），改 `monsvr_proxy.py` 还需 `sudo systemctl restart wt-monitor-turtle.service` 才会在 MonSvr 内生效（脚本会打印提醒）；③ 当前事件流只推实时事件、断线/无人看期间事件不缓存回放，页面顶部 `环满丢弃 / 无监听未投递` 两个计数分别对应队列溢出丢弃量与无人接收时消费未投递量。
+### 9.4 页面常见现象
 
-### 9.3 页面现象判读（常见疑问）
-
-- **`preclose 显示 0(缺失)` / 日亏徽标为琥珀色“镜像口径”且顶部提示 `close_basis_valid=false`**：
-  说明昨收 `pre_close` 未由行情源提供（易盛仿真 `QPreClosingPrice` 部分合约/时段为 0）或启动持仓恢复尚未完成。
-  按既定规则此时日亏展示走引擎镜像口径，**风控侧日亏/回撤强平自动降级 `REVERSIBLE`** 保护，不在失真基准上强平；页面把它明确标出来正是本次修订的目的。
-- **`md_age` 显示“无tick”（协议值 `-1`）**：进程启动后该合约尚未收到过任何 tick（例如收盘后重启）。开盘或收到 tick 后自动变为毫秒数，并按 `<1.5s` 绿、`1.5~5s` 黄、`>5s` 红着色。
-- **顶部提示“上游桥链路未就绪”但快照仍显示旧值**：页面在桥断开时保留最后一次缓存快照并显式提示；若 `snapshotAgeMs` 很大（如 >3000ms 且交易时段内持续增长）说明上游停止更新，结合 `logs/middleware.log` 查 `auth_failed`（多为 token 不一致）或策略进程状态。
-- **`ui_health.evt_dropped` 大于 0**：1024 容量事件环曾溢出丢弃（极端成交洪峰/事件风暴下保护主链路不反压的策略设计）。页面提示丢弃计数供观测，不丢交易与风控动作。
-- **MonSvr `trades.csv` 双写源说明（既有形态）**：cron 每分钟 `convert_trades.py` 从 `trade.membin` 原子重写 `trades.csv`，`MonitorBridge` 同时异步追加成交流水；分钟交替附近可能出现短暂重复行，下次 cron 覆盖后恢复。本次异步化未改变该文件契约，如需彻底单写源可在后续确认 `DataMgr` 依赖后关闭 `MonitorBridge` 的 CSV 追加。
-
-### 9.4 公网访问排障、MonSvr `/futu` 反代与 MonSvr systemd 单元纪律（2026-12-23 实测）
-
-**为什么直接开 `:8003` 可能打不开**：
-腾讯云安全组当前放行了 `22`、`8002`、`8080`、`8081` 等端口，**未放行 TCP 8003**。症状是浏览器一直转圈/超时，而服务器本机 `curl http://127.0.0.1:8003/` 正常（几毫秒返回 403/200），服务器本机 `iptables` 也无 8003 拦截——流量在进 VM 网卡前就被腾讯云网络层丢弃。
-- **免改安全组的现成入口**：使用 `http://129.211.5.54:8080/futu/?token=<口令>`（复用已放行的 8080）。同样要求 token（无 token 返回 403），鉴权强度与直连一致。
-- **若希望使用原 `:8003` 链接**：在腾讯云控制台 → 对应云服务器实例 → 安全组（或轻量防火墙）添加入站规则 **TCP:8003**（来源建议限制为你的办公/家庭公网 IP，不建议全网 `0.0.0.0/0` 裸露带口令面板）。放行后 `http://129.211.5.54:8003/?token=<口令>` 立即可用。
-
-**MonSvr 上的 `/futu` 反代挂载（已进源码管理）**：
-- 代理实现：`src/WtFutuCore/ui/futu-ui/middleware/monsvr_proxy.py`（随 `src/WtFutuCore/ui/futu-ui/deploy_ui.sh` 一起部署到 `dist/monitor/futu-ui/middleware/`）。
-- MonSvr 挂载补丁：`scripts/deployment/patch_monsvr_futu_proxy.py`（幂等，在 `dist/monitor/runMonSvr.py` 的 `print` 启动行前注入 `attach_futu_console_proxy(svr.app, ...)`，自带 `.bak_futu_proxy` 备份、`py_compile` 校验与 try/except 异常隔离——即使代理加载失败也不影响 MonSvr 原功能）。
-  通过 `scripts/deployment/sync_ops_scripts.sh --apply` 可把该补丁脚本同步到线上 `dist/monitor/`（只同步文件不执行）。
-- **【安全红线】反向代理严禁共享长驻 `httpx.AsyncClient` 的 cookie jar**：
-  长驻 client 会把某用户 302 响应的 `Set-Cookie` 存进内部 cookie jar 并在后续请求自动附上，导致未认证访客绕过 token 鉴权（12-23 实测发现并修复）。`monsvr_proxy.py` 采用**每请求新建独立 `AsyncClient`（空 cookie jar）**；HTTP 只透传浏览器本次携带的 `Cookie` 头，WebSocket 同理。
-
-**期货 MonSvr 的 systemd 单元名陷阱（务必记牢）**：
-- 期货 `:8080` 的 `runMonSvr.py` 由 systemd 托管，单元名是 **`wt-monitor-turtle.service`**（名字像 turtle，但 `Description=WonderTrader Monitor (futu_mm)`，`ExecStart=/home/ubuntu/hermes-venv/bin/python3.11 runMonSvr.py --port 8080 --host 0.0.0.0 --deploy-dir /home/ubuntu/projects/wondertrader/dist`，`WorkingDirectory=.../dist/monitor`，`Environment=PYTHONPATH=/home/ubuntu/projects/wtpy`，`Restart=always`）。而 turtle 自己的 `:8081` 监控是另一个单元 `wt-turtle-monitor.service`——**两者绝不能混淆**。
-- **重启 MonSvr 唯一正确姿势**：
-  `sudo systemctl restart wt-monitor-turtle.service`
-  **严禁** `kill` 后手工 `nohup` 再启：systemd 的 `Restart=always` 会在 1 秒内自动拉起原服务占用 8080，手工进程随后因 `Errno 98 address already in use` 退出（12-23 实测踩坑）。若之前用非正规方式停过导致状态异常，执行 `sudo systemctl reset-failed wt-monitor-turtle.service && sudo systemctl restart wt-monitor-turtle.service` 即可恢复单实例托管。
+- `preclose 0(缺失)` / `日亏徽标镜像口径`：Esunny 仿真 `QPreClosingPrice` 为 0 的既有外部现象，日亏展示用镜像口径，风控日亏强平按裁定降级 `REVERSIBLE`。
+- 非交易时段（午休 11:30–13:30、收盘后）`md_age` 增大、`最新=0`：正常无行情 tick；FutuUiBridge 1Hz 快照兜底仍会刷新风控/桥状态与热参版本状态。
+- `ui_health.evt_dropped > 0`：无锁事件环溢出计数（保护主链路不反压），不影响交易与热参命令。

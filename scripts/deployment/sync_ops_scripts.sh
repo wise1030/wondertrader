@@ -51,7 +51,7 @@ MAPPINGS=(
   "scripts/convert_trades.py|$RUNNER_DIR/convert_trades.py"
   "scripts/deployment/read_position_membin.py|$MON_DIR/read_position_membin.py"
   "scripts/deployment/futu_ui_guard.sh|$MON_DIR/futu_ui_guard.sh"
-  "scripts/deployment/patch_monsvr_futu_proxy.py|$MON_DIR/patch_monsvr_futu_proxy.py"
+  "scripts/deployment/hotparam_cli.py|$MON_DIR/hotparam_cli.py"
   "scripts/deployment/esunny_cleanup/esunny_cleanup.cpp|$MON_DIR/esunny_cleanup/esunny_cleanup.cpp"
   "scripts/deployment/esunny_cleanup/build.sh|$MON_DIR/esunny_cleanup/build.sh"
   "scripts/deployment/esunny_cleanup/run_cleanup.sh|$MON_DIR/esunny_cleanup/run_cleanup.sh"

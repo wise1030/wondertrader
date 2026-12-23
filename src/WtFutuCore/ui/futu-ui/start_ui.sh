@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# FutuConsole P1-Lite middleware 启停脚本（只管理 UI 中间件进程，绝不影响 WtUftRunner）
+# FutuConsole 中间件启停脚本（只管理 UI 中间件进程，绝不影响 WtUftRunner）
 #
 # 密钥不进 ps 命令行：token 写在同目录 futu_ui.env（chmod 600），脚本自动 source。
 set -u

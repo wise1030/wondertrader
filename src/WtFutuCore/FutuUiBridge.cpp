@@ -1,4 +1,5 @@
 #include "FutuUiBridge.h"
+#include "../WTSTools/WTSLogger.h"
 
 #include <algorithm>
 #include <chrono>
@@ -50,6 +51,29 @@ void writeK(rj::Writer<rj::StringBuffer>& w, const char* k) { w.Key(k); }
 constexpr size_t MAX_CLIENT_OUT = 256 * 1024;
 constexpr size_t MAX_CLIENT_IN = 64 * 1024;
 constexpr size_t MAX_CLIENTS = 8;
+constexpr size_t MAX_PARAM_LINE = 256 * 1024; // 参数批 JSON 行上限（正常 <16KB）
+
+bool secureStrEq(const std::string& a, const std::string& b)
+{
+    if (a.size() != b.size()) return false;
+    unsigned char acc = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        acc = static_cast<unsigned char>(acc | (static_cast<unsigned char>(a[i]) ^ static_cast<unsigned char>(b[i])));
+    return acc == 0;
+}
+
+uint64_t jsonCmdSeq(const rj::Document& d)
+{
+    auto get = [](const rj::Value& v) -> uint64_t {
+        if (v.IsUint64()) return v.GetUint64();
+        if (v.IsUint()) return v.GetUint();
+        if (v.IsInt64() && v.GetInt64() >= 0) return static_cast<uint64_t>(v.GetInt64());
+        return 0;
+    };
+    if (d.HasMember("cmd_seq")) return get(d["cmd_seq"]);
+    if (d.HasMember("cmdSeq")) return get(d["cmdSeq"]);
+    return 0;
+}
 } // namespace
 
 FutuUiBridge::~FutuUiBridge()
@@ -115,6 +139,26 @@ bool FutuUiBridge::start(const Config& cfg)
         return false;
 
     _cfg = cfg;
+    if (_cfg.param_control_enabled && _cfg.control_token.empty())
+    {
+        // fail-closed: 开了写开关但无写口令 → 拒绝启用写，退化为纯只读桥，绝不做空口令放行
+        WTSLogger::error("FutuUiBridge[{}] param_control_enabled=true but controlToken empty; fail-closed to readonly",
+                         _cfg.sid);
+        _cfg.param_control_enabled = false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(_cmd_mtx);
+        _cmd_q.clear();
+        _hasPendingCmd.store(false, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lk(_ack_mtx);
+        _ack_q.clear();
+    }
+    _ackDropped.store(0, std::memory_order_relaxed);
+    _paramSeq.store(0, std::memory_order_relaxed);
+    _hasLastParamPub = false;
+
     if (_cfg.interval_ms < 500) _cfg.interval_ms = 500;
     if (_cfg.interval_ms > 5000) _cfg.interval_ms = 5000;
 
@@ -199,6 +243,100 @@ void FutuUiBridge::stop()
     for (auto& c : _clients)
         if (c.fd >= 0) ::close(c.fd);
     _clients.clear();
+    {
+        std::lock_guard<std::mutex> lk(_cmd_mtx);
+        _cmd_q.clear();
+        _hasPendingCmd.store(false, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> lk(_ack_mtx);
+        _ack_q.clear();
+    }
+}
+
+// ---------------- 热参命令/回执队列与 param_state 槽 ----------------
+
+void FutuUiBridge::wakeIoThread()
+{
+    const int w = _wakeW;
+    if (w >= 0)
+    {
+        char b = 1;
+        ssize_t r = ::write(w, &b, 1);
+        (void)r;
+    }
+}
+
+uint32_t FutuUiBridge::popParamCmds(HotLiveCommand* out, uint32_t max_n)
+{
+    if (!out || max_n == 0) return 0;
+    uint32_t n = 0;
+    std::lock_guard<std::mutex> lk(_cmd_mtx);
+    while (n < max_n && !_cmd_q.empty())
+    {
+        out[n++] = _cmd_q.front();
+        _cmd_q.pop_front();
+    }
+    // 在锁内同步更新标志：生产者也在同一锁内 push+置 true，绝无丢失唤醒
+    _hasPendingCmd.store(!_cmd_q.empty(), std::memory_order_release);
+    return n;
+}
+
+void FutuUiBridge::pushParamAck(const HotLiveAck& ack)
+{
+    if (!isEnabled())
+        return;
+    {
+        std::lock_guard<std::mutex> lk(_ack_mtx);
+        while (_ack_q.size() >= ACK_QUEUE_CAP)
+        {
+            _ack_q.pop_front();
+            _ackDropped.fetch_add(1, std::memory_order_relaxed);
+        }
+        _ack_q.push_back(ack);
+    }
+    wakeIoThread();
+}
+
+void FutuUiBridge::publishParamState(const FutuUiParamStatePOD& st, bool force)
+{
+    if (!isEnabled())
+        return;
+    if (!force && _hasLastParamPub &&
+        st.version == _lastParamPub.version &&
+        st.persisted_version == _lastParamPub.persisted_version &&
+        st.can_undo == _lastParamPub.can_undo)
+        return;
+
+    uint64_t s = _paramSeq.load(std::memory_order_relaxed);
+    _paramSeq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    std::memcpy(&_paramSlot, &st, sizeof(st));
+    std::atomic_thread_fence(std::memory_order_release);
+    _paramSeq.store(s + 2, std::memory_order_release);
+
+    std::memcpy(&_lastParamPub, &st, sizeof(_lastParamPub));
+    _hasLastParamPub = true;
+}
+
+bool FutuUiBridge::readParamState(FutuUiParamStatePOD& out) const
+{
+    for (int attempt = 0; attempt < 200; ++attempt)
+    {
+        uint64_t s1 = _paramSeq.load(std::memory_order_acquire);
+        if (s1 == 0 || (s1 & 1))
+        {
+            if (s1 == 0) return false;
+            std::this_thread::yield();
+            continue;
+        }
+        std::memcpy(&out, &_paramSlot, sizeof(out));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint64_t s2 = _paramSeq.load(std::memory_order_acquire);
+        if (s1 == s2 && !(s2 & 1))
+            return true;
+    }
+    return false;
 }
 
 // ---------------- 无锁 MPMC 队列 (Vyukov) ----------------
@@ -509,7 +647,8 @@ std::string FutuUiBridge::makeHelloJson() const
     w.StartObject();
     writeK(w, "type"); w.String("hello");
     writeK(w, "sid"); w.String(_cfg.sid.c_str());
-    writeK(w, "readonly"); w.Bool(true);
+    writeK(w, "readonly"); w.Bool(!_cfg.param_control_enabled);
+    writeK(w, "param_control"); w.Bool(_cfg.param_control_enabled);
     writeK(w, "auth_required"); w.Bool(!_cfg.token.empty());
     writeK(w, "interval_ms"); w.Uint64(_cfg.interval_ms);
     writeK(w, "ts"); w.Uint64(wallMsNow());
@@ -597,6 +736,32 @@ void FutuUiBridge::ioLoop()
         }
     };
 
+    auto sendParamStateNow = [&](Client& c) -> bool {
+        FutuUiParamStatePOD ps;
+        if (!readParamState(ps)) return false;
+        const std::string js = formatHotParamStateJson(ps, _cfg.sid.c_str());
+        if (!queueLine(c, js) || !flushClient(c)) { c.dead = true; return false; }
+        return true;
+    };
+
+    auto queueParamAckImmediate = [&](Client& c, uint64_t cmdSeq, const std::string& reqId,
+                                      const char* code, const char* msg) {
+        HotLiveAck a{};
+        a.conn_id = c.conn_id;
+        a.cmd_seq = cmdSeq;
+        a.wall_ms = wallMsNow();
+        a.ok = 0;
+        copyStr(a.code, sizeof(a.code), code);
+        copyStr(a.message, sizeof(a.message), msg);
+        copyStr(a.req_id, sizeof(a.req_id), reqId.c_str());
+        queueLine(c, formatHotAckJson(a, _cfg.param_codes));
+        flushClient(c);
+    };
+
+    uint64_t nextConnId = 1;
+    uint64_t lastParamSeqSent = 0;
+    double aggWriteTokens = 5.0;      // 单策略桥聚合非 dry-run 写令牌桶（上限 5 批/秒，跨所有连接共享）
+    uint64_t aggWriteLastMs = steadyMsNow();
     uint64_t lastSnapMs = 0;
     std::vector<pollfd> pfds;
 
@@ -635,6 +800,7 @@ void FutuUiBridge::ioLoop()
                     setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
                     Client c;
                     c.fd = cfd;
+                    c.conn_id = nextConnId++;
                     c.connect_ms = steadyMsNow();
                     c.authed = _cfg.token.empty();
                     queueLine(c, makeHelloJson());
@@ -706,6 +872,7 @@ void FutuUiBridge::ioLoop()
                                 c.authed = true;
                                 queueLine(c, "{\"type\":\"authed\",\"ok\":true}");
                                 sendCurrentSnapshot(c);
+                                sendParamStateNow(c);
                             }
                             else
                             {
@@ -724,6 +891,107 @@ void FutuUiBridge::ioLoop()
                                 queueLine(c, "{\"type\":\"pong\",\"ts\":" + std::to_string(wallMsNow()) + "}");
                             else if (std::strcmp(cmd, "refresh") == 0)
                                 sendCurrentSnapshot(c);
+                            else if (std::strcmp(cmd, "admin_auth") == 0)
+                            {
+                                if (!_cfg.param_control_enabled)
+                                {
+                                    queueLine(c, "{\"type\":\"admin_authed\",\"ok\":false,\"code\":\"control_disabled\",\"msg\":\"hotparam control disabled on bridge\"}");
+                                    flushClient(c);
+                                }
+                                else if (d.HasMember("token") && d["token"].IsString() &&
+                                         secureStrEq(d["token"].GetString(), _cfg.control_token))
+                                {
+                                    c.admin_authed = true;
+                                    c.rate_tokens = 3.0;
+                                    c.rate_last_ms = steadyMsNow();
+                                    queueLine(c, "{\"type\":\"admin_authed\",\"ok\":true}");
+                                    flushClient(c);
+                                    sendParamStateNow(c);
+                                }
+                                else
+                                {
+                                    queueLine(c, "{\"type\":\"admin_authed\",\"ok\":false,\"code\":\"bad_token\",\"msg\":\"invalid control token\"}");
+                                    flushClient(c);
+                                    c.dead = true;
+                                    break;
+                                }
+                            }
+                            else if (std::strcmp(cmd, "get_params") == 0)
+                            {
+                                if (!sendParamStateNow(c))
+                                    queueLine(c, "{\"type\":\"error\",\"msg\":\"live param state unavailable\"}");
+                            }
+                            else if (_cfg.param_control_enabled &&
+                                     (std::strcmp(cmd, "set_params") == 0 ||
+                                      std::strcmp(cmd, "reset_to_base") == 0 ||
+                                      std::strcmp(cmd, "undo_last") == 0 ||
+                                      std::strcmp(cmd, "restore_state") == 0))
+                            {
+                                const uint64_t cs0 = jsonCmdSeq(d);
+                                std::string reqId0;
+                                if (d.HasMember("req_id") && d["req_id"].IsString())
+                                    reqId0 = d["req_id"].GetString();
+
+                                if (!c.admin_authed)
+                                {
+                                    queueParamAckImmediate(c, cs0, reqId0, "admin_auth_required",
+                                                           "send admin_auth with valid controlToken before write commands");
+                                    continue;
+                                }
+
+                                HotLiveCommand hcmd;
+                                std::string ec, em;
+                                if (!parseHotLiveCommandJson(line.c_str(), line.size(), c.conn_id,
+                                                             _cfg.param_codes, hcmd, ec, em))
+                                {
+                                    const uint64_t csOut = hcmd.cmd_seq ? hcmd.cmd_seq : cs0;
+                                    const std::string reqOut = hcmd.req_id[0] ? hcmd.req_id : reqId0;
+                                    queueParamAckImmediate(c, csOut, reqOut, ec.c_str(), em.c_str());
+                                    continue;
+                                }
+
+                                // 写限流：非 dry-run 正式写每连接 3 批/秒 + 单策略聚合 5 批/秒（跨连接合计）；dry-run 不占写令牌
+                                if (!(hcmd.flags & HLF_DRY_RUN))
+                                {
+                                    const uint64_t nowR = steadyMsNow();
+                                    const uint64_t dt = (nowR >= c.rate_last_ms) ? (nowR - c.rate_last_ms) : 0;
+                                    c.rate_last_ms = nowR;
+                                    c.rate_tokens = std::min(3.0, c.rate_tokens + static_cast<double>(dt) * 0.003);
+                                    if (c.rate_tokens < 1.0)
+                                    {
+                                        queueParamAckImmediate(c, hcmd.cmd_seq, hcmd.req_id, "rate_limited",
+                                                               "write rate limit (3 batches/sec per connection) exceeded");
+                                        continue;
+                                    }
+                                    const uint64_t agDt = (nowR >= aggWriteLastMs) ? (nowR - aggWriteLastMs) : 0;
+                                    aggWriteLastMs = nowR;
+                                    aggWriteTokens = std::min(5.0, aggWriteTokens + static_cast<double>(agDt) * 0.005);
+                                    if (aggWriteTokens < 1.0)
+                                    {
+                                        queueParamAckImmediate(c, hcmd.cmd_seq, hcmd.req_id, "rate_limited",
+                                                               "aggregate write rate limit (5 batches/sec per strategy) exceeded");
+                                        continue;
+                                    }
+                                    c.rate_tokens -= 1.0;
+                                    aggWriteTokens -= 1.0;
+                                }
+
+                                bool queued = false;
+                                {
+                                    std::lock_guard<std::mutex> lk(_cmd_mtx);
+                                    if (_cmd_q.size() < CMD_QUEUE_CAP)
+                                    {
+                                        _cmd_q.push_back(hcmd);
+                                        _hasPendingCmd.store(true, std::memory_order_release);
+                                        queued = true;
+                                    }
+                                }
+                                if (queued)
+                                    wakeIoThread();
+                                else
+                                    queueParamAckImmediate(c, hcmd.cmd_seq, hcmd.req_id, "busy",
+                                                           "hot param command queue full (cap 32)");
+                            }
                             else
                                 queueLine(c, "{\"type\":\"error\",\"msg\":\"readonly bridge: write commands disabled\"}");
                         }
@@ -803,6 +1071,49 @@ void FutuUiBridge::ioLoop()
                 }
             }
         }
+        // 热参回执投递（仅回发给发起命令的连接 conn_id；发送后由策略保证组件已刷完）
+        bool paramChangedAck = false;
+        {
+            std::deque<HotLiveAck> acks;
+            {
+                std::lock_guard<std::mutex> lk(_ack_mtx);
+                acks.swap(_ack_q);
+            }
+            for (const auto& a : acks)
+            {
+                if (a.ok && a.changed) paramChangedAck = true;
+                std::string js;
+                for (auto& c : _clients)
+                {
+                    if (c.conn_id != a.conn_id || c.dead) continue;
+                    if (js.empty()) js = formatHotAckJson(a, _cfg.param_codes);
+                    if (!queueLine(c, js) || !flushClient(c)) c.dead = true;
+                    break;
+                }
+            }
+        }
+
+        // param_state 广播（SeqLock 版本变化或刚有成功写批时推送给全部已认证客户端）
+        {
+            const uint64_t pseq = _paramSeq.load(std::memory_order_acquire);
+            if (pseq != 0 && (pseq != lastParamSeqSent || paramChangedAck))
+            {
+                FutuUiParamStatePOD ps;
+                if (readParamState(ps))
+                {
+                    const std::string js = formatHotParamStateJson(ps, _cfg.sid.c_str());
+                    for (auto& c : _clients)
+                    {
+                        if (!c.authed || c.dead) continue;
+                        if (c.outbuf.size() > MAX_CLIENT_OUT / 4) continue;
+                        queueLine(c, js);
+                        if (paramChangedAck && !flushClient(c)) c.dead = true;
+                    }
+                    lastParamSeqSent = pseq;
+                }
+            }
+        }
+
         reapDead();
     }
 

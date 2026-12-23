@@ -5,14 +5,14 @@
  * 目标: 消除"配置写了不生效 / 键名拼错静默回退默认值"这一整类隐性缺陷。
  *   历史实证: `alertThrottleMs` 需 5 处编辑; V8-R3 perf 阈值"注入后无逻辑读取";
  *   `setMinProfitThreshold` 曾无调用者(A10); 本周 `arbWaitMode` 无 yaml 入口;
- *   hotparams snake_case/camelCase 整套静默回退。
+ *   参数命名/别名差异导致的整套静默回退。
  *
  * 口径（三档, 对应 §19.5 执行约束 2）:
  *   - 生产运行: 每个源输出 `present/read/unknown` 统计, unknown 逐条 WARN（白名单除外）;
  *   - fixture 单测: `unknownCount() == 0` 硬断言;
  *   - BT 配置: 与生产同口径, 归档死键由白名单前缀兜住。
  *
- * 覆盖范围: config.yaml（策略节点）、coordinator.yaml、hotparams.yaml,
+ * 覆盖范围: config.yaml（策略节点）、coordinator.yaml、spread_arbitrage.yaml
  *   以及两个路径键（coordinatorConfig/spreadArbitrageConfig 本身）。
  *
  * 线程与性能: 读取发生在启动期与热参重载（低频）; 启动报告后自动 close()，

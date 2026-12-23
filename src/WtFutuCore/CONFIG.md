@@ -130,16 +130,16 @@ P1-4(2026-09-19) 增补：
 | monitor.enabled | bool | false | MonSvr 快照桥总开关（生产 true）。**2026-12-23 起异步化**：回调线程只投递轻量 POD，独立后台 writer 线程写盘，JSON/磁盘 I/O 移出策略回调；`stradata/<sid>.json` 与 `trades.csv` 文件格式不变 |
 | monitor.flushIntervalMs | uint32 | 1000 | 快照投递节流间隔 ms（内部仅时间戳比较，未到期零开销） |
 
-#### ui 节（FutuConsole P1-Lite 只读实时 UI 桥，`FutuUiBridge.h/.cpp`，2026-12-23 上线）
+#### ui 节（FutuConsole 桥，`FutuUiBridge.h/.cpp`）
 
 | 键 | 类型 | 缺省 | 校验/边界 | 说明 |
 |---|---|---|---|---|
-| ui.enabled | bool | false | — | FutuConsole 实时只读桥开关（**默认 false，回测强制不启动**）。启动后经 `params.ui` 四键读取并记账，审计源 `config.yaml@<策略id>` 下 `unknown=0` |
-| ui.port | uint32 | 8721 | `0..65535`（生产固定端口） | **仅绑定 `127.0.0.1`** 的 JSON Lines TCP 端口；多策略进程内每策略独立端口（当前生产 MA `8721`、EC `8722`，避开期权 `8710`；单测用 `0` 取临时端口）。端口占用 bind 失败仅写 ERROR 日志，不影响交易启动 |
-| ui.intervalMs | uint32 | 1000 | 夹取 `[500, 5000]` ms | 快照推送周期。正常 tick 流中在 `on_tick` 尾 1Hz 节流旁写 SeqLock POD（实测 ~80ns）；**tick 静默 >300ms 时由既有 200ms 定时器以 `try_lock` 零阻塞兜底补发**，非交易时段/稀疏合约/停机时照样 1Hz 刷新 |
-| ui.token | string | `""` | 空或字符串 | 桥回环认证口令：非空时客户端须先发 `{"cmd":"auth","token":"..."}` 才收快照/事件；建议生产填写并与 middleware `futu_ui.env` 的 `WTFUTU_UI_TOKEN` 保持一致（口令保密勿外泄） |
+| ui.enabled | bool | true | — | FutuConsole 桥开关（**默认 true 开启，仅显式 `false` 关闭单策略桥；回测强制不启动**）。经 `params.ui` 读取并记账，审计 `unknown=0` |
+| ui.port | uint32 | 0 | `0..65535` | **仅绑定 `127.0.0.1`**；**默认 `0` = 操作系统自动分配空闲回环端口（多品种新增无需手工挑端口）**，显式填写（如 MA 8721/EC 8722）则固定绑定；实际端口自写入 `generated/param_store/ui_bridges.json` 供中间件自动接入。bind 失败仅告警不影响交易 |
+| ui.intervalMs | uint32 | 1000 | 夹取 `[500, 5000]` ms | 快照推送周期（正常 tick 1Hz 节流 SeqLock POD 旁写；tick 静默 >300ms 由 200ms 定时器 `try_lock` 兜底 1Hz 刷新） |
+| ui.token | string | `""` | 字符串 | 桥回环查看口令（`auth`）。中间件自动发现会按各策略自己的 `ui.token` 建连；桥对 CLI 也做同样 `auth` 校验。可另加可选键 `ui.label`（字符串）显式指定 UI/CLI 品种标签（不填则从 `anchorCode` 推导） |
 
-> 桥为**物理只读**：无命令队列，`auth`/`ping`/`refresh` 之外的任何写命令在 socket 上直接拒绝；接口详见 `docs/design/FUTU_UI_REVISION_2026-12-22.md` 与 `ui/futu-ui/README.md`。
+> 桥的职责边界：**行情/持仓快照、事件流物理只读，绝不包含任何下单/撤单/风控指令**。热参写命令（`set_params`/`reset_to_base`/`undo_last`/`restore_state`）只有在 `params.hotparam.controlEnabled=true` 且 `controlToken` 非空时才开放，且必须再过一道独立写口令 `admin_auth(controlToken)`；默认 `controlEnabled=false` 时所有写命令直接回 readonly 错误。当前唯一接口文档见 `ui/futu-ui/README.md` 与 `docs/FUTU_OPS_MANUAL.md` §4/§9。
 
 #### contracts[] 数组
 
@@ -456,7 +456,18 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
 
 ## 4. 热更新配置 hotparams.yaml（24 个固定注册参数 + 动态 per-合约键）
 
-**唯一的热更文件**（实盘 watcher 1Hz；回测完全不生效）。固定键为 snake_case；动态 per-合约键为 `base_spread.<stdCode>` / `base_qty.<stdCode>`（如 `base_spread.CZCE.MA705`）。
+> **【2026-12-23 终版】热参运行模式为 UI 命令 + JSON 快照持久化（旧 yaml watcher 与 `sync_param` 共享内存代码已彻底删除下线）**：
+> - 代码层面**已删除 `FutuHotParamWatcher`、`sync_param` 注册/读取、`hotparamsFile` 配置键与 yaml 热参解析函数**：`hotparams_*.yaml` 不再存在，也不被策略读取。
+> - 常规热更请用 FutuConsole「热参工作台」或本地应急 `hotparam_cli.py`；持久化由策略后台线程写 `generated/param_store/hotparam_state_<sid>.json`（tmp+fsync+rename 原子写 + `.bak` 兜底 + `<sid>/history/v_<N>.json` 最近 50 版本 + `hotparam_audit_<sid>.jsonl`），重启由快照恢复（`restorePersisted=true`）。
+> - 本节 24 个固定参数与 `base_spread.<code>`/`base_qty.<code>` 键名及边界（`hotLiveSpecs()` 单一来源）为当前唯一注册表；参数包导入导出用扁平 `key: value`（UI 导入导出按钮或 CLI `import`/`export`，在 Python 侧解析后转成 `set_params` 走统一执行器，C++ 不解析热参 yaml）。
+> - 下表保留用于查 24 个键的边界与应用目标（表中 `dist 值` 为历史样例参考；运行时取值以 `param_state`/CLI `show` 为准）：
+>   - 范围校验 `hotLiveSpecs()`；交叉区间倒置（`min_spread_mult>max_spread_mult`、`confidence_weight_min>confidence_weight_max`）**整批硬拒**，其余交叉提示（权重和偏离、深度义务、软限高于硬顶）只 WARN 不硬拦；
+>   - `risk_tier=1`（`max_delta`、`contract_max_delta`）默认 `allowRiskHotUpdate=false` 时禁止 `set_params` 直接修改（`reset_to_base`/`undo_last`/`restore_state` 恢复动作允许，以支持清理历史值）；
+>   - `reset_to_base` 回落静态基线值（静态 `protect_ticks=-1` 哨兵基线可恢复，但显式热写仍要求 `>=0.5`）。
+
+**热参键全集（24 固定键 + 动态 per-合约键）**。固定键为 snake_case；动态 per-合约键为 `base_spread.<stdCode>` / `base_qty.<stdCode>`（如 `base_spread.CZCE.MA705`）。
+
+**`params.hotparam` 配置键表（策略 params 下，共 5 个键）**：`controlEnabled`(false，线上已开 true)、`restorePersisted`(true)、`allowRiskHotUpdate`(false)、`stateDir`("generated/param_store")、`controlToken`(""，独立写口令)。详见 `docs/FUTU_OPS_MANUAL.md` §4。
 
 > **P1-4 阶段 2 增补（2026-09-19）**：
 > - 注册表 `paramNames()`（FutuHotParamManager.h）是**稳态权威**；`applyAll` 末尾新增

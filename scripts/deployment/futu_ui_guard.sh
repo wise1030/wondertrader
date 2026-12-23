@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# futu_ui_guard.sh — FutuConsole middleware (:8003) 进程守护（只重启 UI 中间件，绝不影响交易进程）
+# futu_ui_guard.sh — FutuConsole middleware 进程守护（只重启 UI 中间件，绝不影响交易进程）
 #
 # 判定与纪律对齐期权 ui_middleware_guard.sh：
 #   以监听端口为准（无论手动还是脚本拉起都算活），端口不在听才经 start_ui.sh 拉起；
@@ -7,7 +7,13 @@
 set -u
 
 DIR="${WTFUTU_UI_DIR:-/home/ubuntu/projects/wondertrader/dist/monitor/futu-ui}"
-PORT="${WTFUTU_UI_PORT:-8003}"
+ENV_FILE="${WTFUTU_UI_ENV:-$DIR/futu_ui.env}"
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  . "$ENV_FILE"
+  set +a
+fi
+PORT="${WTFUTU_UI_PORT:-${WTFUTU_LISTEN_PORT:-8003}}"
 LOGDIR="$DIR/logs"
 LOG="$LOGDIR/guard.log"
 FAIL_FILE="$LOGDIR/guard_fail_count"

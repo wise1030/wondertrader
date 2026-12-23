@@ -11,10 +11,12 @@
 
 #include <string>
 #include <algorithm>
+#include <set>
 #include <vector>
 
 #include "../WTSUtils/WTSCfgLoader.h"
 #include "../WtFutuCore/FutuHotParamManager.h"
+#include "../WtFutuCore/FutuHotParamLive.h"
 #include "../WtFutuCore/arb/AsyncArbitrageExecutor.h"
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
 
@@ -59,7 +61,8 @@ TEST(FutuConfigContract, AuthorityConfigsContainAllExplicitKeys)
 	params = params->get("params");
 
 	expectKeys(params, {"maxOrders", "maxPendingPerSide"}, "config.yaml 根级");
-	expectKeys(params, {"hotparamsFile", "coordinatorConfig", "spreadArbitrageConfig"}, "config.yaml 路径键");
+	expectKeys(params, {"coordinatorConfig", "spreadArbitrageConfig"}, "config.yaml 路径键");
+	expectKeys(params->get("hotparam"), {"controlEnabled", "restorePersisted", "allowRiskHotUpdate", "stateDir"}, "config.yaml hotparam");
 	expectKeys(params->get("logging"), {"hotQuoteEnabled", "hotQuoteSampleEvery"}, "config.yaml logging");
 	expectKeys(params->get("performance"), {"alertThrottleMs", "criticalThresholdNs"}, "config.yaml performance");
 	expectKeys(params->get("quoting"),
@@ -103,50 +106,19 @@ TEST(FutuConfigContract, AuthorityConfigsContainAllExplicitKeys)
 	aroot->release();
 }
 
-// hotparams: 文件键 = 注册表 ∪ 已知死键 (不得出现"未注册的第三类键")
-TEST(FutuConfigContract, HotParamsFileMatchesRegistryAndKnownDeadKeys)
+// 热参注册表内部一致性（无文件依赖）：paramNames 与 hotLiveSpecs 一一对应、无重复键
+TEST(FutuConfigContract, HotParamRegistryMatchesSpecTableWithoutDuplicates)
 {
-	const std::string dir = authorityDir();
-	wtp::WTSVariant* hroot = WTSCfgLoader::load_from_file(dir + "hotparams.yaml");
-	ASSERT_NE(hroot, nullptr);
-
-	std::vector<std::string> registered;
 	const char* const* names = FutuHotParamManager::paramNames();
+	const HotLiveSpec* specs = hotLiveSpecs();
+	std::set<std::string> seen;
 	for (uint32_t i = 0; i < static_cast<uint32_t>(HP_COUNT); ++i)
-		registered.push_back(names[i]);
-
-	// 已知死键 (审计确认; 见 CONFIG.md §7)
-	const std::vector<std::string> known_dead = {"delta_skew_threshold", "delta_skew_factor"};
-
-	uint32_t unknown = 0;
-	for (const auto& key : hroot->memberNames())
 	{
-		const bool reg = std::find(registered.begin(), registered.end(), key) != registered.end();
-		const bool dead = std::find(known_dead.begin(), known_dead.end(), key) != known_dead.end();
-		if (!reg && !dead)
-		{
-			++unknown;
-			ADD_FAILURE() << "hotparams.yaml 出现未注册键 '" << key
-			              << "' (热更静默失效) —— 请注册或从文件删除, 并同步 CONFIG.md §7";
-		}
+		ASSERT_NE(names[i], nullptr);
+		EXPECT_STREQ(names[i], specs[i].key);
+		EXPECT_EQ(specs[i].id, i);
+		EXPECT_TRUE(seen.insert(names[i]).second) << "duplicate hot param key: " << names[i];
 	}
-
-	// 反向: 注册表里的键都应在文件里出现 (否则该参数恒取 config/coordinator 默认值)
-	for (const auto& key : registered)
-	{
-		bool found = false;
-		for (const auto& k : hroot->memberNames())
-			if (k == key)
-			{
-				found = true;
-				break;
-			}
-		if (!found)
-			ADD_FAILURE() << "注册热参 '" << key << "' 未出现在 hotparams.yaml";
-	}
-
-	EXPECT_EQ(unknown, 0u);
-	hroot->release();
 }
 
 // 派生值单一来源: executor 实时读 manager (P1-4 阶段 2), manager 未接线时回退注入值

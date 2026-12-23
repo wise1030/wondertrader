@@ -1,9 +1,12 @@
 /*!
  * \file FutuUiBridge.h
- * \brief 期货做市 FutuConsole 只读实时 UI 桥（P1-Lite，2026-12-22）
+ * \brief 期货做市 FutuConsole 桥（行情/持仓只读快照 + 受控热参写命令通道，写默认关闭）
  *
  * 设计来源: docs/design/FUTU_UI_DESIGN_2026-12-07.md 的修订落地（结合当前项目现实收敛）:
- *  - 只读优先：C++ 桥内不含任何命令队列/策略控制通道，物理上不可能由 UI 改变策略状态；
+ *  - 默认只读：param_control_enabled=false（默认）时不接受任何写命令，一切写命令直接回 readonly 拒绝；
+ *    显式开启热参写（params.hotparam.controlEnabled=true 且 controlToken 非空）后：
+ *      IO 线程只做 admin_auth 校验 + JSON→POD 解析 + 有界队列（容量 32，满回 busy）+ 写限流（3 批/秒），
+ *      绝不碰策略 _cb_mtx、绝不执行参数 apply；执行由策略在自己的 _cb_mtx 检查点完成后回 param_ack。
  *  - 热路径零锁零 IO：
  *      快照写入 = SeqLock 保护的一次 POD memcpy（≤16 合约，~3KB，~300ns，无 new/std::string）；
  *      事件上行 = Vyukov 有界无锁 MPMC 环形队列 tryEnqueue（满则丢弃并计数，绝不反压策略）；
@@ -16,10 +19,14 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "FutuHotParamLive.h"
 
 namespace futu
 {
@@ -114,6 +121,10 @@ public:
         uint32_t interval_ms = 1000;   ///< 快照推送周期（500..5000ms）
         std::string token;             ///< 非空时客户端首帧须 {"cmd":"auth","token":"..."}
         std::string sid;
+        // ---- 热参受控写扩展（默认全关；开启须 param_control_enabled=true 且 control_token 非空，否则 fail-closed 关闭） ----
+        bool param_control_enabled = false;
+        std::string control_token;     ///< admin_auth 独立写口令（与查看 token 隔离）
+        std::vector<std::string> param_codes; ///< 当前策略合约代码表（IO 线程解析 base_spread.<code> 用，启动后只读）
     };
 
     FutuUiBridge() = default;
@@ -154,6 +165,21 @@ public:
     uint64_t noClientEvents() const { return _evtNoClient.load(std::memory_order_relaxed); }
     uint64_t coalescedSnapshots() const { return _coalesced.load(std::memory_order_relaxed); }
     uint64_t clientDrops() const { return _clientDrops.load(std::memory_order_relaxed); }
+    uint64_t ackDropped() const { return _ackDropped.load(std::memory_order_relaxed); }
+
+    // ---------------- 热参命令通道（策略侧接口） ----------------
+    /// 热路径检查点用：单个原子 load；无待处理命令时绝不触碰任何 mutex
+    bool hasPendingParamCmds() const { return _hasPendingCmd.load(std::memory_order_acquire); }
+
+    /// 策略在 _cb_mtx 内 drain 调用：锁内 swap/弹出后同步维护 _hasPendingCmd，绝无丢失唤醒窗口
+    uint32_t popParamCmds(HotLiveCommand* out, uint32_t max_n);
+
+    /// 策略执行并组件回读校验完成后调用（ok 只代表已在组件生效）：入队回执并唤醒 IO 线程立即回包
+    void pushParamAck(const HotLiveAck& ack);
+
+    /// 策略侧发布 param_state POD（SeqLock 一次 memcpy；仅 version/persisted_version/can_undo 变化或 force 时写入）
+    void publishParamState(const FutuUiParamStatePOD& st, bool force = false);
+    bool readParamState(FutuUiParamStatePOD& out) const;
 
     // 枚举字符串化（公开供单测断言）
     static const char* phaseStr(int p);
@@ -171,6 +197,7 @@ private:
     static constexpr uint64_t RING_CAP = 1024;
 
     void ioLoop();
+    void wakeIoThread();
     bool enqueueEvent(FutuUiEvent&& ev);
     bool dequeueEvent(FutuUiEvent& ev);
     void emitDiffEvents(const FutuUiSnapshotData& s);
@@ -207,14 +234,34 @@ private:
     {
         int fd = -1;
         bool authed = false;
+        bool admin_authed = false;    ///< 已通过 admin_auth(controlToken)
         bool dead = false;
         uint64_t connect_ms = 0;
+        uint64_t conn_id = 0;         ///< 桥内单调连接号（回执精确路由到发起连接）
+        double rate_tokens = 3.0;     ///< 非 dry-run 写令牌桶（容量 3，补充 3 枚/秒）
+        uint64_t rate_last_ms = 0;
         std::string inbuf;
         std::string outbuf;
     };
     std::vector<Client> _clients; // 仅 IO 线程访问
     uint64_t _ioSnapSeq = 0;
     uint64_t _ioEvtSeq = 0;
+
+    // 热参命令/回执队列（普通 mutex+deque；IO 线程绝不执行 apply）
+    static constexpr size_t CMD_QUEUE_CAP = 32;
+    static constexpr size_t ACK_QUEUE_CAP = 256;
+    mutable std::mutex _cmd_mtx;
+    std::deque<HotLiveCommand> _cmd_q;
+    std::atomic<bool> _hasPendingCmd{false};
+    std::mutex _ack_mtx;
+    std::deque<HotLiveAck> _ack_q;
+    std::atomic<uint64_t> _ackDropped{0};
+
+    // param_state POD SeqLock 槽（写者=策略线程单写者，读者=IO 线程）
+    alignas(64) mutable std::atomic<uint64_t> _paramSeq{0};
+    FutuUiParamStatePOD _paramSlot;
+    FutuUiParamStatePOD _lastParamPub; // 写者私有，仅策略线程访问
+    bool _hasLastParamPub = false;
 };
 
 } // namespace futu

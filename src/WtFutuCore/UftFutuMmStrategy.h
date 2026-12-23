@@ -20,7 +20,6 @@
 #include "TradingState.h"
 #include "FutuRiskMonitor.h"
 #include "FutuHotParamManager.h"
-#include "FutuHotParamWatcher.h"
 #include "RiskLiquidator.h"
 #include "TdSpiOffload.h"
 #include <atomic>  // C11: TdSpi log offload queue
@@ -104,7 +103,6 @@ struct FutuMmConfig
     std::string anchor_code;
     std::string coordinator_config;
     std::string spread_arbitrage_config;
-    std::string hotparams_file = "hotparams.yaml";  ///< 19.36: per-strategy 热参文件 (双策略部署)
     bool is_backtest = false;
 
     struct Portfolio
@@ -246,12 +244,23 @@ struct FutuMmConfig
 
     struct Ui
     {
-        bool enabled;               ///< FutuConsole 只读实时 UI 桥 (params.ui.enabled, 默认关, 回测强制关)
+        bool enabled;               ///< FutuConsole 桥开关 (params.ui.enabled, 默认开, 回测强制关)
         uint16_t port;              ///< 仅绑 127.0.0.1 端口 (MA 建议 8721, EC 建议 8722, 与期权 8710 错开)
         uint32_t interval_ms;       ///< 快照推送周期 ms (默认 1000, 夹取 500..5000)
         std::string token;          ///< 可选桥 token (空=回环免密; 中间件统一鉴权对外)
-        Ui() : enabled(false), port(8721), interval_ms(1000), token("") {}
+        Ui() : enabled(true), port(0), interval_ms(1000), token("") {} // 默认开桥且 port=0 自动分配（回测强制不开）
     } ui;
+
+    struct HotParam
+    {
+        bool controlEnabled;         ///< params.hotparam.controlEnabled (默认 false，桥写热参总开关，fail-closed)
+        bool restorePersisted;       ///< params.hotparam.restorePersisted (默认 true，重启从 JSON 快照恢复)
+        bool allowRiskHotUpdate;     ///< params.hotparam.allowRiskHotUpdate (默认 false，禁 set_params 直写 risk_tier=1)
+        std::string stateDir;        ///< params.hotparam.stateDir (默认 generated/param_store)
+        std::string controlToken;    ///< params.hotparam.controlToken (桥 admin_auth 独立写口令，与查看 token 隔离)
+        HotParam() : controlEnabled(false), restorePersisted(true),
+                     allowRiskHotUpdate(false), stateDir("generated/param_store"), controlToken("") {}
+    } hotparam;
 };
 
 /// 期货做市策略 - 作为 UFT 策略运行
@@ -278,6 +287,8 @@ public:
 
     /// FutuUiBridge 1Hz 节流快照组装（仅桥启用时调用，在 on_tick _cb_mtx 内执行）
     void publishUiSnapshotIfDue(wtp::IUftStraCtx* ctx, uint64_t nowSteadyMs);
+    void publishParamStateToBridge(bool force = false);   ///< 调用方在 _cb_mtx 内（桥未启用/非 live 直接返回）
+    void drainLiveHotParamsLocked();                     ///< 调用方必须持有 _cb_mtx：drain 桥命令→执行→回执
     virtual void on_order_queue(IUftStraCtx* ctx, const char* stdCode, WTSOrdQueData* newOrdQue) override;
     virtual void on_order_detail(IUftStraCtx* ctx, const char* stdCode, WTSOrdDtlData* newOrdDtl) override;
     virtual void on_transaction(IUftStraCtx* ctx, const char* stdCode, WTSTransData* newTrans) override;
@@ -598,8 +609,6 @@ private:
     // 2026-12-22: 显式 per-合约报价覆盖表 (code -> (base_spread, base_qty), 仅收录 >0 的显式配置项)
     // 生命周期随策略, 供 FutuHotParamManager::Targets 指针引用
     std::unordered_map<std::string, std::pair<double, double>> _per_contract_quotes;
-
-    FutuHotParamWatcher _hot_watcher;  // hotparams.yaml → 共享内存同步
 
     // 2026-12-22: closeout 定时器兜底 (修正版) —— 不走 _pending_cmds 队列, timer 线程
     // 以 try_lock 获取回调大锁 _cb_mtx 后直接执行 (与 on_tick/on_order/on_trade 严格串行,

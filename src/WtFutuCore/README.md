@@ -45,8 +45,8 @@ src/WtFutuCore/
 ├── CloseoutExecutor.*            # 收盘渐进执行
 ├── FutuRuntimeOps.*              # 订单/成交/通道事件处理
 ├── SessionPhaseManager.*         # 交易时段/小节/收盘窗口判定
-├── FutuHotParamManager.*         # 热参数共享内存 + 覆盖层
-├── FutuHotParamWatcher.*         # 热参文件 watcher（仅实盘）
+├── FutuHotParamLive.*            # 热参纯 POD 状态/命令/回执、24 键规格表与 JSON 快照编解码
+├── FutuHotParamManager.*         # 热参 live 内核（统一执行器 + 组件回读校验 + 后台原子快照持久化）
 ├── PerformanceMonitor.*          # 延迟 ring + 窗口化统计 + KPI 行
 ├── PerformanceAnalyzer.*         # 成交后分析
 ├── ZombieLatchPolicy.h           # zombie 闩锁计时（steady 时钟，新段重置）
@@ -81,7 +81,7 @@ src/WtFutuCore/
 | MdSpi（行情） | processTick 全流水线 | coordinator/quoter/tracker/risk/portfolio |
 | TdSpi（交易回报） | onOrder/onTrade/onEntrust → requoteAfterFill 同步补挂 | quoter/tracker/portfolio/risk |
 | 套利执行（可选，`useAsyncArbThread`） | 信号循环，事件驱动等待（condition_variable） | arb 三件套 |
-| 热参 watcher | 每秒解析 hotparams.yaml，diff 置 pending | HotParamManager |
+| 热参命令执行 | UI/CLI 命令入队，tick/200ms 定时器在 `_cb_mtx` drain，刷组件并回读校验 | HotParamManager |
 
 回测为单线程同步执行（`useAsyncArbThread: false` 强制）。
 
@@ -111,7 +111,7 @@ on_tick(_cb_mtx)
 |---|---|---|
 | `config.yaml`（策略节点） | 合约/报价/风控/收盘/性能/日志闸门 | 启动加载 |
 | `coordinator.yaml` | 模块开关/信号/毒性/自动撤单/闩锁/skew/arb 执行 | 启动加载 |
-| `hotparams_<策略>.yaml` | 24 个固定热参数 + 动态 per-合约键 `base_spread.<code>` / `base_qty.<code>` | **稳态权威**：watcher 秒级热更；报价基数按四层优先级覆盖（见下） |
+| `generated/param_store/hotparam_state_<sid>.json` | 策略自写的热参 JSON 快照（24 项中显式覆盖键 + per-合约覆盖） | **运行态热参重启恢复唯一来源**（原子写 + `.bak` + history + audit；`restorePersisted` 默认 true） |
 | `spread_arbitrage_<策略>.yaml` | pair 定义/风控/子策略参数/ThetaGrid 网格（未启用套利的策略不加载） | 启动加载 |
 
 - 报价参数（`baseSpread`/`baseQty`）四层优先级（字段级独立）：per-合约热参键 > per-合约静态
@@ -179,14 +179,14 @@ on_tick(_cb_mtx)
 ### 5.8 其他
 - 双边统计：义务口径（我方双边在场深度，非市场深度），段内覆盖率 `cov`、
   L0 宽度 `w0` 与全深度加权 `avg` 双口径；周期行内存积压 + 定点/周期 flush。
-- 热参数：watcher 值比对驱动，tick 线程在 `_cb_mtx` 内 drain 应用；per-合约热参键按 `present` 原子标志
+- 热参数：UI/CLI 命令统一走执行器在 `_cb_mtx` 内刷组件并回读校验；后台写盘线程原子落盘 JSON 快照；来源标签
   判定文件内是否存在（删除键自动回落）；应用后打印每合约最终生效值与来源标签
-  （`contract-hotparam` / `contract-config` / `global-hotparam` / `global-config`），交叉复查只告警不阻断。
+  （`contract-hotparam` / `contract-config` / `global-hotparam` / `global-config`）；区间倒置硬拒，其余交叉量纲复查只告警不阻断。
 - 日志：热路径（QUOTE/STICKY/REQUOTE/TOXIC/SIGNAL_DECOMP）经 HotLogGate 1/N 采样；
   实盘 logcfg 异步落盘。
-- Web 监控（2026-12-23 双 UI 分工）：盘中实时只读 **FutuConsole P1-Lite**（`FutuUiBridge` 进程内 SeqLock POD 快照页 +
-  无锁 MPMC 事件环 + 独立 IO 线程回环 JSON Lines，middleware FastAPI 聚合 MA/EC 双策略桥于 `:8003`，物理只读、
-  token 鉴权、纯原生静态前端零构建）；原 `MonitorBridge` 改为后台异步写盘线程供 **MonSvr**（`:8080`）日级回顾，
+- Web 监控与热参工作台：**FutuConsole**（`FutuUiBridge` SeqLock POD 快照 + 受控热参命令队列 + 独立 IO 线程回环 JSON Lines，
+  middleware FastAPI 按 `config.yaml` 自动发现并聚合多品种桥于 `:8003`（经 MonSvr `/futu` 反代对外）；双页签「实时监控」+「热参工作台」，纯原生静态前端零构建）；
+  `MonitorBridge` 为后台异步写盘线程供 **MonSvr**（`:8080`）日级回顾，
   策略回调内不再做 JSON/CSV 文件 I/O。对比与实测开销见 `docs/design/FUTU_UI_REVISION_2026-12-22.md` 与 `ui/futu-ui/README.md`。
 
 ## 6. 构建 / 测试 / 回测 / 部署

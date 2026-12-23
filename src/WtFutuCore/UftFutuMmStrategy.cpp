@@ -1,3 +1,7 @@
+#include <csignal>
+#include <filesystem>
+#include <mutex>
+#include <cerrno>
 /*!
 * \file UftFutuMmStrategy.cpp
 * \brief GLFT+Alpha Market-Making Strategy Implementation (as UFT Strategy)
@@ -41,9 +45,9 @@ void registerConfigAuditWhitelist(futu::ConfigAudit& audit)
     //   - quoting.maxObligationSpread / obligationOnlyL0 / qtyDecay
     //     (config.yaml:112 注释: 旧 obligationOnlyL0/alwaysObligation 已从代码移除)
     //   - risk.frequency.flattenThreshold / pauseThreshold (现行阈值键为 positionBreach*/sameSide*)
-    //   - hotparams.delta_skew_threshold / delta_skew_factor
+    //   - 历史死键 delta_skew_threshold / delta_skew_factor
     //     (coordinator.yaml:138 注释: R14 已删除 deltaSkewThreshold/deltaSkewFactor 键)
-    //   清理建议: 从 BT 配置与 hotparams.yaml 移除 (见 CONFIG.md §7); 在此之前按白名单豁免。
+    //   历史注释，见 CONFIG.md §7; 在此之前按白名单豁免。
     audit.addWhitelistPrefix("quoting.maxObligationSpread");
     audit.addWhitelistPrefix("quoting.obligationOnlyL0");
     audit.addWhitelistPrefix("quoting.qtyDecay");
@@ -137,6 +141,33 @@ void registerConfigAuditWhitelist(futu::ConfigAudit& audit)
 
 namespace futu
 {
+
+namespace
+{
+bool isPidAliveForBridgeReg(int pid)
+{
+    if (pid <= 0) return false;
+    return (::kill(pid, 0) == 0 || errno == EPERM);
+}
+
+std::mutex g_uiRegMtx;
+
+void registerLiveUiBridgeFile(const std::string& stateDirCfg, const std::string& sid, uint16_t port, const std::string& anchor)
+{
+    const std::string dir = stateDirCfg.empty() ? std::string("generated/param_store") : stateDirCfg;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    const std::string path = dir + "/ui_bridges.json";
+    std::lock_guard<std::mutex> lk(g_uiRegMtx);
+    std::string cur;
+    hotReadTextFile(path, cur);
+    const std::string next = upsertUiBridgeRegistryJson(cur, sid.c_str(), port, static_cast<int>(::getpid()),
+                                                        anchor.c_str(), isPidAliveForBridgeReg);
+    if (!hotAtomicWriteTextFile(path, next))
+        WTSLogger::warn("UftFutuMmStrategy[{}] failed to write ui_bridges registry '{}'", sid, path);
+}
+} // namespace
+
 
 //==========================================================================
 // 辅助函数：从 WTSVariant 读取参数（带默认值）
@@ -240,6 +271,8 @@ UftFutuMmStrategy::~UftFutuMmStrategy()
     _closeout_timer_stop.store(true, std::memory_order_release);
     if (_closeout_timer_thread.joinable())
         _closeout_timer_thread.join();
+    // 最后停热参后台写盘线程（排空剩余持久化任务并落盘，不访问桥与交易组件）
+    _hot_mgr.stopLivePersistence();
 }
 
 //==========================================================================
@@ -564,14 +597,7 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
             break;
         }
     }
-_hot_mgr.registerPerContractHotParams(ctx, _contract_infos);
-    _hot_mgr.registerParams(ctx, _config, glft_defaults, sig_defaults, coord_mp.alpha_sensitivity,
-                            contract_max_delta_default);
-
-    WTSLogger::info("UftFutuMmStrategy[{}] hot-update params registered (defaults from coordinator.yaml)", id());
-
-    // 启动时同步共享内存中已存在的热参数值到各模块
-    // 避免重启后丢失上一次热更新结果（sync_param 会保留共享内存旧值，但模块仍按 config 初始化）
+    // 唯一热参内核：JSON 快照持久化 + 命令执行器（原 yaml watcher / sync_param 通道已删除）
     {
         FutuHotParamManager::Targets t;
         t.config = &_config;
@@ -581,17 +607,37 @@ _hot_mgr.registerPerContractHotParams(ctx, _contract_infos);
         t.coordinator = _coordinator.get();
         t.portfolio = _portfolio.get();
         t.per_contract_quotes = &_per_contract_quotes;
-        _hot_mgr.applyAll(t, id());
-        WTSLogger::info("UftFutuMmStrategy[{}] initial hot params synced from shared memory", id());
+
+        FutuHotParamManager::HotCrossCheckInput cc{};
+        cc.num_levels = _config.quoting.num_levels;
+        cc.obligation_level = _config.quoting.obligation_level;
+        cc.scout_qty = _config.quoting.scout_qty;
+        cc.obligation_min_qty = _config.quoting.obligation_min_qty;
+        std::vector<double> mps;
+        if (_portfolio) {
+            for (const auto& cs : _portfolio->getAllContractsSnapshot()) {
+                if (cs.max_position > 0) mps.push_back(cs.max_position);
+            }
+        }
+        cc.contract_max_positions = mps.empty() ? nullptr : &mps;
+
+        FutuHotParamManager::LiveOptions lopts;
+        lopts.restore_persisted = _config.hotparam.restorePersisted;
+        lopts.allow_risk = _config.hotparam.allowRiskHotUpdate;
+        lopts.state_dir = _config.hotparam.stateDir;
+        lopts.sid = id();
+
+        if (!_hot_mgr.initLiveParams(t, glft_defaults, sig_defaults, coord_mp.alpha_sensitivity,
+                                     contract_max_delta_default, _contract_infos, cc, lopts, _is_backtest)) {
+            WTSLogger::error("UftFutuMmStrategy[{}] live hot param init failed; components keep static config values", id());
+        } else {
+            _hot_mgr.applyLiveStateNow(id());
+            if (!_is_backtest)
+                _hot_mgr.startLivePersistence();
+        }
     }
 
-    // 加固(2026-08-24): 启动期热参漂移摘要 —— 对比 hotparams.yaml 与 config/coordinator 同名键。
-    // 无条件调用(回测也打印): watcher 不跑、热参不生效, 差异键即回测/实盘行为分叉点。
-    _hot_mgr.logDriftSummary(_config.hotparams_file.c_str(), id());  // 19.36: per-strategy 路径
-
-    // F-core P1-4(2026-09-19): 配置读取审计报告 —— 全部配置源 (config.yaml / coordinator.yaml /
-    //   hotparams.yaml) 读取完毕后统一输出 present/read/unknown/read_missing, unknown 逐条 WARN。
-    //   白名单: CONFIG.md §7 死键 + 框架/外部拥有键 + 运行态差异键 (见下方 registerConfigAuditWhitelist)。
+    // F-core P1-4(2026-09-19): 配置读取审计报告 —— 全部配置源读取完毕后统一输出 present/read/unknown/read_missing。
     {
         auto& audit = ConfigAudit::instance();
         registerConfigAuditWhitelist(audit);
@@ -601,14 +647,6 @@ _hot_mgr.registerPerContractHotParams(ctx, _contract_infos);
                             "(拼错/死键需加白名单, 或代码缺读取点)",
                             id(),
                             unknown);
-    }
-
-    // 启动 hotparams.yaml 文件监视器 (修改后自动写入共享内存并触发热更新)
-    // 仅在实盘模式启用 (回测无共享内存)
-    // V8-P0-1: watcher 只写共享内存+置脏标志, 参数应用由 on_tick 在
-    // _cb_mtx 内 drain -- 不再把 Targets 交给 watcher 线程直接 applyAll
-    if (!_is_backtest) {
-        _hot_watcher.start(_config.hotparams_file.c_str(), &_hot_mgr, 1000);  // 19.36: per-strategy 路径
     }
 
     // 输出初始化日志
@@ -654,9 +692,19 @@ _hot_mgr.registerPerContractHotParams(ctx, _contract_infos);
         ucfg.interval_ms = _config.ui.interval_ms;
         ucfg.token = _config.ui.token;
         ucfg.sid = id();
+        ucfg.param_control_enabled = _config.hotparam.controlEnabled && !_config.hotparam.controlToken.empty() &&
+                                     _hot_mgr.isLiveMode() && !_is_backtest;
+        if (_config.hotparam.controlEnabled && _config.hotparam.controlToken.empty())
+            WTSLogger::error("UftFutuMmStrategy[{}] params.hotparam.controlEnabled=true but controlToken empty -> bridge write disabled (fail-closed)", id());
+        ucfg.control_token = _config.hotparam.controlToken;
+        ucfg.param_codes.clear();
+        for (const auto& ci : _contract_infos)
+            ucfg.param_codes.push_back(ci.code);
         if (_ui_bridge.start(ucfg)) {
-            WTSLogger::info("UftFutuMmStrategy[{}] FutuUiBridge listening on 127.0.0.1:{} (readonly, interval {}ms)",
-                            id(), _ui_bridge.boundPort(), _config.ui.interval_ms);
+            WTSLogger::info("UftFutuMmStrategy[{}] FutuUiBridge listening on 127.0.0.1:{} (market readonly, param_control={}, interval {}ms)",
+                            id(), _ui_bridge.boundPort(), ucfg.param_control_enabled, _config.ui.interval_ms);
+            publishParamStateToBridge(true);
+            registerLiveUiBridgeFile(_config.hotparam.stateDir, id(), _ui_bridge.boundPort(), _config.anchor_code);
         } else {
             WTSLogger::error("UftFutuMmStrategy[{}] FutuUiBridge start failed on 127.0.0.1:{} (port busy? trading continues without UI)",
                              id(), _config.ui.port);
@@ -700,6 +748,16 @@ void UftFutuMmStrategy::closeoutTimerLoop()
         }
         if (_closeout_timer_stop.load(std::memory_order_acquire))
             return;
+
+        // 热参命令 200ms 兜底 drain（try_lock 非阻塞、绝不抢 tick；无 tick/收盘/静默市也保证 ≤200ms 执行）
+        if (_ui_bridge.isEnabled() && _ui_bridge.hasPendingParamCmds() &&
+            !_closeout_timer_stop.load(std::memory_order_acquire))
+        {
+            std::unique_lock<std::recursive_mutex> ulk(_cb_mtx, std::try_to_lock);
+            if (ulk.owns_lock() && !_closeout_timer_stop.load(std::memory_order_acquire))
+                drainLiveHotParamsLocked();
+        }
+
         // FutuUiBridge 静默期快照兜底（独立于 closeout 状态，复用本定时器 200ms 周期，不新增线程）：
         // 解决夜盘收盘后/行情稀疏合约(如 EC)/停机无 tick 时 on_tick 不触发导致快照永不刷新的问题。
         // 严格 try_lock 非阻塞（抢不到立即跳过，绝不与 tick 抢锁造成延迟）；正常 tick 活跃时(≤300ms 内有 tick)不介入。
@@ -920,8 +978,9 @@ void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickDa
     // V8-P0-1: 热参数 drain -- watcher 线程只写共享内存+置脏, 此处(_cb_mtx 内)
     // 统一应用; 嵌套 recursive_mutex 安全, 复用 on_params_updated 的
     // Targets 组装+日志。通道未就绪也照常 drain (参数应用不依赖行情通道)。
-    if (_hot_mgr.consumePendingApply())
-        on_params_updated();
+    // 热参命令检查点：仅一次原子 load；无待处理命令时零 mutex、零队列锁
+    if (_ui_bridge.hasPendingParamCmds())
+        drainLiveHotParamsLocked();
 
     if (!_channel_ready || !tick) {
         // 19.26 F1: 通道 dark 看门狗 —— _channel_ready=false 时主链路整体早退
@@ -1129,6 +1188,7 @@ void UftFutuMmStrategy::publishUiSnapshotIfDue(wtp::IUftStraCtx* ctx, uint64_t n
     }
     s.contract_count = n;
     _ui_bridge.publishSnapshot(s);
+    publishParamStateToBridge(false); // 内部仅 version/persisted_version/can_undo 变化才写槽，稳态零成本（顺带把落盘进度同步到 UI）
 }
 
 void UftFutuMmStrategy::on_order_queue(IUftStraCtx* ctx, const char* stdCode, WTSOrdQueData* newOrdQue)
@@ -1349,22 +1409,48 @@ void UftFutuMmStrategy::on_entrust(uint32_t localid, bool bSuccess, const char* 
 
 void UftFutuMmStrategy::on_params_updated()
 {
-    // v7.4 P0-2: 实盘回调多线程 (MdSpi/TdSpi/ticker), 外部锁串行化
     FUTU_CB_LOCK_GUARD();
-    WTSLogger::info("UftFutuMmStrategy[{}] === PARAMS HOT UPDATE ===", id());
+    if (_hot_mgr.isLiveMode())
+        _hot_mgr.applyLiveStateNow(id()); // 仅按内存权威状态重刷组件
+}
 
-    // 热参数应用已拆分至 FutuHotParamManager (架构重构 C2)
-    FutuHotParamManager::Targets t;
-    t.config = &_config;
-    t.quoters = &_quoters;
-    t.spread_opts = &_spread_optimizers;
-    t.aggregators = &_signal_aggregators;
-    t.coordinator = _coordinator.get();
-    t.portfolio = _portfolio.get();
-    t.per_contract_quotes = &_per_contract_quotes;
-    _hot_mgr.applyAll(t, id());
+void UftFutuMmStrategy::publishParamStateToBridge(bool force)
+{
+    if (!_ui_bridge.isEnabled() || !_hot_mgr.isLiveMode())
+        return;
+    FutuUiParamStatePOD ps;
+    const bool controlOn = _config.hotparam.controlEnabled && !_config.hotparam.controlToken.empty();
+    _hot_mgr.buildParamStatePOD(ps, controlOn);
+    _ui_bridge.publishParamState(ps, force);
+}
 
-    WTSLogger::info("UftFutuMmStrategy[{}] === HOT UPDATE COMPLETE ===", id());
+void UftFutuMmStrategy::drainLiveHotParamsLocked()
+{
+    if (!_hot_mgr.isLiveMode() || !_ui_bridge.isEnabled())
+        return;
+    uint32_t totalHandled = 0;
+    HotLiveCommand cmds[8]; // 栈上 ~20KB；分批小数组处理，每次 drain 清空当前有界队列(≤32)
+    while (true)
+    {
+        const uint32_t n = _ui_bridge.popParamCmds(cmds, 8);
+        if (n == 0)
+            break;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            HotLiveAck ack;
+            _hot_mgr.executeLiveCommand(cmds[i], ack); // 内部已刷组件并完成组件回读校验后才给 ok
+            _ui_bridge.pushParamAck(ack);              // ack 入队即发 wake pipe，IO 线程立即回包
+        }
+        totalHandled += n;
+        if (!_ui_bridge.hasPendingParamCmds())
+            break;
+    }
+    if (totalHandled > 0)
+    {
+        publishParamStateToBridge(true); // 立即推送新 version 与参数面板值（不等下一 1Hz 行情快照）
+        WTSLogger::info("UftFutuMmStrategy[{}] [HOTPARAM-LIVE] drained {} command(s), version={} persisted={}",
+                        id(), totalHandled, _hot_mgr.liveVersion(), _hot_mgr.persistedVersion());
+    }
 }
 
 } // namespace futu
