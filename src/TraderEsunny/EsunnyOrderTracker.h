@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <chrono>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
@@ -59,7 +60,19 @@ public:
 		return true;
 	}
 
+	static uint64_t steadyNowMs()
+	{
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+			std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
+
 	Decision onRtnOrder(int64_t orderId, char orderState, uint32_t errCode)
+	{
+		return onRtnOrderAt(orderId, orderState, errCode, steadyNowMs());
+	}
+
+	// nowMs injection point for deterministic tests (production uses steady_clock ms).
+	Decision onRtnOrderAt(int64_t orderId, char orderState, uint32_t errCode, uint64_t nowMs)
 	{
 		std::lock_guard<std::mutex> lock(_mtx);
 		Entry& e = touchLocked(orderId);
@@ -80,12 +93,15 @@ public:
 		}
 		else if (errCode != 0)
 		{
-			// Live-state or B/C/D/7 push with ErrCode != 0 is a cancel/delete reject
-			// (e.g. 81004 duplicate cancel after OrderState:B ErrCode:0), never an insert error.
-			if (!e.cancelRejectNotified)
+			// ITraderApi contract allows repeated cancel-reject notifications (downstream
+			// must tolerate them). Debounce only same-burst duplicate pushes within 500ms
+			// (dual-channel Rsp/Rtn fan-out of one physical reject); a later physical
+			// cancel reject (>=500ms later) is reported again so on_cancel_reject fires.
+			if (!e.hasLastCancelReject || nowMs - e.lastCancelRejectMs >= CANCEL_REJECT_DEBOUNCE_MS)
 			{
 				d.reportCancelReject = true;
-				e.cancelRejectNotified = true;
+				e.hasLastCancelReject = true;
+				e.lastCancelRejectMs = nowMs;
 			}
 		}
 
@@ -118,12 +134,14 @@ public:
 	}
 
 	static constexpr size_t CAPACITY = 65536;
+	static constexpr uint64_t CANCEL_REJECT_DEBOUNCE_MS = 500;
 
 private:
 	struct Entry
 	{
 		bool	insertFailNotified = false;
-		bool	cancelRejectNotified = false;
+		bool	hasLastCancelReject = false;
+		uint64_t lastCancelRejectMs = 0;
 		bool	terminalPushed = false;
 	};
 

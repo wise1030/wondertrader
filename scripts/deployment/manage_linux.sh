@@ -14,6 +14,39 @@
 
 set -e
 
+# =============================================================================
+# 废弃默认硬阻断 (CORE-04 / §5.5 防呆)
+#   本脚本面向早期共享 dist/bin + dist/<策略>/ 布局, 存在严重破坏性默认行为:
+#     1) deploy_common / deploy_strategy 优先选 Debug 目录 (存在 Debug 就拷 Debug 上生产);
+#     2) 构建依赖用 `make ... || true` 吞错, 失败后继续拿旧产物部署;
+#     3) `rm -rf $TARGET_DIR/parsers $TARGET_DIR/traders` 并改为指向 ../bin 的软链,
+#        会毁掉自包含 dist/WtRunnerFutu 目录布局;
+#     4) 用 pgrep -f / pkill -9 -f 宽匹配进程, 有误杀风险。
+#   默认直接 exit 1 禁止执行; 历史参考须显式传 --i-know-deprecated (已移除 make || true 吞错)。
+# =============================================================================
+DEPRECATED_OK=0
+for _a in "$@"; do
+    if [ "$_a" = "--i-know-deprecated" ]; then
+        DEPRECATED_OK=1
+    fi
+done
+if [ "$DEPRECATED_OK" != "1" ]; then
+    echo "================================================================" >&2
+    echo "DEPRECATED / DISABLED BY DEFAULT: manage_linux.sh 已废弃并默认禁用!" >&2
+    echo "原因: 优先拷 Debug 产物、历史上 make||true 吞错、rm -rf parsers/traders 改软链会摧毁自包含布局、" >&2
+    echo "      且写共享 dist/bin 布局 (非线上自包含 dist/WtRunnerFutu)。严禁用于生产构建/部署/启停!" >&2
+    echo "生产发布请用 scripts/deployment/build_futu_release.sh 或 docs/FUTU_OPS_MANUAL.md §3。" >&2
+    echo "历史参考须显式传 --i-know-deprecated。" >&2
+    echo "================================================================" >&2
+    exit 1
+fi
+_args=()
+for _a in "$@"; do
+    [ "$_a" = "--i-know-deprecated" ] || _args+=("$_a")
+done
+set -- ${_args[@]+"${_args[@]}"}
+echo "WARNING: running deprecated manage_linux.sh with --i-know-deprecated (shared dist/bin layout, NOT production WtRunnerFutu)." >&2
+
 # Colors
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -161,7 +194,7 @@ build_all() {
         ParserCTP ParserCTPMini ParserCTPOpt ParserFemas ParserShm ParserUDP ParserXTP ParserXeleSkt \
         TraderCTP TraderCTPMini TraderCTPOpt TraderFemas TraderMocker TraderXTP TraderYD TraderDumper \
         WtExeFact WtRiskMonFact WtDataStorage WtDataStorageAD WtMsgQue \
-        2>/dev/null || true
+        || { log_error "Base dependencies build failed!"; exit 1; }
 
     log_info "Building all targets..."
     make -j$(nproc) || { log_error "Make failed!"; exit 1; }
@@ -208,17 +241,17 @@ build_strategy() {
         ParserCTP ParserCTPMini ParserCTPOpt ParserFemas ParserShm ParserUDP ParserXTP ParserXeleSkt \
         TraderCTP TraderCTPMini TraderCTPOpt TraderFemas TraderMocker TraderXTP TraderYD TraderDumper \
         WtExeFact WtRiskMonFact WtDataStorage WtDataStorageAD WtMsgQue \
-        2>/dev/null || true
+        || { log_error "Base dependencies build failed!"; exit 1; }
 
     # Build strategy-specific deps
     case $STRATEGY in
         cta|hft|opt) 
             log_info "Building WtCore..."
-            make WtCore -j$(nproc) 2>/dev/null || true
+            make WtCore -j$(nproc) || { log_error "WtCore build failed!"; exit 1; }
             ;;
         uft|futu) 
             log_info "Building WtUftCore..."
-            make WtUftCore -j$(nproc) 2>/dev/null || true
+            make WtUftCore -j$(nproc) || { log_error "WtUftCore build failed!"; exit 1; }
             ;;
     esac
 

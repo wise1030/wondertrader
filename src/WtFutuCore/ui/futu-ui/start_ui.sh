@@ -16,8 +16,8 @@ fi
 PY="${WTFUTU_PYTHON:-/home/ubuntu/hermes-venv/bin/python3}"
 if [ ! -x "$PY" ]; then PY="$(command -v python3)"; fi
 
-HOST="${WTFUTU_LISTEN_HOST:-127.0.0.1}"
-PORT="${WTFUTU_LISTEN_PORT:-8003}"
+HOST="${WTFUTU_LISTEN_HOST:-0.0.0.0}"
+PORT="${WTFUTU_LISTEN_PORT:-${WTFUTU_UI_PORT:-8080}}"
 PIDFILE="$SCRIPT_DIR/futu-ui.pid"
 LOGDIR="$SCRIPT_DIR/logs"
 LOGFILE="$LOGDIR/middleware.log"

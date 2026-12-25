@@ -22,6 +22,7 @@
 #include <queue>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <condition_variable>
 #include <algorithm>
 
@@ -227,6 +228,7 @@ public:
 
 private:
     void DoLogin();
+    int doReqFundDirect();	//直连ReqQryFund(无网关5s节流), 用于首轮ready资金同步
     bool IsErrorRspInfo(const DstarApiRspLoginField* pRspInfo);
     int wrapPriceType(WTSPriceType priceType);
     int wrapDirectionType(WTSDirectionType dirType, WTSOffsetType offType);
@@ -349,6 +351,8 @@ protected:
     typedef std::queue<CommonExecuter>	QueryQue;
     uint64_t				m_lastQryTime;
     uint64_t				m_lastQryFundMs = 0;	//ReqQryFund节流戳(>=5s)
+    // 首轮资金同步是否已完成(收到ReqQryFund应答并已投递onRspAccount后置true); 期间禁用5s节流
+    std::atomic<bool> m_initialFundReady{false};
     uint64_t				m_lastQryPosMs = 0;		//ReqQryPosition节流戳(>=5s)
     uint32_t			m_uDate;
     uint32_t					m_lDate;
@@ -412,6 +416,15 @@ protected:
 private:
     std::mutex mtx;
     std::condition_variable cv;
+
+    // API线程绑核与运行模式(非虚私有成员, 不改vtable): 缺省-1/-1/-1安全值
+    int m_cpuId = -1;
+    int m_logCpuId = -1;
+    int m_runMode = -1;
+
+    // Init快照收集阶段标志与快照数组互斥锁: 防止跨轮/运行期残留累积及并发append/swap UAF
+    std::atomic<bool> m_collectingInitSnapshot{false};
+    std::mutex m_snapMtx;
 
     std::unique_ptr<TUdpClient>client_Ptr;
 

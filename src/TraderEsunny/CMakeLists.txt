@@ -56,3 +56,30 @@ ADD_EXECUTABLE(test_esunny_order_tracker
 TARGET_LINK_LIBRARIES(test_esunny_order_tracker pthread)
 ADD_TEST(NAME test_esunny_order_tracker COMMAND test_esunny_order_tracker)
 
+IF (NOT MSVC)
+	# Mock IDstarTradeApi plugin dlopen'd by TraderEsunny::init(esunnymodule="mockdstar").
+	ADD_LIBRARY(esunny_mock_dstar SHARED ${PROJECT_SOURCE_DIR}/tests/test_mock_dstar_api.cpp)
+	SET_TARGET_PROPERTIES(esunny_mock_dstar PROPERTIES
+		PREFIX ""
+		OUTPUT_NAME "mockdstar"
+		LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+		CXX_VISIBILITY_PRESET default
+	)
+	TARGET_LINK_LIBRARIES(esunny_mock_dstar pthread)
+
+	# Gateway lifecycle/throttle/orderAction/TradeID audit regression (mock API, no network).
+	ADD_EXECUTABLE(test_esunny_gateway_audit_fixes
+		${PROJECT_SOURCE_DIR}/tests/test_gateway_audit_fixes.cpp
+		${PROJECT_SOURCE_DIR}/TraderEsunny.cpp
+		${PROJECT_SOURCE_DIR}/EsunnyQuoteState.cpp
+		${PROJECT_SOURCE_DIR}/UdpClient.cpp
+	)
+	SET_TARGET_PROPERTIES(test_esunny_gateway_audit_fixes PROPERTIES
+		RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+	)
+	TARGET_LINK_LIBRARIES(test_esunny_gateway_audit_fixes pthread boost_filesystem dl)
+	ADD_DEPENDENCIES(test_esunny_gateway_audit_fixes esunny_mock_dstar)
+	ADD_TEST(NAME test_esunny_gateway_audit_fixes COMMAND test_esunny_gateway_audit_fixes)
+	SET_TESTS_PROPERTIES(test_esunny_gateway_audit_fixes PROPERTIES WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+ENDIF ()
+

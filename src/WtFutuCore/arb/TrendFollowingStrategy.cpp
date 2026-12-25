@@ -16,6 +16,8 @@ TrendFollowingStrategy::TrendFollowingStrategy()
 
 void TrendFollowingStrategy::updateSpread(double spread, uint64_t timestamp)
 {
+    if (!std::isfinite(spread))
+        return;
     _prev_fast_ma = _fast_ma;
     _prev_slow_ma = _slow_ma;
 
@@ -28,7 +30,7 @@ void TrendFollowingStrategy::updateSpread(double spread, uint64_t timestamp)
 void TrendFollowingStrategy::updateTrendState()
 {
     size_t n = _spread_history.size();
-    if (n < _config.slow_ma_period)
+    if (_config.slow_ma_period == 0 || n < _config.slow_ma_period)
         return;
 
     _fast_ma = calculateMA(_spread_history, _config.fast_ma_period);
@@ -137,7 +139,7 @@ SpreadSignal TrendFollowingStrategy::generateSignal(const SpreadState& state, ui
     signal.timestamp = current_time;
 
     size_t n = _spread_history.size();
-    if (n < _config.slow_ma_period) {
+    if (_config.slow_ma_period == 0 || n < _config.slow_ma_period) {
         signal.type = SpreadSignalType::NONE;
         return signal;
     }
@@ -214,6 +216,24 @@ SpreadSignal TrendFollowingStrategy::generateSignal(const SpreadState& state, ui
         }
     }
 
+    // C3-05: 开仓手数整数手，不足 1 手不发
+    const bool is_open_signal = (signal.type == SpreadSignalType::OPEN_LONG_SPREAD ||
+                                 signal.type == SpreadSignalType::OPEN_SHORT_SPREAD);
+    if (is_open_signal) {
+        if (!std::isfinite(signal.suggested_size)) {
+            signal.type = SpreadSignalType::NONE;
+            signal.suggested_size = 0.0;
+        } else {
+            signal.suggested_size = std::floor(signal.suggested_size);
+            if (signal.suggested_size < 1.0) {
+                signal.type = SpreadSignalType::NONE;
+                signal.suggested_size = 0.0;
+            }
+        }
+    }
+    if (!std::isfinite(signal.confidence))
+        signal.confidence = 0.0;
+
     _last_signal_time = current_time;
     return signal;
 }
@@ -221,20 +241,42 @@ SpreadSignal TrendFollowingStrategy::generateSignal(const SpreadState& state, ui
 double TrendFollowingStrategy::calculatePositionSize(const TrendState& trend) const
 {
     // Position size scales with trend strength
-    double strength_factor = std::abs(trend.trend_strength) / _config.min_trend_strength;
+    if (!std::isfinite(trend.trend_strength))
+        return 0.0;
+    const double min_strength =
+        (_config.min_trend_strength > 0.0 && std::isfinite(_config.min_trend_strength))
+            ? _config.min_trend_strength
+            : 0.001;
+    double strength_factor = std::abs(trend.trend_strength) / min_strength;
+    if (!std::isfinite(strength_factor))
+        return 0.0;
     strength_factor = std::min(strength_factor, 2.0); // Cap at 2x
 
     double size = _config.base_qty * (0.5 + 0.5 * strength_factor);
-    return std::min(size, _config.max_position);
+    if (!std::isfinite(size) || size <= 0.0)
+        return 0.0;
+    const double capped = std::min(size, _config.max_position);
+    if (!std::isfinite(capped) || capped <= 0.0)
+        return 0.0;
+    const double q = std::floor(capped);
+    return (q >= 1.0) ? q : 0.0;
 }
 
 double TrendFollowingStrategy::calculateConfidence(const TrendState& trend) const
 {
+    if (!std::isfinite(trend.trend_strength))
+        return 0.0;
+    const double min_strength =
+        (_config.min_trend_strength > 0.0 && std::isfinite(_config.min_trend_strength))
+            ? _config.min_trend_strength
+            : 0.001;
+    const double confirm_bars = (_config.confirmation_bars > 0) ? static_cast<double>(_config.confirmation_bars) : 1.0;
     // Confidence based on trend strength and confirmation
-    double strength_factor = std::min(std::abs(trend.trend_strength) / _config.min_trend_strength, 2.0);
-    double confirm_factor = std::min(trend.bars_in_trend / static_cast<double>(_config.confirmation_bars), 2.0);
+    double strength_factor = std::min(std::abs(trend.trend_strength) / min_strength, 2.0);
+    double confirm_factor = std::min(trend.bars_in_trend / confirm_bars, 2.0);
 
-    return std::min(0.5 + strength_factor * 0.2 + confirm_factor * 0.15, 0.95);
+    const double c = std::min(0.5 + strength_factor * 0.2 + confirm_factor * 0.15, 0.95);
+    return std::isfinite(c) ? c : 0.0;
 }
 
 void TrendFollowingStrategy::reset()

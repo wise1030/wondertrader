@@ -31,8 +31,8 @@ namespace
 
 const HotLiveSpec kHotLiveSpecs[HP_COUNT] = {
     /* HP_BASE_SPREAD */                 {HP_BASE_SPREAD, "base_spread", param_spec::BASE_SPREAD.min_val, param_spec::BASE_SPREAD.max_val, "ticks", "报价基础", 1, 0},
-    /* HP_BASE_QTY */                    {HP_BASE_QTY, "base_qty", param_spec::BASE_QTY.min_val, param_spec::BASE_QTY.max_val, "手", "报价基础", 1, 0},
-    /* HP_LEVEL_QTY_MULTIPLIER */        {HP_LEVEL_QTY_MULTIPLIER, "level_qty_multiplier", 0.0, 1000.0, "倍率", "报价基础", 0, 0},
+    /* HP_BASE_QTY */                    {HP_BASE_QTY, "base_qty", 1.0, param_spec::BASE_QTY.max_val, "手", "报价基础", 1, 0},
+    /* HP_LEVEL_QTY_MULTIPLIER */        {HP_LEVEL_QTY_MULTIPLIER, "level_qty_multiplier", 0.1, 10.0, "倍率", "报价基础", 0, 0},
     /* HP_LEVEL_STEP */                  {HP_LEVEL_STEP, "level_step", 1e-6, 100.0, "ticks", "报价基础", 0, 0},
     /* HP_MAX_DELTA */                   {HP_MAX_DELTA, "max_delta", 1e-6, 1e8, "手", "敞口软限", 0, 1},
     /* HP_ALPHA_SENSITIVITY */           {HP_ALPHA_SENSITIVITY, "alpha_sensitivity", 0.0, 1000.0, "", "信号权重", 0, 0},
@@ -45,8 +45,8 @@ const HotLiveSpec kHotLiveSpecs[HP_COUNT] = {
     /* HP_CONFIDENCE_WEIGHT_MIN */       {HP_CONFIDENCE_WEIGHT_MIN, "confidence_weight_min", 0.0, 1.0, "", "GLFT 波动模型", 0, 0},
     /* HP_CONFIDENCE_WEIGHT_MAX */       {HP_CONFIDENCE_WEIGHT_MAX, "confidence_weight_max", 0.0, 1.0, "", "GLFT 波动模型", 0, 0},
     /* HP_PHI */                         {HP_PHI, "phi", 0.01, 2.0, "", "GLFT 波动模型", 0, 0},
-    /* HP_MAX_SPREAD_MULT */             {HP_MAX_SPREAD_MULT, "max_spread_mult", 0.0, 100.0, "倍", "GLFT 波动模型", 0, 0},
-    /* HP_MIN_SPREAD_MULT */             {HP_MIN_SPREAD_MULT, "min_spread_mult", 0.0, 100.0, "倍", "GLFT 波动模型", 0, 0},
+    /* HP_MAX_SPREAD_MULT */             {HP_MAX_SPREAD_MULT, "max_spread_mult", 0.1, 100.0, "倍", "GLFT 波动模型", 0, 0},
+    /* HP_MIN_SPREAD_MULT */             {HP_MIN_SPREAD_MULT, "min_spread_mult", 0.1, 100.0, "倍", "GLFT 波动模型", 0, 0},
     /* HP_DEPTH_SENSITIVITY */           {HP_DEPTH_SENSITIVITY, "depth_sensitivity", 0.0, 1000.0, "", "GLFT 波动模型", 0, 0},
     /* HP_LOW_CONFIDENCE_SPREAD_FACTOR */{HP_LOW_CONFIDENCE_SPREAD_FACTOR, "low_confidence_spread_factor", 0.0, 100.0, "倍", "GLFT 波动模型", 0, 0},
     /* HP_STICKY_THRESHOLD */            {HP_STICKY_THRESHOLD, "sticky_threshold", 0.01, 10.0, "ticks", "报价保护与粘性", 0, 0},
@@ -116,17 +116,28 @@ std::string itemDisplayKey(int32_t sidx, int32_t cidx, const std::vector<std::st
     return k;
 }
 
-bool applyOneSetItem(HotLiveState& s, const HotLiveItem& it, size_t codes_size, std::string& ec, std::string& em)
+std::string makeHotBoundsErrMsg(int32_t sidx, const std::string& label, double v)
 {
-    if (!validFixedIdxAndPc(it.spec_idx, it.contract_idx, codes_size, true, ec, em))
+    const HotLiveSpec& sp = kHotLiveSpecs[sidx];
+    char b[224];
+    if (sidx == HP_BASE_QTY && std::isfinite(v) && v >= sp.lo && v <= sp.hi)
+    {
+        std::snprintf(b, sizeof(b), "%s=%.10g invalid: base_qty 必须为 >=1 的整数手（拒绝小数手，防止柜台截断成 0 手或账实不符）",
+                      label.c_str(), v);
+        return b;
+    }
+    std::snprintf(b, sizeof(b), "%s=%.10g out of range [%.10g, %.10g]", label.c_str(), v, sp.lo, sp.hi);
+    return b;
+}
+
+bool applyOneSetItem(HotLiveState& s, const HotLiveItem& it, const std::vector<std::string>& codes, std::string& ec, std::string& em)
+{
+    if (!validFixedIdxAndPc(it.spec_idx, it.contract_idx, codes.size(), true, ec, em))
         return false;
-    const HotLiveSpec& sp = kHotLiveSpecs[it.spec_idx];
-    if (!std::isfinite(it.value) || it.value < sp.lo || it.value > sp.hi)
+    if (!isHotParamValueInBounds(it.spec_idx, it.value))
     {
         ec = "bounds";
-        char b[160];
-        std::snprintf(b, sizeof(b), "=%.10g out of range [%.10g, %.10g]", it.value, sp.lo, sp.hi);
-        em = std::string(kHotLiveSpecs[it.spec_idx].key) + b;
+        em = makeHotBoundsErrMsg(it.spec_idx, itemDisplayKey(it.spec_idx, it.contract_idx, codes), it.value);
         return false;
     }
     if (it.contract_idx < 0)
@@ -167,7 +178,10 @@ bool isHotParamValueInBounds(int32_t spec_idx, double v)
 {
     if (spec_idx < 0 || spec_idx >= static_cast<int32_t>(HP_COUNT)) return false;
     const HotLiveSpec& sp = kHotLiveSpecs[spec_idx];
-    return std::isfinite(v) && v >= sp.lo && v <= sp.hi;
+    if (!std::isfinite(v) || v < sp.lo || v > sp.hi) return false;
+    // base_qty（全局与 per-contract 共用同一 spec_idx）必须是 >=1 整数手：拒绝小数手/0手
+    if (spec_idx == HP_BASE_QTY && std::floor(v) != v) return false;
+    return true;
 }
 
 const char* hotLiveActionStr(uint32_t cmd_type)
@@ -311,7 +325,7 @@ bool buildNextHotLiveState(const HotLiveState& cur,
             next = cur;
             for (uint32_t i = 0; i < cmd.item_count; ++i)
             {
-                if (!applyOneSetItem(next, cmd.items[i], csz, err_code, err_msg))
+                if (!applyOneSetItem(next, cmd.items[i], codes, err_code, err_msg))
                     return false;
             }
             break;
@@ -361,7 +375,7 @@ bool buildNextHotLiveState(const HotLiveState& cur,
             initHotBaselineState(next, base_defaults);
             for (uint32_t i = 0; i < cmd.item_count; ++i)
             {
-                if (!applyOneSetItem(next, cmd.items[i], csz, err_code, err_msg))
+                if (!applyOneSetItem(next, cmd.items[i], codes, err_code, err_msg))
                     return false;
             }
             break;
@@ -384,18 +398,34 @@ bool buildNextHotLiveState(const HotLiveState& cur,
             err_msg = std::string("non-finite value for ") + kHotLiveSpecs[i].key;
             return false;
         }
-        if (next.overridden[i] && (v < kHotLiveSpecs[i].lo || v > kHotLiveSpecs[i].hi))
+        if (next.overridden[i] && !isHotParamValueInBounds(static_cast<int32_t>(i), v))
         {
             err_code = "bounds";
-            err_msg = std::string("overridden value out of range for ") + kHotLiveSpecs[i].key;
+            err_msg = makeHotBoundsErrMsg(static_cast<int32_t>(i), kHotLiveSpecs[i].key, v);
+            return false;
+        }
+    }
+    for (size_t c = 0; c < csz && c < HP_LIVE_MAX_CONTRACTS; ++c)
+    {
+        if (next.pc[c].has_bs && !isHotParamValueInBounds(HP_BASE_SPREAD, next.pc[c].bs))
+        {
+            err_code = "bounds";
+            err_msg = makeHotBoundsErrMsg(HP_BASE_SPREAD, itemDisplayKey(HP_BASE_SPREAD, static_cast<int32_t>(c), codes), next.pc[c].bs);
+            return false;
+        }
+        if (next.pc[c].has_bq && !isHotParamValueInBounds(HP_BASE_QTY, next.pc[c].bq))
+        {
+            err_code = "bounds";
+            err_msg = makeHotBoundsErrMsg(HP_BASE_QTY, itemDisplayKey(HP_BASE_QTY, static_cast<int32_t>(c), codes), next.pc[c].bq);
             return false;
         }
     }
 
-    // risk_tier=1 敞口敏感保护（allowRiskHotUpdate）：只把守「直接设置」HLC_SET_PARAMS。
-    // reset_to_base / undo_last / restore_state 属于显式恢复/撤回动作（本就是要清理历史遗留或改过的值回基线/旧值），
-    // 且 UI 全部强制 dry-run diff 预览二次确认 + 必填 reason，CLI 强制 --reason 并落审计，故允许恢复。
-    if (!allow_risk && cmd.type == HLC_SET_PARAMS)
+    // risk_tier=1 敞口敏感保护（allowRiskHotUpdate）：
+    // - set_params / restore_state：任何 risk_tier 键值变化且 !allow_risk 一律拒绝（幂等不变放行）；
+    // - reset_to_base：唯一豁免（严格收敛回静态基线，由 executeLiveCommand 打 WARN 审计）；
+    // - undo_last：纯状态转移函数保留预览能力（兼容既有纯函数契约），生产唯一执行器 executeLiveCommand 用同一谓词拦截。
+    if (cmd.type != HLC_UNDO_LAST && hotLiveRiskChangeForbidden(cur, next, cmd.type, allow_risk))
     {
         for (uint32_t i = 0; i < HP_COUNT; ++i)
         {
@@ -411,6 +441,85 @@ bool buildNextHotLiveState(const HotLiveState& cur,
     return true;
 }
 
+bool hotLiveRiskChangeForbidden(const HotLiveState& cur,
+                                const HotLiveState& next,
+                                uint32_t cmd_type,
+                                bool allow_risk)
+{
+    if (allow_risk || cmd_type == HLC_RESET_TO_BASE) return false;
+    for (uint32_t i = 0; i < HP_COUNT; ++i)
+    {
+        if (kHotLiveSpecs[i].risk_tier && next.vals[i] != cur.vals[i])
+            return true;
+    }
+    return false;
+}
+
+bool checkHotLiveHardGates(const HotLiveState& st,
+                           std::string& err_code,
+                           std::string& err_msg)
+{
+    err_code.clear();
+    err_msg.clear();
+    for (uint32_t i = 0; i < HP_COUNT; ++i)
+    {
+        const double v = st.vals[i];
+        if (!std::isfinite(v))
+        {
+            err_code = "bounds";
+            err_msg = std::string("non-finite value for ") + kHotLiveSpecs[i].key;
+            return false;
+        }
+        if (st.overridden[i] && !isHotParamValueInBounds(static_cast<int32_t>(i), v))
+        {
+            err_code = "bounds";
+            err_msg = makeHotBoundsErrMsg(static_cast<int32_t>(i), kHotLiveSpecs[i].key, v);
+            return false;
+        }
+    }
+    for (uint32_t c = 0; c < HP_LIVE_MAX_CONTRACTS; ++c)
+    {
+        if (st.pc[c].has_bs && !isHotParamValueInBounds(HP_BASE_SPREAD, st.pc[c].bs))
+        {
+            err_code = "bounds";
+            err_msg = makeHotBoundsErrMsg(HP_BASE_SPREAD, std::string("base_spread[pc=") + std::to_string(c) + "]", st.pc[c].bs);
+            return false;
+        }
+        if (st.pc[c].has_bq && !isHotParamValueInBounds(HP_BASE_QTY, st.pc[c].bq))
+        {
+            err_code = "bounds";
+            err_msg = makeHotBoundsErrMsg(HP_BASE_QTY, std::string("base_qty[pc=") + std::to_string(c) + "]", st.pc[c].bq);
+            return false;
+        }
+    }
+
+    // 硬交叉门（与 executeLiveCommand 共用本函数，快照恢复同样执行，防止 lo>hi 进入 std::clamp 触发 UB）
+    if (st.vals[HP_MIN_SPREAD_MULT] > st.vals[HP_MAX_SPREAD_MULT])
+    {
+        err_code = "cross_check";
+        err_msg = "min_spread_mult > max_spread_mult (GLFT spread clamp inversion)";
+        return false;
+    }
+    const double fullWidth = st.vals[HP_BASE_SPREAD] * st.vals[HP_MIN_SPREAD_MULT];
+    if (!std::isfinite(fullWidth) || fullWidth + 1e-9 < 1.0)
+    {
+        err_code = "cross_check";
+        char b[224];
+        std::snprintf(b, sizeof(b),
+                      "base_spread * min_spread_mult = %.10g < 1.0 tick: minimum full spread width must be >= 1 tick (base_spread=%.10g, min_spread_mult=%.10g)",
+                      fullWidth, st.vals[HP_BASE_SPREAD], st.vals[HP_MIN_SPREAD_MULT]);
+        err_msg = b;
+        return false;
+    }
+    if (st.vals[HP_CONFIDENCE_WEIGHT_MIN] > st.vals[HP_CONFIDENCE_WEIGHT_MAX])
+    {
+        err_code = "cross_check";
+        err_msg = "confidence_weight_min > confidence_weight_max (weight interpolation inversion)";
+        return false;
+    }
+    return true;
+}
+
 void buildHotStateDiff(const HotLiveState& cur,
                        const HotLiveState& next,
                        const std::unordered_map<std::string, std::pair<double, double>>& static_ov,
@@ -422,7 +531,7 @@ void buildHotStateDiff(const HotLiveState& cur,
     ack.diff_truncated = 0;
     for (uint32_t i = 0; i < HP_COUNT; ++i)
     {
-        if (cur.vals[i] != next.vals[i])
+        if (cur.vals[i] != next.vals[i] || cur.overridden[i] != next.overridden[i])
         {
             HotDiffEntry e;
             e.spec_idx = static_cast<int32_t>(i);
@@ -579,12 +688,10 @@ bool decodeHotStateSnapshot(const std::string& text,
                     continue;
                 }
                 const double v = it->value.GetDouble();
-                const HotLiveSpec& sp = kHotLiveSpecs[sidx];
-                if (!std::isfinite(v) || v < sp.lo || v > sp.hi)
+                if (!isHotParamValueInBounds(sidx, v))
                 {
-                    char b[160];
-                    std::snprintf(b, sizeof(b), "snapshot fixed '%s'=%.10g out of range [%.10g,%.10g]; skipped", kn, v, sp.lo, sp.hi);
-                    warnings.emplace_back(b);
+                    warnings.emplace_back("snapshot fixed '" +
+                                          makeHotBoundsErrMsg(sidx, std::string(kn, klen), v) + "'; skipped");
                     continue;
                 }
                 out_st.vals[sidx] = v;
@@ -616,22 +723,21 @@ bool decodeHotStateSnapshot(const std::string& text,
                     continue;
                 }
                 const rj::Value& obj = it->value;
-                struct PcField { const char* k; double lo; double hi; bool is_bs; };
+                struct PcField { const char* k; int32_t sidx; bool is_bs; };
                 static const PcField fields[2] = {
-                    {"base_spread", param_spec::BASE_SPREAD.min_val, param_spec::BASE_SPREAD.max_val, true},
-                    {"base_qty", param_spec::BASE_QTY.min_val, param_spec::BASE_QTY.max_val, false},
+                    {"base_spread", HP_BASE_SPREAD, true},
+                    {"base_qty", HP_BASE_QTY, false},
                 };
                 for (const auto& f : fields)
                 {
                     if (!obj.HasMember(f.k)) continue;
                     const rj::Value& fv = obj[f.k];
                     const double v = fv.IsNumber() ? fv.GetDouble() : 0.0;
-                    if (!fv.IsNumber() || !std::isfinite(v) || v < f.lo || v > f.hi)
+                    if (!fv.IsNumber() || !isHotParamValueInBounds(f.sidx, v))
                     {
-                        char b[200];
-                        std::snprintf(b, sizeof(b), "snapshot per_contract '%s.%s' invalid/out-of-range; skipped",
-                                      f.k, code.c_str());
-                        warnings.emplace_back(b);
+                        warnings.emplace_back("snapshot per_contract invalid: " +
+                                              makeHotBoundsErrMsg(f.sidx, std::string(f.k) + "." + code, fv.IsNumber() ? v : -1.0) +
+                                              "; skipped");
                         continue;
                     }
                     if (f.is_bs) { out_st.pc[cidx].bs = v; out_st.pc[cidx].has_bs = 1; }
@@ -916,13 +1022,10 @@ bool parseNumericField(const rj::Value& obj, const char* field, int32_t sidx,
         return false;
     }
     const double v = fv.GetDouble();
-    const HotLiveSpec& sp = kHotLiveSpecs[sidx];
-    if (!std::isfinite(v) || v < sp.lo || v > sp.hi)
+    if (!isHotParamValueInBounds(sidx, v))
     {
         ec = "bounds";
-        char b[128];
-        std::snprintf(b, sizeof(b), "%s=%.10g out of range [%.10g, %.10g]", field, v, sp.lo, sp.hi);
-        em = b;
+        em = makeHotBoundsErrMsg(sidx, field, v);
         return false;
     }
     if (items.size() >= HP_LIVE_MAX_ITEMS)
@@ -1032,13 +1135,10 @@ bool parseHotLiveCommandJson(const char* json, size_t len,
                 return false;
             }
             const double v = it->value.GetDouble();
-            const HotLiveSpec& sp = kHotLiveSpecs[sidx];
-            if (!std::isfinite(v) || v < sp.lo || v > sp.hi)
+            if (!isHotParamValueInBounds(sidx, v))
             {
                 err_code = "bounds";
-                char b[160];
-                std::snprintf(b, sizeof(b), "%s=%.10g out of range [%.10g, %.10g]", key.c_str(), v, sp.lo, sp.hi);
-                err_msg = b;
+                err_msg = makeHotBoundsErrMsg(sidx, key, v);
                 return false;
             }
             if (items.size() >= HP_LIVE_MAX_ITEMS)
@@ -1138,11 +1238,12 @@ bool parseHotLiveCommandJson(const char* json, size_t len,
                 tmpIt.spec_idx = sidx;
                 tmpIt.contract_idx = -1;
                 tmpIt.value = it->value.IsNumber() ? it->value.GetDouble() : 0.0;
-                const HotLiveSpec& sp = kHotLiveSpecs[sidx];
-                if (!it->value.IsNumber() || !std::isfinite(tmpIt.value) || tmpIt.value < sp.lo || tmpIt.value > sp.hi)
+                if (!it->value.IsNumber() || !isHotParamValueInBounds(sidx, tmpIt.value))
                 {
                     err_code = "bounds";
-                    err_msg = "restore_state fixed value missing or out of range for '" + key + "'";
+                    err_msg = it->value.IsNumber()
+                        ? makeHotBoundsErrMsg(sidx, key, tmpIt.value)
+                        : ("restore_state fixed value missing or non-numeric for '" + key + "'");
                     return false;
                 }
                 if (items.size() >= HP_LIVE_MAX_ITEMS)

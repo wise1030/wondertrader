@@ -18,6 +18,13 @@
 #include "gtest/gtest/gtest.h"
 
 #include <fstream>
+#include <filesystem>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <string>
 
 using namespace futu;
@@ -25,12 +32,46 @@ using namespace futu;
 namespace
 {
 
+std::string tmpDir()
+{
+    static const std::string dir = []()
+    {
+#ifdef _WIN32
+        const long pid = static_cast<long>(_getpid());
+#else
+        const long pid = static_cast<long>(::getpid());
+#endif
+        std::string d = (std::filesystem::temp_directory_path() /
+                         ("wt_ut_v10_r7a_" + std::to_string(pid))).string();
+        std::error_code ec;
+        std::filesystem::remove_all(d, ec);
+        std::filesystem::create_directories(d, ec);
+        return d;
+    }();
+    return dir;
+}
+
+struct TmpDirCleaner
+{
+    // 成员按值保存路径: C++ 保证成员析构晚于析构函数体执行, 彻底避免局部 static string 先析构导致退出清理时 UAF。
+    std::string dir_path = tmpDir();
+
+    ~TmpDirCleaner()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_path, ec);
+    }
+};
+
 std::string writeTmpYaml(const char* content)
 {
+    static TmpDirCleaner cleaner;
     static int seq = 0;
-    std::string path = "/tmp/opencode/v10r7a_test_" + std::to_string(++seq) + ".yaml";
+    std::string path = (std::filesystem::path(tmpDir()) /
+                        ("case_" + std::to_string(++seq) + ".yaml")).string();
     std::ofstream f(path);
     f << content;
+    f.close();
     return path;
 }
 

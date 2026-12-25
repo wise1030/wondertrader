@@ -177,9 +177,13 @@ public:
     /// 策略执行并组件回读校验完成后调用（ok 只代表已在组件生效）：入队回执并唤醒 IO 线程立即回包
     void pushParamAck(const HotLiveAck& ack);
 
-    /// 策略侧发布 param_state POD（SeqLock 一次 memcpy；仅 version/persisted_version/can_undo 变化或 force 时写入）
+    /// 策略侧发布 param_state POD（SeqLock 一次 memcpy；仅 version/persisted_version/can_undo 变化或 force 时写入；
+    /// 写入成功时内部会顺手触发一次非阻塞 wakeIoThread）
     void publishParamState(const FutuUiParamStatePOD& st, bool force = false);
     bool readParamState(FutuUiParamStatePOD& out) const;
+
+    /// 非阻塞唤醒 IO 线程（内部走非阻塞 wake pipe 写 1 字节；供 drain 先 publishParamState 再 pushParamAck 后显式调用）
+    void wakeIo();
 
     // 枚举字符串化（公开供单测断言）
     static const char* phaseStr(int p);
@@ -206,7 +210,7 @@ private:
     Config _cfg;
 
     // SeqLock 快照槽（写者=策略回调工作线程；读者=IO 线程）
-    mutable alignas(64) std::atomic<uint64_t> _seqLock{0};
+    alignas(64) mutable std::atomic<uint64_t> _seqLock{0};
     FutuUiSnapshotData _page;
     // 工作线程私有的上次发布副本（用于差分事件，不加锁）
     FutuUiSnapshotData _lastPub;
@@ -235,6 +239,7 @@ private:
         int fd = -1;
         bool authed = false;
         bool admin_authed = false;    ///< 已通过 admin_auth(controlToken)
+        bool want_market_data = true; ///< false=writer 角色连接：只收 param_state/param_ack/admin_authed 等控制帧，不收 snapshot/events
         bool dead = false;
         uint64_t connect_ms = 0;
         uint64_t conn_id = 0;         ///< 桥内单调连接号（回执精确路由到发起连接）

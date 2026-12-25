@@ -28,6 +28,20 @@ bool SpreadArbitrageManager::loadConfig(const std::string& config_file)
         return false;
     }
 
+    const bool ok = loadConfigVariant(cfg, config_file);
+    cfg->release();
+    return ok;
+}
+
+bool SpreadArbitrageManager::loadConfigVariant(wtp::WTSVariant* root, const std::string& source_path)
+{
+    WTSVariant* cfg = root;
+    if (!cfg) {
+        WTSLogger::error("SpreadArbitrageManager: loadConfigVariant got null root");
+        return false;
+    }
+    const std::string config_file = source_path.empty() ? std::string("<variant>") : source_path;
+
     // Get spread_arbitrage section
     WTSVariant* arb = cfg->get("spread_arbitrage");
     if (!arb) {
@@ -60,6 +74,8 @@ bool SpreadArbitrageManager::loadConfig(const std::string& config_file)
 
     // Read basic settings
     _config.enabled = readBool(arb, "enabled", false);
+    _enabled_atomic.store(_config.enabled, std::memory_order_release); // C3-06: 同步原子开关
+    _halt_new_signals.store(false, std::memory_order_release);
     _config.enhance_market_making = readBool(arb, "enhanceMarketMaking", true);
 
     // Read strategy selection
@@ -170,9 +186,8 @@ bool SpreadArbitrageManager::loadConfig(const std::string& config_file)
             _default_mr_stop_loss_z = readDouble(mr_node, "stopLossZ", 4.0);
             _default_mr_add_safety_ratio = readDouble(mr_node, "addSafetyRatio", 0.75);
         }
-        WTSVariant* pt_node = statistical->get("pairsTrading");
-        if (pt_node) {
-        }
+        // statistical.pairsTrading 全局默认块当前无 _default_pt_* 消费链 (pairsTrading 未启用);
+        // 不再保留空 if(pt_node){} 造成「已读取生效」假象。pair 级参数走下方 pairs[] 数组读取。
         WTSVariant* tf_node = statistical->get("trendFollowing");
         if (tf_node) {
             _default_tf_stop_loss_pct = readDouble(tf_node, "stopLossPct", 0.02);
@@ -244,6 +259,10 @@ bool SpreadArbitrageManager::loadConfig(const std::string& config_file)
         _risk_config.max_single_pair = readDouble(risk_node, "maxSinglePair", 20.0);
         _risk_config.max_correlation_break = readDouble(risk_node, "maxCorrelationBreak", 0.3);
         _risk_config.max_divergence_zscore = readDouble(risk_node, "maxDivergenceZscore", 5.0);
+        if (!(_risk_config.max_divergence_zscore > 0.0) || !std::isfinite(_risk_config.max_divergence_zscore)) {
+            WTSLogger::warn("SpreadArbitrageManager: invalid maxDivergenceZscore, fallback to 5.0");
+            _risk_config.max_divergence_zscore = 5.0;
+        }
         _risk_config.max_divergence_time = readUInt32(risk_node, "maxDivergenceTime", 7200);
         _risk_manager->setConfig(_risk_config);
         WTSLogger::info("SpreadArbitrageManager: risk_limits loaded, portfolioStopLoss={:.0f}, maxTotalPos={:.0f}, "

@@ -4,6 +4,7 @@
 #include "../../WTSTools/WTSLogger.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace futu
 {
@@ -123,7 +124,7 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
     // 4. Delta Skew (R14-2026-09-07: tick 量化档位)
     //    驱动量(保留双驱动加权结构与符号相抵语义):
     //      r_p = total_delta_skew / portfolio_max_delta  (组合带符号利用率, S1 纯化口径)
-    //      r_c = contract_position_util                  (合约纯手数口径带符号利用率)
+    //      r_c = contract_position_util                  (合约 delta 口径 position*hedge_ratio 带符号利用率, /contract_max_delta)
     //      driver = w_p·sign(r_p)·|r_p|^γ + w_c·sign(r_c)·|r_c|^γ
     //    S1(2026-09-15) 纯化: hr 逐 tick 价格重算使旧口径 (position×hr) 随行情抖动,
     //      翻转-成交相关仅 0-9% 实测; skew 驱动改用 纯手数合约项 + hr_slow(5min EMA)
@@ -200,19 +201,45 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
 
     result.bid_price = result.fair_value - half_spread_price + skew_price;
     result.ask_price = result.fair_value + half_spread_price + skew_price;
+    const double rawBidPrice = result.bid_price;
+    const double rawAskPrice = result.ask_price;
 
-    result.bid_price = std::floor(result.bid_price / params.tick_size) * params.tick_size;
-    result.ask_price = std::ceil(result.ask_price / params.tick_size) * params.tick_size;
-
-    //==========================================================================
-    // 8. Crossed Quote Protection
-    //==========================================================================
-    if (result.bid_price >= result.ask_price) {
-        result.pause_quoting = true;
-        result.bid_price = result.fair_value - half_spread_price;
-        result.ask_price = result.fair_value + half_spread_price;
+    const bool tickValid = std::isfinite(params.tick_size) && params.tick_size > 0.0;
+    if (tickValid) {
         result.bid_price = std::floor(result.bid_price / params.tick_size) * params.tick_size;
         result.ask_price = std::ceil(result.ask_price / params.tick_size) * params.tick_size;
+    }
+
+    //==========================================================================
+    // 8. Crossed Quote Protection (CORE-13.1 硬交叉保证)
+    //==========================================================================
+    // `!(bid < ask)` 同时覆盖 bid>=ask 与 NaN; 原逻辑在 min=max=0 / base_spread=0 /
+    // tick_size<=0 或异常参数直灌时, 回退 fair∓half_spread 仍可能零宽或反向交叉 (bid>=ask)。
+    // 此处先做原公平价回退 (正常参数下数值逐比特不变), 再做硬兜底保证严格 ask > bid 至少 1 tick,
+    // 且绝不清除 pause_quoting=true (由 processQuoting 消费停报)。
+    if (!tickValid || !(rawAskPrice > rawBidPrice) || !(result.bid_price < result.ask_price) ||
+        !std::isfinite(result.bid_price) || !std::isfinite(result.ask_price)) {
+        result.pause_quoting = true;
+        const double tick = tickValid ? params.tick_size : 1.0;
+        const double center = std::isfinite(result.fair_value)
+                                  ? result.fair_value
+                                  : (std::isfinite(midPrice) ? midPrice : 0.0);
+        const double half = (std::isfinite(half_spread_price) && half_spread_price > 0.0)
+                                ? half_spread_price
+                                : (0.5 * tick);
+
+        double b = std::floor((center - half) / tick) * tick;
+        double a = std::ceil((center + half) / tick) * tick;
+        if (!std::isfinite(b)) {
+            b = std::isfinite(midPrice) ? midPrice : 0.0;
+        }
+        if (!(a > b) || !std::isfinite(a)) {
+            a = b + tick;
+            if (!(a > b) || !std::isfinite(a))
+                a = std::nextafter(b, std::numeric_limits<double>::infinity());
+        }
+        result.bid_price = b;
+        result.ask_price = a;
     }
 
     //==========================================================================
@@ -222,6 +249,8 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
     // 下方 runaway 熔断比较 (>= max*ratio) 恒 false 静默旁路; fromVariant 已加
     // 边界校验, 此处为纵深防御 (配置绕过校验路径时兜底)
     result.spread_mult = (params.base_spread > 0) ? (result.base_spread / params.base_spread) : 1.0;
+    if (!std::isfinite(result.spread_mult))
+        result.spread_mult = 1.0;
     result.pause_quoting = result.pause_quoting || ctx.shouldPause() ||
                            (result.spread_mult >= params.max_spread_mult * params.pause_spread_mult_ratio);
 
@@ -255,19 +284,38 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
 double SpreadOptimizer::computeBaseSpread(const SignalContext& ctx) const
 {
     const GLFTParams params = snapshotParams(); // F20
+    // 分母守卫: 正常配置值不变, 0/负/NaN 直灌时回退默认分母防 inf/NaN
+    const double depthNorm = (std::isfinite(params.depth_normalization) && params.depth_normalization > 0.0)
+                                 ? params.depth_normalization
+                                 : 100.0;
+    const double volPctScale = (std::isfinite(params.vol_percentile_scale) && params.vol_percentile_scale > 0.0)
+                                   ? params.vol_percentile_scale
+                                   : 50.0;
+
     double avg_depth = (ctx.bid_depth + ctx.ask_depth) / 2.0;
     double depth_adj = (avg_depth <= 0) ? params.no_depth_spread_mult
-                                        : (1.0 / (1.0 + (avg_depth / params.depth_normalization) *
+                                        : (1.0 / (1.0 + (avg_depth / depthNorm) *
                                                             params.depth_sensitivity * params.depth_sensitivity_scale));
 
     double spread = params.base_spread * depth_adj;
 
     if (ctx.volatility.valid) {
-        double sigma_sq = ctx.volatility.vol_percentile / params.vol_percentile_scale;
+        double sigma_sq = ctx.volatility.vol_percentile / volPctScale;
         spread += params.phi * sigma_sq * params.vol_scale;
     }
 
-    return std::clamp(spread, params.base_spread * params.min_spread_mult, params.base_spread * params.max_spread_mult);
+    double lo = params.base_spread * params.min_spread_mult;
+    double hi = params.base_spread * params.max_spread_mult;
+    if (!std::isfinite(lo))
+        lo = (std::isfinite(params.base_spread) && params.base_spread > 0.0) ? params.base_spread : 1.0;
+    if (!std::isfinite(hi))
+        hi = lo;
+    // min_spread_mult > max_spread_mult 配错时避免 std::clamp(lo > hi) UB (正常 lo<=hi 顺序完全不变)
+    if (lo > hi)
+        std::swap(lo, hi);
+    if (!std::isfinite(spread))
+        spread = lo;
+    return std::clamp(spread, lo, hi);
 }
 
 double SpreadOptimizer::computeDeltaSkewDriver(double portfolio_delta_signed, double contract_util_signed) const
@@ -284,8 +332,13 @@ double SpreadOptimizer::computeDeltaSkewDriver(double portfolio_delta_signed, do
 int SpreadOptimizer::quantizeSkewTicks(double raw_ticks) const
 {
     const GLFTParams params = snapshotParams(); // F20
-    int k_max_i = (int)std::lround(params.skew_tick_max);
-    int target = (int)std::lround(raw_ticks);
+    if (!std::isfinite(raw_ticks))
+        raw_ticks = 0.0; // 防 lround(NaN/inf) 未定义域错误
+    const double kMaxSafe = (std::isfinite(params.skew_tick_max) && params.skew_tick_max > 0.0)
+                                ? std::min(params.skew_tick_max, 1000000.0)
+                                : 0.0;
+    int k_max_i = (int)std::lround(kMaxSafe);
+    int target = (int)std::lround(std::clamp(raw_ticks, -1e6, 1e6));
     target = std::max(-k_max_i, std::min(k_max_i, target));
     if (target == _last_skew_k)
         return _last_skew_k;

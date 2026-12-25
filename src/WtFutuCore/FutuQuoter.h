@@ -1,3 +1,4 @@
+#include <functional>
 /*!
  * \file FutuQuoter.h
  * \brief Multi-level bilateral quoting engine for futures market making
@@ -65,7 +66,7 @@ struct QuoterConfig
 {
     std::string code;    ///< Contract code
     uint32_t num_levels; ///< Number of price levels per side (e.g., 3 = 3 bids + 3 asks)
-    double base_spread;  ///< Base spread in ticks (per side, from mid)
+    double base_spread;  ///< Base spread in ticks (全宽 tick 数, half = base_spread/2; 原注释 per side 误述已纠正)
     double level_step;   ///< Additional tick step between levels
     double base_qty;     ///< 义务层挂单手数；scout/flexible 层由 scoutQty/levelQtyMultiplier 派生
     double
@@ -194,6 +195,29 @@ public:
     /// Cancel all outstanding quotes on one side only
     /// @param cancel_bid  true=cancel all bid orders, false=cancel all ask orders
     void cancelSide(wtp::IUftStraCtx* ctx, bool cancel_bid);
+
+    /// B4-07: 实际发出撤单请求成功回调(用于 RM recordCancelRequest 统计发出速率而非撤成回报); 非虚内联 setter
+    void setCancelRequestHook(std::function<void()> fn) { _cancel_req_hook = std::move(fn); }
+
+    /// 1A②/CORE-01: 查询 localid 是否为最近 Quoter 主动发出的撤单 (有界 4096 窗口非破坏性查询)。
+    /// Quoter 内部主动撤 (cancelAll/cancelSide/pause_quoting/价格保护撤等) 的撤成回报不应再触发事件补挂。
+    bool isSelfCancelledId(uint32_t id) const;
+
+    /// 按方向撤本侧全部 MM 单 (与 cancelSide 映射一致: true=撤买单, false=撤卖单),
+    /// 供 OrderRouter STP CANCEL_MM_FIRST 回调经合约 quoter 调用。
+    void cancelSideByDirection(wtp::IUftStraCtx* ctx, bool cancelBidOrders);
+
+    /// CORE-07: 收敛「level.order_ids 有 id 但 tracker 已查不到」(如成交 untrack 后 onOrder 未到达)
+    /// 导致的卡槽: 首次 miss 发一次防御性 stra_cancel 并记 miss 时刻, 超过宽限期仍未在 tracker
+    /// 出现才从 level.order_ids/_order_id_to_level 移除并 recomputeLevelQty, 释放槽位供重挂。
+    void reconcileSlotsWithTracker(wtp::IUftStraCtx* ctx);
+
+    /// 设置 reconcileSlotsWithTracker 的 miss 确认宽限期 (ms, 单调时钟计量, 默认 2000ms; 0=下轮即清)
+    void setReconcileGraceMs(uint64_t graceMs)
+    {
+        RecursiveSpinGuard _g(_lock);
+        _reconcile_grace_ms = graceMs;
+    }
 
     /// B+: 发送撤单但**保留** slot id (发送即遗忘是 2026-08-19 僵尸单事故根源)。
     /// id 在 onOrder 终态 (Cncld/全成) 时才从 slot 移除; 未确认前挂单门禁
@@ -330,11 +354,38 @@ private:
         return (newPrice > upper_bound || newPrice < lower_bound);
     }
 
-    /// 根据当前 tracker 中活跃子单重新汇总该档剩余量。
+    /// 根据当前 tracker 中活跃子单重新汇总该档剩余量 (须已持 _lock)。
     /// 用于避免 stra_buy/sell 拆成多子单时，最后一笔 onOrder 覆盖整档 qty。
-    void recomputeLevelQty(QuoteLevel& level) const;
+    void recomputeLevelQtyUnlocked(QuoteLevel& level) const;
+
+    /// 当前与 processAutoCancel 同域的有效业务时刻 (须在 _lock 内调用):
+    /// 最近 refreshQuotes req.now 加单调时钟推进量; 从未 refresh 时回退 wallNowMs。
+    uint64_t effectiveNowLocked() const;
+
+    /// 内部私有实现 (调用方须已持 _lock): 登记一个有效且未重复的新成交前子单到槽位/映射/tracker
+    bool registerPlacedOrderUnlocked(uint32_t localid,
+                                     QuoteLevel& level,
+                                     uint32_t levelIndex,
+                                     bool isBid,
+                                     double price,
+                                     double qty,
+                                     double mid,
+                                     uint64_t now);
+
+    /// getValidQuoteSnapshot 的无锁内层实现 (调用方须已持 _lock)
+    ValidQuoteSnapshot getValidQuoteSnapshotUnlocked() const;
+
+    /// cancelLevelOrders 的无锁内层实现 (调用方须已持 _lock)
+    uint32_t cancelLevelOrdersUnlocked(wtp::IUftStraCtx* ctx, QuoteLevel& level, CancelReason reason, uint64_t now);
 
 private:
+    std::function<void()> _cancel_req_hook; // B4-07: 发撤请求计数钩子 (装配注入, 可空)
+    // 1A②: 主动撤单 localid 有界 4096 环形集合 (仅 _lock 内访问, 与 set 严格 1:1)
+    wtp::wt_hashmap<uint32_t, bool> _self_cancel_set;
+    std::vector<uint32_t> _self_cancel_ring;
+    size_t _self_cancel_head = 0;
+    void noteSelfCancelledLocked(uint32_t id);
+
     // v7.6 阶段3: per-quoter 递归自旋锁 — refreshQuotes/cancelAll(MdSpi)
     //   vs onTrade/onOrder/onEntrustAck/onScoutFill(TdSpi)。
     //   整方法守卫 (非四段式): stra 调用在锁内, 与 _order_api_mtx 形成
@@ -366,6 +417,14 @@ private:
     };
     wtp::wt_hashmap<uint32_t, OrderLevelInfo> _order_id_to_level;
 
+    /// CORE-07: reconcileSlotsWithTracker 首次发现 tracker-miss 的单调时钟时刻 (ms) 与宽限期
+    wtp::wt_hashmap<uint32_t, uint64_t> _slot_miss_since;
+    uint64_t _reconcile_grace_ms = 2000;
+
+    /// CORE-07: 最近一次 refreshQuotes 的业务 now 与对应 steadyNowMs, 供 cancelAll/cancelSide 推算同域 now
+    uint64_t _last_quote_now_ms = 0;
+    uint64_t _last_quote_steady_ms = 0;
+
     //==========================================================================
     // refreshQuotes 子函数 (重构: 报单控制分离)
     //==========================================================================
@@ -384,35 +443,35 @@ private:
     /// Obligation pricing: bilateral, never blocked by hard_block.
     /// Adding side at passive price (mid +/- obligation_max_spread_ticks).
     /// Reducing side at aggressive price (close to mid, within obligation band).
-    QuoteResult computeObligationPrices(uint32_t level,
-                                        double mid,
-                                        double l0_bid_price,
-                                        double l0_ask_price,
-                                        bool allow_bid,
-                                        bool allow_ask,
-                                        double upper_limit,
-                                        double lower_limit,
-                                        double best_bid,
-                                        double best_ask,
-                                        const StrategyInputs& strategy,
-                                        double long_decay,
-                                        double short_decay);
+    QuoteResult computeObligationPricesUnlocked(uint32_t level,
+                                                double mid,
+                                                double l0_bid_price,
+                                                double l0_ask_price,
+                                                bool allow_bid,
+                                                bool allow_ask,
+                                                double upper_limit,
+                                                double lower_limit,
+                                                double best_bid,
+                                                double best_ask,
+                                                const StrategyInputs& strategy,
+                                                double long_decay,
+                                                double short_decay);
 
     /// Flexible pricing: can be unilateral, can be blocked by block_add (inventory management).
     /// Qty decay based on delta utilization. Sticky pricing to reduce churn.
-    QuoteResult computeFlexiblePrices(uint32_t level,
-                                      double mid,
-                                      double l0_bid_price,
-                                      double l0_ask_price,
-                                      bool allow_bid,
-                                      bool allow_ask,
-                                      double upper_limit,
-                                      double lower_limit,
-                                      double best_bid,
-                                      double best_ask,
-                                      const StrategyInputs& strategy,
-                                      double long_decay,
-                                      double short_decay);
+    QuoteResult computeFlexiblePricesUnlocked(uint32_t level,
+                                              double mid,
+                                              double l0_bid_price,
+                                              double l0_ask_price,
+                                              bool allow_bid,
+                                              bool allow_ask,
+                                              double upper_limit,
+                                              double lower_limit,
+                                              double best_bid,
+                                              double best_ask,
+                                              const StrategyInputs& strategy,
+                                              double long_decay,
+                                              double short_decay);
 
     /// Common price protection and limit validation (shared by both paths).
     /// Applied AFTER obligation/flexible-specific pricing.
@@ -429,15 +488,15 @@ private:
 
     /// 路径A: 做市双边接口 (stra_quote, 顶单自动撤旧)
     /// 必须双边报单，allow 不阻断，风控通过价格偏移体现
-    uint32_t handleBilateralQuote(uint32_t level, const QuoteResult& qr, double mid, uint64_t now);
+    uint32_t handleBilateralQuoteUnlocked(uint32_t level, const QuoteResult& qr, double mid, uint64_t now);
 
     /// 路径B1: 普通报单 + 做市义务 (stra_buy + stra_sell, 先撤残留再双边下单)
     /// 不走 sticky，每 tick 刷新。义务模式下 qty 不衰减。
-    uint32_t handleObligationQuote(uint32_t level, const QuoteResult& qr, double mid, uint64_t now);
+    uint32_t handleObligationQuoteUnlocked(uint32_t level, const QuoteResult& qr, double mid, uint64_t now);
 
     /// 路径B2: 普通报单 + 自由报价 (stra_buy + stra_sell, sticky, 可单边)
     /// 允许 qty 衰减和单边阻断
-    uint32_t handleFlexibleQuote(uint32_t level, const QuoteResult& qr, double mid, uint64_t now);
+    uint32_t handleFlexibleQuoteUnlocked(uint32_t level, const QuoteResult& qr, double mid, uint64_t now);
 };
 
 } // namespace futu

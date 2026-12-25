@@ -147,8 +147,18 @@ public:
     /// Update state for a spread pair
     void updatePairState(const std::string& pair_id, const SpreadState& state);
 
-    /// Update portfolio PnL
+    /// Update portfolio PnL (内部同步刷新 _active_alerts, 不依赖 pair 更新才刷新止损告警)
     void updatePortfolioPnL(double unrealized_pnl, double realized_pnl);
+
+    /// B4/CORE-12c: 当前对 0 的净亏损口径 (正数=亏损金额; total_pnl>=0 时为 0), 止损与恢复触发源判据
+    double getPortfolioNetLoss() const { return _portfolio_net_loss; }
+    double getCurrentDrawdown() const { return _current_drawdown; } // peak-to-current 仅遥测展示, 不作止损阈值
+    double getPortfolioTotalPnl() const { return _portfolio_unrealized_pnl + _portfolio_realized_pnl; }
+    /// 组合止损告警当前是否仍处触发区间 (>0.8*stop_loss): 供恢复「触发源已消除」门使用
+    bool hasActivePortfolioStopLossAlert() const
+    {
+        return _config.portfolio_stop_loss > 0.0 && _portfolio_net_loss > _config.portfolio_stop_loss * 0.8;
+    }
 
     //==========================================================================
     // Risk Assessment
@@ -222,7 +232,8 @@ private:
     double _portfolio_unrealized_pnl;
     double _portfolio_realized_pnl;
     double _portfolio_peak_pnl;
-    double _current_drawdown;
+    double _current_drawdown;   ///< peak-to-current 回撤 (遥测保留)
+    double _portfolio_net_loss; ///< 对 0 的净亏损 = max(0, -(unrealized+realized)), portfolioStopLoss 判定口径
 
     // Alert management
     std::vector<RiskAlert> _active_alerts;

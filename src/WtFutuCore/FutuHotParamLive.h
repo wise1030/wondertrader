@@ -6,7 +6,8 @@
  * 关键边界:
  *  - spec_idx 直接复用既有 HotParamIndex (0..HP_COUNT-1, 共 24 个固定参数)，无第二套枚举映射；
  *  - 本头文件内所有状态/命令/回执/快照视图结构均为纯定长 trivially-copyable POD，
- *    可安全 memcpy 进 SeqLock 槽或在栈上拷贝，锁内执行零字符串解析/零 unordered_map/零文件 I/O；
+ *    可安全 memcpy 进 SeqLock 槽或在栈上拷贝；锁内状态转移与校验不做 JSON 解析、不查 unordered_map、
+ *    不做文件 I/O（交叉校验与错误提示会构造少量短生命周期 std::string，仅人工改参低频触发）；
  *  - JSON 编解码与键解析等带字符串/堆分配的工作全部封装为纯函数，只在 IO 线程、后台写盘线程
  *    或单测中调用（绝不在 tick 热路径调用）。
  */
@@ -33,7 +34,7 @@ struct HotLiveSpec
 {
     uint32_t id;            ///< 等于 HotParamIndex
     const char* key;        ///< 固定键名，如 "base_spread"
-    double lo;              ///< 允许下界（闭区间，与 param_spec / 原热参 bounds 完全一致）
+    double lo;              ///< 热参允许下界（闭区间；base_qty 收紧为 >=1.0 且须为整数手）
     double hi;              ///< 允许上界
     const char* unit;       ///< 展示单位
     const char* group;      ///< UI 分组名
@@ -197,7 +198,8 @@ double effectivePcQty(const HotLiveState& st, int32_t cidx, const std::string& c
 
 /// 纯状态转移（不改 cur；失败返回 false 并填 err_code/err_msg，next 不被使用）
 /// @param undo_state HLC_UNDO_LAST 时的上一批快照（nullptr 且 undo 则返回 no_undo）
-/// @param allow_risk false 时拒绝一切会改变 risk_tier=1 参数值的操作（含 reset/undo 间接触碰，幂等不变放行）
+/// @param allow_risk false 时拒绝会改变 risk_tier=1 参数值的 set_params / restore_state（reset_to_base 豁免；
+///                   生产唯一执行器 executeLiveCommand 对 undo_last 改 risk_tier 值同样拦截，仅 reset_to_base 豁免并记 WARN）
 bool buildNextHotLiveState(const HotLiveState& cur,
                            const double* base_defaults,
                            const HotLiveCommand& cmd,
@@ -205,6 +207,21 @@ bool buildNextHotLiveState(const HotLiveState& cur,
                            bool allow_risk,
                            const std::vector<std::string>& codes,
                            HotLiveState& next,
+                           std::string& err_code,
+                           std::string& err_msg);
+
+/// allow_risk 按值变化判定的纯谓词：allow_risk=false 且非 reset_to_base 时，任一 risk_tier=1 键值 next != cur 即返回 true。
+/// buildNextHotLiveState（非 undo 类）与生产唯一执行器 executeLiveCommand（全部命令类型，含 undo_last）共用本判定。
+bool hotLiveRiskChangeForbidden(const HotLiveState& cur,
+                                const HotLiveState& next,
+                                uint32_t cmd_type,
+                                bool allow_risk);
+
+/// 执行前/快照恢复共用的硬门：显式覆盖键逐键 bounds（含 base_qty 整数手 >=1，per-contract 同检）
+/// + 硬交叉门（min_spread_mult <= max_spread_mult、base_spread * min_spread_mult >= 1.0 tick、
+/// confidence_weight_min <= confidence_weight_max）。非覆盖静态基线不做 bounds 检查（兼容配置哨兵）。
+/// executeLiveCommand 与 initLiveParams 快照恢复均调用本函数，口径完全一致，杜绝 std::clamp(lo>hi) UB。
+bool checkHotLiveHardGates(const HotLiveState& st,
                            std::string& err_code,
                            std::string& err_msg);
 

@@ -47,31 +47,20 @@
   ②启动本地账 vs 柜台偏差告警 ③wt_restart.sh kill 后等待加大。**价值评估：预防性**
   ——10-19 事故已被动消化结案，此批防复发而非救火；不紧急，但持仓账类事故单次
   损失量级大，建议本批 B 部署后择周授权立项。
-- [ ] **【中·根因已确认并复核闭环，待修】P1-6 阶段 2 收尾（halt_shadow → HaltGate 激活）**：
-  **根因 2026-11-06 实锤 + 11-06 复核全链路验证：`HaltReasons::_bits` 是进程级
-  `static` 位图（HaltReason.h:95），双策略（ao+ec 同进程）共享一份**。完整因果链
-  （每环均有代码/日志实证）：
-  ① haltTrading 置位全局 RISK_HALT（FutuRiskMonitor.cpp:483），ec 的 IRREVERSIBLE
-  halt 无任何清除路径 → 位图污染持续整日；
-  ② **被 halt 策略的 processTick 在 checkRisk 处早退**（StrategyCoordinator
-  "skipping risk check" → return，影子对比块在 processQuoting 之后不可达）→
-  只有健康策略（ao）采样 → 39 条分歧（11-02~11-06）零反向形态的解释；
-  ③ 相位位"恰好一致"：mirrorQPhase 先清四相位位再置位（末写者胜），halt 后 ec
-  无后续写入，ao 成为唯一写入者 → ao 采样时相位位恒等于自身；
-  ④ ZOMBIE_LATCH 一致：ao 采样的是自己的合约闩锁。
-  实证：11-06 ec 09:02:35 halt 后 ao 持续交易（760 QUOTE/成交至 14:58）而 ec 全黑；
-  11-04 两次 IRREVERSIBLE halt → 当日 8 条、11-05 一次 → 10 条、11-06 一次 → 17 条，
-  分歧数与 halt 次数正相关。**"legacy 采集器漏读读点 bug"假设正式证伪**——legacy
-  读取正确，是镜像层跨策略污染（P1-6 阶段 1 于 09-19 按单策略设计，09-30 ec
-  双策略上线后暴露）。**修复方向（待用户确认后立项）**：位图改每策略实例
-  （FutuRiskMonitor 或策略状态束成员，TradingState qphase 镜像同步实例化）；
-  修复后影子期重计 ≥3 交易日零分歧 → 再评估 HaltGate union/bits 激活。
-  此 bug 是 HaltGate 激活的前置硬阻塞——全局位图下激活 union 会让 ao 在 ec
-  halt 时误停报。
-  **附带实证（运营警报）：ec 连续 4 个交易日上午 IRREVERSIBLE halt**——11-04
-  09:00:40+13:52:50（两次）、11-05 09:01:19、11-06 09:02:35，均为开盘跳空打穿
-  隔夜库存触发日亏线（11-06 实证 -53,150 < -50,000，3 分钟）；ec 自 11-04 起
-  基本每日即停。ec 隔夜库存来源/closeout 未平净问题需专项核查（见快照）。
+- [x] ~~**`HaltReasons::_bits` 进程级 `static` 位图跨策略污染（P1-6 根因）**~~ **【代码已修复·已勾掉过时未勾选】**：
+  代码实证 `HaltReason.h:107` 现为实例成员 `std::atomic<uint64_t> _bits{0};`（**已非 `static`**），
+  `TradingState.h:281-294` 每个策略 `TradingState` 各持有一份 `HaltReasons _halt_reasons` 实例，
+  `FutuRiskMonitor::setHaltReasons`（`FutuRiskMonitor.h:284`）与 `ApplicationDeps.h:88` 的 `halt_reasons` 指针
+  均按策略实例注入（原 TODO 引用的 `HaltReason.h:95 static` 行号已随重构失效）。跨策略共享同一位图的机制根因已消除。
+  > 历史复盘留档（2026-11-06 双策略共享 static 位图时的因果链，当时位图确为进程级 static）：ec IRREVERSIBLE halt 置位全局
+  > RISK_HALT 且无从清除污染整日；被 halt 策略 `processTick` 在 checkRisk 处早退，只有健康策略采样 → 11-06 产生 39 条
+  > 分歧、零反向形态，相位位末写者胜、ZOMBIE_LATCH 采样健康合约；11-06 ec 09:02:35 halt 后 ao 持续交易至 14:58 而 ec 全黑。
+  > 附带当时运营观察：ec 曾于 11-04/11-05/11-06 连续上午日亏击穿触发 IRREVERSIBLE halt（如 11-06 -53,150 < -50,000）；
+  > ec 隔夜库存来源/closeout 未平净问题按现行 closeout 与账实核对流程跟踪。
+- [ ] **【中】P1-6 后续（仍未完成，不能提前勾）：per-strategy 位图影子期重计与 HaltGate 激活评估**：
+  位图改实例后需重计影子期 **≥3 个交易日零分歧**（`[PERF] kpi` 的 `halt_shadow=0`）再评估 `haltGate.mode` 切 `union`/`bits`；
+  当前 `CONFIG.md §3.1` 与生产配置 `haltGate.mode` 仍为 `legacy`，切换尚未发生，保持未完成待办。
+
 - [ ] **【中】ao2612 闩锁"无 lift 日志但报价恢复"异常（11-03 新发现）**：09:00:47
   ao2612 HALT_QUOTING[zombie-cancel-latch] 置位（同日 ao2611 置位后 3 秒 lift 有
   日志），**ao2612 全天无一条 lift/quoting resumed 日志，却自 09:00:54 起持续报价、
@@ -126,7 +115,7 @@
   正确告警 4.5 小时但无人读文件 → 日盘报废。已修：①MD-DOWN 心跳源 Parser 日志
   → 双边统计 mtime（原判定恒误报，11-02 当日实证）+ 小节开盘宽限 ②告警同步
   logger→syslog ③备份 .bak_20261102，伪造环境双用例验证。**告警通知渠道 ✅ 已闭合
-  （11-02 当晚）**：用户裁决接入 MonSvr 页面——runMonSvr 增 `POST /wd/alert`
+  （11-02 当晚，历史记录：原 MonSvr 现已退役，该 `/wd/alert` 契约已由 FutuConsole middleware `:8080` 原生接管）**：用户裁决接入 MonSvr 页面——runMonSvr 增 `POST /wd/alert`
   （回环限定）→ notify 面板；watchdog alert() 三路输出（文件+syslog+页面），
   验证通过（POST 200/GET 405/WatchDog 重挂载/端到端）。今日"告警 4.5h 无人知"
   缺口闭合。**仍遗留（低）**：通知仅页面被动可见，无人盯页面时仍依赖巡检——
@@ -136,8 +125,22 @@
   近月未复发但缺口仍在；与批 B 同车部署可摊薄成本。
 - [ ] **【低-中】QUOTE cap/auth/driver 分量观测 + 开盘 3-5s 禁缓存 mid 挂 skew 单**
   （开盘秒级缓存 mid 曾致深度穿越）。
-- [ ] **【中·安全】MonSvr 鉴权核查**：root 运行 / 0.0.0.0:8080 / 疑似无 token；
-  需用户确认 117.135.127.173 是否本人常用 IP 并设置 WT_MON_TOKEN。
+- [x] **【安全·已完成】FutuConsole 查看口令与控制口令分离及 fail-closed 鉴权**（取代原 MonSvr 鉴权核查——MonSvr 已停服禁用）：
+  代码实证（`ui/futu-ui/middleware/main.py:42-54,561,706-712`）：查看口令 `WTFUTU_UI_TOKEN`（HttpOnly Cookie，
+  非回环监听无此口令拒绝启动）、写口令 `WTFUTU_CONTROL_TOKEN`（HTTP 写接口须带 `X-WT-Control-Token` 头，未配置时写接口一律 503
+  fail-closed 关闭）与策略桥 `auth`/`admin_auth`（`params.hotparam.controlToken`）分离，不再沿用旧 `WT_MON_TOKEN` 单一口令。
+- [x] **【观测·已完成】热参变更审计与版本快照 JSONL/JSON 持久化**：策略自管
+  `generated/param_store/hotparam_audit_<sid>.jsonl` 审计流水、`hotparam_state_<sid>.json` 原子快照与
+  `<sid>/history/v_<version>.json` 历史版本已落地（`FutuHotParamLive.cpp`）。
+- [x] **【观测·已完成】FutuConsole `/wd/alert` 告警持久化、来源透传与策略风险告警进桥**（2026-12-23 审计整改落地）：
+  `middleware/main.py` 把巡检/看门狗告警落盘 `<futu-ui>/logs/watchdog_alerts.jsonl`（超限轮转保留尾部，可用
+  `WTFUTU_WATCHDOG_ALERTS_FILE` 覆盖）并在中间件启动时回放最近 `maxlen=200` 条（坏行跳过）；`/wd/alert` 透传请求体的
+  `source`/`project`（默认 `external`/`futu`），`/api/state` 提供 `futu_watchdog_alerts` 过滤数组与 `riskAlerts`，前端默认过滤
+  期权来源（可勾选「显示期权来源」）并合并展示桥 `risk_alert` 事件、标红 `CLOSEOUT_FAILED_FINAL`。
+- [ ] **【中·安全】FutuConsole 公网传输加密与主动通知**（MonSvr 退役后的现行待办）：
+  当前 `:8080` 为明文 HTTP 对外监听，Cookie/口令未走加密通道——公网访问建议加 HTTPS 终止反代或走 SSH 隧道/WireGuard，
+  安全组收敛 `:8080` 来源 IP；主动通知（企业微信/邮件 webhook）仍可后续按需对接；本机 `Logs/channel_watchdog.log` 与
+  `logs/watchdog_alerts.jsonl` 文件继续保留作持久底账。
 - [ ] **【低】ec 侧遗留**：审计 read=0 时序 + 42 条 unknown 噪音（纯观测账务，
   顺手清理）；ec 开盘成交率偏高 → base_spread 按 ec tick=0.5 口径评估。
 - [ ] **【低】远程 dist/ 目录治理**（archive/ 结构迁移、.bak 归档）；本地 docs

@@ -18,6 +18,13 @@
 #include "../WTSUtils/WTSCfgLoader.h"
 
 #include <fstream>
+#include <filesystem>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <thread>
 #include <vector>
 
@@ -26,12 +33,46 @@ using namespace futu;
 namespace
 {
 
+std::string tmpDir()
+{
+    static const std::string dir = []()
+    {
+#ifdef _WIN32
+        const long pid = static_cast<long>(_getpid());
+#else
+        const long pid = static_cast<long>(::getpid());
+#endif
+        std::string d = (std::filesystem::temp_directory_path() /
+                         ("wt_ut_v8_r1_p0_" + std::to_string(pid))).string();
+        std::error_code ec;
+        std::filesystem::remove_all(d, ec);
+        std::filesystem::create_directories(d, ec);
+        return d;
+    }();
+    return dir;
+}
+
+struct TmpDirCleaner
+{
+    // 成员按值保存路径: C++ 保证成员析构晚于析构函数体执行, 彻底避免局部 static string 先析构导致退出清理时 UAF。
+    std::string dir_path = tmpDir();
+
+    ~TmpDirCleaner()
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_path, ec);
+    }
+};
+
 std::string writeTmpYaml(const char* content)
 {
+    static TmpDirCleaner cleaner;
     static int seq = 0;
-    std::string path = "/tmp/opencode/p0_test_" + std::to_string(++seq) + ".yaml";
+    std::string path = (std::filesystem::path(tmpDir()) /
+                        ("case_" + std::to_string(++seq) + ".yaml")).string();
     std::ofstream f(path);
     f << content;
+    f.close();
     return path;
 }
 
@@ -56,9 +97,12 @@ TEST(RateOrderCount, RecordOrdersBatchCounts)
 TEST(RateOrderCount, WindowPrunesExpiredEntries)
 {
     FutuRiskMonitor m;
+    uint64_t mono = 100000;
+    m.setMonotonicClockForTest([&]() { return mono; }); // 滑窗写入/修剪统一单调时钟域
     m.setCurrentTime(100000);
     m.recordOrders(3);
-    m.setCurrentTime(102000); // 2s 后: 3 笔全部过期
+    mono += 2000; // 单调时钟前进 2s: 3 笔全部过期
+    m.setCurrentTime(102000);
     m.recordOrders(1);
     EXPECT_EQ(m.getOrdersPerSec(), 1u);
 }

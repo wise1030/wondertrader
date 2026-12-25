@@ -26,6 +26,7 @@ ToxicFlowDetector::ToxicFlowDetector() : _calibrator(nullptr), _cache_dirty(true
 
 void ToxicFlowDetector::setParams(const ToxicityParams& params)
 {
+    RecursiveSpinGuard _g(_lock);
     _params = params;
 
     // Configure sub-components
@@ -49,16 +50,19 @@ void ToxicFlowDetector::setParams(const ToxicityParams& params)
     pred_cfg.vpin_weight = params.vpin_weight;
     pred_cfg.extreme_threshold = params.extreme_signal_threshold;
     pred_cfg.min_warmup_buckets = params.vpin_min_warmup_buckets;
+    pred_cfg.vpin_shadow_only = params.vpin_shadow_only;
     _predictive.setConfig(pred_cfg);
 
     RealizedToxicityConfig real_cfg;
     real_cfg.weight = params.self_trade_weight;
     real_cfg.min_samples = 3;
     _realized.setConfig(real_cfg);
+    _cache_dirty = true;
 }
 
 void ToxicFlowDetector::setSelfTradeCalibrator(SelfTradeCalibrator* calibrator)
 {
+    RecursiveSpinGuard _g(_lock);
     _calibrator = calibrator;
     _realized.setSelfTradeCalibrator(calibrator);
 }
@@ -75,6 +79,7 @@ void ToxicFlowDetector::reset()
 
     _predictive.reset();
     _realized.reset();
+    _observed_above_threshold_count.store(0, std::memory_order_relaxed);
 }
 
 //------------------------------------------------------------------------------
@@ -83,6 +88,7 @@ void ToxicFlowDetector::reset()
 
 void ToxicFlowDetector::updateMarketAlpha(const AlphaResult& alpha, const TradeImbalanceResult& tradeImb)
 {
+    RecursiveSpinGuard _g(_lock); // 与 updateCache 读 _predictive 串行 (PredictiveToxicity 自身无锁)
     _predictive.updateAlpha(alpha, tradeImb);
     _cache_dirty = true;
 }
@@ -100,17 +106,22 @@ void ToxicFlowDetector::onSelfTradeCalibration(const CalibrationResult& calibrat
 
 void ToxicFlowDetector::setBucketSize(double bucket_size)
 {
+    RecursiveSpinGuard _g(_lock);
     _predictive.setBucketSize(bucket_size);
 }
 
 void ToxicFlowDetector::onTrade(double price, double qty, bool isBuy, uint64_t timestamp)
 {
+    RecursiveSpinGuard _g(_lock);
     _predictive.onTrade(price, qty, isBuy, timestamp);
+    _cache_dirty = true;
 }
 
 void ToxicFlowDetector::onTickVolume(const char* stdCode, const wtp::WTSTickData* tick)
 {
+    RecursiveSpinGuard _g(_lock);
     _predictive.onTickVolume(stdCode, tick);
+    _cache_dirty = true;
 }
 
 //------------------------------------------------------------------------------
@@ -155,11 +166,14 @@ void ToxicFlowDetector::updateCache() const
             std::max(_cached_metrics.toxic_score, pred_result.extreme_signal * _params.extreme_signal_weight);
     }
 
-    _cached_metrics.is_toxic = _cached_metrics.toxic_score > _params.adverse_threshold
-                               // V8-T4: 恢复 VPIN 独立触发条件 -- 此前 pred 的
-                               // OR 条件被门面丢弃, vpin 单独触发需 combined 通道
-                               // >2×vpin_threshold (0.5 加权稀释), 配置语义差 2 倍
-                               || (pred_result.vpin_ready && pred_result.vpin > _params.vpin_threshold);
+    // 原始超阈判定 (观测与硬停分离)：toxic_score 始终保留真实加权分数供诊断/观测
+    const bool raw_above = _cached_metrics.toxic_score > _params.adverse_threshold
+                           || (pred_result.vpin_ready && pred_result.vpin > _params.vpin_threshold);
+    if (raw_above)
+        _observed_above_threshold_count.fetch_add(1, std::memory_order_relaxed);
+
+    // vpin_shadow_only=true (默认) 时只观测不硬停，待阈值标定后显式置 false 才允许按阈值硬停
+    _cached_metrics.is_toxic = _params.vpin_shadow_only ? false : raw_above;
 
     _cache_dirty = false;
 }
@@ -170,14 +184,26 @@ void ToxicFlowDetector::updateCache() const
 
 ToxicityMetrics ToxicFlowDetector::analyze() const
 {
+    RecursiveSpinGuard _g(_lock); // updateCache 内递归重入本锁安全; 锁内拷出返回值, 杜绝锁外读 _cached_metrics
     updateCache();
-    return _cached_metrics;
+    const ToxicityMetrics out = _cached_metrics;
+    return out;
 }
 
 double ToxicFlowDetector::getToxicityScore() const
 {
+    RecursiveSpinGuard _g(_lock);
     updateCache();
-    return _cached_metrics.toxic_score;
+    const double out = _cached_metrics.toxic_score;
+    return out;
+}
+
+double ToxicFlowDetector::getObservedToxicScore() const
+{
+    RecursiveSpinGuard _g(_lock);
+    updateCache();
+    const double out = _cached_metrics.toxic_score;
+    return out;
 }
 
 } // namespace futu

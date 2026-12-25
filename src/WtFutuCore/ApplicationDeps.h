@@ -101,6 +101,11 @@ struct ApplicationDeps
     //       flush_bilateral_stats 由 coordinator wireDeps 填) ----
     std::function<void(wtp::IUftStraCtx*)> cancel_all_quotes;
     std::function<void(wtp::IUftStraCtx*, uint32_t hhmm, uint32_t secs)> flush_bilateral_stats;
+    /// CORE-12c (2026-12-23): ARB EMERGENCY 统一处置挂钩 (optional, 默认空)。
+    /// 由 Wave 2 S 在 assembler/壳接线到策略命令队列, 投递到 _cb_mtx 域执行:
+    /// 全撤 MM + 撤 router 非 closeout 单 + async_arb->setEnabled(false) + halt。
+    /// 不允许在 arb 线程回调里直接多步裸写策略状态。
+    std::function<void(wtp::IUftStraCtx*, const std::string& reason)> arb_emergency_handler;
 
     // ---- 策略层恢复状态直通挂钩 (原子指针, Md 单写者线程) ----
     std::atomic<uint64_t>* quoting_paused_since = nullptr;

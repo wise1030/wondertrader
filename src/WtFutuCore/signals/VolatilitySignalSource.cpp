@@ -15,7 +15,8 @@ RealizedVolSignalSource::RealizedVolSignalSource()
 
 void RealizedVolSignalSource::setWindowSize(uint32_t windowSize)
 {
-    _window_size = std::min(windowSize, static_cast<uint32_t>(MAX_BUFFER));
+    const uint32_t w = (windowSize > 0) ? windowSize : 100;
+    _window_size = std::min(w, static_cast<uint32_t>(MAX_BUFFER));
 }
 
 void RealizedVolSignalSource::update(const MarketDataContext& book)
@@ -38,6 +39,7 @@ void RealizedVolSignalSource::update(const MarketDataContext& book)
     {
         _last_mid = mid;
         _last_ts = book.getTimestamp();
+        _result.valid = false; // 跨间隙本帧不输出有效波动率
         return;
     }
     _last_ts = book.getTimestamp();
@@ -83,17 +85,21 @@ void RealizedVolSignalSource::updateVolatility()
 
     // Direct tier classification from vol thresholds (no percentile binning).
     // Only 2 boundaries matter: ELEVATED (widen) and EXTREME (pause).
+    const double vol_extreme =
+        (_vol_extreme > 0.0 && std::isfinite(_vol_extreme)) ? _vol_extreme : 0.0017;
+    const double vol_elevated =
+        (_vol_elevated >= 0.0 && std::isfinite(_vol_elevated)) ? _vol_elevated : 0.0005;
     double vol = _result.realized_vol;
-    if (vol >= _vol_extreme)
+    if (vol >= vol_extreme)
         _result.vol_tier = VolTier::EXTREME;
-    else if (vol >= _vol_elevated)
+    else if (vol >= vol_elevated)
         _result.vol_tier = VolTier::ELEVATED;
     else
         _result.vol_tier = VolTier::NORMAL;
 
     // Linear percentile mapping for SpreadOptimizer (sigma_sq) and ICWeightTracker (regime).
     // Maps [0, vol_extreme] -> [0, 85], caps at 100.
-    _result.vol_percentile = std::min(100.0, vol / _vol_extreme * 85.0);
+    _result.vol_percentile = std::min(100.0, vol / vol_extreme * 85.0);
 
     // V8-S10: vol 分布统计埋点 (标定 elevated/extreme 阈值用, 默认关闭)
     if (_stats_log_interval > 0) {

@@ -9,9 +9,18 @@
 #include "../Includes/IUftStraCtx.h"
 #include "../WTSTools/WTSLogger.h"
 #include "../Share/TimeUtils.hpp"
+#include <cmath>
 
 namespace futu
 {
+
+namespace
+{
+inline bool isUrgentRiskSource(Source src)
+{
+    return src == Source::RISK_REDUCE || src == Source::CLOSEOUT;
+}
+} // namespace
 
 OrderRouter::OrderRouter()
 {
@@ -34,162 +43,273 @@ void OrderRouter::setRateLimit(Source src, uint32_t limit, uint32_t window_ms)
     RecursiveSpinGuard _g(_lock);
     auto key = static_cast<int>(src);
     auto& rc = _rate_counters[key];
+    if (limit > 0 && window_ms == 0) {
+        WTSLogger::warn("OrderRouter setRateLimit src={} limit={} invalid window_ms=0 -> fallback 1000ms window "
+                        "(prevent window reset every check disabling rate limit)", key, limit);
+        window_ms = 1000;
+    }
     rc.limit = limit;
     rc.window_ms = window_ms;
+}
+
+void OrderRouter::setMmCancelRequestHook(std::function<void(wtp::IUftStraCtx*, const std::string&, bool)> fn)
+{
+    RecursiveSpinGuard _g(_lock);
+    _mm_cancel_hook = std::move(fn);
+}
+
+uint64_t OrderRouter::clockNowMsLocked() const
+{
+    // 与 pending_cancel_ts 写入严格同一时钟源: _now_ms>0 用 replay/注入时钟, 否则本地 epoch ms
+    return _now_ms > 0 ? _now_ms : static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
 }
 
 OrderSubmitResult
 OrderRouter::submitBuy(wtp::IUftStraCtx* ctx, const char* code, double price, double qty, Source src, int flag)
 {
-    RecursiveSpinGuard _g(_lock);
     OrderSubmitResult result;
+    const char* safeCode = code ? code : "";
 
-    // 价格0保护 — 防止无效价格下单
-    if (price <= 0) {
+    // C3-04: 四入口统一参数校验 (NaN/Inf/非正价格, 非有限或 <1 手数量一律拒绝, 不发 stra_*)
+    if (!ctx || !code || !*code || !std::isfinite(price) || price <= 0.0 || !std::isfinite(qty) || qty < 1.0) {
         result.rejected = true;
-        WTSLogger::error("OrderRouter: BUY {} rejected - invalid price={}", code, price);
+        WTSLogger::warn("OrderRouter: BUY {} rejected - invalid price={} qty={}", safeCode, price, qty);
         return result;
     }
+    const double orderQty = std::floor(qty); // CORE-13.3: 整数手 floor
 
-    // 1. Rate limit check
-    uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
-    if (!checkRateLimit(src, now_ms)) {
-        result.rate_limited = true;
-        WTSLogger::warn("OrderRouter: BUY {} {}@{} rate limited (src={})", code, qty, price, static_cast<int>(src));
-        return result;
-    }
-
-    // 2. Self-trade prevention
-    if (checkSelfTrade(code, true, price)) {
-        result.self_trade_blocked = true;
-        WTSLogger::warn("OrderRouter: BUY {} {}@{} blocked by self-trade prevention", code, qty, price);
-        return result;
-    }
-
-    // 3. Execute via ctx API
-    result.localids = orderApiCall([&] { return ctx->stra_buy(code, price, qty, flag); });
-
-    // 4. Track active order
-    if (!result.localids.empty()) {
-        for (uint32_t localid : result.localids) {
-            recordActiveOrder(localid, code, true, price, qty, src, now_ms);
-            if (_perf)
-                _perf->recordOrderPlaced();
+    bool needMmCancel = false;
+    bool mmCancelIsBidSide = false;
+    std::function<void(wtp::IUftStraCtx*, const std::string&, bool)> mmHook;
+    {
+        RecursiveSpinGuard _g(_lock);
+        uint64_t now_ms = clockNowMsLocked();
+        if (!checkRateLimit(src, now_ms)) {
+            result.rate_limited = true;
+            WTSLogger::warn("OrderRouter: BUY {} {}@{} rate limited (src={})", safeCode, orderQty, price, static_cast<int>(src));
+        } else if (checkSelfTradeForSource(safeCode, true, price, src)) {
+            result.self_trade_blocked = true;
+            WTSLogger::warn("OrderRouter: BUY {} {}@{} blocked by self-trade prevention", safeCode, orderQty, price);
+            if (isUrgentRiskSource(src)) {
+                // B4-08 CANCEL_MM_FIRST: 拟买与 MM 卖单冲突 -> 请求撤 MM ask 侧 (isBidSide=false)
+                result.cooldown_ms = 200;
+                needMmCancel = true;
+                mmCancelIsBidSide = false;
+                mmHook = _mm_cancel_hook;
+            }
+        } else {
+            auto rawIds = orderApiCall([&] { return ctx->stra_buy(safeCode, price, orderQty, flag); });
+            for (uint32_t localid : rawIds) {
+                if (!isValidLocalId(localid)) {
+                    WTSLogger::warn("OrderRouter: BUY {} ignored invalid localid={}", safeCode, localid);
+                    continue;
+                }
+                if (_order_source_map.find(localid) != _order_source_map.end()) {
+                    WTSLogger::warn("OrderRouter: BUY {} duplicate localid={} already tracked, skipped", safeCode, localid);
+                    continue;
+                }
+                result.localids.push_back(localid);
+                recordActiveOrder(localid, safeCode, true, price, orderQty, src, now_ms);
+                if (_perf)
+                    _perf->recordOrderPlaced();
+            }
         }
-    }
+    } // 先释放 _lock 再触发外部回调, 防回调嵌套/跨模块锁序反转
 
+    if (needMmCancel && mmHook)
+        mmHook(ctx, std::string(safeCode), mmCancelIsBidSide);
     return result;
 }
 
 OrderSubmitResult
 OrderRouter::submitSell(wtp::IUftStraCtx* ctx, const char* code, double price, double qty, Source src, int flag)
 {
-    RecursiveSpinGuard _g(_lock);
     OrderSubmitResult result;
+    const char* safeCode = code ? code : "";
 
-    // 价格0保护 — 防止无效价格下单
-    if (price <= 0) {
+    if (!ctx || !code || !*code || !std::isfinite(price) || price <= 0.0 || !std::isfinite(qty) || qty < 1.0) {
         result.rejected = true;
-        WTSLogger::error("OrderRouter: SELL {} rejected - invalid price={}", code, price);
+        WTSLogger::warn("OrderRouter: SELL {} rejected - invalid price={} qty={}", safeCode, price, qty);
         return result;
     }
+    const double orderQty = std::floor(qty);
 
-    uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
-    if (!checkRateLimit(src, now_ms)) {
-        result.rate_limited = true;
-        WTSLogger::warn("OrderRouter: SELL {} {}@{} rate limited (src={})", code, qty, price, static_cast<int>(src));
-        return result;
-    }
-
-    if (checkSelfTrade(code, false, price)) {
-        result.self_trade_blocked = true;
-        WTSLogger::warn("OrderRouter: SELL {} {}@{} blocked by self-trade prevention", code, qty, price);
-        return result;
-    }
-
-    result.localids = orderApiCall([&] { return ctx->stra_sell(code, price, qty, flag); });
-
-    if (!result.localids.empty()) {
-        for (uint32_t localid : result.localids) {
-            recordActiveOrder(localid, code, false, price, qty, src, now_ms);
-            if (_perf)
-                _perf->recordOrderPlaced();
+    bool needMmCancel = false;
+    bool mmCancelIsBidSide = false;
+    std::function<void(wtp::IUftStraCtx*, const std::string&, bool)> mmHook;
+    {
+        RecursiveSpinGuard _g(_lock);
+        uint64_t now_ms = clockNowMsLocked();
+        if (!checkRateLimit(src, now_ms)) {
+            result.rate_limited = true;
+            WTSLogger::warn("OrderRouter: SELL {} {}@{} rate limited (src={})", safeCode, orderQty, price, static_cast<int>(src));
+        } else if (checkSelfTradeForSource(safeCode, false, price, src)) {
+            result.self_trade_blocked = true;
+            WTSLogger::warn("OrderRouter: SELL {} {}@{} blocked by self-trade prevention", safeCode, orderQty, price);
+            if (isUrgentRiskSource(src)) {
+                // 拟卖与 MM 买单冲突 -> 请求撤 MM bid 侧 (isBidSide=true)
+                result.cooldown_ms = 200;
+                needMmCancel = true;
+                mmCancelIsBidSide = true;
+                mmHook = _mm_cancel_hook;
+            }
+        } else {
+            auto rawIds = orderApiCall([&] { return ctx->stra_sell(safeCode, price, orderQty, flag); });
+            for (uint32_t localid : rawIds) {
+                if (!isValidLocalId(localid)) {
+                    WTSLogger::warn("OrderRouter: SELL {} ignored invalid localid={}", safeCode, localid);
+                    continue;
+                }
+                if (_order_source_map.find(localid) != _order_source_map.end()) {
+                    WTSLogger::warn("OrderRouter: SELL {} duplicate localid={} already tracked, skipped", safeCode, localid);
+                    continue;
+                }
+                result.localids.push_back(localid);
+                recordActiveOrder(localid, safeCode, false, price, orderQty, src, now_ms);
+                if (_perf)
+                    _perf->recordOrderPlaced();
+            }
         }
     }
 
+    if (needMmCancel && mmHook)
+        mmHook(ctx, std::string(safeCode), mmCancelIsBidSide);
     return result;
 }
 
 OrderSubmitResult OrderRouter::submitExitLong(
     wtp::IUftStraCtx* ctx, const char* code, double price, double qty, bool isToday, Source src, int flag)
 {
-    RecursiveSpinGuard _g(_lock);
     OrderSubmitResult result;
+    const char* safeCode = code ? code : "";
 
-    uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
-    if (!checkRateLimit(src, now_ms)) {
-        result.rate_limited = true;
-        WTSLogger::warn("OrderRouter: EXIT_LONG {} {}@{} rate limited", code, qty, price);
+    if (!ctx || !code || !*code || !std::isfinite(price) || price <= 0.0 || !std::isfinite(qty) || qty < 1.0) {
+        result.rejected = true;
+        WTSLogger::warn("OrderRouter: EXIT_LONG {} rejected - invalid price={} qty={}", safeCode, price, qty);
         return result;
     }
+    const double orderQty = std::floor(qty);
 
-    // Self-trade: closing long = selling, check against MM buy orders
-    if (checkSelfTrade(code, false, price)) {
-        result.self_trade_blocked = true;
-        WTSLogger::warn("OrderRouter: EXIT_LONG {} {}@{} blocked by self-trade prevention", code, qty, price);
-        return result;
+    bool needMmCancel = false;
+    bool mmCancelIsBidSide = false;
+    std::function<void(wtp::IUftStraCtx*, const std::string&, bool)> mmHook;
+    {
+        RecursiveSpinGuard _g(_lock);
+        uint64_t now_ms = clockNowMsLocked();
+        if (!checkRateLimit(src, now_ms)) {
+            result.rate_limited = true;
+            WTSLogger::warn("OrderRouter: EXIT_LONG {} {}@{} rate limited", safeCode, orderQty, price);
+        } else if (checkSelfTradeForSource(safeCode, false, price, src)) {
+            // Self-trade: closing long = selling, check against MM buy orders
+            result.self_trade_blocked = true;
+            WTSLogger::warn("OrderRouter: EXIT_LONG {} {}@{} blocked by self-trade prevention", safeCode, orderQty, price);
+            // submitExitLong 本身即减仓退出入口, 按紧急减任处理: CANCEL_MM_FIRST + 200ms 短冷却
+            result.cooldown_ms = 200;
+            needMmCancel = true;
+            mmCancelIsBidSide = true; // 平多卖出冲突 MM 买盘 -> 撤 MM bid 侧
+            mmHook = _mm_cancel_hook;
+        } else {
+            uint32_t localid = orderApiCall([&] { return ctx->stra_exit_long(safeCode, price, orderQty, isToday, flag); });
+            if (isValidLocalId(localid)) {
+                if (_order_source_map.find(localid) == _order_source_map.end()) {
+                    result.localids.push_back(localid);
+                    recordActiveOrder(localid, safeCode, false, price, orderQty, src, now_ms);
+                    if (_perf)
+                        _perf->recordOrderPlaced();
+                } else {
+                    WTSLogger::warn("OrderRouter: EXIT_LONG {} duplicate localid={} already tracked, skipped", safeCode, localid);
+                }
+            } else if (localid != 0) {
+                WTSLogger::warn("OrderRouter: EXIT_LONG {} ignored invalid localid={}", safeCode, localid);
+            }
+        }
     }
 
-    uint32_t localid = orderApiCall([&] { return ctx->stra_exit_long(code, price, qty, isToday, flag); });
-    if (localid != 0) {
-        result.localids.push_back(localid);
-        recordActiveOrder(localid, code, false, price, qty, src, now_ms);
-        if (_perf)
-            _perf->recordOrderPlaced();
-    }
-
+    if (needMmCancel && mmHook)
+        mmHook(ctx, std::string(safeCode), mmCancelIsBidSide);
     return result;
 }
 
 OrderSubmitResult OrderRouter::submitExitShort(
     wtp::IUftStraCtx* ctx, const char* code, double price, double qty, bool isToday, Source src, int flag)
 {
-    RecursiveSpinGuard _g(_lock);
     OrderSubmitResult result;
+    const char* safeCode = code ? code : "";
 
-    uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
-    if (!checkRateLimit(src, now_ms)) {
-        result.rate_limited = true;
-        WTSLogger::warn("OrderRouter: EXIT_SHORT {} {}@{} rate limited", code, qty, price);
+    if (!ctx || !code || !*code || !std::isfinite(price) || price <= 0.0 || !std::isfinite(qty) || qty < 1.0) {
+        result.rejected = true;
+        WTSLogger::warn("OrderRouter: EXIT_SHORT {} rejected - invalid price={} qty={}", safeCode, price, qty);
         return result;
     }
+    const double orderQty = std::floor(qty);
 
-    // Self-trade: closing short = buying, check against MM sell orders
-    if (checkSelfTrade(code, true, price)) {
-        result.self_trade_blocked = true;
-        WTSLogger::warn("OrderRouter: EXIT_SHORT {} {}@{} blocked by self-trade prevention", code, qty, price);
-        return result;
+    bool needMmCancel = false;
+    bool mmCancelIsBidSide = false;
+    std::function<void(wtp::IUftStraCtx*, const std::string&, bool)> mmHook;
+    {
+        RecursiveSpinGuard _g(_lock);
+        uint64_t now_ms = clockNowMsLocked();
+        if (!checkRateLimit(src, now_ms)) {
+            result.rate_limited = true;
+            WTSLogger::warn("OrderRouter: EXIT_SHORT {} {}@{} rate limited", safeCode, orderQty, price);
+        } else if (checkSelfTradeForSource(safeCode, true, price, src)) {
+            // Self-trade: closing short = buying, check against MM sell orders
+            result.self_trade_blocked = true;
+            WTSLogger::warn("OrderRouter: EXIT_SHORT {} {}@{} blocked by self-trade prevention", safeCode, orderQty, price);
+            result.cooldown_ms = 200;
+            needMmCancel = true;
+            mmCancelIsBidSide = false; // 平空买入冲突 MM 卖盘 -> 撤 MM ask 侧
+            mmHook = _mm_cancel_hook;
+        } else {
+            uint32_t localid = orderApiCall([&] { return ctx->stra_exit_short(safeCode, price, orderQty, isToday, flag); });
+            if (isValidLocalId(localid)) {
+                if (_order_source_map.find(localid) == _order_source_map.end()) {
+                    result.localids.push_back(localid);
+                    recordActiveOrder(localid, safeCode, true, price, orderQty, src, now_ms);
+                    if (_perf)
+                        _perf->recordOrderPlaced();
+                } else {
+                    WTSLogger::warn("OrderRouter: EXIT_SHORT {} duplicate localid={} already tracked, skipped", safeCode, localid);
+                }
+            } else if (localid != 0) {
+                WTSLogger::warn("OrderRouter: EXIT_SHORT {} ignored invalid localid={}", safeCode, localid);
+            }
+        }
     }
 
-    uint32_t localid = orderApiCall([&] { return ctx->stra_exit_short(code, price, qty, isToday, flag); });
-    if (localid != 0) {
-        result.localids.push_back(localid);
-        recordActiveOrder(localid, code, true, price, qty, src, now_ms);
-        if (_perf)
-            _perf->recordOrderPlaced();
-    }
-
+    if (needMmCancel && mmHook)
+        mmHook(ctx, std::string(safeCode), mmCancelIsBidSide);
     return result;
+}
+
+void OrderRouter::resetPendingCancelForRetry(uint32_t localid)
+{
+    if (localid == 0 || localid == UINT32_MAX)
+        return;
+    RecursiveSpinGuard _g(_lock);
+    for (auto& kv : _active_orders) {
+        for (auto& info : kv.second) {
+            if (info.localid == localid) {
+                info.pending_cancel = false;
+                info.cancel_escalated = false;
+                info.cancel_retries = 0;
+                info.pending_cancel_ts = 0;
+                info.last_cancel_attempt_ts = 0;
+                info.next_cancel_attempt_ts = 0;
+                info.last_escalated_alert_ts = 0;
+            }
+        }
+    }
 }
 
 void OrderRouter::cancelOrder(wtp::IUftStraCtx* ctx, uint32_t localid)
 {
+    if (!ctx || !isValidLocalId(localid))
+        return;
     RecursiveSpinGuard _g(_lock);
     // 标记 pending_cancel (与 cancelAllBySource/cancelByPair 一致),
     // 使 getActiveOrders/totalActiveOrders 在 cancel-ack 窗口内不再视其为活跃.
-    // 12-06 U5-A4: 用 _order_source_map 定位来源桶 (原实现全 source×全订单 O(N)
-    // 线性扫描; map 未命中 = 单已终态/非本 router 单, 无需标记, 撤单照发幂等)
-    uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
+    uint64_t now_ms = clockNowMsLocked();
     auto src_it = _order_source_map.find(localid);
     if (src_it != _order_source_map.end()) {
         auto orders_it = _active_orders.find(static_cast<int>(src_it->second));
@@ -197,15 +317,24 @@ void OrderRouter::cancelOrder(wtp::IUftStraCtx* ctx, uint32_t localid)
             for (auto& info : orders_it->second) {
                 if (info.localid == localid && !info.pending_cancel) {
                     info.pending_cancel = true;
-                    info.pending_cancel_ts = now_ms; // V10-P1-2b: 宽限期计数基准
+                    info.pending_cancel_ts = now_ms; // V10-P1-2b: 宽限期计数基准 (内部时钟域)
+                    info.last_cancel_attempt_ts = now_ms;
+                    info.next_cancel_attempt_ts = 0;
+                    info.cancel_retries = 0;
+                    info.cancel_escalated = false;
+                    info.last_escalated_alert_ts = 0;
                     break;
                 }
             }
         }
     }
-    orderApiCall([&] { return ctx->stra_cancel(localid); });
-    if (_perf)
-        _perf->recordCancelSent();
+    bool ok = orderApiCall([&] { return ctx->stra_cancel(localid); });
+    if (_cancel_req_hook)
+        _cancel_req_hook(); // 含同步拒发 ok=false 的请求尝试
+    if (ok) {
+        if (_perf)
+            _perf->recordCancelSent();
+    }
 }
 
 uint32_t OrderRouter::getActiveCountBySource(Source src, uint64_t now_ms) const
@@ -214,24 +343,32 @@ uint32_t OrderRouter::getActiveCountBySource(Source src, uint64_t now_ms) const
     auto it = _active_orders.find(static_cast<int>(src));
     if (it == _active_orders.end())
         return 0;
-    // 默认口径 (now_ms==0): 排除 pending_cancel (与 totalActiveOrders/getActiveOrders 一致).
-    // 宽限口径 (now_ms!=0, CloseoutExecutor 门禁用): 撤出未超 PENDING_CANCEL_GRACE_MS 的
-    // pending_cancel 单仍计入 —— 原排除规则正是 V10-P1-2b 的过冲向量 (撤单静默失败时
-    // 计数提前归零 → 代际重叠下单); 宽限期上界同时防止 ack 永久丢失导致门禁卡死.
+
+    // CORE-07 同域时钟比较:
+    //   pending_cancel_ts 由 clockNowMsLocked() 写入 (_now_ms>0 时为 replay 伪 epoch ~1.75e12,
+    //   否则为本地 epoch ms)。调用方传入的 now_ms 在 CloseoutExecutor 里却是 ms-of-day (~5.3e7),
+    //   旧代码 `now_ms - pending_cancel_ts` 恒下溢/恒 false 导致宽限期自上线起从未生效。
+    (void)now_ms; // 参数仅保留签名兼容, 宽限比较恒用下方内部同域时钟
+    // P0 修复: 不再因外部传 now_ms==0 (CloseoutExecutor DRAIN 生产调用全传 0) 关闭宽限期。
+    // 统一用 clockNowMsLocked() —— 与 pending_cancel_ts 写入完全同一时钟源 (_now_ms>0 用 _now_ms, 否则本地 epoch ms)。
+    const uint64_t ref_now = clockNowMsLocked();
+
     uint32_t n = 0;
     for (const auto& info : it->second) {
-        if (!info.pending_cancel)
+        if (!info.pending_cancel) {
             ++n;
-        else if (
-            now_ms != 0 && info.pending_cancel_ts != 0 && now_ms > info.pending_cancel_ts &&
-            now_ms - info.pending_cancel_ts < PENDING_CANCEL_GRACE_MS)
-            ++n;
+        } else if (info.pending_cancel_ts > 0 && ref_now >= info.pending_cancel_ts &&
+                   ref_now - info.pending_cancel_ts < PENDING_CANCEL_GRACE_MS) {
+            ++n; // 宽限期内保守视为仍占额度 (撤单确认前活单仍可能成交)
+        }
     }
     return n;
 }
 
 void OrderRouter::cancelAllBySource(wtp::IUftStraCtx* ctx, Source src)
 {
+    if (!ctx)
+        return;
     RecursiveSpinGuard _g(_lock);
     auto key = static_cast<int>(src);
     auto it = _active_orders.find(key);
@@ -239,22 +376,33 @@ void OrderRouter::cancelAllBySource(wtp::IUftStraCtx* ctx, Source src)
         return;
 
     // Mark orders as pending_cancel before sending cancel request.
-    // This prevents self-trade check from treating them as active orders
-    // during the cancel-acknowledge window.
-    uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
+    uint64_t now_ms = clockNowMsLocked();
     for (auto& info : it->second) {
         if (!info.pending_cancel) {
             info.pending_cancel = true;
-            info.pending_cancel_ts = now_ms; // V10-P1-2b: 宽限期计数基准
-            orderApiCall([&] { return ctx->stra_cancel(info.localid); });
-            if (_perf)
-                _perf->recordCancelSent();
+            info.pending_cancel_ts = now_ms;
+            info.last_cancel_attempt_ts = now_ms;
+            info.next_cancel_attempt_ts = 0;
+            info.cancel_retries = 0;
+            info.cancel_escalated = false;
+            info.last_escalated_alert_ts = 0;
+            bool ok = orderApiCall([&] { return ctx->stra_cancel(info.localid); });
+            if (_cancel_req_hook)
+                _cancel_req_hook();
+            if (!ok)
+                info.next_cancel_attempt_ts = now_ms + CANCEL_FAILURE_BACKOFF_MS;
+            else {
+                if (_perf)
+                    _perf->recordCancelSent();
+            }
         }
     }
 }
 
 void OrderRouter::registerPairOrder(uint32_t localid, const std::string& pair_id, bool is_close)
 {
+    if (!isValidLocalId(localid))
+        return;
     RecursiveSpinGuard _g(_lock);
     _oid_to_pair[localid] = pair_id;
     _oid_to_pair_close[localid] = is_close; // V10-P2-10
@@ -262,10 +410,10 @@ void OrderRouter::registerPairOrder(uint32_t localid, const std::string& pair_id
 
 size_t OrderRouter::cancelByPair(wtp::IUftStraCtx* ctx, const std::string& pair_id, int channel)
 {
+    if (!ctx)
+        return 0;
     RecursiveSpinGuard _g(_lock);
     // 收集该 pair 全部活跃 localid (含历史加仓组, A7)
-    // V10-P2-10: channel 过滤 —— 0=全部 / 1=仅 open 族 / 2=仅 close 族。
-    // 通道未知 (未登记 is_close) 的 id 仅在 channel==0 时撤销, 防盲撤另一通道在飞单。
     std::vector<uint32_t> ids;
     ids.reserve(4);
     for (const auto& kv : _oid_to_pair) {
@@ -288,19 +436,32 @@ size_t OrderRouter::cancelByPair(wtp::IUftStraCtx* ctx, const std::string& pair_
     auto orders_it = _active_orders.find(key);
 
     size_t n = 0;
-    uint64_t now_ms = _now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow();
+    uint64_t now_ms = clockNowMsLocked();
     for (uint32_t oid : ids) {
+        if (!isValidLocalId(oid))
+            continue;
         bool sent = false;
         if (orders_it != _active_orders.end()) {
             for (auto& info : orders_it->second) {
                 if (info.localid == oid) {
                     if (!info.pending_cancel) {
                         info.pending_cancel = true;
-                        info.pending_cancel_ts = now_ms; // V10-P1-2b: 宽限期计数基准
-                        orderApiCall([&] { return ctx->stra_cancel(oid); });
-                        if (_perf)
-                            _perf->recordCancelSent();
-                        ++n;
+                        info.pending_cancel_ts = now_ms;
+                        info.last_cancel_attempt_ts = now_ms;
+                        info.next_cancel_attempt_ts = 0;
+                        info.cancel_retries = 0;
+                        info.cancel_escalated = false;
+                        info.last_escalated_alert_ts = 0;
+                        bool ok = orderApiCall([&] { return ctx->stra_cancel(oid); });
+                        if (_cancel_req_hook)
+                            _cancel_req_hook();
+                        if (ok) {
+                            if (_perf)
+                                _perf->recordCancelSent();
+                            ++n;
+                        } else {
+                            info.next_cancel_attempt_ts = now_ms + CANCEL_FAILURE_BACKOFF_MS;
+                        }
                     }
                     sent = true;
                     break;
@@ -308,13 +469,15 @@ size_t OrderRouter::cancelByPair(wtp::IUftStraCtx* ctx, const std::string& pair_
             }
         }
         // 订单不在活跃表 (可能已 finalize 但 tag 未清): 防御性补撤, 幂等.
-        // 旧条件额外要求 orders_it==end (ARBITRAGE 桶不存在), 但桶在构造时预创建,
-        // 恒不成立 → 防御性补撤不可达. 改为仅判 !sent.
         if (!sent) {
-            orderApiCall([&] { return ctx->stra_cancel(oid); });
-            if (_perf)
-                _perf->recordCancelSent();
-            ++n;
+            bool ok = orderApiCall([&] { return ctx->stra_cancel(oid); });
+            if (_cancel_req_hook)
+                _cancel_req_hook();
+            if (ok) {
+                if (_perf)
+                    _perf->recordCancelSent();
+                ++n;
+            }
         }
     }
     return n;
@@ -322,48 +485,128 @@ size_t OrderRouter::cancelByPair(wtp::IUftStraCtx* ctx, const std::string& pair_
 
 size_t OrderRouter::escalateStaleCancels(wtp::IUftStraCtx* ctx, uint64_t now_ms, uint8_t max_retries)
 {
-    if (!ctx || now_ms == 0)
+    if (!ctx)
         return 0;
     RecursiveSpinGuard _g(_lock);
+    // 与 pending_cancel_ts 写入同源: _now_ms>0 时用内部时钟, 避免外部传入其它域参数混减
+    const uint64_t effectiveNow = (_now_ms > 0) ? _now_ms : now_ms;
+    if (effectiveNow == 0)
+        return 0;
+
     size_t resent = 0;
     for (auto& kv : _active_orders) {
         for (auto& info : kv.second) {
             if (!info.pending_cancel || info.pending_cancel_ts == 0)
                 continue;
-            if (now_ms <= info.pending_cancel_ts || now_ms - info.pending_cancel_ts <= PENDING_CANCEL_GRACE_MS)
+            const uint64_t sinceMark = (effectiveNow >= info.pending_cancel_ts) ? (effectiveNow - info.pending_cancel_ts) : 0;
+
+            // 正常重试阶段: 沿用撤单确认宽限期 (成功重试会刷新 pending_cancel_ts);
+            // 已进入守护阶段 (cancel_retries >= max_retries) 不受 2s 宽限限制, 由下方 10s 间隔节流。
+            if (info.cancel_retries < max_retries && sinceMark <= PENDING_CANCEL_GRACE_MS)
                 continue;
+
+            // stra_cancel 同步失败后的短退避 (或上次失败门限) 未到点不重试
+            if (info.next_cancel_attempt_ts != 0 && effectiveNow < info.next_cancel_attempt_ts)
+                continue;
+
             if (info.cancel_retries >= max_retries) {
+                // B+ 撤单托管不放弃: 超 max_retries 仅进入 ≥10s 降频持续守护 (cancel_escalated 只代表已告警)
+                if (info.last_cancel_attempt_ts != 0 && effectiveNow >= info.last_cancel_attempt_ts &&
+                    effectiveNow - info.last_cancel_attempt_ts < CANCEL_WATCHDOG_INTERVAL_MS)
+                    continue;
+
                 if (!info.cancel_escalated) {
                     info.cancel_escalated = true;
+                    info.last_escalated_alert_ts = effectiveNow;
                     WTSLogger::error("[ROUTER] Cancel ZOMBIE: order {} {} x{} pending-cancel unresolved after {} "
-                                     "retries — residual exposure possible, reconcile on channel-ready",
+                                     "retries — entering >=10s watchdog cancel loop (never abandoned)",
                                      info.localid,
                                      info.code,
                                      info.qty,
                                      max_retries);
+                } else if (effectiveNow >= info.last_escalated_alert_ts &&
+                           effectiveNow - info.last_escalated_alert_ts >= CANCEL_ESCALATED_ALERT_INTERVAL_MS) {
+                    info.last_escalated_alert_ts = effectiveNow;
+                    WTSLogger::error("[ROUTER] Cancel ZOMBIE watchdog still active: order {} {} pending-cancel "
+                                     "unresolved, continuing cancel every >=10s (retries={})",
+                                     info.localid,
+                                     info.code,
+                                     info.cancel_retries);
                 }
+            }
+
+            info.last_cancel_attempt_ts = effectiveNow;
+            const bool ok = orderApiCall([&] { return ctx->stra_cancel(info.localid); });
+            if (_cancel_req_hook)
+                _cancel_req_hook(); // 含同步 false 的发撤尝试也计入请求压力
+            if (!ok) {
+                // CORE-07: stra_cancel 同步 false 不增成功重试、不刷成功重试时间戳, 仅设短退避下次再试
+                info.next_cancel_attempt_ts = effectiveNow + CANCEL_FAILURE_BACKOFF_MS;
                 continue;
             }
-            orderApiCall([&] { return ctx->stra_cancel(info.localid); });
+
+            info.next_cancel_attempt_ts = 0;
             if (_perf)
                 _perf->recordCancelSent();
-            info.pending_cancel_ts = now_ms; // 刷新宽限窗
-            ++info.cancel_retries;
+            if (info.cancel_retries < max_retries) {
+                ++info.cancel_retries;
+                info.pending_cancel_ts = effectiveNow; // 成功重试刷新宽限窗 (同内部时钟域)
+            }
             ++resent;
-            WTSLogger::warn("[ROUTER] Cancel retry #{}: order {} {} (pending-cancel >{}ms)",
-                            info.cancel_retries,
+            WTSLogger::warn("[ROUTER] Cancel retry sent: order {} {} retry_count={} (watchdog={})",
                             info.localid,
                             info.code,
-                            PENDING_CANCEL_GRACE_MS);
+                            info.cancel_retries,
+                            info.cancel_retries >= max_retries);
         }
     }
     return resent;
 }
 
+bool OrderRouter::checkSelfTradeForSource(const char* code, bool is_buy, double price, Source src) const
+{
+    RecursiveSpinGuard _g(_lock);
+    if (!_mm_tracker || !code)
+        return false;
+
+    // 先走标准 STP 口径 (尊重 stp_enabled 配置, 排除 pendingCancel)
+    if (checkSelfTrade(code, is_buy, price))
+        return true;
+
+    // 紧急减仓口径 (RISK_REDUCE / CLOSEOUT): 本方 MM 单虽处 pendingCancel, 但撤单可能同步失败/在途未离场,
+    // 若 200ms 冷却后立即发出减仓对手单仍可能自成交 -> 把 pendingCancel 的本方 MM 活单也视为潜在冲突,
+    // 直到其终态回报 untrack 后再放行。
+    // 选择说明: 普通 router 源 ARBITRAGE/HEDGING 维持原 active 且非 pending 口径 (避免报价刷新撤单窗误拦信号);
+    //           紧急减仓源 RISK_REDUCE/CLOSEOUT 保守纳入 pendingCancel。
+    if (!isUrgentRiskSource(src))
+        return false;
+    if (!_mm_tracker->getConfig().stp_enabled)
+        return false;
+
+    const std::string codeStr(code);
+    const auto ids = is_buy ? _mm_tracker->getMMSellOrderIds(codeStr) : _mm_tracker->getMMBuyOrderIds(codeStr);
+    for (uint32_t id : ids) {
+        UnifiedOrderInfo oi;
+        if (!_mm_tracker->getOrderInfoCopy(id, oi) || !oi.isActive() || !oi.isMMOrder() || !oi.isPendingCancel())
+            continue;
+        const bool conflict = is_buy ? (oi.price <= price) : (oi.price >= price);
+        if (conflict) {
+            WTSLogger::warn("[ROUTER] Self-trade blocked (urgent reduce incl pendingCancel MM): {} {}@{} vs MM {}@{}",
+                            code,
+                            is_buy ? "BUY" : "SELL",
+                            price,
+                            oi.isBid() ? "BID" : "ASK",
+                            oi.price);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool OrderRouter::checkSelfTrade(const char* code, bool is_buy, double price) const
 {
     RecursiveSpinGuard _g(_lock);
-    if (!_mm_tracker)
+    if (!_mm_tracker || !code)
         return false;
 
     // Delegate to UnifiedOrderTracker's existing self-trade check
@@ -421,6 +664,15 @@ std::vector<ActiveOrderInfo> OrderRouter::getActiveOrders(Source src) const
     return result;
 }
 
+std::vector<ActiveOrderInfo> OrderRouter::getAllOrdersBySourceIncludingPending(Source src) const
+{
+    RecursiveSpinGuard _g(_lock);
+    auto it = _active_orders.find(static_cast<int>(src));
+    if (it == _active_orders.end())
+        return {};
+    return it->second;
+}
+
 size_t OrderRouter::totalActiveOrders() const
 {
     RecursiveSpinGuard _g(_lock);
@@ -438,13 +690,18 @@ size_t OrderRouter::totalActiveOrders() const
 void OrderRouter::recordActiveOrder(
     uint32_t localid, const char* code, bool is_buy, double price, double qty, Source src, uint64_t now_ms)
 {
+    if (!isValidLocalId(localid))
+        return;
     RecursiveSpinGuard _g(_lock);
+    if (_order_source_map.find(localid) != _order_source_map.end())
+        return; // 幂等: 同一 localid 不在多个 source 桶重复登记
+
     auto key = static_cast<int>(src);
     auto& orders = _active_orders[key];
 
     ActiveOrderInfo info;
     info.localid = localid;
-    info.code = code;
+    info.code = code ? code : "";
     info.is_buy = is_buy;
     info.price = price;
     info.qty = qty;

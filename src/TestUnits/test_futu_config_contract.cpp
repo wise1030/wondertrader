@@ -1,9 +1,10 @@
 //==============================================================================
 // F-core P1-4 阶段 3(2026-09-19): 配置契约测试
-//   目的: 把"权威配置必须与代码读取集一致"变成可执行断言, 防住两类历史缺陷:
-//     ① 代码读了但权威配置漏键 ⇒ 静默用默认值 (19.10 审计发现 live 22 处; 本次又发现
+//   目的: 把"权威静态配置必须与代码读取集一致"变成可执行断言, 并固化热参注册表一致性:
+//     ① 代码读了但权威静态配置漏键 ⇒ 静默用默认值 (19.10 审计发现 live 22 处; 本次又发现
 //        权威 src 漏 performance.alertThrottleMs / zombieLatch.maxHoldMs 两个键)
-//     ② hotparams.yaml 出现"未注册的第三类键" ⇒ 热更静默失效 (当前已知死键仅 2 个)
+//     ② 热参注册表内部一致性: paramNames() 与 hotLiveSpecs() 单一规格表一一对应、无重复键漂移
+//        (热参运行期持久化走 JSON 快照 hotparam_state_<sid>.json 显式覆盖项, 不再读 hotparams.yaml 文件热更)
 //   另外固化 P1-4 阶段 2 的"派生值单一来源"行为 (min_profit_threshold_ticks)。
 //==============================================================================
 
@@ -24,13 +25,21 @@ using namespace futu;
 
 namespace
 {
-/// 由测试源文件路径推导权威配置目录 (src/WtFutuCore/config/)
+/// 权威配置目录 (src/WtFutuCore/config/):
+/// 优先使用 CMake 注入的本源树绝对路径 WT_FUTU_AUTHORITY_CONFIG_DIR (rsync 原生沙箱/异目录构建时
+/// 也严格指向当前被编译的同一份 src/WtFutuCore/config/, 不依赖编译器 __FILE__ 是相对还是绝对路径);
+/// 未注入宏时回退 __FILE__ 同级推导。
 std::string authorityDir()
 {
+#ifdef WT_FUTU_AUTHORITY_CONFIG_DIR
+	const std::string dir = WT_FUTU_AUTHORITY_CONFIG_DIR;
+	return (!dir.empty() && dir.back() == '/') ? dir : (dir + "/");
+#else
 	const std::string src(__FILE__);
 	const size_t slash = src.find_last_of('/');
 	const std::string dir = (slash == std::string::npos) ? std::string(".") : src.substr(0, slash);
 	return dir + "/../WtFutuCore/config/";
+#endif
 }
 
 bool hasKey(wtp::WTSVariant* node, const char* key) { return node != nullptr && node->get(key) != nullptr; }
@@ -51,7 +60,7 @@ TEST(FutuConfigContract, AuthorityConfigsContainAllExplicitKeys)
 
 	// ---- 主配置: 策略参数节点 ----
 	wtp::WTSVariant* root = WTSCfgLoader::load_from_file(dir + "config.yaml");
-	ASSERT_NE(root, nullptr) << "无法加载 " << dir << "config.yaml";
+	ASSERT_NE(root, nullptr) << "无法加载当前编译源树权威配置 " << dir << "config.yaml (请确认该目录来自本构建 src 树)";
 	wtp::WTSVariant* strategies = root->get("strategies");
 	ASSERT_NE(strategies, nullptr);
 	wtp::WTSVariant* uft = strategies->get("uft");

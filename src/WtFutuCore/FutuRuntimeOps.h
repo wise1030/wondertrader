@@ -61,6 +61,10 @@ public:
 
     /// M1/M2: 拒单统一幂等清理 (tracker REJECTED + router 活跃表)
     static void finalizeOrder(UftFutuMmStrategy& s, uint32_t localid);
+
+    /// CORE-10c: MonitorBridge 成交时间生成 14 位 YYYYMMDDHHMMSS 整数:
+    ///   date(YYYYMMDD) * 1000000ULL + HHMMSS(localtime_r(wall_ms/1000)), 纯函数供单测直接断言位数与数值。
+    static uint64_t buildMonitorTradeTime(uint32_t tdate, uint64_t wall_ms);
 };
 
 } // namespace futu

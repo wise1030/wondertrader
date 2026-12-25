@@ -341,6 +341,8 @@ void MonitorBridge::writeTradesBatch(const std::vector<TradeRec>& batch)
     char line[256];
     for (const auto& t : batch)
     {
+        // curTime 由 appendTrade 入参透传 (原 MonSvr CSV 格式契约, 离线工具消费; 桥内不做二次时间换算)
+        // direct=持仓方向 LONG/SHORT (保持原正确语义不取反), action=OPEN/CLOSE
         int n = std::snprintf(line, sizeof(line), "%s,%llu,%s,%s,%.10g,%.10g,%s,0,0\n",
                               t.code, (unsigned long long)t.curTime,
                               t.isLong ? "LONG" : "SHORT",

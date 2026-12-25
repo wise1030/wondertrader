@@ -83,6 +83,13 @@ void ConfigAudit::walkSource(Source& src, wtp::WTSVariant* node, const std::stri
     else // array: 只登记数组本身 (元素由 get(idx) 读, 归属该数组路径)
     {
         const uint32_t n = node->size();
+        if (n > 32)
+        {
+            WTSLogger::warn("[CONFIG-AUDIT] source={} array '{}' size={} exceeds 32, only first 32 elements audited",
+                            src.name,
+                            prefix.empty() ? std::string("<root>") : prefix,
+                            n);
+        }
         for (uint32_t i = 0; i < n && i < 32; ++i)
         {
             wtp::WTSVariant* child = node->get(i);

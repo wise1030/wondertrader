@@ -24,6 +24,12 @@ public:
     /// @return true=解析与校验通过
     static bool
     load(wtp::WTSVariant* cfg, FutuMmConfig& config, std::vector<ContractInfo>& contracts, const char* strategy_id);
+
+    /// D1-02: 合约码规范化与校验（策略 loader 层，非框架层）。
+    ///   - 两段 `EXCH.CODE`（恰好 1 个点、两侧非空）：原样保留（不改字母大小写）；
+    ///   - 三段 `EXCH.product.CODE`（恰好 2 个点、三段均非空）：归一化为 `EXCH.CODE` 并打 WARN；
+    ///   - 无点裸码 / 点数 >2 / 段为空：打 FATAL 并返回 false（拒绝加载 fail-closed）。
+    static bool normalizeTwoSegCode(const std::string& in, std::string& out);
 };
 
 } // namespace futu

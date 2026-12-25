@@ -19,6 +19,7 @@
 #include <deque>
 #include <cstdint>
 #include <cmath>
+#include <atomic>
 #include <unordered_map>
 #include "../Includes/WTSMarcos.h"
 #include "AlphaTypes.h"
@@ -43,10 +44,13 @@ struct PredictiveToxicityConfig
     double extreme_threshold;    ///< V8-R2: extreme 信号判定门槛 (单通道分数超此值才兜底;
                                  ///< 旧硬编码 0.6 低于 OFI 归一器设计的常态映射区 0.5-0.8, 恒触发)
     uint32_t min_warmup_buckets; ///< Minimum buckets before VPIN is reliable (warmup gate)
+    /// CORE-06: VPIN/毒性分 shadow 观测开关 (默认 true)。true 时正常计算 VPIN/combined_score
+    /// 与超阈统计供观测，但硬 is_toxic 恒 false 不硬停报；阈值完成标定后才可显式置 false。
+    bool vpin_shadow_only;
 
     PredictiveToxicityConfig()
         : vpin_threshold(0.85), vpin_window(50), vpin_bucket_size(1000), alpha_threshold(0.7), ofi_weight(0.5),
-          trade_weight(0.5), vpin_weight(0.5), extreme_threshold(0.9), min_warmup_buckets(5)
+          trade_weight(0.5), vpin_weight(0.5), extreme_threshold(0.9), min_warmup_buckets(5), vpin_shadow_only(true)
     {}
 };
 
@@ -79,7 +83,11 @@ public:
     // Configuration
     //==========================================================================
 
-    void setConfig(const PredictiveToxicityConfig& cfg) { _cfg = cfg; }
+    void setConfig(const PredictiveToxicityConfig& cfg)
+    {
+        _cfg = cfg;
+        _cache_dirty = true;
+    }
     const PredictiveToxicityConfig& getConfig() const { return _cfg; }
 
     void setBucketSize(double bucket_size);
@@ -106,6 +114,24 @@ public:
 
     /// Quick toxicity score
     double getToxicityScore() const;
+
+    //==========================================================================
+    // Shadow / Observation Getters (真实计算值，不受 shadow 硬停屏蔽影响)
+    //==========================================================================
+
+    /// 当前真实滚动 VPIN (不受 warmup 门与 shadow 开关影响，供观测分布)
+    double getObservedVpin() const { return _vpin; }
+    double getVpin() const { return _vpin; }
+    /// 真实计算的综合毒性分 combined_score (不受 shadow 硬停屏蔽影响)
+    double getObservedToxicScore() const;
+    /// 观测到原始毒性条件 (combined_score > alpha_threshold 或 ready VPIN > vpinThreshold)
+    /// 成立的累计次数 (证明 shadow 下确实在算、只是不硬停)
+    uint64_t getObservedAboveThresholdCount() const
+    {
+        return _observed_above_threshold_count.load(std::memory_order_relaxed);
+    }
+    double getObservedMaxVpin() const { return _observed_max_vpin.load(std::memory_order_relaxed); }
+    double getObservedMaxToxicScore() const { return _observed_max_score.load(std::memory_order_relaxed); }
 
     //==========================================================================
     // State
@@ -146,6 +172,20 @@ private:
     double _vpin{0};
     std::deque<double> _order_imbalances;
     std::unordered_map<std::string, LastTickInfo> _last_ticks;
+
+    // CORE-06: totalvolume() 差分基线按合约隔离 (ToxicFlowDetector 单实例可接收多合约 onTickVolume)
+    struct TotalVolumeBaseline
+    {
+        uint64_t total_vol{0};
+        uint32_t actiondate{0};
+        bool valid{false};
+    };
+    std::unordered_map<std::string, TotalVolumeBaseline> _volume_baselines;
+
+    // Shadow 观测统计
+    mutable std::atomic<uint64_t> _observed_above_threshold_count{0};
+    mutable std::atomic<double> _observed_max_vpin{0.0};
+    mutable std::atomic<double> _observed_max_score{0.0};
 
     // Cached result
     mutable PredictiveToxicityResult _cached_result;

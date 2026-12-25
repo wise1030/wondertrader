@@ -53,6 +53,7 @@ struct FutuHotParamManager::LiveData
 
     std::vector<std::string> codes;
     std::unordered_map<std::string, std::pair<double, double>> static_ov;
+    std::map<std::string, double> static_contract_max_delta; // 当前实例生效的静态 per-contract maxDelta 表（合约 infos 默认 + setStaticContractMaxDelta 覆盖）
 
     FutuHotParamManager::Targets targets{};
     FutuHotParamManager::HotCrossCheckInput cc_tmpl{};
@@ -170,7 +171,8 @@ bool nearEq(double a, double b)
 std::string verifyLiveOnComponents(const FutuHotParamManager::Targets& t,
                                    const HotLiveState& st,
                                    const std::vector<std::string>& codes,
-                                   const std::unordered_map<std::string, std::pair<double, double>>& static_ov)
+                                   const std::unordered_map<std::string, std::pair<double, double>>& static_ov,
+                                   const std::map<std::string, double>& static_cmd)
 {
     char b[192];
     if (!t.config)
@@ -197,6 +199,7 @@ std::string verifyLiveOnComponents(const FutuHotParamManager::Targets& t,
             const double exp_bs = effectivePcSpread(st, ci, kv.first, static_ov);
             GLFTParams p = kv.second->getParams();
             if (!nearEq(p.base_spread, exp_bs) ||
+                !nearEq(p.portfolio_max_delta, st.vals[HP_MAX_DELTA]) ||
                 !nearEq(p.confidence_weight_min, st.vals[HP_CONFIDENCE_WEIGHT_MIN]) ||
                 !nearEq(p.confidence_weight_max, st.vals[HP_CONFIDENCE_WEIGHT_MAX]) ||
                 !nearEq(p.phi, st.vals[HP_PHI]) ||
@@ -265,6 +268,29 @@ std::string verifyLiveOnComponents(const FutuHotParamManager::Targets& t,
     {
         if (!nearEq(t.portfolio->getParams().portfolio_max_delta, st.vals[HP_MAX_DELTA]))
             return "FutuPortfolio portfolio_max_delta readback mismatch";
+        const std::vector<ContractState> csnap = t.portfolio->getAllContractsSnapshot();
+        for (const auto& cs : csnap)
+        {
+            if (st.overridden[HP_CONTRACT_MAX_DELTA])
+            {
+                if (!nearEq(cs.contract_max_delta, st.vals[HP_CONTRACT_MAX_DELTA]))
+                    return "FutuPortfolio global-overridden contract_max_delta readback mismatch";
+            }
+            else
+            {
+                auto it = static_cmd.find(cs.code);
+                if (it != static_cmd.end())
+                {
+                    if (!nearEq(cs.contract_max_delta, it->second))
+                        return "FutuPortfolio static per-contract max_delta readback mismatch";
+                }
+                else if (findHotCodeIndex(codes, cs.code) >= 0 &&
+                         !nearEq(cs.contract_max_delta, st.vals[HP_CONTRACT_MAX_DELTA]))
+                {
+                    return "FutuPortfolio fallback anchor contract_max_delta readback mismatch";
+                }
+            }
+        }
     }
 
     return std::string();
@@ -292,6 +318,40 @@ FutuHotParamManager::HotCrossCheckInput makeLiveCrossCheck(const FutuHotParamMan
 
 } // namespace
 
+std::pair<double, double> FutuHotParamManager::resolveQuotingParams(
+    const std::unordered_map<std::string, std::pair<double, double>>& static_ov,
+    const std::string& code,
+    const std::unordered_map<std::string, std::pair<double, double>>& hot_ov,
+    double global_base_spread, double global_base_qty)
+{
+    // 直接委托生产 effectivePcSpread/effectivePcQty：per合约热参 > per合约静态 > 全局生效值
+    HotLiveState st;
+    std::memset(&st, 0, sizeof(st));
+    st.vals[HP_BASE_SPREAD] = global_base_spread;
+    st.vals[HP_BASE_QTY] = global_base_qty;
+    auto hit = hot_ov.find(code);
+    if (hit != hot_ov.end())
+    {
+        if (hit->second.first > 0) { st.pc[0].bs = hit->second.first; st.pc[0].has_bs = 1; }
+        if (hit->second.second > 0) { st.pc[0].bq = hit->second.second; st.pc[0].has_bq = 1; }
+    }
+    return {effectivePcSpread(st, 0, code, static_ov),
+            effectivePcQty(st, 0, code, static_ov)};
+}
+
+void FutuHotParamManager::setStaticContractMaxDelta(const std::map<std::string, double>& m)
+{
+    for (const auto& kv : m)
+    {
+        if (!kv.first.empty() && std::isfinite(kv.second) && kv.second > 0)
+        {
+            _static_contract_max_delta[kv.first] = kv.second;
+            if (_live)
+                _live->static_contract_max_delta[kv.first] = kv.second;
+        }
+    }
+}
+
 bool FutuHotParamManager::initLiveParams(const Targets& targets,
                                          const GLFTParams& glft_defaults,
                                          const SignalAggregatorConfig& sig_defaults,
@@ -303,15 +363,14 @@ bool FutuHotParamManager::initLiveParams(const Targets& targets,
                                          bool is_backtest)
 {
     stopLivePersistence();
-    delete _live;
-    _live = nullptr;
+    _live.reset();
     if (!targets.config)
     {
         WTSLogger::error("FutuHotParamManager: initLiveParams requires non-null targets.config");
         return false;
     }
 
-    _live = new LiveData();
+    _live.reset(new LiveData());
     LiveData& ld = *_live;
     ld.is_backtest = is_backtest;
     ld.allow_risk = opts.allow_risk;
@@ -365,12 +424,18 @@ bool FutuHotParamManager::initLiveParams(const Targets& targets,
     for (uint32_t i = 0; i < HP_COUNT; ++i)
         ld.base_defaults[i] = tmpDefs[i].val;
 
+    ld.static_contract_max_delta.clear();
     for (const auto& ci : contract_infos)
     {
         if (ld.codes.size() >= HP_LIVE_MAX_CONTRACTS)
             break;
         ld.codes.push_back(ci.code);
+        if (ci.max_delta > 0 && std::isfinite(ci.max_delta))
+            ld.static_contract_max_delta[ci.code] = ci.max_delta;
     }
+    // 显式经 setStaticContractMaxDelta 注入的值优先于 contract_infos 默认（支持 init 前或 init 后注入）
+    for (const auto& kv : _static_contract_max_delta)
+        ld.static_contract_max_delta[kv.first] = kv.second;
 
     initHotBaselineState(ld.cur, ld.base_defaults);
     copyBounded(ld.last_actor, sizeof(ld.last_actor), "init");
@@ -384,6 +449,7 @@ bool FutuHotParamManager::initLiveParams(const Targets& targets,
     }
 
     bool restored = false;
+    bool sawAnySnapshotFile = false;
     if (opts.restore_persisted)
     {
         for (int attempt = 0; attempt < 2; ++attempt)
@@ -392,28 +458,80 @@ bool FutuHotParamManager::initLiveParams(const Targets& targets,
             std::string text;
             if (!hotReadTextFile(p, text))
                 continue;
+            sawAnySnapshotFile = true;
             HotLiveState cand;
             uint64_t ver = 1;
             std::vector<std::string> warns;
             std::string ferr;
-            if (decodeHotStateSnapshot(text, ld.sid, ld.codes, ld.base_defaults, cand, ver, warns, ferr))
+            if (!decodeHotStateSnapshot(text, ld.sid, ld.codes, ld.base_defaults, cand, ver, warns, ferr))
             {
-                ld.cur = cand;
-                ld.version = (ver > 0) ? ver : 1;
-                restored = true;
-                ld.last_good_snap = text;
-                if (attempt == 1)
-                    WTSLogger::warn("UftFutuMmStrategy[{}] hotparam main snapshot unreadable; recovered from .bak", ld.sid);
-                for (const auto& w : warns)
-                    WTSLogger::warn("UftFutuMmStrategy[{}] snapshot replay warning: {}", ld.sid, w);
-                break;
+                WTSLogger::warn("UftFutuMmStrategy[{}] hotparam snapshot '{}' invalid: {} (try next)", ld.sid, p, ferr);
+                continue;
             }
-            WTSLogger::warn("UftFutuMmStrategy[{}] hotparam snapshot '{}' invalid: {} (try next)", ld.sid, p, ferr);
+
+            // 启动快照硬校验（在赋给 ld.cur / 刷组件之前完成，绝不先 applyLiveStateNow 再 WARN）：
+            // 1) !allow_risk 时整份拒绝含 risk_tier 显式覆盖的快照（主文件不过尝试 .bak，.bak 也不行回静态基线）；
+            // 2) 与 executeLiveCommand 完全相同的逐键 bounds + base_qty 整数门 + 硬交叉门（checkHotLiveHardGates）。
+            bool gateOk = true;
+            std::string gateCode, gateMsg;
+            // 值级解码告警（越界/非整数 base_qty/非数值/非对象字段被 decode 跳过）也视为整份快照不合格：
+            // 不允许把「剔掉坏键后的半份快照」当作有效快照恢复（与 executeLiveCommand 整批原子拒绝一致）。
+            for (const auto& w : warns)
+            {
+                if (w.find("out of range") != std::string::npos ||
+                    w.find("整数手") != std::string::npos ||
+                    w.find("not numeric") != std::string::npos ||
+                    w.find("is not object") != std::string::npos ||
+                    w.find("not an object") != std::string::npos)
+                {
+                    gateOk = false;
+                    gateCode = "bounds";
+                    gateMsg = "snapshot contains invalid parameter value(s): " + w;
+                    break;
+                }
+            }
+            if (gateOk && !ld.allow_risk)
+            {
+                for (uint32_t i = 0; i < HP_COUNT; ++i)
+                {
+                    if (hotLiveSpecs()[i].risk_tier && cand.overridden[i])
+                    {
+                        gateOk = false;
+                        gateCode = "risk_forbidden";
+                        gateMsg = std::string("snapshot overrides risk_tier param '") + hotLiveSpecs()[i].key +
+                                  "' while allowRiskHotUpdate=false";
+                        break;
+                    }
+                }
+            }
+            if (gateOk)
+                gateOk = checkHotLiveHardGates(cand, gateCode, gateMsg);
+            if (!gateOk)
+            {
+                WTSLogger::warn("UftFutuMmStrategy[{}] hotparam snapshot '{}' rejected by startup hard gates [{}]: {} (try next)",
+                                ld.sid, p, gateCode, gateMsg);
+                continue;
+            }
+
+            ld.cur = cand;
+            ld.version = (ver > 0) ? ver : 1;
+            restored = true;
+            ld.last_good_snap = text;
+            if (attempt == 1)
+                WTSLogger::warn("UftFutuMmStrategy[{}] hotparam main snapshot unreadable; recovered from .bak", ld.sid);
+            for (const auto& w : warns)
+                WTSLogger::warn("UftFutuMmStrategy[{}] snapshot replay warning: {}", ld.sid, w);
+            break;
         }
         if (restored)
         {
             copyBounded(ld.last_actor, sizeof(ld.last_actor), "snapshot");
             copyBounded(ld.last_reason, sizeof(ld.last_reason), "restored from persisted JSON snapshot");
+        }
+        else if (sawAnySnapshotFile)
+        {
+            WTSLogger::error("UftFutuMmStrategy[{}] no valid hotparam snapshot candidate (main/.bak both unreadable or rejected); "
+                             "falling back to static config baseline without applying rejected values", ld.sid);
         }
     }
     else
@@ -457,11 +575,11 @@ bool FutuHotParamManager::initLiveParams(const Targets& targets,
     return true;
 }
 
+FutuHotParamManager::FutuHotParamManager() = default;
+
 FutuHotParamManager::~FutuHotParamManager()
 {
     stopLivePersistence();
-    delete _live;
-    _live = nullptr;
 }
 
 bool FutuHotParamManager::isLiveMode() const
@@ -526,6 +644,7 @@ void FutuHotParamManager::flushLiveStateToComponents(const HotLiveState& st, boo
             const int32_t ci = findHotCodeIndex(ld.codes, kv.first);
             GLFTParams p = kv.second->getParams();
             p.base_spread = effectivePcSpread(st, ci, kv.first, ld.static_ov);
+            p.portfolio_max_delta = vMaxDelta;
             p.confidence_weight_min = vConfMin;
             p.confidence_weight_max = vConfMax;
             p.phi = vPhi;
@@ -588,7 +707,22 @@ void FutuHotParamManager::flushLiveStateToComponents(const HotLiveState& st, boo
         PortfolioParams pp = t.portfolio->getParams();
         pp.portfolio_max_delta = vMaxDelta;
         t.portfolio->setParams(pp);
-        t.portfolio->setContractMaxDelta(vContractMaxDelta);
+        if (st.overridden[HP_CONTRACT_MAX_DELTA])
+        {
+            // 只有显式全局热覆盖 contract_max_delta 时才一刀切应用到全部合约（直接分支，不先抹平再恢复）
+            t.portfolio->setContractMaxDelta(vContractMaxDelta);
+        }
+        else
+        {
+            // 未显式全局热覆盖：逐合约恢复各自静态 ci.max_delta（来自 setStaticContractMaxDelta / contract_infos）
+            for (const auto& kv : ld.static_contract_max_delta)
+                t.portfolio->setContractMaxDeltaForCode(kv.first, kv.second);
+            for (const auto& code : ld.codes)
+            {
+                if (ld.static_contract_max_delta.find(code) == ld.static_contract_max_delta.end())
+                    t.portfolio->setContractMaxDeltaForCode(code, vContractMaxDelta);
+            }
+        }
     }
     if (t.coordinator)
         t.coordinator->setPortfolioMaxDelta(vMaxDelta);
@@ -786,15 +920,29 @@ void FutuHotParamManager::executeLiveCommand(const HotLiveCommand& cmd, HotLiveA
         return;
     }
 
-    // 致命交叉约束（区间倒置）→ 整批硬拒；其余量纲/深度/权重偏离只告警不硬拦（C1 分级护栏）
-    if (next.vals[HP_MIN_SPREAD_MULT] > next.vals[HP_MAX_SPREAD_MULT])
+    // allow_risk 按值变化门（所有命令类型统一经过本执行器）：
+    // 除 reset_to_base（严格收敛回静态基线，豁免但打 WARN 审计）外，set_params / restore_state / undo_last
+    // 只要改动任一 risk_tier 键值且 !allow_risk 一律拒绝（dry-run 预览也如实返回该拒绝，绝不应用状态变更）。
+    if (hotLiveRiskChangeForbidden(ld.cur, next, cmd.type, ld.allow_risk))
     {
-        finish(false, "cross_check", "min_spread_mult > max_spread_mult (GLFT spread clamp inversion)");
-        return;
+        for (uint32_t i = 0; i < HP_COUNT; ++i)
+        {
+            if (hotLiveSpecs()[i].risk_tier && next.vals[i] != ld.cur.vals[i])
+            {
+                const std::string m = std::string("param '") + hotLiveSpecs()[i].key +
+                    "' is risk-sensitive (risk_tier=1): value change via " + hotLiveActionStr(cmd.type) +
+                    " is forbidden when allowRiskHotUpdate=false (only reset_to_base to static baseline is exempt)";
+                finish(false, "risk_forbidden", m.c_str());
+                return;
+            }
+        }
     }
-    if (next.vals[HP_CONFIDENCE_WEIGHT_MIN] > next.vals[HP_CONFIDENCE_WEIGHT_MAX])
+
+    // 硬门（逐键 bounds/base_qty 整数手 + 最小全宽/min<=max/conf_min<=conf_max）→ 整批硬拒；
+    // 其余量纲/深度/权重偏离只告警不硬拦（C1 分级护栏）。与 initLiveParams 快照恢复共用 checkHotLiveHardGates。
+    if (!checkHotLiveHardGates(next, ec, em))
     {
-        finish(false, "cross_check", "confidence_weight_min > confidence_weight_max (weight interpolation inversion)");
+        finish(false, ec.c_str(), em.c_str());
         return;
     }
 
@@ -805,6 +953,22 @@ void FutuHotParamManager::executeLiveCommand(const HotLiveCommand& cmd, HotLiveA
     {
         if (ack.warn_count < HP_LIVE_MAX_WARNS)
             copyBounded(ack.warnings[ack.warn_count++], sizeof(ack.warnings[0]), s.c_str());
+    }
+
+    bool resetTouchesRisk = false;
+    if (cmd.type == HLC_RESET_TO_BASE)
+    {
+        for (uint32_t i = 0; i < HP_COUNT; ++i)
+        {
+            if (hotLiveSpecs()[i].risk_tier && next.vals[i] != ld.cur.vals[i])
+            {
+                resetTouchesRisk = true;
+                if (ack.warn_count < HP_LIVE_MAX_WARNS)
+                    copyBounded(ack.warnings[ack.warn_count++], sizeof(ack.warnings[0]),
+                                (std::string("reset_to_base converges risk_tier '") + hotLiveSpecs()[i].key +
+                                 "' back to static baseline (allow_risk exempt, audited)").c_str());
+            }
+        }
     }
 
     buildHotStateDiff(ld.cur, next, ld.static_ov, ld.codes, ack);
@@ -818,6 +982,16 @@ void FutuHotParamManager::executeLiveCommand(const HotLiveCommand& cmd, HotLiveA
         return;
     }
 
+    // 乐观版本 CAS：正式提交携带预览时的 version（ref_version>0），与当前不一致说明预览后已被其它入口修改
+    if (cmd.ref_version > 0 && cmd.ref_version != ld.version)
+    {
+        char vb[224];
+        std::snprintf(vb, sizeof(vb), "version_conflict: ref_version=%llu != current version=%llu (re-preview before confirming)",
+                      static_cast<unsigned long long>(cmd.ref_version), static_cast<unsigned long long>(ld.version));
+        finish(false, "version_conflict", vb);
+        return;
+    }
+
     if (!changed)
     {
         // 幂等无变化：不刷组件、不动 Undo 快照、不增版本、不写盘
@@ -826,11 +1000,18 @@ void FutuHotParamManager::executeLiveCommand(const HotLiveCommand& cmd, HotLiveA
         return;
     }
 
+    if (resetTouchesRisk)
+    {
+        WTSLogger::warn("UftFutuMmStrategy[{}] [HOTPARAM-RISK-RESET] reset_to_base converges risk_tier value(s) back to static baseline "
+                        "while allow_risk=false (exempt audited action): actor='{}' reason='{}'",
+                        ld.sid, cmd.actor, cmd.reason);
+    }
+
     const HotLiveState oldLive = ld.cur;
     ld.cur = next;
     flushLiveStateToComponents(ld.cur, false, ld.sid.c_str());
 
-    const std::string verr = verifyLiveOnComponents(ld.targets, ld.cur, ld.codes, ld.static_ov);
+    const std::string verr = verifyLiveOnComponents(ld.targets, ld.cur, ld.codes, ld.static_ov, ld.static_contract_max_delta);
     if (!verr.empty())
     {
         // 组件回读不一致 → 立即回滚内存与组件到旧值；Undo 快照保持不动（不覆盖真正的上一批）

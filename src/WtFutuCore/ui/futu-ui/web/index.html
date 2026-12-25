@@ -81,6 +81,7 @@
             <option value="closeout">Closeout</option>
             <option value="backlog">积压等级</option>
             <option value="basis_change">日亏锚</option>
+            <option value="risk_alert">风控告警</option>
           </select>
         </div>
       </div>
@@ -104,15 +105,18 @@
 
     <section class="panel" id="wd-alerts-panel">
       <div class="panel-head">
-        <h2>巡检 / 看门狗告警 <span id="wd-count" class="hint"></span></h2>
-        <span class="hint">由服务器本地 watchdog 与合约同步脚本直接推送到本面板（不经第三方服务）</span>
+        <h2>巡检 / 风控 / 看门狗告警 <span id="wd-count" class="hint"></span></h2>
+        <div class="filters" style="display:flex;align-items:center;gap:12px">
+          <span class="hint">合并桥内策略 risk_alert 与本地 /wd/alert 告警（含 CLOSEOUT_FAILED_FINAL 终态失败标红）</span>
+          <label class="hint" style="cursor:pointer;user-select:none"><input type="checkbox" id="wd-show-option" /> 显示期权来源</label>
+        </div>
       </div>
       <div id="wd-top-alert"></div>
       <div class="table-wrap events-wrap">
         <table class="data-table compact">
-          <thead><tr><th style="width:160px">时间</th><th>告警内容</th></tr></thead>
+          <thead><tr><th style="width:150px">时间</th><th style="width:210px">来源 / 类型</th><th>告警内容</th></tr></thead>
           <tbody id="wd-alerts-body">
-            <tr><td colspan="2" class="empty">暂无巡检看门狗告警</td></tr>
+            <tr><td colspan="3" class="empty">暂无告警</td></tr>
           </tbody>
         </table>
       </div>

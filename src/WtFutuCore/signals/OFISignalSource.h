@@ -66,13 +66,19 @@ public:
         }
 
         // V10-P2-4: 跨间隙守卫 —— 重置 prev-state, 本帧不产 OFI (陈旧档位差分是伪流)
+        // B4-02: 同步清空 OFI 历史与累计余额，防午休前累计余额混入午后开盘信号
         if (_last_timestamp != 0 && timestamp > _last_timestamp &&
             timestamp - _last_timestamp > kSignalGapGuardMs)
         {
             _prev_bid_price = _prev_ask_price = 0;
             _prev_bid_vol = _prev_ask_vol = 0;
+            _ofi_history.clear();
+            _cumulative_ofi = 0.0;
+            _cfg.normalization_factor = 200.0;
             _last_timestamp = timestamp;
             _result.valid = false;
+            _result.ofi = 0.0;
+            _result.cumulative_ofi = 0.0;
             _result.timestamp = timestamp;
             return;
         }
@@ -125,8 +131,11 @@ public:
             // Update adaptive normalization
             updateNormalization();
 
-            // Normalize OFI using tanh
-            _result.ofi = std::tanh(_cumulative_ofi / _cfg.normalization_factor);
+            // Normalize OFI using tanh (归一因子除零/NaN 守卫)
+            const double norm_factor = (_cfg.normalization_factor > 0.0 && std::isfinite(_cfg.normalization_factor))
+                                           ? _cfg.normalization_factor
+                                           : 200.0;
+            _result.ofi = std::tanh(_cumulative_ofi / norm_factor);
             _result.cumulative_ofi = _cumulative_ofi;
 
             // Calculate bid/ask pressure
@@ -171,7 +180,14 @@ public:
     }
 
     /// Set configuration
-    void setConfig(const Config& cfg) { _cfg = cfg; }
+    void setConfig(const Config& cfg)
+    {
+        _cfg = cfg;
+        if (_cfg.window == 0)
+            _cfg.window = 50;
+        if (!(_cfg.normalization_factor > 0.0))
+            _cfg.normalization_factor = 200.0;
+    }
 
     //==========================================================================
     // Additional Accessors

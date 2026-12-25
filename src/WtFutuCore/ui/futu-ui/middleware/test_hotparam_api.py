@@ -1,23 +1,25 @@
-"""test_hotparam_api.py — FutuConsole 热参中间件 / 写通道 / /futu 反代 POST 转发集成测试（隔离环境，不碰线上端口）
+"""test_hotparam_api.py — FutuConsole 中间件 / 写通道 / 巡检告警持久化 / 应急 CLI 集成测试（隔离环境，不碰线上端口）
 
 运行（需要 fastapi / httpx / uvicorn / websockets / pyyaml）：
     cd src/WtFutuCore/ui/futu-ui/middleware
     python3 test_hotparam_api.py
 
 覆盖：
-- 模拟 C++ 桥协议（hello/auth/authed/admin_auth/param_state/param_ack/cmd_seq 关联/越界拒绝），
-  全部在 127.0.0.1 临时端口运行，绝不连接 8721/8722/8003；
+- 模拟 C++ 桥协议（hello/auth/authed/admin_auth/param_state/param_ack/cmd_seq 关联/越界拒绝/免密桥 auth_required=false），
+  全部在 127.0.0.1 临时端口运行，绝不连接 8721/8722/8080/8003 线上端口；
 - HTTP 双口令隔离（查看 cookie + X-WT-Control-Token）、未配置写口令 fail-closed 503；
-- cmd_seq 由客户端统一分配（忽略客户端请求体自带 cmd_seq，防碰撞）、dry-run 不改状态、reason 必填；
-- reset/undo/rollback/preset/import/export/audit 全接口、路径穿越拒绝、history sid 防串策略；
-- FutuUiClient 超时清理 _pending_acks、断连立即失败挂起 Future、写口令错误不影响监控连接隔离；
-- monsvr_proxy.py 挂载到宿主 FastAPI：GET 种 cookie / Cache-Control 透传、/futu/api/* POST 透传、
-  非 /futu/api/* 拒绝 POST(405)、无 cookie POST 拒绝(403)。
+- cmd_seq 由客户端统一分配（忽略请求体自带 cmd_seq）、dry-run 不改状态、reason 必填；
+- reset/undo/rollback/preset/import/export/audit 接口、路径穿越拒绝、history sid 防串策略、rollback CAS ref_version 与 history_version 分离；
+- FutuUiClient 超时清理 _pending_acks、断连失败挂起 Future、admin_auth 失败不影响监控连接；
+- 握手尊重 hello.auth_required（免密桥不发 auth）、auth 后由桥推 param_state 抑制多余 get_params（2s 超时兜底）、writer 角色声明与按策略 controlToken；
+- /wd/alert 的 source/project 标签、期权来源过滤（futu_watchdog_alerts 双保险）、watchdog_alerts.jsonl 落盘回放与截尾；
+- 默认监听 0.0.0.0:8080（WTFUTU_LISTEN_PORT 优先、兼容旧变量回退）、CLI 从 ui_bridges.json 解析存活端口、CLI 免密不卡死与 sid 核对。
 """
 import asyncio
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -50,14 +52,18 @@ def free_port() -> int:
 class MockBridge:
     """Simulates FutuUiBridge JSON Lines wire behavior for middleware integration tests."""
 
-    def __init__(self, sid: str, port: int, bridge_token: str = BRIDGE_TOK):
+    def __init__(self, sid: str, port: int, bridge_token: str = BRIDGE_TOK,
+                 auth_required: bool = True, ctrl_token: str = CTRL_TOKEN):
         self.sid = sid
         self.port = port
         self.bridge_token = bridge_token
+        self.auth_required = auth_required
+        self.ctrl_token = ctrl_token
         self.lock = threading.Lock()
         self.stop_flag = False
         self.clients = set()
         self.received_cmds = []
+        self.all_frames = []
         self.drop_next_cmd = False
         self.state = {
             "type": "param_state", "sid": sid, "version": 1, "persisted_version": 1,
@@ -115,11 +121,28 @@ class MockBridge:
 
     def _serve_client(self, conn):
         buf = b""
-        authed = False
+        authed = not self.auth_required
         admin = False
+        want_md = True
+
+        def apply_prefs(m):
+            nonlocal want_md
+            if isinstance(m.get("want_market_data"), bool):
+                want_md = m["want_market_data"]
+            if isinstance(m.get("role"), str):
+                if m["role"] == "writer":
+                    want_md = False
+                elif m["role"] in ("monitor", "viewer"):
+                    want_md = True
+
+        def send_snap_if_md():
+            if want_md:
+                self._send(conn, {"type": "snapshot", "sid": self.sid, "ts": int(time.time() * 1000),
+                                  "engine": {"halted": False}, "portfolio": {}, "contracts": []})
+
         try:
             self._send(conn, {"type": "hello", "sid": self.sid, "readonly": False,
-                              "param_control": True, "auth_required": True, "interval_ms": 500})
+                              "param_control": True, "auth_required": self.auth_required, "interval_ms": 500})
             conn.settimeout(0.5)
             while not self.stop_flag:
                 try:
@@ -135,13 +158,15 @@ class MockBridge:
                     if not line:
                         continue
                     msg = json.loads(line)
+                    with self.lock:
+                        self.all_frames.append(dict(msg))
                     cmd = msg.get("cmd")
+                    apply_prefs(msg)
                     if not authed:
                         if cmd == "auth" and msg.get("token") == self.bridge_token:
                             authed = True
                             self._send(conn, {"type": "authed", "ok": True})
-                            self._send(conn, {"type": "snapshot", "sid": self.sid, "ts": int(time.time() * 1000),
-                                              "engine": {"halted": False}, "portfolio": {}, "contracts": []})
+                            send_snap_if_md()
                             self._send(conn, self.state)
                         else:
                             self._send(conn, {"type": "authed", "ok": False})
@@ -150,8 +175,12 @@ class MockBridge:
                         continue
                     if cmd == "ping":
                         self._send(conn, {"type": "pong", "ts": int(time.time() * 1000)})
+                    elif cmd == "subscribe" or cmd == "hello":
+                        self._send(conn, {"type": "subscribed", "ok": True})
+                    elif cmd == "auth":
+                        self._send(conn, {"type": "authed", "ok": True})
                     elif cmd == "admin_auth":
-                        if msg.get("token") == CTRL_TOKEN:
+                        if msg.get("token") == self.ctrl_token:
                             admin = True
                             self._send(conn, {"type": "admin_authed", "ok": True})
                             self._send(conn, self.state)
@@ -291,6 +320,9 @@ class HotParamMiddlewareTest(unittest.TestCase):
         mm.AUTO_DISCOVER = True
         mm.DISCOVER_INTERVAL_SEC = 5.0
         mm.BRIDGES = [("MA", "127.0.0.1", cls.b_ma.port), ("EC", "127.0.0.1", cls.b_ec.port)]
+        # 巡检告警落盘重定向到测试临时目录，避免在源码目录生成 logs/watchdog_alerts.jsonl 并跨轮次累积
+        mm.WATCHDOG_ALERTS_FILE = os.path.join(root, "logs", "watchdog_alerts.jsonl")
+        mm.watchdog_alerts.clear()
         # 种子静态缓存无需文件（_read_yaml_sync 失败容错返回 exists=False）
 
     @staticmethod
@@ -444,7 +476,19 @@ class HotParamMiddlewareTest(unittest.TestCase):
         last = self.b_ma.received_cmds[-1]
         self.assertEqual(last["cmd"], "restore_state")
         self.assertEqual(last["fixed"], {"base_spread": 4.4})
-        self.assertEqual(last["ref_version"], 3)
+        # ref_version 专用于当前版本 CAS，历史目标版本放 history_version（绝不把历史 tv=3 当当前版本 CAS）
+        self.assertEqual(last.get("history_version"), 3)
+        self.assertNotEqual(last.get("ref_version"), 3)
+        self.assertNotIn("target_version", last)
+        # 显式携带预览 ref_version 时原样转发做 CAS
+        ps_now = mm.bridge_state["MA"].get("param_state") or {}
+        cas_v = int(ps_now.get("version") or 50)
+        rrb2 = self.client.post("/api/params/rollback", headers=hdr,
+                                json={"label": "MA", "version": 3, "ref_version": cas_v, "reason": "rollback cas"})
+        self.assertTrue(rrb2.json()["ok"], rrb2.text)
+        last2 = self.b_ma.received_cmds[-1]
+        self.assertEqual(last2.get("ref_version"), cas_v)
+        self.assertEqual(last2.get("history_version"), 3)
 
         # rollback 不存在版本 404；非整数版本 400
         self.assertEqual(self.client.post("/api/params/rollback", headers=hdr,
@@ -892,6 +936,374 @@ class HotParamMiddlewareTest(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class HotParamWave1HTest(unittest.TestCase):
+    """Wave 1-H 新增：auth_required 握手、get_params 抑制、按策略 controlToken、告警落盘与 CLI 后备链。"""
+
+    def _mw_dir(self) -> str:
+        return os.path.dirname(os.path.abspath(__file__))
+
+    def _cli_path(self) -> str:
+        return os.path.abspath(os.path.join(self._mw_dir(), "..", "..", "..", "..", "..",
+                                           "scripts", "deployment", "hotparam_cli.py"))
+
+    @staticmethod
+    def _write_yaml(path, data):
+        with open(path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(data, f, allow_unicode=True)
+
+    def test_listen_defaults_and_env_precedence(self):
+        mw_dir = self._mw_dir()
+        base_env = {k: v for k, v in os.environ.items()
+                    if k not in ("WTFUTU_LISTEN_HOST", "WTFUTU_LISTEN_PORT", "WTFUTU_UI_PORT")}
+
+        def run_probe(extra_env):
+            env = dict(base_env)
+            env.update(extra_env)
+            cp = subprocess.run(
+                [sys.executable, "-c", "import main; print(main.LISTEN_HOST, main.LISTEN_PORT)"],
+                cwd=mw_dir, env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(cp.returncode, 0, cp.stderr)
+            return cp.stdout.strip().splitlines()[-1]
+
+        self.assertEqual(run_probe({}), "0.0.0.0 8080")
+        self.assertEqual(run_probe({"WTFUTU_LISTEN_PORT": "19081"}), "0.0.0.0 19081")
+        self.assertEqual(run_probe({"WTFUTU_UI_PORT": "19082"}), "0.0.0.0 19082")  # 旧变量兼容回退
+        self.assertEqual(run_probe({"WTFUTU_LISTEN_PORT": "19083", "WTFUTU_UI_PORT": "19082"}), "0.0.0.0 19083")
+        self.assertEqual(run_probe({"WTFUTU_LISTEN_HOST": "127.0.0.1"}), "127.0.0.1 8080")
+
+    def test_auth_required_handshake_and_get_params_suppression(self):
+        async def _case_protected():
+            b = MockBridge("sid_auth_on", free_port(), bridge_token=BRIDGE_TOK)
+            got = []
+            c = FutuUiClient("127.0.0.1", b.port, lambda fr: got.append(fr), token=BRIDGE_TOK, role="monitor")
+            t = asyncio.create_task(c.connect())
+            try:
+                dl = asyncio.get_event_loop().time() + 3.0
+                while not c.ready and asyncio.get_event_loop().time() < dl:
+                    await asyncio.sleep(0.05)
+                self.assertTrue(c.ready)
+                await asyncio.sleep(2.3)  # 超过 2s 兜底窗口；桥在 authed 时已推 param_state
+                with b.lock:
+                    frames = list(b.all_frames)
+                auth_cnt = sum(1 for f in frames if f.get("cmd") == "auth")
+                gp_cnt = sum(1 for f in frames if f.get("cmd") == "get_params")
+                self.assertEqual(auth_cnt, 1, frames)
+                self.assertEqual(gp_cnt, 0, f"桥已主动推 param_state，不应再发 get_params: {frames}")
+                self.assertGreaterEqual(c._param_state_count, 1)
+            finally:
+                await c.stop()
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+                b.close()
+
+        async def _case_passwordless():
+            b = MockBridge("sid_auth_off", free_port(), bridge_token="", auth_required=False, ctrl_token="off_ctrl_1")
+            # writer：本地 token 非空但免密桥 auth_required=false → 绝不发 auth，不拉 get_params
+            wc = FutuUiClient("127.0.0.1", b.port, lambda fr: None, token="nonempty_local_tok",
+                              admin_token="off_ctrl_1", role="writer", want_market_data=False)
+            wt = asyncio.create_task(wc.connect())
+            try:
+                dl = asyncio.get_event_loop().time() + 3.0
+                while not (wc.ready and wc.admin_ready) and asyncio.get_event_loop().time() < dl:
+                    await asyncio.sleep(0.05)
+                self.assertTrue(wc.ready)
+                self.assertTrue(wc.admin_ready, "passwordless bridge writer admin_auth should succeed without auth")
+                self.assertEqual(wc.hello.get("auth_required"), False)
+                await asyncio.sleep(2.3)
+                with b.lock:
+                    frames = list(b.all_frames)
+                self.assertEqual(sum(1 for f in frames if f.get("cmd") == "auth"), 0, frames)
+                self.assertEqual(sum(1 for f in frames if f.get("cmd") == "get_params"), 0, frames)
+                aa = [f for f in frames if f.get("cmd") == "admin_auth"]
+                self.assertTrue(aa and aa[0].get("role") == "writer" and aa[0].get("want_market_data") is False, aa)
+            finally:
+                await wc.stop()
+                wt.cancel()
+                try:
+                    await wt
+                except asyncio.CancelledError:
+                    pass
+
+            # monitor：免密桥且无 admin_token 时桥不会主动推 param_state → 前 0.5s 不立即发，2s 超时兜底恰好发一次
+            try:
+                mc = FutuUiClient("127.0.0.1", b.port, lambda fr: None, token="nonempty_local_tok", role="monitor")
+                mt = asyncio.create_task(mc.connect())
+                try:
+                    await asyncio.sleep(0.5)
+                    with b.lock:
+                        gp_early = sum(1 for f in b.all_frames if f.get("cmd") == "get_params")
+                    self.assertEqual(gp_early, 0, "握手完成不应立即无脑发 get_params")
+                    await asyncio.sleep(2.1)
+                    with b.lock:
+                        all_f = list(b.all_frames)
+                    gp_after = sum(1 for f in all_f if f.get("cmd") == "get_params")
+                    self.assertEqual(gp_after, 1, f"2s 未收到 param_state 应兜底拉取恰好一次: {all_f}")
+                    self.assertEqual(sum(1 for f in all_f if f.get("cmd") == "auth"), 0)
+                    self.assertGreaterEqual(mc._param_state_count, 1)
+                finally:
+                    await mc.stop()
+                    mt.cancel()
+                    try:
+                        await mt
+                    except asyncio.CancelledError:
+                        pass
+            finally:
+                b.close()
+
+        asyncio.run(_case_protected())
+        asyncio.run(_case_passwordless())
+
+    def test_per_strategy_control_token_writer_role_and_ref_version(self):
+        ctrl_per_ma = "per_ma_bridge_ctrl_98765"
+        b = MockBridge("sid_ma_perctrl", free_port(), bridge_token=BRIDGE_TOK, ctrl_token=ctrl_per_ma)
+        with tempfile.TemporaryDirectory(prefix="futu_w1h_perctrl_") as tmp:
+            store_dir = os.path.join(tmp, "store")
+            os.makedirs(store_dir, exist_ok=True)
+            cfg_path = os.path.join(tmp, "config.yaml")
+            self._write_yaml(cfg_path, {"strategies": {"uft": [
+                {"id": "sid_ma_perctrl", "active": True,
+                 "params": {"anchorCode": "CZCE.MA701",
+                            "ui": {"enabled": True, "port": b.port, "token": BRIDGE_TOK},
+                            "hotparam": {"controlToken": ctrl_per_ma}}},
+            ]}})
+
+            old_attrs = (mm.MAIN_CONFIG_FILE, mm.PARAM_STORE_DIR, mm.BRIDGES, mm.BRIDGE_ADMIN_TOKEN,
+                         mm.CONTROL_TOKEN, mm.DISCOVER_INTERVAL_SEC, mm.UI_TOKEN)
+            try:
+                mm.MAIN_CONFIG_FILE = cfg_path
+                mm.PARAM_STORE_DIR = store_dir
+                mm.BRIDGES = []
+                mm.BRIDGE_ADMIN_TOKEN = ""  # 故意置空全局桥写口令，证明使用策略级 params.hotparam.controlToken
+                mm.CONTROL_TOKEN = CTRL_TOKEN  # HTTP 边界写口令仍是全局 CONTROL_TOKEN
+                mm.DISCOVER_INTERVAL_SEC = 0.3
+                mm.UI_TOKEN = UI_TOKEN
+                with TestClient(mm.app) as c:
+                    c.cookies.set(mm.TOKEN_COOKIE, UI_TOKEN)
+                    hdr = {"X-WT-Control-Token": CTRL_TOKEN}
+                    dl = time.time() + 5
+                    while time.time() < dl:
+                        wc = mm._writer_clients_by_label.get("MA")
+                        if wc is not None and wc.admin_ready and mm.bridge_state.get("MA", {}).get("param_state"):
+                            break
+                        time.sleep(0.05)
+                    wc = mm._writer_clients_by_label.get("MA")
+                    self.assertIsNotNone(wc)
+                    self.assertTrue(wc.admin_ready, f"writer admin_ready false: {wc.admin_last_code} {wc.admin_last_msg}")
+
+                    with b.lock:
+                        aa = [f for f in b.all_frames if f.get("cmd") == "admin_auth"]
+                    self.assertTrue(aa and aa[0].get("token") == ctrl_per_ma, aa)
+                    self.assertEqual(aa[0].get("role"), "writer")
+                    self.assertEqual(aa[0].get("want_market_data"), False)
+
+                    # ref_version 经 middleware 转发到桥命令
+                    r = c.post("/api/params/set", headers=hdr,
+                               json={"label": "MA", "values": {"base_spread": 4.1}, "reason": "per ctrl write",
+                                     "ref_version": 4321})
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertTrue(r.json()["ok"], r.text)
+                    last = b.received_cmds[-1]
+                    self.assertEqual(last["values"]["base_spread"], 4.1)
+                    self.assertEqual(last.get("ref_version"), 4321)
+
+                    # 桥写后已广播新 param_state → 2s 后监控/写连接均不应补发多余 get_params
+                    time.sleep(2.3)
+                    with b.lock:
+                        gp_cnt = sum(1 for f in b.all_frames if f.get("cmd") == "get_params")
+                    self.assertEqual(gp_cnt, 0, f"桥已广播新 param_state，写后不应重复 get_params (cnt={gp_cnt})")
+            finally:
+                (mm.MAIN_CONFIG_FILE, mm.PARAM_STORE_DIR, mm.BRIDGES, mm.BRIDGE_ADMIN_TOKEN,
+                 mm.CONTROL_TOKEN, mm.DISCOVER_INTERVAL_SEC, mm.UI_TOKEN) = old_attrs
+        b.close()
+
+    def test_watchdog_source_project_persist_replay_and_trim(self):
+        old_file = mm.WATCHDOG_ALERTS_FILE
+        old_ui_tok = mm.UI_TOKEN
+        with tempfile.TemporaryDirectory(prefix="futu_w1h_wd_") as tmp:
+            wd_path = os.path.join(tmp, "logs", "watchdog_alerts.jsonl")
+            try:
+                mm.WATCHDOG_ALERTS_FILE = wd_path
+                mm.UI_TOKEN = UI_TOKEN
+                mm.watchdog_alerts.clear()
+                c = TestClient(mm.app, client=("127.0.0.1", 34567))
+                c.cookies.set(mm.TOKEN_COOKIE, UI_TOKEN)
+
+                r1 = c.post("/wd/alert", json={"message": "futu wd default src"})
+                self.assertEqual(r1.json(), {"result": 0})
+                c.post("/wd/alert", json={"message": "opt contract update", "source": "opt_sync", "project": "option"})
+                c.post("/wd/alert", json={"message": "opt prefixed source alert", "source": "option_watchdog"})
+                c.post("/wd/alert", json={"message": "CLOSEOUT_FAILED_FINAL sid=sid_x remaining=3",
+                                         "source": "wt_restart", "project": "futu"})
+
+                st = c.get("/api/state").json()
+                all_wd = st["watchdogAlerts"]
+                self.assertTrue(any(a["message"] == "futu wd default src" and a["source"] == "external"
+                                    and a["project"] == "futu" for a in all_wd), all_wd)
+                futu_wd = st.get("futu_watchdog_alerts") or []
+                self.assertEqual(st.get("futuWatchdogAlerts"), futu_wd)
+                futu_msgs = [a["message"] for a in futu_wd]
+                self.assertIn("futu wd default src", futu_msgs)
+                self.assertTrue(any("CLOSEOUT_FAILED_FINAL" in m for m in futu_msgs))
+                self.assertNotIn("opt contract update", futu_msgs, "project=option 必须过滤出期货主告警列表")
+                self.assertNotIn("opt prefixed source alert", futu_msgs, "source 以 option 开头也必须过滤")
+
+                # 落盘文件每行合法 JSON
+                with open(wd_path, "r", encoding="utf-8") as f:
+                    disk_lines = [json.loads(line) for line in f.read().splitlines() if line.strip()]
+                self.assertEqual(len(disk_lines), 4)
+                self.assertEqual(disk_lines[1]["project"], "option")
+
+                # 回放：追加坏行，清空 deque 后回放只保留合法 dict 告警，最多 maxlen=200 条
+                with open(wd_path, "a", encoding="utf-8") as f:
+                    f.write("not a json line\n{broken\n12345\n{\"no_message\":1}\n")
+                mm.watchdog_alerts.clear()
+                n_rep = mm._replay_watchdog_alerts()
+                self.assertEqual(n_rep, 4)
+                self.assertEqual(len(mm.watchdog_alerts), 4)
+                self.assertEqual(mm.watchdog_alerts[-1]["message"],
+                                 "CLOSEOUT_FAILED_FINAL sid=sid_x remaining=3")
+
+                # 超 ~2000 行截尾保留最近 1000 行
+                big_lines = []
+                for i in range(2050):
+                    big_lines.append(json.dumps({"ts": i, "source": "wd", "project": "futu",
+                                                 "message": "bulk alert filler %05d xxxxxxxxxxxxxxxxxxxxxxxxxxxxx" % i}))
+                with open(wd_path, "w", encoding="utf-8") as f:
+                    f.write("\n".join(big_lines) + "\n")
+                mm._persist_watchdog_alert({"ts": 999999, "source": "wd", "project": "futu", "message": "last after trim"})
+                with open(wd_path, "r", encoding="utf-8") as f:
+                    trimmed = f.read().splitlines()
+                self.assertEqual(len(trimmed), 1000, f"截尾后应恰好保留 1000 行，实际 {len(trimmed)}")
+                self.assertEqual(json.loads(trimmed[-1])["message"], "last after trim")
+            finally:
+                mm.WATCHDOG_ALERTS_FILE = old_file
+                mm.UI_TOKEN = old_ui_tok
+                mm.watchdog_alerts.clear()
+
+    def test_bridge_disconnected_503_message_has_version_check_hint(self):
+        old_reg = dict(mm.bridge_registry)
+        old_ctrl = mm.CONTROL_TOKEN
+        try:
+            mm.CONTROL_TOKEN = CTRL_TOKEN
+            lbl = "WDISC_TEST"
+            mm.bridge_registry["127.0.0.1:59999"] = {
+                "key": "127.0.0.1:59999", "label": lbl, "host": "127.0.0.1", "port": 59999, "token": "",
+                "sid": "sid_wdisc_test",
+                "state": {"status": "disconnected", "snapshot": None, "recv_ms": 0, "hello": None,
+                          "param_state": None, "expected_sid": "sid_wdisc_test"},
+                "monitor": None, "writer": None, "tasks": [],
+            }
+            c = TestClient(mm.app)
+            c.cookies.set(mm.TOKEN_COOKIE, mm.UI_TOKEN)
+            # writer=None 分支为 writer_not_configured；再给一个未连上的 writer 触发 bridge_disconnected 503
+            class _DeadWc:
+                connected = False
+                ready = False
+                hello = None
+            mm.bridge_registry["127.0.0.1:59999"]["writer"] = _DeadWc()
+            mm._sync_label_views()
+            r = c.post("/api/params/set", headers={"X-WT-Control-Token": CTRL_TOKEN},
+                       json={"label": lbl, "values": {"phi": 0.3}, "reason": "test 503 hint"})
+            self.assertEqual(r.status_code, 503, r.text)
+            body = r.json()
+            self.assertEqual(body.get("code"), "bridge_disconnected")
+            self.assertIn("命令可能已生效", body.get("message", ""))
+            self.assertIn("请先查询最新 version", body.get("message", ""))
+        finally:
+            mm.bridge_registry.clear()
+            mm.bridge_registry.update(old_reg)
+            mm._sync_label_views()
+            mm.CONTROL_TOKEN = old_ctrl
+
+    def test_cli_passwordless_registry_port_statedir_rollback_and_sid(self):
+        b = MockBridge("sid_cli_ma_open", free_port(), bridge_token="", auth_required=False, ctrl_token="cli_open_ctrl")
+        b.state["version"] = 11
+        try:
+            with tempfile.TemporaryDirectory(prefix="futu_cli_w1h_") as root:
+                cfg_path = os.path.join(root, "config.yaml")
+                state_rel = "custom_store"
+                state_dir = os.path.join(root, state_rel)
+                os.makedirs(os.path.join(state_dir, "sid_cli_ma_open", "history"), exist_ok=True)
+                with open(os.path.join(state_dir, "sid_cli_ma_open", "history", "v_7.json"), "w") as f:
+                    json.dump({"schema_version": 1, "sid": "sid_cli_ma_open", "version": 7,
+                               "fixed": {"phi": 0.3}, "per_contract": {}}, f)
+
+                with open(os.path.join(state_dir, "ui_bridges.json"), "w") as f:
+                    json.dump({"version": 1, "strategies": [
+                        {"sid": "sid_cli_ma_open", "port": 19991, "pid": 99999999, "anchor_code": "CZCE.MA701"},
+                        {"sid": "sid_cli_ma_open", "port": b.port, "pid": os.getpid(), "anchor_code": "CZCE.MA701"},
+                    ]}, f)
+
+                def write_cfg(ui_port):
+                    self._write_yaml(cfg_path, {"strategies": {"uft": [
+                        {"id": "sid_cli_ma_open", "active": True,
+                         "params": {"anchorCode": "CZCE.MA701",
+                                    "ui": {"enabled": True, "port": ui_port, "token": ""},
+                                    "hotparam": {"stateDir": state_rel, "controlToken": "cli_open_ctrl"}}},
+                        {"id": "sid_cli_ec_other", "active": True,
+                         "params": {"anchorCode": "INE.ec2701",
+                                    "ui": {"enabled": True, "port": free_port(), "token": ""}}},
+                    ]}})
+
+                write_cfg(0)  # config ui.port=0 → 必须走 ui_bridges.json 存活 pid 条目
+                env = dict(os.environ)
+                env["WTFUTU_BRIDGE_TOKEN"] = "nonempty_env_token"
+                env["WTFUTU_UI_TOKEN"] = "nonempty_env_token"
+
+                # 1) 免密桥 + 非空 env token：CLI 绝不发 auth、不卡死，并从 ui_bridges.json 找到实际端口
+                cp1 = subprocess.run([sys.executable, self._cli_path(), "--config", cfg_path,
+                                      "--env-file", "/nonexistent.env", "show", "--label", "MA", "--json"],
+                                     env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(cp1.returncode, 0, (cp1.stdout, cp1.stderr))
+                self.assertEqual(json.loads(cp1.stdout)["sid"], "sid_cli_ma_open")
+                with b.lock:
+                    self.assertFalse(any(f.get("cmd") == "auth" for f in b.all_frames), b.all_frames)
+
+                # 2) config ui.port 非 0 但与桥自报不一致（故意给一个没人监听的端口）→ 存活 pid 注册端口优先
+                write_cfg(19992)
+                cp2 = subprocess.run([sys.executable, self._cli_path(), "--config", cfg_path,
+                                      "--env-file", "/nonexistent.env", "show", "--label", "MA", "--json"],
+                                     env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(cp2.returncode, 0, cp2.stderr)
+                self.assertEqual(json.loads(cp2.stdout)["sid"], "sid_cli_ma_open")
+
+                # 3) rollback 读取 params.hotparam.stateDir 下的 history，且 ref_version=CAS 当前版本（11 != 目标 v7）
+                cp3 = subprocess.run([sys.executable, self._cli_path(), "--config", cfg_path,
+                                      "--env-file", "/nonexistent.env", "rollback", "--label", "MA",
+                                      "--version", "7", "--reason", "ut cli rollback"],
+                                     env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(cp3.returncode, 0, (cp3.stdout, cp3.stderr))
+                last = b.received_cmds[-1]
+                self.assertEqual(last["cmd"], "restore_state")
+                self.assertEqual(last["fixed"], {"phi": 0.3})
+                self.assertEqual(last.get("history_version"), 7)
+                self.assertEqual(last.get("ref_version"), 11)
+                self.assertNotIn("target_version", last)
+
+                # 4) 只传 --port 不传 --label：从 hello/get_params 核对实际 sid 并正常 show（免密不卡 auth）
+                cp4 = subprocess.run([sys.executable, self._cli_path(), "--config", cfg_path,
+                                      "--env-file", "/nonexistent.env", "--timeout", "3",
+                                      "show", "--port", str(b.port), "--json"],
+                                     env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(cp4.returncode, 0, (cp4.stdout, cp4.stderr))
+                self.assertIn("sid_cli_ma_open", cp4.stderr)
+                self.assertEqual(json.loads(cp4.stdout)["sid"], "sid_cli_ma_open")
+
+                # 5) --port 配了别的 --label EC → hello.sid 与期望 sid 不符 → 退出码 3 报 sid mismatch
+                cp5 = subprocess.run([sys.executable, self._cli_path(), "--config", cfg_path,
+                                      "--env-file", "/nonexistent.env", "--timeout", "3",
+                                      "show", "--port", str(b.port), "--label", "EC"],
+                                     env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(cp5.returncode, 3, (cp5.stdout, cp5.stderr))
+                self.assertIn("sid mismatch", cp5.stderr)
+        finally:
+            b.close()
 
 
 if __name__ == "__main__":

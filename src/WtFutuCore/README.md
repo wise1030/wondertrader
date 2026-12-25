@@ -179,14 +179,18 @@ on_tick(_cb_mtx)
 ### 5.8 其他
 - 双边统计：义务口径（我方双边在场深度，非市场深度），段内覆盖率 `cov`、
   L0 宽度 `w0` 与全深度加权 `avg` 双口径；周期行内存积压 + 定点/周期 flush。
-- 热参数：UI/CLI 命令统一走执行器在 `_cb_mtx` 内刷组件并回读校验；后台写盘线程原子落盘 JSON 快照；来源标签
-  判定文件内是否存在（删除键自动回落）；应用后打印每合约最终生效值与来源标签
+- 热参数：UI（FutuConsole `:8080`）/CLI 命令统一走 live 内核单写者执行器在 `_cb_mtx` 内刷组件并回读校验；后台写盘线程原子落盘
+  JSON 快照 `generated/param_store/hotparam_state_<sid>.json`（`fixed`/`per_contract` 只写显式覆盖项）；来源标签按 JSON 快照
+  `overridden` / `has_bs` 是否显式覆盖判定（未覆盖键跟随静态基线；**撤覆盖须走 UI「恢复基线」或 CLI `reset` / 桥 `reset_to_base`，
+  删除 yaml 键不会撤覆盖**）；`param_state`/页面展示每合约最终生效值与来源标签（`Effective` 日志打印最终数值）
   （`contract-hotparam` / `contract-config` / `global-hotparam` / `global-config`）；区间倒置硬拒，其余交叉量纲复查只告警不阻断。
 - 日志：热路径（QUOTE/STICKY/REQUOTE/TOXIC/SIGNAL_DECOMP）经 HotLogGate 1/N 采样；
   实盘 logcfg 异步落盘。
 - Web 监控与热参工作台：**FutuConsole**（`FutuUiBridge` SeqLock POD 快照 + 受控热参命令队列 + 独立 IO 线程回环 JSON Lines，
-  middleware FastAPI 按 `config.yaml` 自动发现并聚合多品种桥于 `:8003`（经 MonSvr `/futu` 反代对外）；双页签「实时监控」+「热参工作台」，纯原生静态前端零构建）；
-  `MonitorBridge` 为后台异步写盘线程供 **MonSvr**（`:8080`）日级回顾，
+  middleware FastAPI 按 `config.yaml`（`active:true`）+ `ui_bridges.json` 自注册自动发现并聚合多品种桥，直接监听 **`0.0.0.0:8080`** 对外
+  （**MonSvr 已退役禁用，`:8003` 不再监听**，不依赖任何 `/futu` 反代；旧 `/futu` 书签内置 302 跳根）；双页签「实时监控」+「热参工作台」，纯原生静态前端零构建）；
+  `MonitorBridge` 为保留原文件格式契约的后台异步写盘线程（写 `stradata/<sid>.json` 与 `trades.csv`/`funds.csv` 供既有离线复盘使用，
+  **非 MonSvr 在线链路**，FutuConsole 不读 `stradata`；`convert_trades.py` 默认写独立 `trades_membin_reconcile.csv` 对照文件，不覆盖实时 `trades.csv`），
   策略回调内不再做 JSON/CSV 文件 I/O。对比与实测开销见 `docs/design/FUTU_UI_REVISION_2026-12-22.md` 与 `ui/futu-ui/README.md`。
 
 ## 6. 构建 / 测试 / 回测 / 部署
@@ -196,11 +200,18 @@ on_tick(_cb_mtx)
 cd src/build_all && cmake .. && make -j$(nproc) WtFutuCore     # Debug 回测用
 # 新增源文件/测试文件后必须重跑 cmake（GLOB configure 期求值）
 
-# 测试
-make -j$(nproc) TestUnits && ./build_x64/Debug/bin/TestUnits/TestUnits
-# 当前基线（2026-12-22）：TestUnits 282 通过 + 1 个历史遗留失败 test_session.test_allday；TestUnitsUft 20/20。
-# 注意：发布构建须在 Linux 原生文件系统（勿在 /mnt/d 增量 make），框架头文件目录钉在基线 26f7b758，
-# 新增源文件后重跑 cmake 刷新 GLOB，执行测试加 < /dev/null 防结尾 "press enter" 挂起（详见 ../../docs/FUTU_OPS_MANUAL.md §3）。
+# 测试（三目标拆分隔离 wtp::TraderAdapter ODR；GLOB 带 CONFIGURE_DEPENDS）
+cmake -S src -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target TestUnits TestUnitsCore TestUnitsUft -j2
+./build/build_x64/Release/bin/TestUnits/TestUnits
+./build/build_x64/Release/bin/TestUnits/TestUnitsCore
+./build/build_x64/Release/bin/TestUnits/TestUnitsUft
+# 已验证基线（2026-12-23 Release 原生 fs 一致重编）：TestUnits 290 跑 / 289 通过（唯一失败为已知框架 bug
+# test_session.test_allday，保留原断言 + KNOWN-FRAMEWORK-BUG trace）；TestUnitsCore 52/52；TestUnitsUft 20/20；
+# 三个二进制均 0 个 SKIPPED 假绿（test_theta_grid 用合成确定性数据真实驱动信号链，不再缺文件跳过；
+# 上述总数为本沙箱源快照口径，合入其它组新增 test_*.cpp 后总数增加，判据是唯一失败仍仅 test_session.test_allday）。
+# main.cpp 已仅在 stdin 是 TTY 时等待回车，CI / < /dev/null 不挂起。
+# 注意：发布与测试构建须在 Linux 原生文件系统且头文件与库一致编译（改了类布局头文件必须重编受影响库，勿用混入旧 .o 的暖缓存增量链接）。
 
 # 回测冒烟
 cd dist/WtBtFutu
@@ -220,7 +231,7 @@ LD_LIBRARY_PATH=./uft:$LD_LIBRARY_PATH timeout 900 ./uft/WtBtRunner \
 - 仓库托管运维工具（`scripts/deployment/`，用 `sync_ops_scripts.sh` 同步到线上且绝不自动重启）：
   `wt_restart.sh`、`channel_watchdog.sh`（通道/行情/登录态告警）、`wt_runner_start.sh`、`read_position_membin.py`
   （只读本地持仓核对）、`esunny_cleanup/`（应急全撤挂单+平仓对账工具，严禁在 Runner 运行时执行）、
-  `convert_trades.py`（原子写成交 CSV）、`reconcile_journals.py`（成交日志对账）、`analyze_toxicity_markout.py`（离线评估）。
+  `convert_trades.py`（原子写 `trades_membin_reconcile.csv` 对照 CSV，默认不覆盖实时 `trades.csv`）、`reconcile_journals.py`（按活跃策略对账，logcfg 非 debug 时明确报 `INFO_DEBUG_TRADE_LOG_DISABLED` 不误判 MISMATCH）、`analyze_toxicity_markout.py`（离线评估）。
 
 ## 7. 已知限制（当前事实）
 
@@ -249,5 +260,6 @@ LD_LIBRARY_PATH=./uft:$LD_LIBRARY_PATH timeout 900 ./uft/WtBtRunner \
     debug 级 `is_toxic=` 行为评分采样，两者不可混计；该指标天然 ±15% 噪声带。
 11. **热路径日志采样**：HotLogGate 默认 1/10，排查单笔行为时先确认
     `logging.hotQuoteEnabled/hotQuoteSampleEvery` 配置。
-12. **监控页策略清单**：WtUftEngine 不写 marker.json，新增策略需手工维护
-    `generated/marker.json`。
+12. **FutuConsole 策略清单自动发现**：FutuConsole middleware 不读 `marker.json`（WtUftEngine 不写该文件）——自动发现按主 `config.yaml`
+    中 `active: true` 且 `ui.enabled` 未关闭的策略，加 `generated/param_store/ui_bridges.json`（C++ 桥自注册实际端口，按存活 PID 过滤）
+    聚合在线桥；配置中存在但桥未接入的策略显示灰色「未启用/未接入」卡，新增活跃策略无需手工维护 `marker.json`。

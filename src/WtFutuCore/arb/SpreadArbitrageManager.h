@@ -24,12 +24,16 @@
 #include "CrossLegContext.h"
 #include "../../Includes/FasterDefs.h"
 #include <memory>
+#include <mutex>
+#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #include <functional>
 #include <atomic>
 
 NS_WTP_BEGIN
 class WTSTickData;
+class WTSVariant;
 NS_WTP_END
 
 namespace futu
@@ -123,7 +127,19 @@ public:
     // Configuration
     //==========================================================================
 
-    void setConfig(const SpreadArbitrageConfig& config) { _config = config; }
+    void setConfig(const SpreadArbitrageConfig& config)
+    {
+        _config = config;
+        _enabled_atomic.store(config.enabled, std::memory_order_release);
+        _halt_new_signals.store(!config.enabled, std::memory_order_release);
+    }
+
+    void setRiskConfig(const SpreadRiskConfig& cfg)
+    {
+        _risk_config = cfg;
+        if (_risk_manager)
+            _risk_manager->setConfig(cfg);
+    }
 
     /// v7.1: 注入 replay 时钟 (overshoot 冷却等跨线程时间判定统一基准;
     /// 回测墙钟冷却随机器速度漂移 → 不可复现). atomic 因 arb 线程读.
@@ -138,6 +154,13 @@ public:
     /// @param config_file Path to spread_arbitrage.yaml
     /// @return true if successful, false otherwise
     bool loadConfig(const std::string& config_file);
+
+    /// B-1 / D1-02b: 从已加载 (可预先归一化 pair leg1/leg2) 的 YAML 根 variant 解析配置。
+    /// 与 loadConfig 共用唯一解析主体 (默认值 / statistical 全局默认继承 / pair_id 逐字一致)。
+    /// 不接管 root 所有权 (调用方负责 release)。
+    /// @param root 含 spread_arbitrage 节的 YAML 根节点
+    /// @param source_path 源路径标签 (审计源名 spread_arbitrage.yaml[<source_path>] 与日志用)
+    bool loadConfigVariant(wtp::WTSVariant* root, const std::string& source_path = std::string());
 
     /// Set expiry date callback for risk manager
     void setExpiryDateCallback(ExpiryDateCallback callback);
@@ -270,18 +293,48 @@ public:
     //==========================================================================
 
     void setSignalCallback(SpreadSignalCallback callback) { _signal_callback = callback; }
-    void setAlertCallback(RiskAlertCallback callback) { _alert_callback = callback; }
+    void setAlertCallback(RiskAlertCallback callback)
+    {
+        std::lock_guard<std::mutex> lk(_alert_cb_mtx);
+        _alert_callback = std::move(callback);
+    }
 
     //==========================================================================
     // Management
     //==========================================================================
 
     void reset();
-    void enable() { _config.enabled = true; }
-    void disable() { _config.enabled = false; }
-    bool isEnabled() const { return _config.enabled; }
+    /// enable: 恢复信号与主开关; disable: 停新开仓信号与行情驱动, 但 generateSignals/processSignals
+    /// 仍持续计算组合 PnL 止损与 drawdown 监控 (不再掐断风控监控本身)。
+    void enable()
+    {
+        _enabled_atomic.store(true, std::memory_order_release);
+        _halt_new_signals.store(false, std::memory_order_release);
+        _config.enabled = true;
+    }
+    void disable()
+    {
+        _enabled_atomic.store(false, std::memory_order_release);
+        _halt_new_signals.store(true, std::memory_order_release);
+        _config.enabled = false;
+    }
+    bool isEnabled() const { return _enabled_atomic.load(std::memory_order_acquire); }
+
+    /// 只跑组合 PnL/drawdown 止损更新与风险告警回调 (不产生新开仓信号); 供 hedge/executor 禁用期持续风控监控
+    void updateRiskMonitoringOnly();
+    /// 组合 STOP_LOSS 告警是否仍在触发区间 (供 RiskMonitor 恢复额外门判断是否已触发源消除)
+    bool hasActivePortfolioStopLossAlert() const;
 
     size_t getPairCount() const { return _strategies.size(); }
+
+    /// 只读观测 (测试/诊断用): pair 配置与 z-score 缓存槽一致性核验, 不新增成员/虚函数
+    const SpreadPairConfig* getPairConfig(const std::string& pair_id) const
+    {
+        auto it = _pair_configs.find(pair_id);
+        return it != _pair_configs.end() ? &it->second : nullptr;
+    }
+    size_t getPairZscoreCacheSize() const { return _pair_zscore_cache.size(); }
+    size_t getPairZscoreIndexCount() const { return _pair_zscore_idx.size(); }
 
 private:
     //==========================================================================
@@ -291,12 +344,15 @@ private:
     void initializeStrategy(StrategyInstance& instance, const SpreadPairConfig& config);
     void dispatchSignal(const SpreadSignal& signal);
     void checkRiskAlerts();
+    void updateRiskMonitoringInternal();
 
     //==========================================================================
     // Configuration
     //==========================================================================
 
     SpreadArbitrageConfig _config;
+    std::atomic<bool> _enabled_atomic{true};      ///< C3-06: 跨线程原子开关 (enable/disable/isEnabled 权威读)
+    std::atomic<bool> _halt_new_signals{false};   ///< CORE-12c: 只抑制新开仓信号, 风险 drawdown 监控继续运行
     AsyncArbConfig _async_exec_cfg; ///< P1-4 阶段 2: asyncExecutor 节 (默认 = 编译期默认)
     SpreadCalculatorConfig _calc_config;
     SpreadRiskConfig _risk_config;
@@ -347,7 +403,10 @@ private:
     //==========================================================================
 
     SpreadSignalCallback _signal_callback;
-    RiskAlertCallback _alert_callback;
+    RiskAlertCallback _alert_callback; // 读写受 _alert_cb_mtx 保护 (回调在 _pair_states_spin 锁外执行)
+    mutable std::mutex _alert_cb_mtx;
+    std::unordered_map<std::string, uint64_t> _alert_last_emit_steady_ms;
+    std::unordered_set<std::string> _active_emergency_keys; // EMERGENCY 边沿闩锁: 持续越限不重复刷, 消除后自动 rearm
 
     //==========================================================================
     // Scheme B-3: Portfolio-Derived Arb State
@@ -477,6 +536,7 @@ private:
     /// B1: pair_id → 活跃平仓 intent (spin lock 保护, 跨线程)
     wtp::wt_hashmap<std::string, CloseIntent> _active_close_intents;
     alignas(64) mutable std::atomic_flag _intent_spin = ATOMIC_FLAG_INIT;
+    std::atomic<size_t> _active_close_intent_count{0}; // 非空 fast-path 免锁计数 (受 _intent_spin 写端同步)
     char _intent_spin_pad[64]{};
 
     /// B5: pair_id → 冷却截止时刻 (ms, epoch)

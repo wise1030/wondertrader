@@ -270,6 +270,9 @@ public:
     bool pushTick(const std::string& code, double price, uint64_t timestamp, double bid = 0, double ask = 0,
                   uint32_t wall_hms = 0, uint32_t wall_date = 0);
 
+    /// 非虚公开辅助 (装配/测试接缝): 向主线程待执行订单队列投递一条 ArbOrderRequest
+    bool enqueueOrderRequest(const ArbOrderRequest& req) { return _order_queue->tryPush(req); }
+
     /// Get pending orders (called from main thread)
     /// @param callback Function to call for each order
     /// @return Number of orders processed
@@ -321,6 +324,14 @@ public:
         uint32_t retry_count = 0;
         uint64_t last_attempt = 0; ///< replay µs, 0=未尝试过
     };
+
+    /// C3-03: 显式标签日志格式化纯函数 (生产 WTSLogger 与单测共用同一实现, 杜绝占位/实参错位)
+    static std::string formatAsyncArbSignalLog(const std::string& pair_id,
+                                              bool leg1_is_buy, const std::string& leg1_code,
+                                              double leg1_qty, double leg1_price,
+                                              bool leg2_is_buy, const std::string& leg2_code,
+                                              double leg2_qty, double leg2_price);
+    static std::string formatOrphanLegLog(const char* tag, const OrphanLeg& leg, int64_t age_ms, uint64_t limit_ms);
 
     /// Callback for orphan leg hedge orders
     /// @param code     Contract code to hedge (leg2_code)
@@ -400,6 +411,9 @@ private:
 
 
     // Queue from arb thread → main thread (SPSC: arb pushes, main pops)
+    // 人工核对 LockFreeQueue.hpp (位于 src/WtFutuCore/, 非本组独占清单故不改该头):
+    //   tryPush placement new 构造, tryPop move 赋值后显式 ~T() 析构, 队列析构 drain tryPop 配对释放,
+    //   含 std::string 的 OrphanLeg 生命周期配对正确; -Wstringop-overflow 为 GCC 对 char 数组下标偏移的告警。
     LockFreeQueue<OrphanLeg, 64> _orphan_legs_from_arb;
 
     // Deferred legs (main-thread-only, no contention)
@@ -421,6 +435,7 @@ private:
     //   谓词仍以 _tick_available/_stop_requested 为准 (避免丢唤醒)。
     std::mutex _wait_mtx;
     std::condition_variable _wait_cv;
+    std::atomic<bool> _waiting{false}; ///< 消费者是否正进入/处于条件变量等待 (pushTick 按需 notify 门控)
 
     //==========================================================================
     // State (for arb thread)

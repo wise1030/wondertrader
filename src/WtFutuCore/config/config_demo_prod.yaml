@@ -89,7 +89,7 @@ strategies:
           positionWarningL1: 0.8
           positionWarningL2: 0.9
           positionHardBlockRatio: 1.0
-          maxConsecutiveSameSide: 5
+          maxConsecutiveSameSide: 20  # 同侧窗口内加仓手数熔断阈值(手, 0=禁用; 亦可用 sideBreakerMaxWindowQty 显式指定手数)
           sameSideWindowMs: 3000
           sameSidePauseMs: 5000
           checkIntervalMs: 5000
@@ -197,7 +197,7 @@ strategies:
           positionWarningL1: 0.8
           positionWarningL2: 0.9
           positionHardBlockRatio: 1.0
-          maxConsecutiveSameSide: 5
+          maxConsecutiveSameSide: 20  # 同侧窗口内加仓手数熔断阈值(手, 0=禁用; 亦可用 sideBreakerMaxWindowQty 显式指定手数)
           sameSideWindowMs: 3000
           sameSidePauseMs: 5000
           checkIntervalMs: 5000

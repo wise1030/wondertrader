@@ -20,6 +20,7 @@
 #include "FutuRiskMonitor.h"
 #include "QuotePolicyChain.h"
 #include "arb/AsyncArbitrageExecutor.h"
+#include "arb/SpreadArbitrageManager.h"
 #include "../WTSTools/WTSLogger.h"
 
 namespace futu
@@ -33,26 +34,35 @@ struct RiskResume
                       FutuRiskMonitor& rm,
                       RiskWidenPolicy& risk_widen,
                       AsyncArbitrageExecutor* arb,
-                      const char* trigger)
+                      const char* trigger,
+                      SpreadArbitrageManager* arb_manager = nullptr)
     {
+        // 顺序纠偏 (§4.3): 先确认 RM 允许恢复 (IRREVERSIBLE 返回 false 直接拒绝, 绝不动 TS/riskWiden/arb),
+        // 再复位 TradingState, 消除旧版先 ts.resumeFromRisk 后 rm.resumeTrading(false) 的脆弱半恢复状态。
+        if (!rm.resumeTrading()) {
+            WTSLogger::warn("[RISK-RESUME] rm.resumeTrading refused (IRREVERSIBLE); TS/widen/arb untouched (trigger={})",
+                            trigger);
+            return;
+        }
+
+        rm.resumeQuoting();
+        rm.unblockLong();
+        rm.unblockShort();
+
         // TradingState: 相位/方向软禁复位
         ts.resumeFromRisk();
         ts.unblockLong();
         ts.unblockShort();
 
-        // RiskMonitor: 原子状态同步 (单一事实来源; P-11 fix 的公共核化)
-        rm.resumeTrading();
-        rm.resumeQuoting();
-        rm.unblockLong();
-        rm.unblockShort();
-
         // A1: 软风控倍数归一 (riskWiden 残留会永久放大报价宽度)
         risk_widen.reset();
 
-        // arb executor 复活 (halt 仍在的窗口由调用方 EMERGENCY 裁定门再禁)
+        // arb manager/executor 状态一致: manager 仍被风控禁用时绝不单独复活 executor;
+        // manager 为 nullptr (未接入 arb manager 的部署) 保持旧行为复活 executor。
         if (arb) {
+            const bool manager_ready = (arb_manager == nullptr) || arb_manager->isEnabled();
             AsyncArbConfig arbCfg = arb->getConfig();
-            arbCfg.enabled.store(true);
+            arbCfg.enabled.store(manager_ready, std::memory_order_release);
             arb->setConfig(arbCfg);
         }
 

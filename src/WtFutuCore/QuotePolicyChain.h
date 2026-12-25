@@ -31,7 +31,7 @@
 #include <atomic>
 #include <cmath>
 #include <algorithm>
-#include <unordered_set>
+#include <unordered_map>
 #include "../WTSTools/WTSLogger.h"
 #include "SpreadOptimizer.h"
 #include "ToxicFlowDetector.h"
@@ -160,17 +160,26 @@ public:
             return;
 
         int arb_close_dir = ctx.arb_manager->getArbCloseDirection(ctx.code);
+        // P-8 日志边沿: 持续非零方向只在值变化边沿打一次 (成员 per-code 记录, 不用函数 static 防跨策略/
+        // 跨合约串扰; 每次更新 lastDir 保证 1→0→1 再次进入时重新报边沿)。allow_* 抑制赋值完全不变。
+        int& lastDir = _last_arb_close_dir_by_code[ctx.code];
+        const bool dirEdge = (arb_close_dir != lastDir);
+        lastDir = arb_close_dir;
+
         if (arb_close_dir == SpreadArbitrageManager::kArbCloseConflict) {
             // V8-A13: 1:N 场景多个活跃 intent 方向冲突 — 单侧抑制依据不可靠, 双侧抑制
             st.allow_bid = false;
             st.allow_ask = false;
-            WTSLogger::debug("[ARB-SYNC] {} conflicting arb close intents (1:N), suppress MM both sides", ctx.code);
+            if (dirEdge)
+                WTSLogger::debug("[ARB-SYNC] {} conflicting arb close intents (1:N), suppress MM both sides", ctx.code);
         } else if (arb_close_dir > 0) {
             st.allow_ask = false;
-            WTSLogger::debug("[ARB-SYNC] {} arb buying leg, suppress MM ask", ctx.code);
+            if (dirEdge)
+                WTSLogger::debug("[ARB-SYNC] {} arb buying leg, suppress MM ask", ctx.code);
         } else if (arb_close_dir < 0) {
             st.allow_bid = false;
-            WTSLogger::debug("[ARB-SYNC] {} arb selling leg, suppress MM bid", ctx.code);
+            if (dirEdge)
+                WTSLogger::debug("[ARB-SYNC] {} arb selling leg, suppress MM bid", ctx.code);
         }
 
         // B6: MarketMakingEnhancer 观测模式 — 计算 adjustment 但暂不注入 skew.
@@ -194,6 +203,10 @@ public:
             }
         }
     }
+
+private:
+    // 每个 QuotePolicyChain 实例自持的 per-code 上次方向 (抑制日志跳变用, 不影响报价数值)
+    std::unordered_map<std::string, int> _last_arb_close_dir_by_code;
 };
 
 //==============================================================================
@@ -217,33 +230,40 @@ public:
         if (!(ctx.upper_limit > 0 && ctx.lower_limit > 0 && ctx.tick_size > 0))
             return;
 
+        // 每合约一个紧凑 flags struct: 替代 4 个 unordered_set 的 insert/erase 哈希与结点分配。
+        // 布尔读写与 set insert().second / erase()>0 的触发条件逐分支完全等价 (含早退路径不清 L2/L3 标志),
+        // 仅用于日志去重, 绝不参与 allow_*/spread_mult 赋值。
+        LimitEdgeFlags& flags = _edge_flags[ctx.code];
+
         // L0: 交易价触板 → 全停 (交易所义务豁免口径: 最新价触板即豁免, 不等锁板)
-        //     守卫 last_price>0: 盘前/无成交时段 last=0, 否则恒触发下板误判
-        //     精确比较: 成交价不可能越过板价, 触板即 last==板价 (浮点精确表示)
-        //     日志按进入/离开触板状态跳变打, 避免贴板期间每 tick 日志洪水
         if (ctx.last_price > 0 && std::isfinite(ctx.last_price)) {
             if (ctx.last_price >= ctx.upper_limit) {
                 st.allow_bid = false;
                 st.allow_ask = false;
-                if (_touch_active.insert(ctx.code).second)
+                if (!flags.touch) {
+                    flags.touch = true;
                     WTSLogger::error("[LIMIT-TOUCH] {} last={} touches UPPER {}, STOP all quotes",
                                      ctx.code, ctx.last_price, ctx.upper_limit);
+                }
                 return;
             }
             if (ctx.last_price <= ctx.lower_limit) {
                 st.allow_bid = false;
                 st.allow_ask = false;
-                if (_touch_active.insert(ctx.code).second)
+                if (!flags.touch) {
+                    flags.touch = true;
                     WTSLogger::error("[LIMIT-TOUCH] {} last={} touches LOWER {}, STOP all quotes",
                                      ctx.code, ctx.last_price, ctx.lower_limit);
+                }
                 return;
             }
         }
-        if (_touch_active.erase(ctx.code) > 0)
+        if (flags.touch) {
+            flags.touch = false;
             WTSLogger::info("[LIMIT-TOUCH] {} last={} off limit, resume quoting", ctx.code, ctx.last_price);
+        }
 
-        // 12-06 U2-5: mid<=0 (空盘口/脏 tick) 守卫 —— 原实现 dist_lower=(0-lower)/tick
-        // 为负恒 <=0.5, 误判 L3 锁板 → 双边暂停 + error 级刷屏
+        // 12-06 U2-5: mid<=0 (空盘口/脏 tick) 守卫 —— 注意在 L2/L3 之前早退, 不清 L2/L3 标志 (与原一致)
         if (!(ctx.mid > 0))
             return;
 
@@ -255,7 +275,6 @@ public:
             st.spread_mult *= 2.0;
 
             // v7.8 链路修复 (与 RiskWidenPolicy 同类): spread_mult 死写 -> l0 实际拉宽
-            // 涨跌停附近流动性风险高, 绕中心拉宽 2x 降低挂单吸引力
             if (ctx.tick_size > 0 && st.l0_ask > st.l0_bid) {
                 double center = (st.l0_bid + st.l0_ask) * 0.5;
                 double half_width = (st.l0_ask - st.l0_bid); // * 0.5 * 2.0
@@ -265,21 +284,25 @@ public:
         }
 
         // L2: 距涨停 <= 10 ticks → block 买单(避免吃到涨停)
-        // 12-06 U2-5: 边沿节流 (原每 tick 重复 warn, 贴板期可持续数分钟) ——
-        // 对齐同文件 L0 _touch_active 模式: 进入报一次, 退出报一次
         if (dist_upper <= 10.0) {
             st.allow_bid = false;
-            if (_l2_bid_active.insert(ctx.code).second)
+            if (!flags.l2_bid) {
+                flags.l2_bid = true;
                 WTSLogger::warn("[LIMIT] {} near UPPER ({} ticks), block bid", ctx.code, (int)dist_upper);
-        } else if (_l2_bid_active.erase(ctx.code) > 0) {
+            }
+        } else if (flags.l2_bid) {
+            flags.l2_bid = false;
             WTSLogger::info("[LIMIT] {} off UPPER proximity, resume bid", ctx.code);
         }
         // L2: 距跌停 <= 10 ticks → block 卖单
         if (dist_lower <= 10.0) {
             st.allow_ask = false;
-            if (_l2_ask_active.insert(ctx.code).second)
+            if (!flags.l2_ask) {
+                flags.l2_ask = true;
                 WTSLogger::warn("[LIMIT] {} near LOWER ({} ticks), block ask", ctx.code, (int)dist_lower);
-        } else if (_l2_ask_active.erase(ctx.code) > 0) {
+            }
+        } else if (flags.l2_ask) {
+            flags.l2_ask = false;
             WTSLogger::info("[LIMIT] {} off LOWER proximity, resume ask", ctx.code);
         }
 
@@ -287,19 +310,25 @@ public:
         if (dist_upper <= 0.5 || dist_lower <= 0.5) {
             st.allow_bid = false;
             st.allow_ask = false;
-            if (_l3_active.insert(ctx.code).second)
+            if (!flags.l3) {
+                flags.l3 = true;
                 WTSLogger::error("[LIMIT] {} LOCKED at limit, PAUSE all quotes", ctx.code);
-        } else if (_l3_active.erase(ctx.code) > 0) {
+            }
+        } else if (flags.l3) {
+            flags.l3 = false;
             WTSLogger::info("[LIMIT] {} off LOCKED state, resume quoting", ctx.code);
         }
     }
 
 private:
-    std::unordered_set<std::string> _touch_active; ///< L0 触板状态 (日志跳变节流)
-    // 12-06 U2-5: L2/L3 边沿节流状态 (进入/退出各报一次, 贴板期不再每 tick 刷屏)
-    std::unordered_set<std::string> _l2_bid_active;
-    std::unordered_set<std::string> _l2_ask_active;
-    std::unordered_set<std::string> _l3_active;
+    struct LimitEdgeFlags
+    {
+        bool touch = false;
+        bool l2_bid = false;
+        bool l2_ask = false;
+        bool l3 = false;
+    };
+    std::unordered_map<std::string, LimitEdgeFlags> _edge_flags;
 };
 
 //==============================================================================
@@ -310,20 +339,52 @@ class ColdStartPolicy : public IQuotePolicy
 public:
     void apply(const QuotePolicyContext& ctx, QuoteState& st) override
     {
-        if (!ctx.cold_start || !ctx.spread_opt)
+        if (!ctx.cold_start || !ctx.spread_opt || !(ctx.tick_size > 0.0) || !std::isfinite(ctx.tick_size))
             return;
 
-        double max_mult = ctx.spread_opt->getParams().max_spread_mult;
-        if (st.spread_mult < max_mult) {
+        const GLFTParams params = ctx.spread_opt->getParams();
+        const double max_mult = params.max_spread_mult;
+        if (!(max_mult > 0.0) || !std::isfinite(max_mult))
+            return;
+
+        // B4-05: 不再用 ctx.mid 重算 l0 覆盖前序 RiskWiden/LimitPrice 拉宽与 l0 中已含的 alpha 偏移。
+        // 保留 spread_mult 提升至 max_mult 的原字段语义; 价格上在当前 l0_bid/l0_ask 基础上只向外拉宽:
+        //   最小目标全宽 = max(2*tick, 原冷启动全宽参数 base_spread*max_mult*tick), 中心取当前 (l0_bid+l0_ask)/2。
+        if (st.spread_mult < max_mult)
             st.spread_mult = max_mult;
-            double half_spread = ctx.tick_size * ctx.spread_opt->getParams().base_spread * max_mult / 2.0;
-            // v7.8 skew 符号修复: SpreadOptimizer 约定 bid/ask = fair ∓ half_spread + skew_price
-            // (实盘日志验证: mid=2710.50 skew=1.32 half=0.5 -> bid=2711.00, 与 +skew 一致)
-            // 原 "- st.skew" 使冷启动窗口内 skew 方向反转: 多头持仓 bid 反而上移追买
-            st.l0_bid = ctx.mid - half_spread + st.skew * ctx.tick_size;
-            st.l0_ask = ctx.mid + half_spread + st.skew * ctx.tick_size;
-            st.l0_bid = std::floor(st.l0_bid / ctx.tick_size) * ctx.tick_size;
-            st.l0_ask = std::ceil(st.l0_ask / ctx.tick_size) * ctx.tick_size;
+
+        const double paramWidth = (params.base_spread > 0.0 && std::isfinite(params.base_spread))
+                                      ? params.base_spread * max_mult * ctx.tick_size
+                                      : 0.0;
+        const double minWidth = std::max(2.0 * ctx.tick_size, paramWidth);
+
+        const bool curValid = std::isfinite(st.l0_bid) && std::isfinite(st.l0_ask) &&
+                              st.l0_bid > 0.0 && st.l0_ask > st.l0_bid;
+        const double curWidth = curValid ? (st.l0_ask - st.l0_bid) : 0.0;
+        if (curValid && curWidth >= minWidth)
+            return; // 当前已更宽 (如前序加宽链产物): 绝不收窄, 原样保留
+
+        // 正常路径中心 = 当前报价中心 (保留 alpha/skew 偏移); 仅未初始化默认 0/0 槽位回退 ctx.mid + skew*tick
+        double center = 0.0;
+        if (curValid)
+            center = (st.l0_bid + st.l0_ask) * 0.5;
+        else if (std::isfinite(ctx.mid) && ctx.mid > 0.0)
+            center = ctx.mid + (std::isfinite(st.skew) ? st.skew : 0.0) * ctx.tick_size;
+
+        const double half = minWidth * 0.5;
+        const double newBid = std::floor((center - half) / ctx.tick_size) * ctx.tick_size;
+        const double newAsk = std::ceil((center + half) / ctx.tick_size) * ctx.tick_size;
+
+        if (curValid) {
+            st.l0_bid = std::min(st.l0_bid, newBid); // bid 只降不升
+            st.l0_ask = std::max(st.l0_ask, newAsk); // ask 只升不降
+        } else {
+            st.l0_bid = newBid;
+            st.l0_ask = newAsk;
+        }
+        if (!(st.l0_bid < st.l0_ask)) {
+            // 极端舍入防御 (minWidth>=2*tick 正常必不触发)
+            st.l0_ask = st.l0_bid + ctx.tick_size;
         }
     }
 };

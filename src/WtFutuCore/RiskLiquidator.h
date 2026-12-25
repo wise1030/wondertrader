@@ -2,39 +2,41 @@
  * \file RiskLiquidator.h
  * \brief P0-1 (v7.4): 统一强平/减仓执行原语
  *
- * 消灭"对手价平仓"在代码库中的多份重复实现 (coordinator HALT FORCE FLAT /
- * channel_ready AUTO REDUCE 等), 统一语义:
- *   - 对手价 (exitLong@bid1 / exitShort@ask1), 保证立即成交
- *   - flag 默认 1 (FAK), 风险处置必须当次成交, 不留挂单
- *   - Source::RISK_REDUCE (走 OrderRouter 审计/统计; V10-P2-15: 原 CLOSEOUT 冒用,
- *     污染 closeout 门禁口径/REVERSIBLE 豁免集合)
- *   - 价格三级校验 (last_price/bid1/ask1 > 0), 无效价拒绝发单
- *   - qty clamp 到实际持仓, 不超卖
- *
- * 无状态服务: 每次调用前 setDeps 或持有成员长期复用均可。
+ * CORE-12 (2026-12-23) 纯平仓化:
+ *   - 减多仓 (position>0): submitExitLong (内部 stra_exit_long → closeLong SELL, WOT_CLOSE/WOT_CLOSETODAY)
+ *   - 减空仓 (position<0): submitExitShort (内部 stra_exit_short → closeShort BUY, WOT_CLOSE/WOT_CLOSETODAY)
+ *   - 绝不走带 AT_Open 反向开仓尾规则的 submitBuy/submitSell (stra_buy/stra_sell);
+ *   - 价格只需对应有效盘口 (或回退有效 last/另一侧盘口), 不再因 last_price<=0 遗弃残腿;
+ *   - 返回实际有效发出手数 (rate/STP/rejected/无 isValidLocalId 一律返回 0, 不谎报计划量);
+ *   - 所有减仓量 clamp 到实际持仓且向下取整手, 不超卖不开反向仓。
  */
 #pragma once
 
 #include <string>
 #include <cmath>
 #include <algorithm>
+#include <unordered_map>
 #include "../Includes/FasterDefs.h"
 #include "../Includes/IUftStraCtx.h"
+#include "../Includes/WTSContractInfo.hpp"
 #include "../WTSTools/WTSLogger.h"
 #include "FutuPortfolio.h"
-#include "IOrderSink.h"  // B6: was OrderRouter.h (narrowed)
-#include "ApplicationDeps.h"  // 19.33: 统一聚合 (成员 _deps 为按值切片)
+#include "OrderRouter.h"
+#include "OrderIdUtils.h"
+#include "ApplicationDeps.h"
 
 namespace futu {
 
+/// 查询品种是否 CM_CoverToday (SHFE/INE 等区分开平仓与平今平昨); commInfo 为空安全返回 false
+inline bool riskIsCoverTodayCommodity(wtp::IUftStraCtx* ctx, const char* code)
+{
+    if (!ctx || !code)
+        return false;
+    wtp::WTSCommodityInfo* ci = ctx->stra_get_comminfo(code);
+    return ci != nullptr && ci->getCoverMode() == wtp::CM_CoverToday;
+}
+
 /// \brief 统一减仓数量截断: 请求量 vs 实际可平量, 取较小值, 不超卖/不开反向仓
-///
-/// 所有减仓路径 (RiskLiquidator / CloseoutExecutor / checkTakerReduce) 必须经过此截断。
-/// 旧 CloseoutExecutor 截断到 |remaining|(组合净delta) 而非实际持仓 -> 平仓又开仓事故。
-///
-/// \param requested_qty  请求减仓量(>0)
-/// \param actual_position 该合约实际净持仓(带符号, +多/-空)
-/// \return 截断后的减仓量(>=0), 不超过 |actual_position|
 inline double clampReduceQty(double requested_qty, double actual_position)
 {
     if (requested_qty <= 0.0 || std::abs(actual_position) < 0.01)
@@ -45,79 +47,89 @@ inline double clampReduceQty(double requested_qty, double actual_position)
 class RiskLiquidator
 {
 public:
-    // 19.33: 依赖统一走 ApplicationDeps 按值切片 (原嵌套 Deps 删除;
-    // _deps.router 视图为 OrderRouter*, 满足 IOrderSink 接口消费)
     void setDeps(const ApplicationDeps& deps)
     {
         _deps = deps;
         _deps.validate("RiskLiquidator");
     }
 
-    /// 对手价 FAK 全组合强平 (HALT IRREVERSIBLE 场景, v7.7 业务#2 修复)
-    /// 旧实现 forceFlatAnchor 只平 anchor 且 qty=|组合delta|: 多合约组合下
-    /// 非 anchor 净头寸敞口残留 (hedge_ratio≠1 时 anchor 手数也不准确)。
-    /// 改为遍历全部合约, 逐合约按实际持仓对手价 FAK 平仓。
-    /// @return 实际发单总手数
+    /// 对手价 FAK 全组合强平 (HALT IRREVERSIBLE 场景): 逐合约按实际持仓纯平仓
+    /// @return 实际有效发出的减仓手数 (被风控/路由拦截或无效 localid 不计)
     double forceFlatAll(wtp::IUftStraCtx* ctx, const char* reason)
     {
-        if (!_deps.portfolio)
+        if (!_deps.portfolio || !_deps.order_router || !ctx)
             return 0;
         double total = 0;
         for (const auto& c : _deps.portfolio->getAllContractsSnapshot())
         {
-            if (std::abs(c.position) > 0.01)
+            if (std::abs(c.position) >= 1.0)
                 total += reduceContract(ctx, c.code, std::abs(c.position), 1, reason);
         }
         return total;
     }
 
-    /// 对手价减仓 code 合约 qty 手 (方向自动: 持仓>0->exitLong@bid1, <0->exitShort@ask1)
-    /// @param flag 报单标志 (0=限价, 1=FAK); 风险处置建议 1
-    /// @return 实际发单手数
+    /// 对手价纯平仓减 code 合约 qty 手 (position>0 平多用 submitExitLong, position<0 平空用 submitExitShort)
+    /// @return 实际有效发出手数; rate_limited/self_trade_blocked/rejected/无有效 localid 均返回 0.0
     double reduceContract(wtp::IUftStraCtx* ctx, const std::string& code,
                           double qty, int flag, const char* reason)
     {
-        if (!_deps.router || !_deps.portfolio || qty <= 0)
-            return 0;
+        if (!_deps.order_router || !_deps.portfolio || !ctx || !(qty > 0.0) || !std::isfinite(qty))
+            return 0.0;
         ContractState cs_buf;
         const ContractState* cs = _deps.portfolio->getContractSnapshot(code, cs_buf) ? &cs_buf : nullptr;
-        if (!cs || std::abs(cs->position) <= 0.01)
-            return 0;
-        if (cs->last_price <= 0 || cs->bid1 <= 0 || cs->ask1 <= 0)
-        {
-            WTSLogger::error("[LIQUIDATE] {} skip: invalid price last={} bid={} ask={} ({})",
-                code, cs->last_price, cs->bid1, cs->ask1, reason);
-            return 0;
+        if (!cs || std::abs(cs->position) < 1.0)
+            return 0.0;
+
+        const bool close_long = (cs->position > 0); // 持多减多 = 卖平 (submitExitLong)
+        const double bid = (std::isfinite(cs->bid1) && cs->bid1 > 0) ? cs->bid1 : 0.0;
+        const double ask = (std::isfinite(cs->ask1) && cs->ask1 > 0) ? cs->ask1 : 0.0;
+        const double last = (std::isfinite(cs->last_price) && cs->last_price > 0) ? cs->last_price : 0.0;
+        // 定价盘口有效即可发单: last<=0 但对手价有效照发; 对手价缺失回退 last/另一侧, 全无效才 skip
+        const double price = close_long
+            ? (bid > 0 ? bid : (last > 0 ? last : ask))
+            : (ask > 0 ? ask : (last > 0 ? last : bid));
+        if (!(price > 0) || !std::isfinite(price)) {
+            WTSLogger::warn("[LIQUIDATE] {} skip: no valid book/last price (bid={} ask={} last={}) ({})",
+                            code, cs->bid1, cs->ask1, cs->last_price, reason ? reason : "");
+            return 0.0;
         }
 
-        // 统一截断: 不超卖, 不开反向仓
-        double exec_qty = clampReduceQty(qty, cs->position);
-        if (exec_qty < 0.01)
-            return 0;
+        // 统一截断 + 整数手向下取整, 不超卖不开反向仓
+        const double exec_qty = std::floor(clampReduceQty(qty, cs->position));
+        if (exec_qty < 1.0)
+            return 0.0;
 
-        if (cs->position > 0)
-        {
-            // V10-P2-15: CLOSEOUT → RISK_REDUCE —— 冒用 CLOSEOUT 会 (a) 污染 closeout
-            // 统计与 CloseoutExecutor 的 drain/settle 门禁(getActiveCountBySource),
-            // (b) 让强平单事件误入 CloseoutOrchestrator 消耗 retry 预算,
-            // (c) 隐式落入 Fix4 REVERSIBLE 豁免集合。与 taker 减仓(V8-R6/P2-3)同口径。
-            _deps.router->submitSell(ctx, code.c_str(), cs->bid1, exec_qty,
-                Source::RISK_REDUCE, flag);
-            WTSLogger::error("[LIQUIDATE] SELL_CLOSE {} x{:.0f} @ {:.1f} ({})",
-                code, exec_qty, cs->bid1, reason);
+        // CoverToday: 无今/昨拆分缓存时先 isToday=false (WOT_CLOSE), 每次尝试后翻转 isToday
+        // 交替尝试平今/平昨, 混合今昨仓可在持续收敛下全部平掉且绝不发 WOT_OPEN。
+        const bool cover_today = riskIsCoverTodayCommodity(ctx, code.c_str());
+        bool is_today = false;
+        if (cover_today)
+            is_today = _cover_today_prefer[code];
+
+        OrderSubmitResult res = close_long
+            ? _deps.order_router->submitExitLong(ctx, code.c_str(), price, exec_qty, is_today, Source::RISK_REDUCE, flag)
+            : _deps.order_router->submitExitShort(ctx, code.c_str(), price, exec_qty, is_today, Source::RISK_REDUCE, flag);
+
+        if (cover_today)
+            _cover_today_prefer[code] = !is_today;
+
+        if (res.rate_limited || res.self_trade_blocked || res.rejected ||
+            futu::countValidDistinctLocalIds(res.localids) == 0) {
+            WTSLogger::warn("[LIQUIDATE] {} close not sent (rate={} stp={} rej={} ids={} cooldown={}ms) ({})",
+                            code, res.rate_limited, res.self_trade_blocked, res.rejected,
+                            res.localids.size(), res.cooldown_ms, reason ? reason : "");
+            return 0.0;
         }
-        else
-        {
-            _deps.router->submitBuy(ctx, code.c_str(), cs->ask1, exec_qty,
-                Source::RISK_REDUCE, flag);
-            WTSLogger::error("[LIQUIDATE] BUY_CLOSE {} x{:.0f} @ {:.1f} ({})",
-                code, exec_qty, cs->ask1, reason);
-        }
+
+        WTSLogger::error("[LIQUIDATE] {} {} x{:.0f} @ {:.1f} (isToday={}) ({})",
+                         close_long ? "SELL_CLOSE(submitExitLong)" : "BUY_CLOSE(submitExitShort)",
+                         code, exec_qty, price, is_today, reason ? reason : "");
         return exec_qty;
     }
 
 private:
-    ApplicationDeps _deps;  // 19.33: 按值切片 (消费点 _deps.xxx 零改动)
+    ApplicationDeps _deps;
+    std::unordered_map<std::string, bool> _cover_today_prefer; ///< CoverToday 平今/平昨交替游标
 };
 
 } // namespace futu

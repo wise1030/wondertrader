@@ -1,4 +1,5 @@
 #include "FutuUiBridge.h"
+#include "FutuTime.h"
 #include "../WTSTools/WTSLogger.h"
 
 #include <algorithm>
@@ -73,6 +74,29 @@ uint64_t jsonCmdSeq(const rj::Document& d)
     if (d.HasMember("cmd_seq")) return get(d["cmd_seq"]);
     if (d.HasMember("cmdSeq")) return get(d["cmdSeq"]);
     return 0;
+}
+
+void applyClientSubscriptionPrefs(bool& wantMarketData, const rj::Document& d)
+{
+    if (!d.IsObject()) return;
+    if (d.HasMember("want_market_data") && d["want_market_data"].IsBool())
+        wantMarketData = d["want_market_data"].GetBool();
+    if (d.HasMember("role") && d["role"].IsString())
+    {
+        const std::string r = d["role"].GetString();
+        if (r == "writer" || r == "admin")
+            wantMarketData = false;
+        else if (r == "monitor" || r == "viewer")
+            wantMarketData = true;
+    }
+    if (d.HasMember("client_type") && d["client_type"].IsString())
+    {
+        const std::string ct = d["client_type"].GetString();
+        if (ct == "writer")
+            wantMarketData = false;
+        else if (ct == "monitor")
+            wantMarketData = true;
+    }
 }
 } // namespace
 
@@ -317,6 +341,13 @@ void FutuUiBridge::publishParamState(const FutuUiParamStatePOD& st, bool force)
 
     std::memcpy(&_lastParamPub, &st, sizeof(_lastParamPub));
     _hasLastParamPub = true;
+    wakeIoThread(); // 非阻塞 pipe 唤醒：确保新 param_state 立即广播，不被 poll 100ms 超时延迟
+}
+
+void FutuUiBridge::wakeIo()
+{
+    if (isEnabled())
+        wakeIoThread();
 }
 
 bool FutuUiBridge::readParamState(FutuUiParamStatePOD& out) const
@@ -595,10 +626,14 @@ std::string FutuUiBridge::snapshotToJson(const FutuUiSnapshotData& s, uint64_t d
         writeK(w, "close_basis_ok"); w.Bool(c.close_basis_ok != 0);
         writeK(w, "shadow_stale"); w.Bool(c.shadow_stale != 0);
         writeK(w, "is_active"); w.Bool(c.is_active != 0);
-        if (c.last_tick_wall_ms > 0 && s.wall_ms >= c.last_tick_wall_ms)
-            writeK(w, "md_age_ms"), w.Uint64(s.wall_ms - c.last_tick_wall_ms);
-        else
+        // 用序列化时刻的当前墙钟（而非快照组装时刻 s.wall_ms）计算行情年龄：周期重发同一快照时 md_age_ms 也会增长
+        const uint64_t nowWall = futu::wallNowMs();
+        if (c.last_tick_wall_ms == 0)
             writeK(w, "md_age_ms"), w.Int(-1);
+        else if (nowWall >= c.last_tick_wall_ms)
+            writeK(w, "md_age_ms"), w.Uint64(nowWall - c.last_tick_wall_ms);
+        else
+            writeK(w, "md_age_ms"), w.Uint64(0);
         w.EndObject();
     }
     w.EndArray();
@@ -681,7 +716,7 @@ void FutuUiBridge::ioLoop()
     };
 
     auto sendCurrentSnapshot = [&](Client& c) -> bool {
-        if (!c.authed || c.dead) return true;
+        if (!c.authed || c.dead || !c.want_market_data) return true;
         FutuUiSnapshotData snap;
         if (!readSnapshot(snap)) return true;
         int cnt = 0;
@@ -861,6 +896,16 @@ void FutuUiBridge::ioLoop()
                         d.Parse(line.c_str(), line.size());
                         if (!c.authed)
                         {
+                            // 允许免密/认证前订阅偏好声明帧（不携带错误 token 不视为认证失败）
+                            if (d.IsObject() && d.HasMember("cmd") && d["cmd"].IsString() &&
+                                (std::strcmp(d["cmd"].GetString(), "subscribe") == 0 ||
+                                 std::strcmp(d["cmd"].GetString(), "hello") == 0))
+                            {
+                                applyClientSubscriptionPrefs(c.want_market_data, d);
+                                queueLine(c, "{\"type\":\"subscribed\",\"ok\":true}");
+                                flushClient(c);
+                                continue;
+                            }
                             bool ok = false;
                             if (d.IsObject() && d.HasMember("cmd") && d["cmd"].IsString() &&
                                 std::strcmp(d["cmd"].GetString(), "auth") == 0 &&
@@ -869,6 +914,7 @@ void FutuUiBridge::ioLoop()
                                 ok = true;
                             if (ok)
                             {
+                                applyClientSubscriptionPrefs(c.want_market_data, d);
                                 c.authed = true;
                                 queueLine(c, "{\"type\":\"authed\",\"ok\":true}");
                                 sendCurrentSnapshot(c);
@@ -884,11 +930,25 @@ void FutuUiBridge::ioLoop()
                             continue;
                         }
 
+                        if (d.IsObject())
+                            applyClientSubscriptionPrefs(c.want_market_data, d);
+
                         if (d.IsObject() && d.HasMember("cmd") && d["cmd"].IsString())
                         {
                             const char* cmd = d["cmd"].GetString();
                             if (std::strcmp(cmd, "ping") == 0)
                                 queueLine(c, "{\"type\":\"pong\",\"ts\":" + std::to_string(wallMsNow()) + "}");
+                            else if (std::strcmp(cmd, "subscribe") == 0 || std::strcmp(cmd, "hello") == 0)
+                            {
+                                queueLine(c, "{\"type\":\"subscribed\",\"ok\":true}");
+                                flushClient(c);
+                            }
+                            else if (std::strcmp(cmd, "auth") == 0)
+                            {
+                                // 已认证连接重复 auth：幂等回 authed ok（若带 role/want_market_data 已在上方生效）
+                                queueLine(c, "{\"type\":\"authed\",\"ok\":true}");
+                                flushClient(c);
+                            }
                             else if (std::strcmp(cmd, "refresh") == 0)
                                 sendCurrentSnapshot(c);
                             else if (std::strcmp(cmd, "admin_auth") == 0)
@@ -1012,9 +1072,9 @@ void FutuUiBridge::ioLoop()
         if (now - lastSnapMs >= _cfg.interval_ms)
         {
             lastSnapMs = now;
-            bool anyAuthed = false;
-            for (const auto& c : _clients) if (c.authed && !c.dead) anyAuthed = true;
-            if (anyAuthed)
+            bool anyMdClient = false;
+            for (const auto& c : _clients) if (c.authed && !c.dead && c.want_market_data) anyMdClient = true;
+            if (anyMdClient)
             {
                 FutuUiSnapshotData snap;
                 if (readSnapshot(snap))
@@ -1024,7 +1084,7 @@ void FutuUiBridge::ioLoop()
                     std::string js = snapshotToJson(snap, droppedEvents(), ++_ioSnapSeq, cnt, noClientEvents());
                     for (auto& c : _clients)
                     {
-                        if (!c.authed || c.dead) continue;
+                        if (!c.authed || c.dead || !c.want_market_data) continue;
                         if (c.outbuf.size() > MAX_CLIENT_OUT / 4)
                         {
                             _coalesced.fetch_add(1, std::memory_order_relaxed);
@@ -1048,19 +1108,19 @@ void FutuUiBridge::ioLoop()
             }
             if (!evs.empty())
             {
-                bool anyAuthed = false;
+                bool anyMdClient = false;
                 for (const auto& c : _clients)
-                    if (c.authed && !c.dead) { anyAuthed = true; break; }
-                if (!anyAuthed)
+                    if (c.authed && !c.dead && c.want_market_data) { anyMdClient = true; break; }
+                if (!anyMdClient)
                 {
-                    // 无客户端在线：事件已被消费丢弃，显式计数并在快照暴露（不假装 0 丢失），且不构造 JSON
+                    // 无行情订阅客户端在线：事件已被消费丢弃，显式计数并在快照暴露（不假装 0 丢失），且不构造 JSON
                     _evtNoClient.fetch_add(static_cast<uint64_t>(evs.size()), std::memory_order_relaxed);
                     continue;
                 }
                 std::string js = eventsToJson(evs);
                 for (auto& c : _clients)
                 {
-                    if (!c.authed || c.dead) continue;
+                    if (!c.authed || c.dead || !c.want_market_data) continue;
                     if (c.outbuf.size() > MAX_CLIENT_OUT / 2)
                     {
                         _coalesced.fetch_add(1, std::memory_order_relaxed);

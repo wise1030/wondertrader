@@ -53,7 +53,7 @@ struct BookLevel
 struct OrderBookSnapshot
 {
     std::string code;
-    uint64_t timestamp;
+    uint64_t timestamp; // 当日线性毫秒 (由 tick->actiontime() 在入口经 linearMsOfDay 转换)
 
     std::vector<BookLevel> bids;
     std::vector<BookLevel> asks;
@@ -164,6 +164,7 @@ public:
     TradeFlowTracker();
 
     void setConfig(double tickSize, double largeTradeThreshold);
+    // 内部 InferenceRecord::timestamp 统一为当日线性毫秒 (入口由 action_time 转换一次)
     void onTickInference(wtp::WTSTickData* tick, double tickSize);
     void onTransaction(wtp::WTSTransData* data);
 
@@ -249,6 +250,7 @@ public:
 
     inline const std::string& getCode() const { return _state.getCode(); }
     inline double getTickSize() const { return _state.getTickSize(); }
+    /// 当日线性毫秒时间戳 (所有下游信号源窗口/间隙差分统一在线性 ms 域)
     inline uint64_t getTimestamp() const { return _state.getSnapshot().timestamp; }
     inline double getMidPrice() const { return _state.getSnapshot().mid_price; }
     inline double getSpread() const { return _state.getSnapshot().spread; }

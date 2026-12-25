@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include "FutuConfig.h"
 
@@ -34,8 +35,12 @@ struct RiskRateLimits
                                       ///< |delta| >= contract_max_delta×ratio; 键名保留兼容)
     uint32_t widen_threshold;
 
-    // 同侧连续成交熔断 (per-contract side fill breaker)
+    // 同侧窗口加仓手数熔断 (per-contract side fill breaker, B4-09/B-13 手数口径):
+    //   side_breaker_max_window_qty (yaml sideBreakerMaxWindowQty) > 0 时优先作手数阈值;
+    //   否则用 max_consecutive_same_side (yaml maxConsecutiveSameSide, 字段名历史兼容) 作手数阈值;
+    //   两者皆 0 时完全禁用熔断。
     uint32_t max_consecutive_same_side;
+    double side_breaker_max_window_qty = 0.0;
     uint32_t same_side_window_ms;
     uint32_t same_side_pause_ms;
 
@@ -70,6 +75,8 @@ struct RiskRateLimits
         r.position_hard_block_ratio = FutuConfig::readDouble(v, "positionHardBlockRatio", 1.0);
         r.widen_threshold = FutuConfig::readUInt32(v, "widenThreshold", 1);
         r.max_consecutive_same_side = FutuConfig::readUInt32(v, "maxConsecutiveSameSide", 5);
+        const double sb_max_qty = FutuConfig::readDouble(v, "sideBreakerMaxWindowQty", 0.0);
+        r.side_breaker_max_window_qty = (std::isfinite(sb_max_qty) && sb_max_qty >= 0.0) ? sb_max_qty : 0.0;
         r.same_side_window_ms = FutuConfig::readUInt32(v, "sameSideWindowMs", 3000);
         r.same_side_pause_ms = FutuConfig::readUInt32(v, "sameSidePauseMs", 5000);
         r.order_rate_pause_ms = FutuConfig::readUInt32(v, "orderRatePauseMs", 3000);

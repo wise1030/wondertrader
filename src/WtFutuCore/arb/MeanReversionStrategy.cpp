@@ -3,6 +3,7 @@
  * \brief Mean Reversion Strategy Implementation
  */
 #include "MeanReversionStrategy.h"
+#include "WTSLogger.h"
 #include <cmath>
 #include <algorithm>
 
@@ -34,8 +35,11 @@ SpreadSignal MeanReversionStrategy::generateSignal(const SpreadState& state, uin
 
     // No position - check for entry
     if (!state.hasPosition()) {
-        double abs_z = std::abs(state.zscore);
-
+        if (!entryThresholdValid(true) || !std::isfinite(state.zscore)) {
+            signal.type = SpreadSignalType::NONE;
+            _last_signal_time = current_time;
+            return signal;
+        }
         // Entry signal: Z-Score exceeds threshold
         if (state.zscore > _config.entry_z_threshold) {
             signal.type = SpreadSignalType::OPEN_SHORT_SPREAD;
@@ -90,7 +94,7 @@ SpreadSignal MeanReversionStrategy::generateSignal(const SpreadState& state, uin
         // 止损区间为 [-inf, -4.0]，两者之间有1.0的安全间距
         // V10-R13(C3): 包进 else —— 此前不在 else-if 链内, TIMEOUT_EXIT/CLOSE 命中后
         // 仍会被下方加仓 if 覆盖 (超时退出静默变加仓)
-        else
+        else if (entryThresholdValid(true) && std::isfinite(state.zscore))
         {
             double add_safety_limit = _config.stop_loss_z * _config.add_safety_ratio;
 
@@ -110,6 +114,25 @@ SpreadSignal MeanReversionStrategy::generateSignal(const SpreadState& state, uin
         }
     }
 
+    // C3-05: 开仓/加仓手数必须为整数手且 >=1 才发单（含 add 分支 ×0.5 后的小数手归整），
+    // 不足 1 手返回 0 由上层不发，保证本地在途簿记与柜台整数手一致。
+    const bool is_open_signal = (signal.type == SpreadSignalType::OPEN_LONG_SPREAD ||
+                                 signal.type == SpreadSignalType::OPEN_SHORT_SPREAD);
+    if (is_open_signal) {
+        if (!std::isfinite(signal.suggested_size)) {
+            signal.type = SpreadSignalType::NONE;
+            signal.suggested_size = 0.0;
+        } else {
+            signal.suggested_size = std::floor(signal.suggested_size);
+            if (signal.suggested_size < 1.0) {
+                signal.type = SpreadSignalType::NONE;
+                signal.suggested_size = 0.0;
+            }
+        }
+    }
+    if (!std::isfinite(signal.confidence))
+        signal.confidence = 0.0;
+
     _last_signal_time = current_time;
     if (signal.type != SpreadSignalType::NONE) {
         _last_signal_type = signal.type;
@@ -118,28 +141,59 @@ SpreadSignal MeanReversionStrategy::generateSignal(const SpreadState& state, uin
     return signal;
 }
 
+bool MeanReversionStrategy::entryThresholdValid(bool log_warn) const
+{
+    const double t = _config.entry_z_threshold;
+    if (t > 0.0 && std::isfinite(t))
+        return true;
+    if (log_warn && !_warned_entry_z) {
+        _warned_entry_z = true;
+        WTSLogger::warn("MeanReversionStrategy: entry_z_threshold={} invalid (<=0 or NaN), suppress open/add", t);
+    }
+    return false;
+}
+
 double MeanReversionStrategy::calculatePositionSize(double zscore) const
 {
     // Position size scales with Z-Score magnitude
     // Larger Z-Score = stronger signal = larger position
+    if (!entryThresholdValid(false))
+        return 0.0;
 
     double abs_z = std::abs(zscore);
+    if (!std::isfinite(abs_z))
+        return 0.0;
     double ratio = abs_z / _config.entry_z_threshold;
+    if (!std::isfinite(ratio))
+        return 0.0;
 
     // Scale position with signal strength, cap at 2x base
     double size = _config.base_qty * (1.0 + _config.position_scale * std::min(ratio - 1.0, 1.0));
+    if (!std::isfinite(size) || size <= 0.0)
+        return 0.0;
 
-    // Apply position limit
-    return std::min(size, _config.max_position);
+    // Apply position limit & 整数手向下取整 (不足 1 手返回 0)
+    const double capped = std::min(size, _config.max_position);
+    if (!std::isfinite(capped) || capped <= 0.0)
+        return 0.0;
+    const double q = std::floor(capped);
+    return (q >= 1.0) ? q : 0.0;
 }
 
 double MeanReversionStrategy::calculateConfidence(double zscore) const
 {
+    if (!entryThresholdValid(false))
+        return 0.0;
     double abs_z = std::abs(zscore);
+    if (!std::isfinite(abs_z))
+        return 0.0;
     double ratio = abs_z / _config.entry_z_threshold;
+    if (!std::isfinite(ratio))
+        return 0.0;
 
     // Confidence ranges from 0.5 (at threshold) to 1.0 (at 2x threshold)
-    return std::min(0.5 + (ratio - 1.0) * 0.5, 1.0);
+    const double c = std::min(0.5 + (ratio - 1.0) * 0.5, 1.0);
+    return std::isfinite(c) ? c : 0.0;
 }
 
 bool MeanReversionStrategy::checkTimeout(const SpreadState& state, uint64_t current_time) const
@@ -156,6 +210,7 @@ void MeanReversionStrategy::reset()
     _last_signal_time = 0;
     _last_signal_type = SpreadSignalType::NONE;
     _entry_zscore = 0;
+    _warned_entry_z = false;
 }
 
 } // namespace futu

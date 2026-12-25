@@ -96,17 +96,23 @@ TEST(HaltDomainWSA, CloseoutInfoIsValueCopy)
 {
     FutuRiskMonitor rm;
     rm.setCloseoutConfig(CloseoutConfig{});
+    // CORE-11c 起 closeout mark* 内部统一使用单调时钟(忽略外部混杂时间戳参数, 防 1.75e15/1.79e12 混减);
+    // 注入可控单调时钟以确定性验证原测试本意「按值快照隔离」。
+    uint64_t fake_steady_ms = 1000;
+    rm.setMonotonicClockForTest([&fake_steady_ms]() { return fake_steady_ms; });
     rm.markCloseoutTriggered(123);
 
     CloseoutSubInfo snap = rm.getCloseoutSubInfo();
     EXPECT_EQ(snap.state, CloseoutSub::TRIGGERED);
-    EXPECT_EQ(snap.trigger_time, 123u);
+    EXPECT_EQ(snap.trigger_time, 1000u);
 
     // 后续状态推进不影响已取快照 (按值语义)
+    fake_steady_ms = 2000;
     rm.markCloseoutCompleted(456);
     EXPECT_EQ(snap.state, CloseoutSub::TRIGGERED);
     EXPECT_EQ(rm.getCloseoutSubInfo().state, CloseoutSub::COMPLETED);
-    EXPECT_EQ(rm.getCloseoutSubInfo().complete_time, 456u);
+    EXPECT_EQ(rm.getCloseoutSubInfo().complete_time, 2000u);
+    EXPECT_EQ(rm.getCloseoutSubInfo().trigger_time, 1000u);
 }
 
 //==============================================================================

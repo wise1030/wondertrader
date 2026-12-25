@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # deploy_ui.sh — 将仓库中的 FutuConsole middleware + 静态前端部署到目标机并重启中间件
 #
-# 只操作 UI 中间件目录与 UI 进程（uvicorn :8003），绝不触碰 WtUftRunner、策略配置或交易通道。
+# 只操作 UI 中间件目录与 UI 进程（uvicorn :8080），绝不触碰 WtUftRunner、策略配置或交易通道。
 #
 # 用法:
 #   SSHPASS='密码' ./deploy_ui.sh

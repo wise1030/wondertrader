@@ -6,6 +6,12 @@
 #include "../WTSUtils/WTSCfgLoader.h"
 #include <cstdio>
 #include <fstream>
+#include <filesystem>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -138,7 +144,13 @@ TEST(per_contract_quotes, FourLevelPriorityChain)
 TEST(per_contract_quotes, BaseParamsFileMerge)
 {
     ConfigAudit::instance().reset();
-    const std::string basePath = "/tmp/test_mm_base_params_merge.yaml";
+#ifdef _WIN32
+    const long pid = static_cast<long>(_getpid());
+#else
+    const long pid = static_cast<long>(::getpid());
+#endif
+    const std::string basePath = (std::filesystem::temp_directory_path() /
+                                  ("wt_ut_per_contract_params_" + std::to_string(pid) + "_base.yaml")).string();
     {
         std::ofstream f(basePath.c_str());
         f << "quoting:\n  numLevels: 2\n  baseSpread: 7.5\n  baseQty: 12.0\n"

@@ -2,15 +2,23 @@
  * \file RiskCoordinator.cpp
  * \brief 风控协调器实现 (从 StrategyCoordinator 拆分, P1.3 Step 2a)
  *
- * 纯迁移: checkTakerReduce 行为与原 coordinator 实现完全一致。
+ * CORE-12 / CORE-02 / B4-06/07 / §4.3 整改 (2026-12-23):
+ *   - taker 减仓与 forceFlat 全部纯平仓 (submitExitLong/Short), 有效发出才计手数与正常冷却;
+ *   - STP/rate 拦截使用 result.cooldown_ms 或 200ms 短冷却, 不再 30s 长锁死;
+ *   - IRREVERSIBLE 强平持续收敛 (_pending_force_flat, ≥500ms 补平直到持仓归零);
+ *   - closeout defer/豁免仅用 isCloseoutActivelyFlattening();
+ *   - halt 恢复路径 A 与 tick 恢复统一走 RiskResume::apply;
+ *   - BLOCK_SIDE 补 RM 方向锁与边沿幂等存量撤单; WARN case 补限频日志处理。
  */
 #include "RiskCoordinator.h"
-#include "StrategyCoordinator.h"   // CoordinatorConfig / FutuRiskMonitor / RiskLiquidator (transitive)
-#include "RiskResumeHelper.h"      // 12-06 U3.3: 恢复动作公共核
-#include "FutuPortfolio.h"          // ContractState / getAllContractsSnapshot
+#include "StrategyCoordinator.h"   // CoordinatorConfig / TickContext
+#include "RiskResumeHelper.h"      // RiskResume
+#include "FutuPortfolio.h"
 #include "OrderRouter.h"
-#include "QuotePolicyChain.h"        // _quote_chain->riskWiden
-#include "SelfTradeCalibrator.h"    // _self_trade_calibrator->decayCalibration            // Source / OrderSubmitResult / submitSell/Buy
+#include "OrderIdUtils.h"
+#include "QuotePolicyChain.h"
+#include "SelfTradeCalibrator.h"
+#include "FutuTime.h"
 #include <cmath>
 #include "../Share/TimeUtils.hpp"
 #include "../Share/fmtlib.h"
@@ -18,9 +26,37 @@
 
 namespace futu {
 
+uint64_t RiskCoordinator::monotonicNowMs() const
+{
+    std::function<uint64_t()> fn;
+    {
+        std::lock_guard<std::mutex> lk(_clock_mtx);
+        fn = _clock_fn;
+    }
+    return fn ? fn() : steadyNowMs();
+}
+
+void RiskCoordinator::setMonotonicClockForTest(std::function<uint64_t()> clock_fn)
+{
+    std::lock_guard<std::mutex> lk(_clock_mtx);
+    _clock_fn = std::move(clock_fn);
+}
+
+namespace
+{
+inline bool hasCriticalDailyLoss(const std::vector<RiskViolation>& vs)
+{
+    for (const auto& v : vs) {
+        if (v.type == RiskLimitType::DAILY_LOSS && v.severity == RiskSeverity::CRITICAL)
+            return true;
+    }
+    return false;
+}
+} // namespace
+
 bool RiskCoordinator::checkTakerReduce(wtp::IUftStraCtx* ctx, uint64_t exchange_time_ms)
 {
-    if (!ctx || !_deps.portfolio || !_deps.order_router)
+    if (!ctx || !_deps.portfolio || !_deps.order_router || !_deps.cfg)
         return false;
     if (_deps.cfg->taker_reduce_threshold <= 0.0)
         return false;
@@ -29,91 +65,178 @@ bool RiskCoordinator::checkTakerReduce(wtp::IUftStraCtx* ctx, uint64_t exchange_
     uint64_t now_ms = exchange_time_ms > 0 ? exchange_time_ms : TimeUtils::getLocalTimeNow();
     bool triggered = false;
 
-    // A2: Phase 1 - iterate without full-vector copy (was getAllContractsSnapshot:
-    //   N x 208B ContractState copy under spinlock every tick). Collect candidates
-    //   via forEachContractState (lock held, zero copy), then submit outside lock.
-    struct ReduceCandidate {
-        std::string code;
-        double position;
-        double max_position;
-        double target;
-        double qty;
-        double price;
-        bool is_long;
-        double util;
-    };
-    std::vector<ReduceCandidate> candidates;
-    candidates.reserve(8);  // avoid per-tick heap alloc (typically 0-2 candidates)
-
+    _taker_candidates.clear();
     _deps.portfolio->forEachContractState([&](const ContractState& c) {
         if (c.max_position <= 0 || std::abs(c.position) < 1.0)
             return;
         double util = std::abs(c.position) / c.max_position;
         if (util < _deps.cfg->taker_reduce_threshold)
             return;
-        // 每合约限频
+        // 每合约冷却 (支持每次独立的短冷却时长)
         auto it = _last_taker_reduce.find(c.code);
-        if (it != _last_taker_reduce.end() && now_ms - it->second < _deps.cfg->taker_reduce_cooldown_ms)
-            return;
-        // 平掉超出 target x maxPos 的部分 (FAK 对手价, 不追价)
+        if (it != _last_taker_reduce.end()) {
+            const uint64_t ts0 = it->second.ts_ms;
+            if (now_ms >= ts0 && now_ms - ts0 < it->second.cooldown_ms)
+                return;
+        }
         double target = c.max_position * _deps.cfg->taker_reduce_target_util;
         double qty = std::floor(std::abs(c.position) - target);
-        qty = clampReduceQty(qty, c.position);  // P0-2: 统一截断, 不开反向仓
+        qty = std::floor(clampReduceQty(qty, c.position)); // P0-2: 截到实际持仓, 不开反向仓
         if (qty < 1.0)
             return;
         bool is_long = c.position > 0;
-        double price = is_long ? c.bid1 : c.ask1; // 对手价
-        if (price <= 0)
+        const double bid = (std::isfinite(c.bid1) && c.bid1 > 0) ? c.bid1 : 0.0;
+        const double ask = (std::isfinite(c.ask1) && c.ask1 > 0) ? c.ask1 : 0.0;
+        const double last = (std::isfinite(c.last_price) && c.last_price > 0) ? c.last_price : 0.0;
+        double price = is_long ? (bid > 0 ? bid : (last > 0 ? last : ask))
+                               : (ask > 0 ? ask : (last > 0 ? last : bid));
+        if (!(price > 0) || !std::isfinite(price))
             return;
-        candidates.push_back({c.code, c.position, c.max_position, target, qty, price, is_long, util});
+        _taker_candidates.push_back({c.code, c.position, c.max_position, target, qty, price, is_long, util});
     });
 
-    // Phase 2 - submit orders (outside portfolio lock, same as original semantics)
-    for (const auto& cand : candidates) {
-        WTSLogger::warn("[TAKER_REDUCE] {} util={:.2f} >= {:.2f}: {} {:.0f}@{} (pos={:.0f}/{:.0f} -> target={:.0f})",
-                        cand.code,
-                        cand.util,
-                        _deps.cfg->taker_reduce_threshold,
-                        cand.is_long ? "SELL_CLOSE" : "BUY_CLOSE",
-                        cand.qty,
-                        cand.price,
-                        cand.position,
-                        cand.max_position,
-                        cand.target);
+    // Phase 2 - 锁外提交纯平仓单
+    for (const auto& cand : _taker_candidates) {
+        const bool cover_today = riskIsCoverTodayCommodity(ctx, cand.code.c_str());
+        bool is_today = false;
+        if (cover_today) {
+            is_today = _taker_cover_today_prefer[cand.code];
+            _taker_cover_today_prefer[cand.code] = !is_today;
+        }
 
-        // V8-R6/P2-3: taker 减仓改用专用 Source::RISK_REDUCE —— 此前冒用 CLOSEOUT:
-        //   (a) 污染 closeout 订单统计口径; (b) CloseoutOrchestrator::onOrderEvent
-        //   的 is_closeout_order 判定把 taker 单事件误判为 closeout 单, FLATTENING
-        //   期间消耗 closeout retry 预算; (c) 隐式落入 Fix4 REVERSIBLE 豁免集合。
         OrderSubmitResult rr = cand.is_long
-            ? _deps.order_router->submitSell(ctx, cand.code.c_str(), cand.price, cand.qty, Source::RISK_REDUCE, 1)
-            : _deps.order_router->submitBuy(ctx, cand.code.c_str(), cand.price, cand.qty, Source::RISK_REDUCE, 1);
+            ? _deps.order_router->submitExitLong(ctx, cand.code.c_str(), cand.price, cand.qty,
+                                                 is_today, Source::RISK_REDUCE, 1)
+            : _deps.order_router->submitExitShort(ctx, cand.code.c_str(), cand.price, cand.qty,
+                                                  is_today, Source::RISK_REDUCE, 1);
 
-        // V10-P2-2: 三个早退分支同样写入冷却戳 —— 否则持续限流/自成交冲突场景
-        // (恰是 util>=1.3 的事故高发态) 会以 tick 频率重试并叠加多层 WARN 刷屏。
-        if (rr.rate_limited) {
-            _last_taker_reduce[cand.code] = now_ms;
-            WTSLogger::warn("[TAKER_REDUCE] {} rate limited, will retry next cooldown", cand.code);
+        const bool short_cool = rr.rate_limited || rr.self_trade_blocked || rr.rejected ||
+                                futu::countValidDistinctLocalIds(rr.localids) == 0;
+        if (short_cool) {
+            // STP / 限流按 result.cooldown_ms (如 200ms) 写短冷却, 无 cooldown_ms 默认 200ms 而非 30s 锁死;
+            // 未真正发出有效单不写完整正常冷却。
+            const uint64_t short_cd = (rr.cooldown_ms > 0) ? rr.cooldown_ms : 200ULL;
+            _last_taker_reduce[cand.code] = CooldownStamp{now_ms, short_cd};
+            WTSLogger::warn("[TAKER_REDUCE] {} close not sent (rate={} stp={} rej={} cooldown={}ms), retry after {}ms",
+                            cand.code, rr.rate_limited, rr.self_trade_blocked, rr.rejected,
+                            rr.cooldown_ms, short_cd);
             continue;
         }
-        if (rr.self_trade_blocked) {
-            _last_taker_reduce[cand.code] = now_ms;
-            WTSLogger::warn("[TAKER_REDUCE] {} self-trade blocked (MM quotes on the way), will retry", cand.code);
-            continue;
-        }
 
-        if (!rr.localids.empty()) {
-            _last_taker_reduce[cand.code] = now_ms;
-            if (_deps.risk_monitor)
-                _deps.risk_monitor->recordOrder();
-            triggered = true;
-        } else {
-            _last_taker_reduce[cand.code] = now_ms;
-            WTSLogger::error("[TAKER_REDUCE] {} order FAILED", cand.code);
-        }
+        const auto valid_n = futu::countValidDistinctLocalIds(rr.localids);
+        _last_taker_reduce[cand.code] = CooldownStamp{now_ms, _deps.cfg->taker_reduce_cooldown_ms};
+        if (_deps.risk_monitor)
+            _deps.risk_monitor->recordOrders(static_cast<uint32_t>(valid_n));
+        triggered = true;
+        WTSLogger::warn("[TAKER_REDUCE] {} {} {:.0f}@{} sent (pos={:.0f} max={:.0f}, ids={})",
+                        cand.code, cand.is_long ? "EXIT_LONG" : "EXIT_SHORT",
+                        cand.qty, cand.price, cand.position, cand.max_position, valid_n);
     }
 
     return triggered;
+}
+
+void RiskCoordinator::_drivePersistentForceFlat(wtp::IUftStraCtx* ctx, const TickContext& tc, bool force_immediate)
+{
+    if (!_deps.portfolio || !_deps.order_router || !ctx || !_deps.risk_monitor)
+        return;
+
+    bool any_pos = false;
+    for (const auto& c : _deps.portfolio->getAllContractsSnapshot()) {
+        if (std::abs(c.position) >= 0.5) {
+            any_pos = true;
+            break;
+        }
+    }
+    if (!any_pos) {
+        if (_pending_force_flat) {
+            WTSLogger::info("[RISK] IRREVERSIBLE force-flat converged: all portfolio positions flat");
+        }
+        _pending_force_flat = false;
+        _last_force_flat_attempt_ms = 0;
+        return;
+    }
+
+    // 强平目标激活 (IRREVERSIBLE halt 或人工/升级 pending)
+    if (_deps.risk_monitor->getHaltCategory() == RiskCategory::IRREVERSIBLE)
+        _pending_force_flat = true;
+    if (!_pending_force_flat)
+        return;
+
+    // closeout 正在活跃平仓: 安全让位不双平, 且 closeout 一停立即接管 (清上次节流起点)
+    if (_deps.risk_monitor->isCloseoutActivelyFlattening()) {
+        _last_force_flat_attempt_ms = 0;
+        return;
+    }
+
+    const uint64_t now_s = monotonicNowMs();
+    if (!force_immediate && _last_force_flat_attempt_ms != 0 &&
+        now_s >= _last_force_flat_attempt_ms && now_s - _last_force_flat_attempt_ms < 500ULL)
+        return;
+
+    // 交易时段门: 非交易时段不强发, 保留 _pending_force_flat 并限频告警
+    if (!tc.is_trading_session) {
+        if (_last_ff_session_warn_ms == 0 || now_s < _last_ff_session_warn_ms ||
+            now_s - _last_ff_session_warn_ms >= 10000ULL) {
+            _last_ff_session_warn_ms = now_s;
+            WTSLogger::warn("[RISK] IRREVERSIBLE force-flat pending outside trading session "
+                            "(residual positions tracked, no order sent until trading session)");
+        }
+        return;
+    }
+
+    _last_force_flat_attempt_ms = now_s;
+    _forceFlatPass(ctx, "HALT IRREVERSIBLE PERSISTENT FORCE FLAT");
+}
+
+double RiskCoordinator::_forceFlatPass(wtp::IUftStraCtx* ctx, const char* reason)
+{
+    if (!_deps.portfolio || !_deps.order_router || !ctx)
+        return 0.0;
+
+    // 先局部汇总 RISK_REDUCE 未终态单 (getActiveOrders 已排除 pending_cancel)
+    std::unordered_map<std::string, double> close_sell_inflight;
+    std::unordered_map<std::string, double> close_buy_inflight;
+    for (const auto& o : _deps.order_router->getActiveOrders(Source::RISK_REDUCE)) {
+        if (!futu::isValidLocalId(o.localid) || o.qty <= 0)
+            continue;
+        if (o.is_buy)
+            close_buy_inflight[o.code] += o.qty;
+        else
+            close_sell_inflight[o.code] += o.qty;
+    }
+
+    double total_sent = 0.0;
+    for (const auto& c : _deps.portfolio->getAllContractsSnapshot()) {
+        if (std::abs(c.position) < 1.0)
+            continue;
+        const double reserved = (c.position > 0) ? close_sell_inflight[c.code] : close_buy_inflight[c.code];
+        const double need = std::max(0.0, std::abs(c.position) - reserved);
+        if (need >= 1.0)
+            total_sent += _liquidator.reduceContract(ctx, c.code, need, 1, reason);
+    }
+    return total_sent;
+}
+
+void RiskCoordinator::monitorHardGatesAnyState(wtp::IUftStraCtx* ctx, const TickContext& tc)
+{
+    if (!_deps.risk_monitor || !_deps.portfolio)
+        return;
+
+    // ① 持续强平收敛 (与 checkRisk 入口同一原语: 500ms steady 节流 + 在途量扣除 + 活跃 closeout 让位, 幂等)
+    if (_deps.risk_monitor->isTradingHalted() &&
+        _deps.risk_monitor->getHaltCategory() == RiskCategory::IRREVERSIBLE) {
+        _pending_force_flat = true;
+    }
+    if (_pending_force_flat)
+        _drivePersistentForceFlat(ctx, tc, false);
+
+    // ② REVERSIBLE halt 硬闸升级监控: 绝不被 isCloseoutActiveForMmPause() 拦截 (closeout 非 IDLE 只拦恢复报价)
+    // ③ 非 halt 且非 _pending_force_flat: 上面已直接走到这里, 无任何重活
+    if (_deps.risk_monitor->isTradingHalted() &&
+        _deps.risk_monitor->getHaltCategory() != RiskCategory::IRREVERSIBLE) {
+        _monitorHardGatesWhileHalted(ctx, tc);
+    }
 }
 
 bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bool in_cooloff)
@@ -121,26 +244,69 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
     if (!_deps.risk_monitor || !_deps.portfolio)
         return true;
 
+    // CORE-12: 持续强平驱动放在 halt 分支早退 / closeout 让位 / _monitorHardGates IRREVERSIBLE 早退之前
+    if (_deps.risk_monitor->isTradingHalted() &&
+        _deps.risk_monitor->getHaltCategory() == RiskCategory::IRREVERSIBLE) {
+        _pending_force_flat = true;
+    }
+    if (_pending_force_flat)
+        _drivePersistentForceFlat(ctx, tc, false);
+
+    // R8-a ORDER_RATE 自恢复 (与拒单退避解耦, 2026-12-24):
+    // 仅当当前 ERROR 来源为 ORDER_RATE 且滑窗速率已回落 (checkRateLimits()==true ⟺ orders<max, 与无 ORDER_RATE
+    // violation 同口径, 且 cancels/trades 也不超限) 时经 tryResumeFrom(ERROR) 回 NORMAL;
+    // 绝不改写 _order_error_count (不污染拒单计数/不置 threshold-1), 也不把 ORDER_REJECT 来源的 ERROR 抢走自恢复。
+    // 放在 closeout/halt 早退之前: tryResumeFrom(ERROR) 只清 qphase, processQuoting 另有 isCloseoutActiveForMmPause
+    // 门拦截, closeout 期恢复 qphase 不会导致提前报价。
+    if (_deps.trading_state &&
+        _deps.trading_state->qphase.load(std::memory_order_acquire) == QuotingPhase::ERROR &&
+        _deps.trading_state->errorOrigin() == TradingState::ERR_ORIGIN_ORDER_RATE) {
+        if (_deps.risk_monitor->checkRateLimits()) {
+            if (_deps.trading_state->tryResumeFrom(QuotingPhase::ERROR)) {
+                _rate_breach_since_ms = 0;
+                if (_deps.halt_reasons)
+                    _deps.halt_reasons->clear(HR_RATE_BREACH);
+                WTSLogger::info("[RISK] ORDER_RATE window recovered -> resume from ERROR to NORMAL "
+                                "(origin=ORDER_RATE, order_error_count untouched)");
+            }
+        }
+    }
+
     // Check if previously halted (hard limit)
     if (_deps.risk_monitor->isTradingHalted()) {
-        // T2: closeout 窗口内禁止自动恢复 (与 on_trade 路径的 "closeout halt must
-        //     persist until on_session_begin" 语义对齐); 正常路径 processCloseout
-        //     活跃态已提前 return, 此守卫只影响 T2 的 closeout 窗口复跑。
-        if (_deps.risk_monitor->isCloseoutFlattening() || _deps.risk_monitor->isCloseoutTriggered()) {
+        // halt 期硬闸监控: closeout 非 IDLE (isCloseoutActiveForMmPause) 只拦截恢复报价, 绝不拦截硬闸升级监控。
+        // 本方法每次 checkRisk 只在此处调用一次 _monitorHardGatesWhileHalted (升级一旦完成即 IRREVERSIBLE, 重复调幂等)。
+        // 注意: 此处绝不再重设 _pending_force_flat=true —— 入口 _drivePersistentForceFlat 若已因持仓归零清除该标记,
+        // 重设会使强平收敛标记卡死; 若本行监控新升级 IRREVERSIBLE, _monitorHardGatesWhileHalted 内部已自置该标记并驱动强平。
+        _monitorHardGatesWhileHalted(ctx, tc);
+
+        // closeout 活跃/停报保持窗口内禁止自动恢复; 注意 COMPLETED 不再用 isCloseoutTriggered 锁死强平,
+        // MM 恢复仍由 isCloseoutActiveForMmPause 控制至跨 section reset。
+        if (_deps.risk_monitor->isCloseoutActiveForMmPause()) {
             return false;
         }
-        // 尝试自动恢复(REVERSIBLE halt): checkAndRecover 内部有节流(check_interval_ms)
-        // + cooldown + canRecover 全套校验, IRREVERSIBLE 会被拒绝.
-        if (_deps.risk_monitor->checkAndRecover(_deps.portfolio) && !_deps.risk_monitor->isTradingHalted()) {
+        // IRREVERSIBLE 显式不可经自动恢复 (checkAndRecover 内部同样拒绝)
+        if (_deps.risk_monitor->getHaltCategory() != RiskCategory::IRREVERSIBLE &&
+            _deps.risk_monitor->checkAndRecover(_deps.portfolio) &&
+            !_deps.risk_monitor->isTradingHalted()) {
+            // 路径 A 恢复统一走 RiskResume::apply (含 riskWiden().reset() 与 RM.resumeQuoting/unblock 四件套)
             if (_deps.trading_state) {
-                _deps.trading_state->resumeFromRisk();
-                _deps.trading_state->unblockLong();
-                _deps.trading_state->unblockShort();
-            }
-            if (_deps.arb_executor) {
-                AsyncArbConfig arbCfg = _deps.arb_executor->getConfig();
-                arbCfg.enabled.store(true);
-                _deps.arb_executor->setConfig(arbCfg);
+                if (_deps.quote_chain) {
+                    RiskResume::apply(*_deps.trading_state,
+                                      *_deps.risk_monitor,
+                                      _deps.quote_chain->riskWiden(),
+                                      _deps.arb_executor,
+                                      "halt-checkAndRecover",
+                                      _deps.arb_manager);
+                } else {
+                    RiskWidenPolicy fallback_widen;
+                    RiskResume::apply(*_deps.trading_state,
+                                      *_deps.risk_monitor,
+                                      fallback_widen,
+                                      _deps.arb_executor,
+                                      "halt-checkAndRecover-nochain",
+                                      _deps.arb_manager);
+                }
             }
             WTSLogger::info("StrategyCoordinator[{}]: Recovered from REVERSIBLE halt, resuming operations", tc.code);
             // fall through: 恢复成功后继续走正常风控检查
@@ -148,13 +314,9 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             if (_deps.trading_state) {
                 _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
             }
-            // §20.9 批 2: halt 期硬闸监视子集 —— 持仓/日亏盯市继续评估, 恶化即升级
-            //   IRREVERSIBLE (风控盲区收窄: 审计 T1; 恢复与报价语义不变)。
-            _monitorHardGatesWhileHalted(ctx, tc);
-            // 限频日志：每5秒输出一次，避免刷屏
             {
-                uint64_t now_ms = TimeUtils::getLocalTimeNow();
-                if (now_ms - _last_halt_log_ms > 5000) {
+                uint64_t now_ms = monotonicNowMs();
+                if (_last_halt_log_ms == 0 || now_ms < _last_halt_log_ms || now_ms - _last_halt_log_ms > 5000) {
                     WTSLogger::error("[RISK] Trading still halted (isTradingHalted=true), skipping risk check");
                     _last_halt_log_ms = now_ms;
                 }
@@ -164,28 +326,14 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
     }
 
     if (_deps.risk_monitor->checkDeltaRate()) {
-        // 使用TradingState方法
-        // B3: delta-rate 停机只在此设置; 恢复走下方 violations.empty() 分支的统一
-        // 恢复路径 (以 !checkDeltaRate() 为门, 等 RiskMonitor 15s 冷却清除标志后
-        // 一次性完整恢复). 不要在此加 else 恢复分支 — 它会对违规类 RISK_HALTED
-        // (PAUSE/BLOCK) 误触发, 抢在完整恢复前翻转 qphase, 导致 arb 永久禁用/
-        // 方向 block 残留/spread_mult 不复位.
         if (_deps.trading_state) {
             _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
         }
-        // 业务#3: delta 剧烈异动 = 价格正在快速移动, 黏性/追价机制全部停摆,
-        // 旧价位双边义务单原样留在场上是最危险场景 (最长滞留 5s cooldown)。
-        // 与 PAUSE/HALT 路径对齐: 停机同步撤单。
-            if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
+        if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
     }
 
-    // R2.4: 策略性软响应 (delta util 0.8/0.9 → WIDEN_SPREAD, 不产生硬 violation).
-    //   在 hard check 之前执行; soft action 不阻断 hard check (两者可叠加).
-    //   设计: WIDEN_SPREAD 是策略行为 (调整报价), 不是硬风控 (BLOCK/PAUSE/HALT).
-    //   v7.1 无状态化: 每 tick 由当前 util 重算, util 回落即回 1.0,
-    //   消除旧 std::max 闩锁 (util 回落后 spread 仍被永久放大直到完整恢复).
-    //   5A-2: 状态移入 RiskWidenPolicy。
-    {
+    // R2.4: 策略性软响应 (delta util 0.8/0.9 → WIDEN_SPREAD)
+    if (_deps.quote_chain) {
         double cur_util = _deps.portfolio ? _deps.portfolio->getRawPortfolioDeltaUtilization() : 0;
         double l1 = _deps.risk_monitor->getRateLimits().position_warning_l1;
         double l2 = _deps.risk_monitor->getRateLimits().position_warning_l2;
@@ -197,28 +345,21 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
     _deps.risk_monitor->checkRiskLimits(_deps.portfolio, _violations_buf);
     auto& violations = _violations_buf;
 
-    // 2026-12-22: 日亏锚缺失(昨收不可得) → 显式 ERROR + 外送告警, 每日一次。
-    // 镜像口径仅供诊断, 不得作为日亏/回撤权威基准(用户裁定: 禁止 pre_settle 静默回退)。
+    // 2026-12-22: 日亏锚缺失告警, 每日一次
     if (_deps.portfolio->hasMissingCloseBasisWithPrice()) {
-        uint32_t tdate = ctx->stra_get_date();
-        if (_close_basis_alert_date != tdate) {
+        uint32_t tdate = ctx ? ctx->stra_get_date() : 0;
+        if (tdate > 0 && _close_basis_alert_date != tdate) {
             _close_basis_alert_date = tdate;
             std::string msg = fmt::format(
-                "close-basis anchor missing (preclose=0 with valid last price): daily loss/drawdown falls back "
-                "to engine-mirror basis (untrusted); DAILY_LOSS/ARB drawdown degraded to REVERSIBLE (no force flat).");
+                "close-basis anchor missing (preclose=0 with valid last price): mirror daily_pnl is diagnostic only; "
+                "numeric DAILY_LOSS halt suppressed (no pre_settle fallback).");
             _deps.risk_monitor->broadcastRiskAlert("CLOSE_BASIS_MISSING", msg);
         }
     }
 
-    // V10-R8-a: ORDER_RATE 持续违规 → 单轨 ERROR 暂停 (策略层通用风暴护栏)。
-    // 既有 ERROR 熔断依赖 on_entrust 失败计数, 而盘前/非交易时段的交易所拒单
-    // (SHFE"当前状态禁止报单")走 cancel 终态通道 → 计数盲区, 08-28 实测
-    // 20:59 一分钟 44,304 单 (738/s)。此处以 ORDER_RATE violation 的持续时长
-    // 为触发源 (recordOrders 自 V8-R1 覆盖 MM 报单, 全源无盲区), 复用 ERROR
-    // 轨道: 不动 haltTrading/恢复预算, 经 handleQuotingAutoResume 指数退避
-    // 试探恢复; 恢复试探若仍处风暴则重新计入 (order_error_count++ 收敛到 60s)。
+    // V10-R8-a: ORDER_RATE 持续违规 → 单轨 ERROR 暂停 (B4-06: preCheck 不再截胡 checkRisk)
     {
-        uint64_t now_ms = tc.timestamp;
+        uint64_t now_ms = tc.timestamp > 0 ? tc.timestamp : TimeUtils::getLocalTimeNow();
         bool rate_breach = false;
         for (const auto& v : violations) {
             if (v.type == RiskLimitType::ORDER_RATE) {
@@ -227,30 +368,29 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             }
         }
         if (rate_breach) {
-            if (_rate_breach_since_ms == 0) {
+            if (_rate_breach_since_ms == 0 || now_ms < _rate_breach_since_ms) {
                 _rate_breach_since_ms = now_ms;
-                if (_deps.halt_reasons) _deps.halt_reasons->raise(HR_RATE_BREACH); // §20.9 批 1: 实例位图
+                if (_deps.halt_reasons) _deps.halt_reasons->raise(HR_RATE_BREACH);
             } else if (
-                now_ms > _rate_breach_since_ms &&
+                _deps.risk_monitor->getRateLimits().order_rate_pause_ms > 0 && // 0=禁用 R8-a 护栏 (RiskLimitsConfig 注释契约)
                 now_ms - _rate_breach_since_ms >= _deps.risk_monitor->getRateLimits().order_rate_pause_ms) {
                 if (_deps.trading_state && _deps.trading_state->qphase != QuotingPhase::ERROR) {
-                    if (_deps.trading_state->setQuotingPhase(QuotingPhase::ERROR)) {
+                    // R8-a 用独立 ERR_ORIGIN_ORDER_RATE 标记, 不污染拒单 _order_error_count (与拒单退避解耦)
+                    if (_deps.trading_state->setQuotingPhaseWithErrorOrigin(
+                            QuotingPhase::ERROR, TradingState::ERR_ORIGIN_ORDER_RATE)) {
                         if (_deps.cancel_all_quotes)
                             _deps.cancel_all_quotes(ctx);
-                        if (_deps.order_error_count)
-                            _deps.order_error_count->fetch_add(1, std::memory_order_relaxed);
                         if (_deps.quoting_paused_since)
                             _deps.quoting_paused_since->store(now_ms, std::memory_order_relaxed);
                         WTSLogger::error(
-                            "[RISK] ORDER_RATE sustained breach {}ms -> ERROR pause (cancel-reject "
-                            "storm guard, probe-resume via backoff)",
+                            "[RISK] ORDER_RATE sustained breach {}ms -> ERROR pause (cancel-reject storm guard)",
                             now_ms - _rate_breach_since_ms);
                     }
                 }
             }
         } else {
             _rate_breach_since_ms = 0;
-            if (_deps.halt_reasons) _deps.halt_reasons->clear(HR_RATE_BREACH); // §20.9 批 1
+            if (_deps.halt_reasons) _deps.halt_reasons->clear(HR_RATE_BREACH);
         }
     }
 
@@ -260,45 +400,35 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             violations, category,
             _deps.portfolio ? _deps.portfolio->hasStaleCostBasis() : false,
             _deps.portfolio ? _deps.portfolio->hasInvalidCloseBasis() : false);
+        if (action != RiskAction::WARN)
+            _warn_edge_active = false;
 
         switch (action) {
         case RiskAction::HALT_TRADING: {
-            // 使用TradingState方法
             if (_deps.trading_state) {
                 _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
             }
-            _deps.risk_monitor->haltTrading(category, _deps.portfolio->getTotalPnL());
+            _deps.risk_monitor->haltTrading(category, _deps.portfolio->getTotalPnL(), hasCriticalDailyLoss(violations));
 
-            // P0-2: halt 后动作补全 — 撤所有做市单
             if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
-            // 撤所有非做市活跃单
-            // 12-06 U3.2: closeout 活跃期保留其平仓在途单 —— "任一时刻有且只有
-            // 一个平仓执行者": closeout 是唯一执行者, halt 不撤其单 (executor 门
-            // 同步删除 IRREVERSIBLE 中止分支); forceFlatAll 维持让位 (防跨源双卖)。
-            // 原 T2 的"HALT 撤 CLOSEOUT 单 → inflight=0 → 重发风暴"互斥链就此消除。
-            bool closeout_active = false;
-            if (_deps.risk_monitor)
-                closeout_active = _deps.risk_monitor->isCloseoutFlattening() || _deps.risk_monitor->isCloseoutTriggered();
+            const bool closeout_active = _deps.risk_monitor->isCloseoutActivelyFlattening();
             if (_deps.order_router) {
                 if (!closeout_active)
                     _deps.order_router->cancelAllBySource(ctx, Source::CLOSEOUT);
                 _deps.order_router->cancelAllBySource(ctx, Source::HEDGING);
                 _deps.order_router->cancelAllBySource(ctx, Source::ARBITRAGE);
-                // V8-R6/P2-3: 在途 taker 减仓单一并清扫 (HALT 后残留的对手价 FAK 单)
                 _deps.order_router->cancelAllBySource(ctx, Source::RISK_REDUCE);
             }
 
-            // IRREVERSIBLE → 全组合强平(对手价FAK) — P0-1: 统一 RiskLiquidator 原语;
-            //   v7.7 业务#2: forceFlatAnchor(仅anchor×delta手数) → forceFlatAll(逐合约实际持仓)
+            // IRREVERSIBLE → 持续强平收敛 (_pending_force_flat), closeout 活跃时让位, 停止后立即接管
             if (category == RiskCategory::IRREVERSIBLE && _deps.portfolio && _deps.order_router) {
-                // ② closeout 窗口内禁 forceFlatAll: closeout(anchor-delta) 是指定平仓者,
-                //    forceFlatAll(逐合约) 与之同向卖会超卖(跨源盲区: _inflight_qty 守卫只数 CLOSEOUT).
-                //    让 closeout 处理; forceFlatAll 留给非 closeout 的 HALT 场景.
-                if (_deps.risk_monitor->isCloseoutFlattening() || _deps.risk_monitor->isCloseoutTriggered()) {
-                    WTSLogger::warn("[RISK] HALT IRREVERSIBLE during closeout: forceFlatAll deferred to closeout (avoid cross-source dual-sell)");
+                _pending_force_flat = true;
+                if (closeout_active) {
+                    _last_force_flat_attempt_ms = 0;
+                    WTSLogger::warn("[RISK] HALT IRREVERSIBLE during active closeout: forceFlat deferred to active closeout "
+                                    "(will take over immediately once closeout stops)");
                 } else {
-                    // 19.33: liquidator 随 RiskCoordinator::setDeps 一次性接线 (见 setDeps)
-                    _liquidator.forceFlatAll(ctx, "HALT IRREVERSIBLE FORCE FLAT");
+                    _drivePersistentForceFlat(ctx, tc, true);
                 }
             }
 
@@ -309,25 +439,26 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
                 WTSLogger::error("StrategyCoordinator[{}]: Arbitrage executor disabled due to HALT_TRADING", tc.code);
             }
             break;
-        } // case HALT_TRADING (12-06 U3.2: 花括号作用域 — closeout_active 声明)
+        }
 
         case RiskAction::PAUSE_QUOTING:
-            // v7.3: 不可达死分支已删除 — determineActionWithCategory 不再返回 PAUSE_QUOTING
-            //   (原判定 long_breach&&short_breach 数学上不可能同时成立)。
-            //   仓位控制全部由软连续控制链承担 (skew/force/takerReduce), 硬停只有 HALT。
             break;
 
-        case RiskAction::BLOCK_SIDE_LONG:
-            // R2.7: 进入 RISK_HALTED, 走统一恢复路径 (此前 blockLong 后 qphase 仍 NORMAL,
-            // 恢复分支要求 qphase==RISK_HALTED → block 永久残留, 仅 channel_ready 可清)
+        case RiskAction::BLOCK_SIDE_LONG: {
+            const bool already_risk_halted =
+                _deps.trading_state && _deps.trading_state->qphase == QuotingPhase::RISK_HALTED;
             if (_deps.trading_state) {
                 _deps.trading_state->blockLong();
                 _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
             }
-            if (_deps.risk_monitor)
+            if (_deps.risk_monitor) {
+                _deps.risk_monitor->blockLong(); // 同步 RM _long_blocked 布尔 (B4/§4.3)
                 _deps.risk_monitor->pauseQuoting();
-            // 业务#4: EXPOSURE breach 恰是最该停 arb 的场景 (毛暴露超限, arb 继续开仓
-            // 会进一步放大暴露), 与 HALT/PAUSE 对齐停 executor; 恢复走统一路径复活。
+            }
+            // 幂等存量撤单: 回调只支持全撤 (无分侧参数), 在进入 RISK_HALTED 边沿全撤一次,
+            // 避免停报期间旧报价留在场内挨逆向; 恢复路径会完整 unblock/reset。
+            if (!already_risk_halted && _deps.cancel_all_quotes)
+                _deps.cancel_all_quotes(ctx);
             if (_deps.arb_executor) {
                 AsyncArbConfig arbCfg = _deps.arb_executor->getConfig();
                 arbCfg.enabled.store(false);
@@ -336,45 +467,53 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             }
             WTSLogger::warn("[RISK] BLOCK_SIDE_LONG: halted until recovery");
             break;
+        }
 
-        case RiskAction::BLOCK_SIDE_SHORT:
-            // R2.7: 同 BLOCK_SIDE_LONG
+        case RiskAction::BLOCK_SIDE_SHORT: {
+            const bool already_risk_halted =
+                _deps.trading_state && _deps.trading_state->qphase == QuotingPhase::RISK_HALTED;
             if (_deps.trading_state) {
                 _deps.trading_state->blockShort();
                 _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
             }
-            if (_deps.risk_monitor)
+            if (_deps.risk_monitor) {
+                _deps.risk_monitor->blockShort(); // 同步 RM _short_blocked 布尔
                 _deps.risk_monitor->pauseQuoting();
-            // 业务#4: 同 BLOCK_SIDE_LONG
+            }
+            if (!already_risk_halted && _deps.cancel_all_quotes)
+                _deps.cancel_all_quotes(ctx);
             if (_deps.arb_executor) {
                 AsyncArbConfig arbCfg = _deps.arb_executor->getConfig();
                 arbCfg.enabled.store(false);
                 _deps.arb_executor->setConfig(arbCfg);
-                WTSLogger::warn("StrategyCoordinator[{}]: Arbitrage executor disabled due to BLOCK_SIDE_SHORT",
-                                tc.code);
+                WTSLogger::warn("StrategyCoordinator[{}]: Arbitrage executor disabled due to BLOCK_SIDE_SHORT", tc.code);
             }
             WTSLogger::warn("[RISK] BLOCK_SIDE_SHORT: halted until recovery");
             break;
+        }
 
         case RiskAction::WIDEN_SPREAD:
-            // R2.5: 分级倍数 — L1(util≥0.8)→×1.5, L2(util≥0.9)→×2.0.
-            // (soft check 已在 hard check 之前处理了主要的 WIDEN; 此处处理 WARNING 级别升级路径,
-            //  即 determineActionWithCategory 末尾 breachCount>=widen_threshold 的返回)
-            // 5A-2: 状态移入 RiskWidenPolicy。
-            {
+            if (_deps.quote_chain) {
                 double cur_util = _deps.portfolio ? _deps.portfolio->getRawPortfolioDeltaUtilization() : 0;
                 double l2 = _deps.risk_monitor->getRateLimits().position_warning_l2;
                 _deps.quote_chain->riskWiden().onHardWiden(cur_util, l2);
             }
             break;
 
-            // R2.5/D5: REDUCE_SIZE 已删除 — 做市有最低报价数量要求, 不能 reduce qty;
-            //   统一用 WIDEN_SPREAD 分级倍数替代 (加宽 spread 降低成交率, 近似 qty 缩减)
+        case RiskAction::FLATTEN_POSITION:
+            break;
 
-        case RiskAction::FLATTEN_POSITION: {
-            // v7.3: 不可达死分支已删除 — breachCount 恒 <=1 (仅 EXPOSURE 产 BREACH,
-            //   每 tick 至多一条), flatten_threshold=2 永不可达。
-            //   强平职能由 HALT_TRADING 的 IRREVERSIBLE FORCE FLAT 承担。
+        case RiskAction::WARN: {
+            // B4-06: WARN 不再静默落 default —— 边沿首次 + 持续每 5s 限频记录日志并计数
+            const uint64_t now_s = monotonicNowMs();
+            if (!_warn_edge_active || now_s < _last_warn_action_ms || now_s - _last_warn_action_ms >= 5000ULL) {
+                _warn_edge_active = true;
+                _last_warn_action_ms = now_s;
+                ++_warn_action_count;
+                WTSLogger::warn("[RISK] RiskAction::WARN active: {} warning violation(s), first={} ({})",
+                                violations.size(), static_cast<int>(violations.front().type),
+                                violations.front().message);
+            }
             break;
         }
 
@@ -382,39 +521,37 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             break;
         }
     } else {
-        // Auto-recovery check (仅针对 RISK_HALTED — MARKET/TOXICITY/ERROR 暂停
-        // 有各自的恢复路径, 旧代码 !isActive() 会把 MARKET 暂停误翻 NORMAL 造成状态闪烁)
-        // B3: delta-rate 停机期间 (!checkDeltaRate() 为 false) 禁止恢复 —
-        // 等 RiskMonitor 冷却清除 _delta_rate_breached 后才允许走统一恢复.
+        _warn_edge_active = false;
         if (_deps.trading_state && _deps.trading_state->qphase == QuotingPhase::RISK_HALTED) {
-            // v7.8: 区分 delta-rate-only halt 与 hard violation halt
-            // delta-rate breach 是速率问题(瞬时变化太快), 恢复不应被 delta_util 绝对水平阻止,
-            // 否则形成死锁: 高delta阻止恢复 -> 无法报价 -> 无法减仓 -> delta无法降低
             bool hard_violation = _deps.risk_monitor->isTradingHalted() || _deps.risk_monitor->isQuotingPaused();
             bool delta_cleared = !_deps.risk_monitor->checkDeltaRate();
             if (delta_cleared && (!hard_violation || _deps.risk_monitor->canRecover(_deps.portfolio))) {
-                // 12-06 U3.3: 恢复动作公共核 (三调用点收敛, 消除 RM 四件套/riskWiden/
-                // arb 复活的手工对齐漂移; 守卫保留原位) — 本路径比旧实现多同步
-                // RM.resumeTrading (幂等, checkAndRecover 已清 halt 时为 no-op)
-                RiskResume::apply(*_deps.trading_state,
-                                  *_deps.risk_monitor,
-                                  _deps.quote_chain->riskWiden(),
-                                  _deps.arb_executor,
-                                  "tick");
+                if (_deps.quote_chain) {
+                    RiskResume::apply(*_deps.trading_state,
+                                      *_deps.risk_monitor,
+                                      _deps.quote_chain->riskWiden(),
+                                      _deps.arb_executor,
+                                      "tick",
+                                      _deps.arb_manager);
+                } else {
+                    RiskWidenPolicy fallback_widen;
+                    RiskResume::apply(*_deps.trading_state,
+                                      *_deps.risk_monitor,
+                                      fallback_widen,
+                                      _deps.arb_executor,
+                                      "tick-nochain",
+                                      _deps.arb_manager);
+                }
                 if (!hard_violation)
                     WTSLogger::info("StrategyCoordinator[{}]: (delta-rate halt recovery)", tc.code);
             }
         }
     }
 
-    // V10-R10: TOXICITY 相位翻转已收编至 StrategyCoordinator (单点属主, 检测即双边
-    // 暂停 + resume-hold)。本处仅保留冷却期自成交校准衰减 (in_cooloff 语义不变:
-    // 调用点传入毒性暂停态, 含恢复保持期)。
-    if (in_cooloff && _deps.self_trade_calibrator) {
-        _deps.self_trade_calibrator->decayCalibration(tc.code, tc.timestamp, _deps.cfg->modules.toxicity_cooloff_ms);
+    if (in_cooloff && _deps.self_trade_calibrator && tc.code.size() > 0) {
+        _deps.self_trade_calibrator->decayCalibration(tc.code, tc.timestamp, _deps.cfg ? _deps.cfg->modules.toxicity_cooloff_ms : 5000);
     }
 
-    // 空指针保护
     return !_deps.trading_state || _deps.trading_state->qphase != QuotingPhase::RISK_HALTED;
 }
 
@@ -422,11 +559,10 @@ void RiskCoordinator::_monitorHardGatesWhileHalted(wtp::IUftStraCtx* ctx, const 
 {
     if (!_deps.risk_monitor || !_deps.portfolio)
         return;
-    // 已 IRREVERSIBLE: 恢复本就拒绝, 原触发路径已执行 forceFlat, 无需再升级
+    // 已 IRREVERSIBLE: 持续强平已由 checkRisk 入口 _drivePersistentForceFlat 驱动, 此处不重复升级
     if (_deps.risk_monitor->getHaltCategory() == RiskCategory::IRREVERSIBLE)
         return;
 
-    // 监视子集 = 与正常路径同一 checkRiskLimits/determineAction 链 (单点语义, 防漂移)
     _deps.risk_monitor->checkRiskLimits(_deps.portfolio, _violations_buf);
     if (_violations_buf.empty())
         return;
@@ -439,19 +575,14 @@ void RiskCoordinator::_monitorHardGatesWhileHalted(wtp::IUftStraCtx* ctx, const 
     if (action != RiskAction::HALT_TRADING || category != RiskCategory::IRREVERSIBLE)
         return;
 
-    // 升级: REVERSIBLE halt 期风险恶化至不可逆类别 (日亏继续扩大等) ——
-    // 升级链与正常 HALT 路径逐动作对齐 (haltTrading + 全源撤单 + forceFlat defer
-    // 防双卖 + arb 禁用)。closeout 窗口在本分支入口已提前 return, 此处 defer 判断
-    // 保留为防御性对齐。
     WTSLogger::error("[RISK] halt-period monitor: risk worsened to IRREVERSIBLE while halted "
                      "(code={}, pnl={:.2f}) — escalating",
                      tc.code,
                      _deps.portfolio->getTotalPnL());
-    _deps.risk_monitor->haltTrading(RiskCategory::IRREVERSIBLE, _deps.portfolio->getTotalPnL());
+    _deps.risk_monitor->haltTrading(RiskCategory::IRREVERSIBLE, _deps.portfolio->getTotalPnL(), hasCriticalDailyLoss(_violations_buf));
     if (_deps.cancel_all_quotes)
         _deps.cancel_all_quotes(ctx);
-    // 12-06 U3.2: 同正常 HALT 路径 —— closeout 活跃期保留其平仓在途单 (单一执行者裁定)
-    bool closeout_active = _deps.risk_monitor->isCloseoutFlattening() || _deps.risk_monitor->isCloseoutTriggered();
+    const bool closeout_active = _deps.risk_monitor->isCloseoutActivelyFlattening();
     if (_deps.order_router) {
         if (!closeout_active)
             _deps.order_router->cancelAllBySource(ctx, Source::CLOSEOUT);
@@ -459,11 +590,12 @@ void RiskCoordinator::_monitorHardGatesWhileHalted(wtp::IUftStraCtx* ctx, const 
         _deps.order_router->cancelAllBySource(ctx, Source::ARBITRAGE);
         _deps.order_router->cancelAllBySource(ctx, Source::RISK_REDUCE);
     }
-    if (_deps.risk_monitor->isCloseoutFlattening() || _deps.risk_monitor->isCloseoutTriggered()) {
-        WTSLogger::warn("[RISK] halt-period IRREVERSIBLE during closeout: forceFlatAll deferred to closeout "
-                        "(avoid cross-source dual-sell)");
+    _pending_force_flat = true;
+    if (closeout_active) {
+        _last_force_flat_attempt_ms = 0;
+        WTSLogger::warn("[RISK] halt-period IRREVERSIBLE during active closeout: forceFlatAll deferred to closeout");
     } else {
-        _liquidator.forceFlatAll(ctx, "HALT-PERIOD MONITOR ESCALATION FORCE FLAT");
+        _drivePersistentForceFlat(ctx, tc, true);
     }
     if (_deps.arb_executor) {
         AsyncArbConfig arbCfg = _deps.arb_executor->getConfig();

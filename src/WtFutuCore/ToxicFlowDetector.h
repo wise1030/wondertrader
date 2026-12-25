@@ -17,6 +17,7 @@
 
 #include <string>
 #include <cstdint>
+#include <atomic>
 #include "FutuConfig.h"
 #include "AlphaTypes.h"
 #include "SelfTradeCalibrator.h"
@@ -42,13 +43,16 @@ struct ToxicityParams
     uint32_t vpin_window;
     double vpin_bucket_size;
     uint32_t vpin_min_warmup_buckets; ///< Warmup gate: skip VPIN scoring until N full buckets
+    /// CORE-06: 默认 true = VPIN/毒性分只观测不硬停 (is_toxic 恒 false，真实分数仍可经 getter/toxic_score 观测)。
+    /// yaml 键 modules.toxicityDetector.vpinShadowOnly 可显式覆盖；须待阈值完成实盘标定后再置 false 启用硬停。
+    bool vpin_shadow_only;
 
     ToxicityParams()
         : adverse_threshold(0.10), alpha_weight(0.3), book_weight(0.3), self_trade_weight(0.4),
           extreme_signal_weight(0.8), extreme_signal_threshold(0.9), vpin_weight(0.5),
           vpin_threshold(0.10) // H2: 统一与 fromVariant 默认一致 (此前构造 0.7 vs fromVariant 0.10, 差 7 倍)
           ,
-          vpin_window(50), vpin_bucket_size(1000), vpin_min_warmup_buckets(5)
+          vpin_window(50), vpin_bucket_size(1000), vpin_min_warmup_buckets(5), vpin_shadow_only(true)
     {}
 
     static ToxicityParams fromVariant(wtp::WTSVariant* v)
@@ -65,6 +69,7 @@ struct ToxicityParams
         p.extreme_signal_weight = FutuConfig::readDouble(v, "extremeSignalWeight", 0.8);
         p.extreme_signal_threshold = FutuConfig::readDouble(v, "extremeSignalThreshold", 0.9);
         p.vpin_weight = FutuConfig::readDouble(v, "vpinWeight", 0.5);
+        p.vpin_shadow_only = FutuConfig::readBool(v, "vpinShadowOnly", true);
 
         // V8-T6: 加载期边界校验 (此前越界值静默生效)
         if (!(p.adverse_threshold > 0 && p.adverse_threshold <= 1)) {
@@ -179,6 +184,18 @@ public:
     /// Quick toxicity score
     double getToxicityScore() const;
 
+    // Shadow / 观测 getter：始终返回真实计算值与超阈统计，不受 vpin_shadow_only 硬停屏蔽影响
+    double getObservedVpin() const
+    {
+        RecursiveSpinGuard _g(_lock);
+        return _predictive.getObservedVpin();
+    }
+    double getObservedToxicScore() const;
+    uint64_t getObservedAboveThresholdCount() const
+    {
+        return _observed_above_threshold_count.load(std::memory_order_relaxed);
+    }
+
     void reset();
 
     //==========================================================================
@@ -195,10 +212,12 @@ private:
     ToxicityParams _params;
     SelfTradeCalibrator* _calibrator = nullptr;
 
-    // 12-06 U2-2: 门面跨线程收编 —— onSelfTradeCalibration (TdSpi) 写
-    // _cache_dirty/_cached_metrics 与 analyze/updateCache (MdSpi) 读写并发,
-    // 原为裸 bool + 非原子 struct (UB)。锁序: 本锁 → RealizedToxicity::_lock
-    // (onSelfTradeCalibration 与 updateCache 均先取本锁再触 realized), 单向无环。
+    // 12-06 U2-2 / B-21 (2026-12-24): 门面跨线程收编 —— PredictiveToxicity 内部无锁,
+    // 故所有触碰 _predictive/_realized/_cached_metrics/_cache_dirty 的门面方法
+    // (updateMarketAlpha/onTrade/onTickVolume/setBucketSize/onSelfTradeCalibration/
+    // setParams/setSelfTradeCalibrator/reset/analyze/各 getter) 均先持本锁再调子对象。
+    // 锁序: 本锁 → RealizedToxicity::_lock (叶子锁, 无回调门面), 单向无环; 本锁可重入,
+    // 因此 analyze() 持锁内调 updateCache() (内部再取本锁) 安全。
     mutable RecursiveSpinLock _lock;
 
     // Sub-components
@@ -208,6 +227,7 @@ private:
     // Cached analysis
     mutable ToxicityMetrics _cached_metrics;
     mutable bool _cache_dirty = true;
+    mutable std::atomic<uint64_t> _observed_above_threshold_count{0};
 
     void updateCache() const;
 };

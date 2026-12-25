@@ -71,9 +71,9 @@ spread_arbitrage:
   # 价差对配置
   # ============================================================
   pairs:
-    - id: "ag0812"
-      leg1: "SHFE.ag.ag2608"        # 近月合约
-      leg2: "SHFE.ag.ag2612"        # 远月合约
+    - id: "ag0206"                  # 占位示例 id: 请按实际活跃合约对修改
+      leg1: "SHFE.ag2702"           # 近月合约 (两段 EXCH.CODE 合法格式示例; 占位合约, 使用前须按当前活跃合约修改)
+      leg2: "SHFE.ag2706"           # 远月合约 (两段 EXCH.CODE 合法格式示例; 占位合约, 使用前须按当前活跃合约修改)
       ratio: 1.0                    # 对冲比率 leg1 (leg1:leg2 = ratio:ratio2)
       ratio2: 1.0                   # A1: 对冲比率 leg2 (默认 1.0)
       leg1Multiplier: 1.0          # 腿1 价格乘子 (1.0 = 日历价差价格差; 跨品种才需改)
@@ -114,7 +114,7 @@ spread_arbitrage:
       exitZThreshold: 0.5           # A9: 补全 (代码读 exitZThreshold)
       stopLossZ: 3.0
       addSafetyRatio: 0.75
-    pairsTrading:
+    pairsTrading: # 预留未接线: 全局 statistical.pairsTrading 块不被 loader 消费, pair 级阈值请配在下方 pairs[] 各项
       entryZThreshold: 2.0
     trendFollowing:
       stopLossPct: 0.02

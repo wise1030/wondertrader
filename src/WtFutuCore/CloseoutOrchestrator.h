@@ -1,24 +1,23 @@
 /*!
  * \file CloseoutOrchestrator.h
- * \brief 收盘平仓编排器 (触发决策 + 执行驱动, 19.34 合并原 CloseoutTrigger)
+ * \brief 收盘平仓编排器 (触发决策 + 执行驱动)
  *
- * 设计目的:
- *   集中管理收盘平仓全链路:
- *     - 触发决策/状态机解释 (原 CloseoutTrigger::process 并入, 19.34:
- *       Trigger 无自身状态(状态权威=FutuRiskMonitor::CloseoutSub), 独立成类
- *       只剩碎片成本; 合并消掉 closeout_triggered 桥接传参)
- *     - 触发(延迟 N tick 撤单后启动执行器)
- *     - CloseoutExecutor 每 tick 驱动与状态同步(executor → RiskMonitor)
- *     - closeout 订单回报跟踪 (on_order)
- *     - session_end 强制收尾 / session_begin 复位
- *
- *   CloseoutExecutor 只负责执行(选价/批量/下单),
- *   FutuRiskMonitor 只负责状态机白名单校验,
- *   本类负责触发决策 + 两者的衔接编排。
+ * CORE-02 / CORE-11c / §6.5:
+ *   - closeout 状态 (RM CloseoutSub) 与 MM phase 解耦: 白盘 COMPLETED 不再每 tick enterCloseout
+ *     永久锁死, 保留独立 _day_closeout_done 防同日白盘重复触发, 到下一有效交易 section
+ *     (夜盘有效交易时段 20:00+ 或次日白盘有效交易时段且非 closeout 窗口, 去 15min 窄窗限制)
+ *     自动 resetCloseout 并给出 consumeSessionResumeReady(); 次日白盘复位同步清 _day_closeout_done
+ *     保证次日 14:55 白盘 closeout 仍可触发;
+ *   - 夜盘 closeout COMPLETED 后保持不报价至次日白盘有效交易 section (不在 23:00/23:30 提前恢复);
+ *   - FAILED 跨 section 善后: 每个新有效交易 section 最多一次 (开盘 grace 后), 残余已平则经专用
+ *     resetCloseoutForNewSection 回 IDLE 并给出 resume_ready, 残余未平则给一次有界重试预算重置。
+ *   - 所有发单由 Executor 内交易时段门与纯平仓约束保护。
  */
 #pragma once
 
-#include "ApplicationDeps.h"  // 19.33: 统一聚合 (成员 _deps 为按值切片)
+#include "ApplicationDeps.h"
+#include "CloseoutExecutor.h"
+#include <atomic>
 #include <string>
 #include <unordered_set>
 #include <memory>
@@ -39,83 +38,114 @@ namespace futu
 class CloseoutExecutor;
 class FutuRiskMonitor;
 class OrderRouter;
-struct TickContext;  // 19.34: processTrigger 参数 (前向声明)
+struct TickContext;
+struct CloseoutSubInfo;
 
 class CloseoutOrchestrator
 {
 public:
-    /// 依赖注入 (init 时设置一次, 所有指针生命周期由策略类保证)
-
-    // 19.33: 依赖统一走 ApplicationDeps 按值切片 (原嵌套 Deps 删除)
     void setDeps(const ApplicationDeps& deps)
     {
         _deps = deps;
         _deps.validate("CloseoutOrchestrator");
-        // 19.34: 触发决策链消费 cfg (checkCloseout 时序/flatten 开关), 契约固化
         if (!_deps.cfg)
             WTSLogger::error("[DEPS] CloseoutOrchestrator: required dep 'cfg' is null");
+        // 幂等补齐 executor 依赖接线 (assembler 已接线时同名指针重复 set 无副作用; 不改其 exec config)
+        if (_deps.executor) {
+            if (_deps.portfolio) _deps.executor->setPortfolio(_deps.portfolio);
+            if (_deps.order_router) _deps.executor->setOrderRouter(_deps.order_router);
+            if (_deps.risk_monitor) _deps.executor->setRiskMonitor(_deps.risk_monitor);
+        }
     }
 
-    //==========================================================================
-    // 触发决策/状态机解释 (19.34 自 CloseoutTrigger 并入, 行为逐行保持)
-    //==========================================================================
-
-    /// Stage 0 触发判断: 返回 true = 本 tick 处于/进入 closeout (调用方跳报价,
-    /// 活跃平仓态下仍跑硬风控)。结果缓存于 _trigger_active 供 onTick 消费。
     bool processTrigger(wtp::IUftStraCtx* ctx, TickContext& tc);
 
-private:
-    /// 触发状态机实现 (持锁; processTrigger 为锁包装 + 触发态缓存)
-    bool processTriggerImpl(wtp::IUftStraCtx* ctx, TickContext& tc);
-
-public:
-    /// 每 tick 驱动: 延迟启动 → executor->run → 状态同步
-    /// (触发态改经 _trigger_active 成员, 19.34 消掉桥接参数)
-    /// 19.35: now_ms 由 on_tick 主入口单一转换后经参数下发 (不再自转换)
     void onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick, uint64_t now_ms);
-
-    /// 2026-12-22 定时器兜底: 行情静默期仍推进 closeout 状态机 (经最小 TickContext 复用
-    /// processTrigger 的首触发/FAILED 重试, executor 快照取 portfolio 缓存盘口)。
-    /// 12-21 实证: 14:58:03 后 INE 静默 → tick 驱动追价中断 → 6 手过夜。
-    /// 仅在 closeout 非 IDLE/COMPLETED 时由上层调度, 本函数内部亦自带早退。
     void onTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms, bool is_trading_session);
-
-    /// 一次性启动 CloseoutExecutor (原 executeCloseoutHedge)
     void executeHedge(wtp::IUftStraCtx* ctx);
 
-    /// on_order 回报中的 closeout 订单跟踪
-    /// @param now_ms epoch 毫秒
     void onOrderEvent(
         wtp::IUftStraCtx* ctx, uint32_t localid, const char* stdCode, bool isCanceled, double leftQty, uint64_t now_ms);
 
-    /// session_end 强制收尾 (非终态 → markCloseoutFailed + 清守卫)
     void finalizeAtSessionEnd(uint64_t now_ms);
-
-    /// session_begin 复位
     void resetSession();
 
+    //==========================================================================
+    // Wave 2 C / S 接线接口 (非虚)
+    //==========================================================================
+
+    /// CORE-02: closeout 跨 section 复位完成且当前允许恢复报价 → 返回 true (单次消费自动清 false)。
+    /// 供 StrategyCoordinator::processTick 在报价前检查并调 _trading_state->exitToQuoting()。
+    bool consumeSessionResumeReady()
+    {
+        return _session_resume_ready.exchange(false, std::memory_order_acq_rel);
+    }
+
+    /// timer 路径主动触发检查 (IDLE 且处于 closeout 窗口时即使无 tick 也可触发); 返回当前是否处于 closeout 窗口。
+    bool checkTimerTrigger(wtp::IUftStraCtx* ctx, bool is_trading_session);
+
+    /// CORE-12c/§6.5: S 在 onEntrust(localid, false) 且属于 CLOSEOUT 源时调用, 记录真实柜台/引擎拒单 (非本方主动撤)。
+    void notifyEntrustFailed(uint32_t localid) { notifyOrderTerminal(localid, true, 0.0); }
+
+    /// S 统一终态通知入口: isReject=true 表示明确拒单 (onEntrust false / 明确拒单); false 为非拒单终态或进度。
+    /// leftQty = 剩余未成交手数。内部同步释放 Executor 本地在途计数。
+    void notifyOrderTerminal(uint32_t localid, bool isReject, double leftQty = 0.0);
+
+    uint64_t getCloseoutEntrustRejectCount() const { return _closeout_entrust_reject_count.load(std::memory_order_relaxed); }
+    bool isDayCloseoutDone() const { return _day_closeout_done; }
+
 private:
-    /// executor 推进公共块 (onTick/onTimer 复用): 快照 bid1/ask1 取 portfolio 缓存,
-    /// tick 可为 nullptr(定时器路径: 量/涨跌停取 0, executor 价格链不依赖)。
+    bool processTriggerImpl(wtp::IUftStraCtx* ctx, TickContext& tc);
+    bool handleCompletedState(wtp::IUftStraCtx* ctx, TickContext& tc);
     void runExecutorBlock(wtp::IUftStraCtx* ctx, const wtp::WTSTickData* tick, uint64_t now_ms);
+    bool hasUnresolvedTargetPosition() const;
+    void checkNonTradingFailedFinalForState(bool is_trading_session);
+    uint32_t resolveTimerHms(wtp::IUftStraCtx* ctx, uint64_t now_ms) const;
+    void resetExecutionTrackingLocked();
+
+    // FAILED 跨 section 善后辅助 (均在 _lock 内调用)
+    static std::string computeTradingSectionKey(uint32_t tdate, uint32_t time_hms, uint32_t& out_min_of_day);
+    /// 返回 true 表示已完成「残余已平 → FAILED 复位 IDLE」善后, 调用方应 return false; false 则继续正常重试路径
+    bool handleFailedCrossSectionCleanup(const TickContext& tc, const std::string& cur_section_key,
+                                         uint32_t cur_min_of_day);
 
     static constexpr uint32_t CLOSEOUT_HEDGE_WAIT_TICKS = 2;
 
-    ApplicationDeps _deps;  // 19.33: 按值切片 (消费点 _deps.xxx 零改动)
+    ApplicationDeps _deps;
 
-    // v7.6 阶段2: 递归自旋锁 — onTick(MdSpi) vs onOrderEvent(TdSpi)/
-    //   finalizeAtSessionEnd/resetSession(RtTicker)
     mutable RecursiveSpinLock _lock;
 
-    bool _closeout_hedge_executed = false;              ///< 本 session closeout 对冲是否已触发
-    /// 19.34: 本 tick 触发态 (processTrigger 写入, onTick 同线程消费, 消桥接参数)
+    bool _closeout_hedge_executed = false;
     bool _trigger_active = false;
-    bool _closeout_hedge_pending = false;               ///< 是否正在等待延迟启动
-    uint32_t _closeout_hedge_wait_ticks = 0;            ///< 已等待 tick 数
-    std::unordered_set<uint32_t> _closeout_pending_ids; ///< closeout 对冲单 ID (兜底, 主识别走 OrderRouter)
-    uint64_t _now_ms = 0; ///< v7.1: replay 时钟 (onTick 注入; mark* 与 RiskMonitor._current_time 同基准, 0=回退墙钟)
-    double _last_bid1_qty = 0; ///< 2026-12-22: 缓存最近真实盘口量, timer 快照复用(禁传0防 SWEEP 升档)
+    bool _closeout_hedge_pending = false;
+    uint32_t _closeout_hedge_wait_ticks = 0;
+    std::unordered_set<uint32_t> _closeout_pending_ids;
+    uint64_t _now_ms = 0; ///< 仅透传/日志, 不作为内部超时退避时钟
+    double _last_bid1_qty = 0;
     double _last_ask1_qty = 0;
+
+    // CORE-02: 跨 section 复位与独立白盘完成标记
+    bool _day_closeout_done = false;
+    uint32_t _day_closeout_done_tdate = 0;
+    std::atomic<bool> _session_resume_ready{false};
+    bool _completed_cancel_sent = false; // COMPLETED 后撤残留报价只执行一次 (非每 tick)
+
+    // FAILED 跨 section 善后去重状态 (受 _lock 保护):
+    // 按「交易日 tdate + D/N」区分白盘/夜盘 section; 同一 section 键在 FAILED 期间最多做一次预算重置/复位。
+    std::string _observed_section_key;
+    uint32_t _observed_section_entry_min = 0;         // 本 section 首次观察到的 minute-of-day (算开盘 grace)
+    uint64_t _observed_section_entry_steady_ms = 0;   // 本 section 首次观察 steady ms (60s grace 备选时钟)
+    bool _failed_episode_active = false;              // 当前 FAILED  episode 已建立 (非 FAILED 时清 false)
+    std::string _failed_origin_section_key;           // 本 FAILED episode 起源 section 键 (新 section != 此键才算跨节)
+    std::string _failed_cleanup_done_key;             // 已做过跨节善后的 section 键 (每节最多一次)
+
+    // §6.5: 交易时段门缓存 (processTrigger tc.is_trading_session / onTimer is_trading_session)
+    bool _last_is_trading_session = true;
+    bool _session_flag_valid = false;
+
+    // §6.5: onEntrust(false) 明确拒单集合与计数 (区分本方主动撤 pending_cancel / DRAIN 撤单)
+    std::unordered_set<uint32_t> _closeout_rejected_ids;
+    std::atomic<uint64_t> _closeout_entrust_reject_count{0};
 };
 
 } // namespace futu

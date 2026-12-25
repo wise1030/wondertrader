@@ -131,16 +131,18 @@ TEST(test_v10_r9, RateLimits_OverLimitBlocksAndRecovers)
     limits.max_trades_per_sec = 20;
     rm.setRateLimits(limits);
 
-    uint64_t t0 = TimeUtils::getLocalTimeNow();
-    rm.setCurrentTime(t0);
+    // P0: 频控滑窗统一使用可注入单调时钟 monotonicNowMs (不随业务 _current_time 冻结/跳变)
+    uint64_t mono = 500000;
+    rm.setMonotonicClockForTest([&]() { return mono; });
+    rm.setCurrentTime(TimeUtils::getLocalTimeNow());
 
     EXPECT_TRUE(rm.checkRateLimits()); // 空窗口放行
 
     rm.recordOrders(60); // 超过 max_orders_per_sec=50
     EXPECT_FALSE(rm.checkRateLimits());
 
-    // 窗口修剪后恢复 (模拟时间前进, 如复牌后 tick 恢复注入)
-    rm.setCurrentTime(t0 + 2000);
+    // 窗口修剪后恢复 (单调时钟前进 2s > 1s 窗口)
+    mono += 2000;
     EXPECT_TRUE(rm.checkRateLimits());
 }
 
@@ -150,13 +152,14 @@ TEST(test_v10_r9, RateLimits_CancelAndTradeWindowsEnforced)
     futu::RiskRateLimits limits;
     rm.setRateLimits(limits); // 默认 50/30/20
 
-    uint64_t t0 = TimeUtils::getLocalTimeNow();
-    rm.setCurrentTime(t0);
+    uint64_t mono = 500000;
+    rm.setMonotonicClockForTest([&]() { return mono; });
+    rm.setCurrentTime(TimeUtils::getLocalTimeNow());
 
     for (uint32_t i = 0; i < 35; ++i)
         rm.recordCancel();
-    EXPECT_FALSE(rm.checkRateLimits()); // cancels 35 > 30
+    EXPECT_FALSE(rm.checkRateLimits()); // cancels 35 >= 30
 
-    rm.setCurrentTime(t0 + 2000);
+    mono += 2000;
     EXPECT_TRUE(rm.checkRateLimits());
 }

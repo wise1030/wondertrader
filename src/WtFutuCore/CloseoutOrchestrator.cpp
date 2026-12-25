@@ -1,69 +1,111 @@
 /*!
  * \file CloseoutOrchestrator.cpp
- * \brief 收盘平仓编排器实现 (自 UftFutuMmStrategy 搬移, 逻辑零修改)
+ * \brief 收盘平仓编排器实现 (CORE-02 / CORE-11c / §6.5 整改)
  */
 #include "CloseoutOrchestrator.h"
-#include "StrategyCoordinator.h"   // 19.34: TickContext / CoordinatorConfig / CloseoutSub
+#include "StrategyCoordinator.h"
 #include "CloseoutExecutor.h"
 #include "FutuRiskMonitor.h"
 #include "FutuPortfolio.h"
 #include "TradingState.h"
 #include "FutuQuoter.h"
 #include "OrderRouter.h"
+#include "OrderIdUtils.h"
+#include "SessionPhaseManager.h"
+#include "FutuTime.h"
 #include "../Includes/IUftStraCtx.h"
 #include "../Includes/WTSDataDef.hpp"
 #include "../Share/TimeUtils.hpp"
+#include "../Share/fmtlib.h"
 #include "../WTSTools/WTSLogger.h"
+#include <cmath>
 
 namespace futu
 {
 
-
-//==============================================================================
-// 19.34: 触发决策/状态机解释 — 自 CloseoutTrigger 并入 (CloseoutTrigger.cpp 全文,
-// 行为逐行保持; _deps 字段名一致 [同为 ApplicationDeps 成员], 仅类名/日志前缀不变)
-//==============================================================================
 bool CloseoutOrchestrator::processTrigger(wtp::IUftStraCtx* ctx, TickContext& tc)
 {
     bool active;
     {
-        // 与 onTick 同一把递归锁: processTrigger(MdSpi Stage0) vs onOrderEvent(TdSpi)
         RecursiveSpinGuard _g(_lock);
         active = processTriggerImpl(ctx, tc);
     }
-    _trigger_active = active;  // Md 线程单写单读 (Stage0 → onTick 同线程顺序)
+    _trigger_active = active;
     return active;
 }
 
 bool CloseoutOrchestrator::processTriggerImpl(wtp::IUftStraCtx* ctx, TickContext& tc)
 {
-    if (!_deps.risk_monitor) {
+    if (!_deps.risk_monitor)
         return false;
-    }
 
-    // 至少有一个触发点启用才继续
-    if (_deps.cfg->closeout_minutes_before <= 0 && (_deps.cfg->night_close_time == 0 || _deps.cfg->night_minutes_before <= 0)) {
+    _last_is_trading_session = tc.is_trading_session;
+    _session_flag_valid = true;
+
+    if (!_deps.cfg)
         return false;
-    }
 
     CloseoutSub state = _deps.risk_monitor->getCloseoutSub();
     uint32_t closeTime = _deps.cfg->close_time;
+    uint32_t tdate = (ctx ? ctx->stra_get_date() : 0);
+    if (tdate == 0)
+        tdate = tc.date;
+
+    // 跨交易日清理白盘完成标记 (tdate 由引擎交易日给出)
+    if (_day_closeout_done && tdate > 0 && _day_closeout_done_tdate > 0 && tdate != _day_closeout_done_tdate &&
+        SessionPhaseManager::isDaySessionStartWindow(tc.time_hms)) {
+        _day_closeout_done = false;
+        _day_closeout_done_tdate = 0;
+    }
+
+    // 连续跟踪有效交易 section 键 (白盘 tdate@D: 06:00-17:59, 夜盘 tdate@N: 20:00-05:59), 供 FAILED 跨节识别
+    uint32_t cur_min_of_day = 0;
+    const std::string cur_section_key = computeTradingSectionKey(tdate, tc.time_hms, cur_min_of_day);
+    if (!cur_section_key.empty()) {
+        if (cur_section_key != _observed_section_key) {
+            _observed_section_key = cur_section_key;
+            _observed_section_entry_min = cur_min_of_day;
+            _observed_section_entry_steady_ms = steadyNowMs();
+        }
+        if (state != CloseoutSub::FAILED) {
+            _failed_episode_active = false;
+            _failed_origin_section_key.clear();
+            _failed_cleanup_done_key.clear();
+        }
+    }
 
     switch (state) {
     case CloseoutSub::IDLE: {
-        bool triggered = _deps.risk_monitor->checkCloseout(tc.time_hms, closeTime);
+        if (_deps.cfg->closeout_minutes_before <= 0 &&
+            (_deps.cfg->night_close_time == 0 || _deps.cfg->night_minutes_before <= 0))
+            return false;
+
+        // _day_closeout_done 独立防同一白盘窗口重触发 (与 RM 状态复位解耦)
+        const bool suppress_day_retrigger = _day_closeout_done &&
+            SessionPhaseManager::inDayCloseoutWindow(tc.time_hms, closeTime, _deps.cfg->closeout_minutes_before);
+        bool triggered = false;
+        if (!suppress_day_retrigger)
+            triggered = _deps.risk_monitor->checkCloseout(tc.time_hms, closeTime);
+
         if (triggered) {
             if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
-            if (_deps.flush_bilateral_stats) {
+            if (_deps.flush_bilateral_stats && ctx) {
                 uint32_t cur_hhmm = (tc.time_hms >= 10000) ? tc.time_hms / 100 : tc.time_hms;
                 uint32_t secs = ctx->stra_get_secs() / 1000;
                 _deps.flush_bilateral_stats(ctx, cur_hhmm, secs);
             }
 
+            _closeout_hedge_executed = false;
+            _closeout_hedge_pending = false;
+            _closeout_hedge_wait_ticks = 0;
+            _completed_cancel_sent = false;
+            if (_deps.executor)
+                _deps.executor->reset();
+
             if (_deps.cfg->closeout_flatten_position && _deps.portfolio) {
-                _deps.risk_monitor->markCloseoutDraining(tc.timestamp);
+                _deps.risk_monitor->markCloseoutDraining(0);
             } else {
-                _deps.risk_monitor->markCloseoutCompleted(tc.timestamp);
+                _deps.risk_monitor->markCloseoutCompleted(0);
             }
             return true;
         }
@@ -71,17 +113,33 @@ bool CloseoutOrchestrator::processTriggerImpl(wtp::IUftStraCtx* ctx, TickContext
     }
 
     case CloseoutSub::FAILED: {
-        uint64_t now_ms = tc.timestamp;
-        // 非交易时段不 retry: 收盘/休市期间发出的减仓单必被柜台拒绝,
-        // 空耗 retry 配额 (2026-08-17: 15:00 收盘后 15:16 仍在无效 retry)
-        if (!tc.is_trading_session)
-            return true;
-        if (_deps.risk_monitor->checkCloseoutRetry(now_ms)) {
-            if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
-            if (_deps.portfolio) {
-                _deps.risk_monitor->markCloseoutDraining(now_ms);
+        if (!tc.is_trading_session) {
+            // 若首次观察到 FAILED 已处于非交易时段, 标记归属键为非交易边界 → 之后进入的任何有效交易节均属跨节
+            if (!_failed_episode_active) {
+                _failed_episode_active = true;
+                _failed_origin_section_key = "__NON_TRADING_BOUNDARY__";
+                _failed_cleanup_done_key.clear();
             }
+            // 非交易时段不 retry (不空耗预算); 残仓未平或预算已尽时发一次带 sid 的 FAILED_FINAL
+            checkNonTradingFailedFinalForState(false);
+            return true;
         }
+        // 跨 section 善后 (每节最多一次, 开盘 grace 后): 残余已平 → IDLE 本拍恢复流程; 残余未平 → 一次有界重试预算
+        if (!cur_section_key.empty() &&
+            handleFailedCrossSectionCleanup(tc, cur_section_key, cur_min_of_day)) {
+            return false;
+        }
+        if (_deps.risk_monitor->checkCloseoutRetry(tc.timestamp)) {
+            if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
+            if (_deps.executor)
+                _deps.executor->reset();
+            _closeout_hedge_executed = false;
+            _closeout_hedge_pending = false;
+            _closeout_hedge_wait_ticks = 0;
+            if (_deps.portfolio)
+                _deps.risk_monitor->markCloseoutDraining(0); // RETRYING→DRAINING 合法
+        }
+        // 交易时段内未到期不 retry; 预算耗尽由 checkCloseoutRetry 内置 max_retry_reported + 单次 FAILED_FINAL
         return true;
     }
 
@@ -92,71 +150,233 @@ bool CloseoutOrchestrator::processTriggerImpl(wtp::IUftStraCtx* ctx, TickContext
     case CloseoutSub::RETRYING:
         return true;
 
-    case CloseoutSub::COMPLETED: {
-        //======================================================================
-        // 区分夜盘/白盘 closeout 完成
-        //
-        // 夜盘平仓完成后，立即重置状态+恢复做市。
-        // 白盘 closeout 完成后，不再重置（终态，直到日内交易结束）。
-        //
-        // 旧逻辑: 等 currentHour>=6 才 reset → 凌晨完成时 hour=0 不满足
-        //         → 整个白盘都不做市！
-        // 新逻辑: 夜盘 closeout 完成立即 reset + resume，白盘 closeout
-        //         在 minutes_before=15 时才重新触发 (14:45)，期间正常做市。
-        //======================================================================
-        const auto& closeoutInfo = _deps.risk_monitor->getCloseoutSubInfo();
-
-        if (_deps.cfg->night_close_time > 0 && closeoutInfo.is_night_closeout) {
-            // 夜盘 closeout 完成 → 立即 reset，让白盘可以正常做市
-            _deps.risk_monitor->resetCloseout();
-            // Bug C: 不调 exitToQuoting - phase 保持 CLOSEOUT, 报价暂停, 等夜盘收盘恢复.
-            // (旧代码此处 exitToQuoting -> 收盘前 90s 报价器恢复重建仓, 把 anchor 对冲打掉.
-            //  on_session_begin 仅进程启动触发, 常驻系统日盘开盘无 session_begin, 故恢复点
-            //  放 processTick 夜盘收盘检测, 见 MM pipeline 前)
-            WTSLogger::info("[CLOSEOUT] Night session closeout completed, holding quoting paused until night close {}",
-                            _deps.cfg->night_close_time);
-            // 重新检查白盘 closeout (09:00 不会触发，14:45 才触发)
-            bool triggered = _deps.risk_monitor->checkCloseout(tc.time_hms, closeTime);
-            if (triggered) {
-                if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
-                if (_deps.cfg->closeout_flatten_position && _deps.portfolio) {
-                    _deps.risk_monitor->markCloseoutDraining(tc.timestamp);
-                } else {
-                    _deps.risk_monitor->markCloseoutCompleted(tc.timestamp);
-                }
-                return true;
-            }
-            return false;
-        }
-
-        // 白盘 closeout 完成 → 终态，不做市直到日内交易结束
-        // 只在首次进入 COMPLETED 时打日志+halt，避免每 tick 循环
-        if (_deps.trading_state) {
-            _deps.trading_state->enterCloseout();
-        }
-        if (_deps.cancel_all_quotes) _deps.cancel_all_quotes(ctx);
-        return true;
-    }
+    case CloseoutSub::COMPLETED:
+        return handleCompletedState(ctx, tc);
 
     default:
         return false;
     }
 }
 
+std::string CloseoutOrchestrator::computeTradingSectionKey(uint32_t tdate, uint32_t time_hms,
+                                                           uint32_t& out_min_of_day)
+{
+    uint32_t hour = 0, min = 0;
+    if (!SessionPhaseManager::parseHhmm(time_hms, hour, min)) {
+        out_min_of_day = 0;
+        return "";
+    }
+    out_min_of_day = hour * 60 + min;
+    const uint32_t hm = hour * 100 + min;
+    if (hour >= 6 && hm < 1800)
+        return std::to_string(tdate) + "@D"; // 白盘 (06:00-17:59, 由 is_trading_session 门控制实际交易)
+    if (hour >= 20 || hour < 6)
+        return std::to_string(tdate) + "@N"; // 夜盘 (20:00-05:59, tdate 在同一交易夜内跨零点不变)
+    return ""; // 傍晚 18:00-19:59 非节时段不改写当前 section 归属
+}
+
+bool CloseoutOrchestrator::handleFailedCrossSectionCleanup(const TickContext& tc,
+                                                           const std::string& cur_section_key,
+                                                           uint32_t cur_min_of_day)
+{
+    if (!_deps.risk_monitor || !_deps.portfolio || cur_section_key.empty())
+        return false;
+
+    if (!_failed_episode_active) {
+        // 首次观察到本 FAILED episode: 起源节 = 当前节, 只有跨入不同 section 键才触发跨节善后
+        _failed_episode_active = true;
+        _failed_origin_section_key = cur_section_key;
+        _failed_cleanup_done_key.clear();
+    }
+
+    if (_failed_origin_section_key == cur_section_key || _failed_cleanup_done_key == cur_section_key)
+        return false; // 仍在失败发生所在节, 或本新节已做过一次善后 → 绝不重复重置预算 (杜绝无限重试)
+
+    // 开盘 grace: 新节首次观察需至少跨过 1 分钟 (或 steady 已走满 60s), 避开刚开盘撮合未稳首拍
+    const uint32_t mins_in_section = (cur_min_of_day + 1440U - _observed_section_entry_min) % 1440U;
+    const uint64_t now_steady = steadyNowMs();
+    const bool steady_grace_ok =
+        (now_steady >= _observed_section_entry_steady_ms &&
+         now_steady - _observed_section_entry_steady_ms >= 60000ULL);
+    if (!((mins_in_section >= 1 && mins_in_section < 720) || steady_grace_ok))
+        return false;
+
+    // 先登记本节已善后 (严格每节最多一次), 再执行具体分支
+    _failed_cleanup_done_key = cur_section_key;
+
+    double residual_abs = 0.0;
+    for (const auto& c : _deps.portfolio->getAllContractsSnapshot())
+        residual_abs += std::abs(c.position - c.target_position);
+
+    if (residual_abs < 1.0) {
+        if (_deps.risk_monitor->resetCloseoutForNewSection()) {
+            resetExecutionTrackingLocked();
+            if (_deps.executor)
+                _deps.executor->reset();
+            _completed_cancel_sent = false;
+            const bool can_resume = !_deps.risk_monitor->isTradingHalted();
+            if (can_resume)
+                _session_resume_ready.store(true, std::memory_order_release); // 交 coordinator 消费 exitToQuoting
+            WTSLogger::warn("[CLOSEOUT] sid={} FAILED cross-section cleanup: residual={:.2f} flat -> reset IDLE "
+                            "at new section key={} (time_hms={}, resume_ready={})",
+                            _deps.strategy_id ? _deps.strategy_id : "", residual_abs, cur_section_key,
+                            tc.time_hms, can_resume ? 1 : 0);
+            return true;
+        }
+        return false;
+    }
+
+    if (_deps.risk_monitor->resetCloseoutRetryBudgetForSection()) {
+        WTSLogger::warn("[CLOSEOUT] sid={} FAILED cross-section cleanup: residual={:.1f}>=1 -> reset retry budget "
+                        "once at new section key={} (time_hms={}); MM stays paused until closeout COMPLETED",
+                        _deps.strategy_id ? _deps.strategy_id : "", residual_abs, cur_section_key, tc.time_hms);
+    }
+    return false;
+}
+
+bool CloseoutOrchestrator::handleCompletedState(wtp::IUftStraCtx* ctx, TickContext& tc)
+{
+    const auto info = _deps.risk_monitor->getCloseoutSubInfo();
+    uint32_t tdate = (ctx ? ctx->stra_get_date() : 0);
+    if (tdate == 0)
+        tdate = tc.date;
+
+    const bool halted = _deps.risk_monitor->isTradingHalted();
+    const bool allow_resume_now = !halted;
+
+    uint32_t hour = 0, min = 0;
+    const bool time_ok = SessionPhaseManager::parseHhmm(tc.time_hms, hour, min);
+    const uint32_t hm = time_ok ? (hour * 100 + min) : 0;
+    const uint32_t closeTime = _deps.cfg->close_time;
+
+    // 有效白盘 section: 白盘时段 (06:00-17:59, hour>=6 排除凌晨夜盘尾段) + 交易 section 内 + 不在白盘 closeout 窗口
+    const bool in_valid_day_section =
+        time_ok && hour >= 6 && hm < 1800 && tc.is_trading_session &&
+        !SessionPhaseManager::inDayCloseoutWindow(tc.time_hms, closeTime, _deps.cfg->closeout_minutes_before);
+
+    if (info.is_night_closeout) {
+        // 夜盘 closeout COMPLETED: 保持不报价直到次日「有效白盘交易 section」
+        // (绝不在当夜 22:58/23:00/23:30 提前恢复; 去 09:00-09:14 窄窗限制, halt 跨到 09:20 解除也能复位)。
+        if (in_valid_day_section && allow_resume_now) {
+            _deps.risk_monitor->resetCloseout(false); // COMPLETED→IDLE 合法
+            resetExecutionTrackingLocked();
+            if (_deps.executor)
+                _deps.executor->reset();
+            _day_closeout_done = false;
+            _day_closeout_done_tdate = 0;
+            _completed_cancel_sent = false;
+            _session_resume_ready.store(true, std::memory_order_release);
+            if (_deps.trading_state)
+                _deps.trading_state->exitToQuoting();
+            WTSLogger::info("[CLOSEOUT] sid={} night closeout reset at next valid day section ({}), resume ready",
+                            _deps.strategy_id ? _deps.strategy_id : "", tc.time_hms);
+            return false;
+        }
+
+        if (!_completed_cancel_sent) {
+            if (_deps.cancel_all_quotes)
+                _deps.cancel_all_quotes(ctx);
+            _completed_cancel_sent = true;
+        }
+        return true; // 继续让上层跳报价 (不依赖每 tick enterCloseout 死锁 phase)
+    }
+
+    // 白盘 closeout COMPLETED: 只置独立 day_closeout_done 防当日白盘重触发, 不再每 tick enterCloseout
+    _day_closeout_done = true;
+    if (tdate > 0)
+        _day_closeout_done_tdate = tdate;
+
+    // 下一有效交易 section (去 21:00-21:14 / 09:00-09:14 窄窗限制, 并严格排除 closeout 窗口防止 14:55+ 自复位):
+    // 夜盘: night_close_time>0 且 hm>=20:00 且在交易 section 内且不在夜盘 closeout 窗口;
+    // 白盘: in_valid_day_section (覆盖无夜盘品种次日 09:20 才来 tick 或 halt 跨到 09:20 才解除的场景)。
+    const bool in_valid_night_section =
+        time_ok && _deps.cfg->night_close_time > 0 && hm >= 2000 && tc.is_trading_session &&
+        !SessionPhaseManager::inNightCloseoutWindow(tc.time_hms, _deps.cfg->night_close_time,
+                                                   _deps.cfg->night_minutes_before);
+
+    if ((in_valid_night_section || in_valid_day_section) && allow_resume_now) {
+        _deps.risk_monitor->resetCloseout(false); // 同步清 night_closeout_done=false 与 _quoting_paused
+        resetExecutionTrackingLocked();
+        if (_deps.executor)
+            _deps.executor->reset();
+        if (in_valid_day_section) {
+            // 进入新的白盘交易日 section: 必须清 _day_closeout_done, 否则 suppress_day_retrigger 只看
+            // inDayCloseoutWindow 会导致今天 14:55-15:00 白盘 closeout 被昨日标记永久拦截!
+            const bool had_day_flag = _day_closeout_done;
+            _day_closeout_done = false;
+            _day_closeout_done_tdate = 0;
+            WTSLogger::info("[CLOSEOUT] sid={} cleared day_closeout_done={} for new white-day section ({})",
+                            _deps.strategy_id ? _deps.strategy_id : "", had_day_flag ? 1 : 0, tc.time_hms);
+        }
+        // 夜间复位则保留 _day_closeout_done=true (防同一日白盘窗口回跳重触发), 今晚 22:55 夜盘窗仍可触发。
+        _completed_cancel_sent = false;
+        _session_resume_ready.store(true, std::memory_order_release);
+        if (_deps.trading_state)
+            _deps.trading_state->exitToQuoting();
+        WTSLogger::info("[CLOSEOUT] sid={} day closeout reset at next valid trading section ({}), resume ready "
+                        "(day_closeout_done={})",
+                        _deps.strategy_id ? _deps.strategy_id : "", tc.time_hms,
+                        _day_closeout_done ? 1 : 0);
+        return false;
+    }
+
+    if (!_completed_cancel_sent) {
+        if (_deps.cancel_all_quotes)
+            _deps.cancel_all_quotes(ctx);
+        _completed_cancel_sent = true;
+    }
+    return true; // 收盘前剩余时间仍不报价, 但不锁死跨 section reset
+}
+
+void CloseoutOrchestrator::resetExecutionTrackingLocked()
+{
+    _closeout_hedge_executed = false;
+    _closeout_hedge_pending = false;
+    _closeout_hedge_wait_ticks = 0;
+    _trigger_active = false;
+    _closeout_pending_ids.clear();
+    _closeout_rejected_ids.clear();
+}
+
+uint32_t CloseoutOrchestrator::resolveTimerHms(wtp::IUftStraCtx* ctx, uint64_t now_ms) const
+{
+    // now_ms 为 Unix epoch ms (~1.79e12) 表示实盘 timer 线程 → 用本地墙钟 HHMM, 防无 tick 时 ctx->stra_get_time 冻结在 14:58
+    if (now_ms > 100000000000ULL)
+        return wallHhmmNow();
+    if (ctx && ctx->stra_get_time() > 0)
+        return ctx->stra_get_time();
+    return wallHhmmNow();
+}
+
+bool CloseoutOrchestrator::checkTimerTrigger(wtp::IUftStraCtx* ctx, bool is_trading_session)
+{
+    RecursiveSpinGuard _g(_lock);
+    TickContext tc{};
+    if (_deps.anchor_code)
+        tc.code = *_deps.anchor_code;
+    tc.time_hms = resolveTimerHms(ctx, wallNowMs());
+    tc.timestamp = wallNowMs();
+    tc.date = ctx ? ctx->stra_get_date() : 0;
+    tc.is_trading_session = is_trading_session;
+    const bool active = processTriggerImpl(ctx, tc);
+    _trigger_active = active;
+    return active;
+}
+
 void CloseoutOrchestrator::onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick, uint64_t now_ms)
 {
     RecursiveSpinGuard _g(_lock);
-    // 19.34: 触发态经 _trigger_active 成员 (processTrigger 同线程先写), 消桥接参数
-    const bool closeout_triggered = _trigger_active;
-    // v7.1: replay 时钟注入 (mark* 与 RiskMonitor._current_time 同为 replay 基准)
-    {
-        _now_ms = now_ms;  // 19.35: 经参数下发, 不再重复转换
-    }
+    if (!_deps.risk_monitor)
+        return;
 
-    // === Closeout hedge trigger ===
-    if (closeout_triggered && _deps.flatten_position && _deps.risk_monitor->isCloseoutFlattening() &&
+    const bool closeout_triggered = _trigger_active;
+    _now_ms = now_ms;
+
+    const bool flatten_cfg = (_deps.cfg && _deps.cfg->closeout_flatten_position) || _deps.flatten_position;
+    if (closeout_triggered && flatten_cfg && _deps.risk_monitor->isCloseoutActivelyFlattening() &&
         !_closeout_hedge_executed) {
-        _deps.trading_state->enterCloseout();
+        if (_deps.trading_state && _deps.trading_state->phase != MmPhase::CLOSEOUT)
+            _deps.trading_state->enterCloseout();
         if (_deps.quoters) {
             for (auto& [code, quoter] : *_deps.quoters) {
                 if (quoter)
@@ -166,37 +386,28 @@ void CloseoutOrchestrator::onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick,
         _closeout_hedge_pending = true;
         _closeout_hedge_wait_ticks = 0;
         _closeout_hedge_executed = true;
-        WTSLogger::warn("UftFutuMmStrategy[{}] CLOSEOUT: halted + cancelAll, hedge deferred {} ticks",
-                        _deps.strategy_id,
-                        CLOSEOUT_HEDGE_WAIT_TICKS);
+        WTSLogger::warn("UftFutuMmStrategy[{}] CLOSEOUT: halted + cancelAll, flatten deferred {} ticks (mode={})",
+                        _deps.strategy_id, CLOSEOUT_HEDGE_WAIT_TICKS,
+                        (_deps.executor && _deps.executor->getConfig().hedge_delta_only) ? "hedge_delta" : "per_contract");
     }
 
-    // Deferred CloseoutExecutor start
     if (_closeout_hedge_pending) {
         _closeout_hedge_wait_ticks++;
         if (_closeout_hedge_wait_ticks >= CLOSEOUT_HEDGE_WAIT_TICKS) {
             WTSLogger::warn("UftFutuMmStrategy[{}] CLOSEOUT: starting CloseoutExecutor after {} ticks",
-                            _deps.strategy_id,
-                            _closeout_hedge_wait_ticks);
+                            _deps.strategy_id, _closeout_hedge_wait_ticks);
             executeHedge(ctx);
             _closeout_hedge_pending = false;
             _closeout_hedge_wait_ticks = 0;
         }
     }
 
-    // Run CloseoutExecutor every tick if active
     if (_deps.executor && _deps.executor->isActive()) {
-        // 12-06 U3.2: 删除 IRREVERSIBLE halt 中止分支 —— "任一时刻有且只有一个
-        // 平仓执行者": closeout 活跃期 closeout 是唯一执行者, halt 不阻断风险收敛
-        // 动作 (RiskCoordinator HALT 路径同步保留 closeout 在途单 + forceFlat 让位,
-        // 原 T2 "HALT 撤单 → inflight=0 → 重发" 互斥链与 defer×阻断死锁一并消除;
-        // 周五夜 00:58 实证: 持仓未平挂死至重启)。executor 发单仍逐单过 preCheck
-        // (价格/时段/频控); 完成失败仍走 FAILED→FAILED_FINAL(U2-3)/retry 链。
-        // REVERSIBLE halt 豁免语义 (v7.9) 不变。
+        // closeout 活跃期 executor 是唯一平仓执行者, 不被 halt 打断;
+        // Executor 内部交易时段门保证非交易时段不发新平仓单。
         runExecutorBlock(ctx, tick, now_ms);
     }
 
-    // Reset hedge flags on terminal/transient closeout states
     auto cs = _deps.risk_monitor->getCloseoutSub();
     if (cs == CloseoutSub::IDLE || cs == CloseoutSub::FAILED || cs == CloseoutSub::RETRYING) {
         _closeout_hedge_executed = false;
@@ -205,148 +416,192 @@ void CloseoutOrchestrator::onTick(wtp::IUftStraCtx* ctx, wtp::WTSTickData* tick,
         if (_deps.executor && !_deps.executor->isCompleted())
             _deps.executor->reset();
     }
+
+    // 非交易时段 FAILED 残仓终态告警兜底 (即使 tick 路径未经过 processTrigger FAILED 分支)
+    if (cs == CloseoutSub::FAILED && _session_flag_valid && !_last_is_trading_session)
+        checkNonTradingFailedFinalForState(false);
 }
 
 void CloseoutOrchestrator::runExecutorBlock(wtp::IUftStraCtx* ctx, const wtp::WTSTickData* tick, uint64_t now_ms)
 {
-    ContractState anchor_buf;
-    const ContractState* anchorState =
-        _deps.portfolio->getContractSnapshot(*_deps.anchor_code, anchor_buf) ? &anchor_buf : nullptr;
+    if (!_deps.executor || !_deps.portfolio || !_deps.risk_monitor)
+        return;
+
     MarketSnapshot snap;
-    snap.bid1 = anchorState ? anchorState->bid1 : 0;
-    snap.ask1 = anchorState ? anchorState->ask1 : 0;
-    // 盘口量: tick 路径取实时值并缓存; timer 路径用最近缓存值(绝不传0触发 calcBatchQty 升档SWEEP)
-    if (tick) {
+    ContractState anchor_buf;
+    const ContractState* anchorState = nullptr;
+    if (_deps.anchor_code)
+        anchorState = _deps.portfolio->getContractSnapshot(*_deps.anchor_code, anchor_buf) ? &anchor_buf : nullptr;
+    if (!anchorState) {
+        // 默认逐合约真平不强依赖 anchor; anchor 缺失时用首个合约构造展示快照
+        auto all = _deps.portfolio->getAllContractsSnapshot();
+        if (!all.empty()) {
+            anchor_buf = all.front();
+            anchorState = &anchor_buf;
+        }
+    }
+    if (anchorState) {
+        snap.bid1 = anchorState->bid1;
+        snap.ask1 = anchorState->ask1;
+        snap.last_price = anchorState->last_price;
+        snap.mid_price = (snap.bid1 > 0 && snap.ask1 > 0 && snap.bid1 <= snap.ask1) ? (snap.bid1 + snap.ask1) * 0.5 : 0.0;
+        snap.price_tick = anchorState->tick_size;
+    }
+
+    const bool tick_is_anchor = (tick && _deps.anchor_code &&
+                                 std::string(tick->code()) == *_deps.anchor_code);
+    if (tick_is_anchor) {
         _last_bid1_qty = tick->bidqty(0);
         _last_ask1_qty = tick->askqty(0);
     }
-    snap.bid1_qty = tick ? tick->bidqty(0) : _last_bid1_qty;
-    snap.ask1_qty = tick ? tick->askqty(0) : _last_ask1_qty;
-    snap.price_tick = anchorState ? anchorState->tick_size : 0;
-    snap.upper_limit = tick ? tick->upperlimit() : 0;
-    snap.lower_limit = tick ? tick->lowerlimit() : 0;
-    // 时间戳域统一: tick 路径与 timer 路径均使用"当日毫秒"(0~86399999, 自午夜起)。
-    // 原 timer 分支曾传 epoch 毫秒(~1.77e12)与 tick 当日毫秒混用, 导致 _settle_quiet_since /
-    // _prev_round_ts 落入未来、静止门禁卡死(自审 Bug A 实证修复)。
-    uint32_t at = 0;
-    if (tick) {
-        at = tick->actiontime();
-    } else {
-        uint32_t d = 0;
-        TimeUtils::getDateTime(d, at);
+    snap.bid1_qty = tick_is_anchor ? tick->bidqty(0) : _last_bid1_qty;
+    snap.ask1_qty = tick_is_anchor ? tick->askqty(0) : _last_ask1_qty;
+    if (tick_is_anchor) {
+        snap.upper_limit = tick->upperlimit();
+        snap.lower_limit = tick->lowerlimit();
     }
-    uint32_t hh = at / 10000000;
-    uint32_t mm = (at / 100000) % 100;
-    uint32_t ss = (at / 1000) % 100;
-    uint32_t mmm = at % 1000;
-    snap.timestamp_ms = static_cast<uint64_t>(hh) * 3600000ULL + static_cast<uint64_t>(mm) * 60000ULL +
-                        static_cast<uint64_t>(ss) * 1000ULL + mmm;
+
+    // §6.5 交易时段门: 优先 processTrigger/onTimer 传入的同源 is_trading_session; 未注入时按 tick/ctx 时间兜底
+    bool sess_ok = true;
+    if (_session_flag_valid) {
+        sess_ok = _last_is_trading_session;
+    } else if (tick && tick->actiontime() > 0) {
+        sess_ok = SessionPhaseManager::isInContinuousTradingWindow(tick->actiontime());
+    } else if (ctx && ctx->stra_get_time() > 0) {
+        sess_ok = SessionPhaseManager::isInContinuousTradingWindow(ctx->stra_get_time());
+    }
+    snap.is_trading_session = sess_ok;
+
+    // CORE-11c: snap.timestamp_ms 在 tick 与 timer 分支统一为「当日线性 ms-of-day (0~86399999)」;
+    // 仅为快照展示字段, Executor 内部 drain/settle/elapsed/inflight 超时一律使用 steadyNowMs() 单调时钟,
+    // 绝不与 Unix epoch 或伪 epoch 相减。
+    if (tick && tick->actiontime() > 0) {
+        snap.timestamp_ms = linearMsOfDay(tick->actiontime());
+    } else {
+        uint32_t d = 0, at = 0;
+        TimeUtils::getDateTime(d, at);
+        snap.timestamp_ms = linearMsOfDay(at);
+    }
+
     _deps.executor->run(ctx, snap);
 
+    const CloseoutSub rm_state = _deps.risk_monitor->getCloseoutSub();
     if (_deps.executor->isCompleted()) {
-        if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::COMPLETED) {
-            _deps.risk_monitor->markCloseoutCompleted(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
-        }
+        if (rm_state != CloseoutSub::COMPLETED && rm_state != CloseoutSub::IDLE)
+            _deps.risk_monitor->markCloseoutCompleted(0);
     } else if (_deps.executor->isFailed()) {
-        _deps.risk_monitor->markCloseoutFailed(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
+        if (rm_state != CloseoutSub::FAILED)
+            _deps.risk_monitor->markCloseoutFailed(0);
     }
+
+    if (!sess_ok && _deps.risk_monitor->getCloseoutSub() == CloseoutSub::FAILED)
+        checkNonTradingFailedFinalForState(false);
+    (void)now_ms;
 }
 
 void CloseoutOrchestrator::onTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms, bool is_trading_session)
 {
     RecursiveSpinGuard _g(_lock);
-    const auto cs0 = _deps.risk_monitor->getCloseoutSub();
-    if (cs0 == CloseoutSub::IDLE || cs0 == CloseoutSub::COMPLETED)
-        return;
-    // 时段硬门(修复 Bug C): 休市/收盘后不进入 executor 发单, 避免向闭市市场发平仓单
-    if (!is_trading_session)
+    if (!_deps.risk_monitor)
         return;
 
-    // 2026-12-22 定时器兜底: 行情静默期(无 tick)仍推进 closeout ——
-    //   ①最小 TickContext 复用 processTrigger: FAILED→checkCloseoutRetry(retry 链不中断),
-    //     触发判定(time_hms 用 ctx 交易所时间, 与 tick 路径同基准);
-    //   ②随后走与 onTick 完全相同的 hedge 延迟启动 + executor 追价 + 复位链
-    //     (tick=nullptr: executor 快照取 portfolio 缓存盘口, 量/涨跌停取 0)。
-    // is_trading_session 由上层 isOrderSubmissionAllowed 真实计算(与 tick 路径同源):
-    // 收盘/休市期间 FAILED 分支不重试, 不空耗 retry 配额。
+    _last_is_trading_session = is_trading_session;
+    _session_flag_valid = true;
+
+    // timer 兜底: IDLE 也允许按窗口首触发 (解决 14:58 单 tick 后断供整天不触发); FAILED 非交易时段
+    // 在 processTriggerImpl 内触发 FAILED_FINAL 一次; COMPLETED 跨 section 复位也可在无 tick 时发生。
     TickContext tc{};
     if (_deps.anchor_code)
         tc.code = *_deps.anchor_code;
-    tc.time_hms = ctx->stra_get_time();
+    tc.time_hms = resolveTimerHms(ctx, now_ms);
     tc.timestamp = now_ms;
-    tc.date = ctx->stra_get_date();
+    tc.date = ctx ? ctx->stra_get_date() : 0;
     tc.is_trading_session = is_trading_session;
-    processTrigger(ctx, tc); // 递归自旋锁内重入安全
+    _trigger_active = processTriggerImpl(ctx, tc);
+
+    // 即使非交易时段也调 onTick: 在途跟踪/超时释放在内部继续, 发单由 snap.is_trading_session=false 严格拦截
     onTick(ctx, nullptr, now_ms);
 }
 
 void CloseoutOrchestrator::executeHedge(wtp::IUftStraCtx* ctx)
 {
     RecursiveSpinGuard _g(_lock);
-    //============================================================
-    // CloseoutExecutor 启动入口
-    // 实际执行逻辑在 CloseoutExecutor::run() 中，由 onTick 每 tick 调用。
-    // 本函数只负责一次性的 start()：计算 close_time_ms，启动执行器。
-    //============================================================
-
     if (!_deps.executor) {
         WTSLogger::error("UftFutuMmStrategy[{}] CloseoutExecutor is null!", _deps.strategy_id);
         return;
     }
-
-    // 已经在运行（retry 重入场景），不重复 start
-    if (!_deps.executor->isIdle())
+    if (!_deps.executor->isIdle() || !_deps.portfolio || !_deps.risk_monitor)
         return;
 
-    // P1-2: closeout 决策前从策略引擎同步持仓
-    for (const auto& c : _deps.portfolio->getAllContractsSnapshot()) {
-        double actual = ctx->stra_get_local_position(c.code.c_str());
-        if (std::abs(c.position - actual) > 0.01) {
-            WTSLogger::info("UftFutuMmStrategy[{}] Portfolio sync before closeout: {} {:.0f}->{:.0f}",
-                            _deps.strategy_id,
-                            c.code,
-                            c.position,
-                            actual);
-            _deps.portfolio->onPositionUpdate(c.code.c_str(), actual);
+    // P1-2: closeout 决策前从策略引擎同步持仓 (保留既有同步步骤; ctx 为空时跳过)
+    if (ctx) {
+        for (const auto& c : _deps.portfolio->getAllContractsSnapshot()) {
+            double actual = ctx->stra_get_local_position(c.code.c_str());
+            if (std::abs(c.position - actual) > 0.01) {
+                WTSLogger::info("UftFutuMmStrategy[{}] Portfolio sync before closeout: {} {:.0f}->{:.0f}",
+                                _deps.strategy_id, c.code, c.position, actual);
+                _deps.portfolio->onPositionUpdate(c.code.c_str(), actual);
+            }
         }
     }
 
-    double totalDelta = _deps.portfolio->getNetDelta();
-
-    if (std::abs(totalDelta) < 0.01) {
-        WTSLogger::info("UftFutuMmStrategy[{}] Closeout: No position to hedge (Delta=0)", _deps.strategy_id);
-        if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::COMPLETED) {
-            _deps.risk_monitor->markCloseoutCompleted(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
-        }
-        return;
-    }
-
-    // 获取锚定合约信息
+    const bool hedge_delta_only = _deps.executor->getConfig().hedge_delta_only;
+    std::string start_code = _deps.anchor_code ? *_deps.anchor_code : std::string();
+    double hedgeRatio = 1.0;
     ContractState anchor_buf;
-    const ContractState* anchorState =
-        _deps.portfolio->getContractSnapshot(*_deps.anchor_code, anchor_buf) ? &anchor_buf : nullptr;
+    const ContractState* anchorState = nullptr;
+    if (!start_code.empty())
+        anchorState = _deps.portfolio->getContractSnapshot(start_code, anchor_buf) ? &anchor_buf : nullptr;
     if (!anchorState) {
-        WTSLogger::error("UftFutuMmStrategy[{}] Closeout failed: anchor contract {} not found",
-                         _deps.strategy_id,
-                         *_deps.anchor_code);
-        return;
+        auto all = _deps.portfolio->getAllContractsSnapshot();
+        if (!all.empty()) {
+            anchor_buf = all.front();
+            anchorState = &anchor_buf;
+            if (start_code.empty())
+                start_code = anchor_buf.code;
+        }
+    }
+    if (anchorState && anchorState->hedge_ratio > 0)
+        hedgeRatio = anchorState->hedge_ratio;
+
+    if (!hedge_delta_only) {
+        // 默认逐合约真平: 不能因组合 net_delta==0 (多空双腿互抵) 就误判已平!
+        if (!hasUnresolvedTargetPosition()) {
+            if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::COMPLETED &&
+                _deps.risk_monitor->getCloseoutSub() != CloseoutSub::IDLE) {
+                _deps.risk_monitor->markCloseoutCompleted(0);
+            }
+            return;
+        }
+        if (start_code.empty()) {
+            WTSLogger::error("UftFutuMmStrategy[{}] Closeout failed: no contracts in portfolio", _deps.strategy_id);
+            return;
+        }
+    } else {
+        // 旧 hedge_delta_only 显式模式保留原 anchor/net_delta 校验
+        double totalDelta = _deps.portfolio->getNetDelta();
+        if (std::abs(totalDelta) < 0.01) {
+            if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::COMPLETED &&
+                _deps.risk_monitor->getCloseoutSub() != CloseoutSub::IDLE) {
+                _deps.risk_monitor->markCloseoutCompleted(0);
+            }
+            return;
+        }
+        if (start_code.empty() || !anchorState) {
+            WTSLogger::error("UftFutuMmStrategy[{}] Closeout failed: anchor contract not found", _deps.strategy_id);
+            return;
+        }
+        if (hedgeRatio <= 0) {
+            WTSLogger::error("UftFutuMmStrategy[{}] Closeout failed: invalid hedgeRatio={}", _deps.strategy_id, hedgeRatio);
+            return;
+        }
     }
 
-    double hedgeRatio = anchorState->hedge_ratio;
-    if (hedgeRatio <= 0) {
-        WTSLogger::error("UftFutuMmStrategy[{}] Closeout failed: invalid hedgeRatio={}", _deps.strategy_id, hedgeRatio);
-        return;
-    }
-
-    // 计算 close_time_ms (ms-from-midnight).
-    // Bug A: 夜盘 closeout 用夜盘收盘时间(HHMM)作 deadline, 非恒用日盘 150000.
-    // 旧代码恒用 _deps.close_time(150000) -> 夜盘 time_left=14h -> urgency=0 ->
-    // PASSIVE tier -> 平仓单不积极. 现按 is_night_closeout 取夜盘收盘时间.
     uint32_t close_hhmmss = _deps.close_time; // 默认日盘 HHMMSS, e.g. 150000
-    if (_deps.risk_monitor && _deps.risk_monitor->getCloseoutSubInfo().is_night_closeout &&
+    if (_deps.risk_monitor->getCloseoutSubInfo().is_night_closeout &&
         _deps.risk_monitor->getNightCloseTime() > 0) {
-        uint32_t nct = _deps.risk_monitor->getNightCloseTime(); // HHMM, e.g. 100
-        close_hhmmss = (nct / 100) * 10000 + (nct % 100) * 100; // HHMM -> HHMMSS
+        uint32_t nct = _deps.risk_monitor->getNightCloseTime();
+        close_hhmmss = (nct / 100) * 10000 + (nct % 100) * 100;
     }
     uint32_t hh = close_hhmmss / 10000;
     uint32_t mm = (close_hhmmss / 100) % 100;
@@ -354,110 +609,217 @@ void CloseoutOrchestrator::executeHedge(wtp::IUftStraCtx* ctx)
     uint64_t close_time_ms = static_cast<uint64_t>(hh) * 3600000ULL + static_cast<uint64_t>(mm) * 60000ULL +
                              static_cast<uint64_t>(ss) * 1000ULL;
 
-    // 启动 CloseoutExecutor
     WTSLogger::warn("UftFutuMmStrategy[{}] CLOSEOUT: starting CloseoutExecutor "
-                    "(code={}, delta={:.2f}, hedge_ratio={:.2f}, close_ms={})",
-                    _deps.strategy_id,
-                    *_deps.anchor_code,
-                    totalDelta,
-                    hedgeRatio,
-                    close_time_ms);
+                    "(mode={}, code={}, hedge_ratio={:.2f}, close_ms_of_day={})",
+                    _deps.strategy_id, hedge_delta_only ? "hedge_delta_only" : "per_contract_flatten",
+                    start_code, hedgeRatio, close_time_ms);
 
-    _deps.executor->start(ctx, _deps.anchor_code->c_str(), close_time_ms, hedgeRatio);
+    _deps.executor->start(ctx, start_code.c_str(), close_time_ms, hedgeRatio);
+    if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::DRAINING)
+        _deps.risk_monitor->markCloseoutDraining(0);
+}
 
-    // 标记 FLATTENING (executor 已启动，等待渐进成交)
-    // 时间戳统一 epoch ms (搬移时修复: 旧代码在此用了压缩时间戳)
-    _deps.risk_monitor->markCloseoutDraining(_now_ms > 0 ? _now_ms : TimeUtils::getLocalTimeNow());
+void CloseoutOrchestrator::notifyOrderTerminal(uint32_t localid, bool isReject, double leftQty)
+{
+    if (!futu::isValidLocalId(localid))
+        return;
+    RecursiveSpinGuard _g(_lock);
+    if (isReject) {
+        // 防误标非 closeout 源拒单 (S 若对全源 onEntrust(false) 广播调用本接口也安全):
+        // 必须属于 CLOSEOUT 源或本 executor 在途/已登记 closeout 单才记入拒单集合。
+        bool belongs_closeout = _closeout_pending_ids.find(localid) != _closeout_pending_ids.end() ||
+                                (_deps.executor && _deps.executor->isTrackedOrder(localid)) ||
+                                (_deps.order_router && _deps.order_router->isOrderFromSource(localid, Source::CLOSEOUT));
+        if (!belongs_closeout && _deps.order_router) {
+            for (const auto& o : _deps.order_router->getAllOrdersBySourceIncludingPending(Source::CLOSEOUT)) {
+                if (o.localid == localid) {
+                    belongs_closeout = true;
+                    break;
+                }
+            }
+        }
+        if (!belongs_closeout)
+            return;
+        if (_closeout_rejected_ids.insert(localid).second) {
+            _closeout_entrust_reject_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        _closeout_pending_ids.insert(localid);
+        // 拒单立即释放 executor 在途计数
+        if (_deps.executor)
+            _deps.executor->notifyOrderTerminal(localid, 0.0, true);
+        return;
+    }
+
+    if (_deps.executor)
+        _deps.executor->notifyOrderTerminal(localid, leftQty, leftQty <= 0.0);
+    if (leftQty <= 0.0)
+        _closeout_pending_ids.erase(localid);
 }
 
 void CloseoutOrchestrator::onOrderEvent(
     wtp::IUftStraCtx* ctx, uint32_t localid, const char* stdCode, bool isCanceled, double leftQty, uint64_t now_ms)
 {
     RecursiveSpinGuard _g(_lock);
-    // 判定 closeout 单: OrderRouter 来源标记(主) + pending_ids 兜底
-    bool is_closeout_order = (_closeout_pending_ids.find(localid) != _closeout_pending_ids.end()) ||
-                             (_deps.order_router && _deps.order_router->isOrderFromSource(localid, Source::CLOSEOUT));
-
-    if (!_deps.risk_monitor || !_deps.risk_monitor->isCloseoutFlattening() || !is_closeout_order)
+    if (!_deps.risk_monitor)
         return;
 
-    if (isCanceled) {
-        // M9: 区分"真拒单"与"FAK 部分成交剩余撤单/风控主动撤单":
-        //   - FAK 部分成交后交易所撤剩余 (leftQty<totalQty): 正常分批流程,
-        //     交给 executor 轮次逻辑继续, 误判 FAILED 会无意义消耗 max_retries(3),
-        //     耗尽后 CLOSEOUT_FAILED 永久挂起、仓位过夜。
-        //   - HALT 路径 cancelAllBySource(CLOSEOUT) 的主动撤单同理不判 FAILED。
-        double total_qty = 0;
-        if (_deps.order_router) {
-            for (const auto& o : _deps.order_router->getActiveOrders(Source::CLOSEOUT)) {
-                if (o.localid == localid) {
-                    total_qty = o.qty;
-                    break;
-                }
+    // 含 pending_cancel 的完整 CLOSEOUT 委托表 —— 本方主动撤单也在这里, 不会因过滤 pending 而 total_qty=0
+    bool found_in_router_list = false;
+    double total_qty = 0.0;
+    bool router_pending_cancel = false;
+    if (_deps.order_router) {
+        for (const auto& o : _deps.order_router->getAllOrdersBySourceIncludingPending(Source::CLOSEOUT)) {
+            if (o.localid == localid && futu::isValidLocalId(o.localid)) {
+                found_in_router_list = true;
+                total_qty = o.qty;
+                router_pending_cancel = o.pending_cancel;
+                break;
             }
         }
-        bool zero_fill_reject = (total_qty <= 0) || (leftQty >= total_qty - 1e-9);
-        bool self_canceled = _deps.risk_monitor->isTradingHalted();
-
-        _closeout_pending_ids.erase(localid);
-        if (zero_fill_reject && !self_canceled) {
-            WTSLogger::warn(
-                "[CLOSEOUT] Order rejected (zero fill) during flattening: code={} localid={}, marking FAILED for retry",
-                stdCode,
-                localid);
-            _deps.risk_monitor->markCloseoutFailed(now_ms);
-        } else {
-            WTSLogger::info("[CLOSEOUT] Order canceled with partial fill or self-canceled: code={} localid={} "
-                            "left={}/{}, continue executor rounds",
-                            stdCode,
-                            localid,
-                            leftQty,
-                            total_qty);
-        }
-    } else if (leftQty == 0) {
-        // Order fully filled — check if position is now flat
-        _closeout_pending_ids.erase(localid);
-        double totalDelta = _deps.portfolio->getTotalDelta();
-        if (std::abs(totalDelta) < 0.01) {
-            WTSLogger::info("[CLOSEOUT] All positions flattened, marking COMPLETED");
-            _deps.risk_monitor->markCloseoutCompleted(now_ms);
-        }
-        // else: still have positions, wait for more fills or next tick
     }
+
+    const bool executor_tracks = (_deps.executor && _deps.executor->isTrackedOrder(localid));
+    const bool self_cancelled_by_executor =
+        (_deps.executor && _deps.executor->wasSelfCancelledOrder(localid));
+    const bool rejected_marked = (_closeout_rejected_ids.find(localid) != _closeout_rejected_ids.end());
+
+    bool is_closeout_order = (found_in_router_list) ||
+                             (_closeout_pending_ids.find(localid) != _closeout_pending_ids.end()) ||
+                             (_deps.order_router && _deps.order_router->isOrderFromSource(localid, Source::CLOSEOUT)) ||
+                             executor_tracks || self_cancelled_by_executor || rejected_marked;
+    if (!is_closeout_order)
+        return;
+
+    const bool rm_active = _deps.risk_monitor->isCloseoutActivelyFlattening();
+
+    if (isCanceled) {
+        // 本方主动撤 (DRAIN / 超时清扫 / HALT 撤单) 或 router 已标 pending_cancel → self_canceled, 不烧 retry
+        const bool self_canceled = router_pending_cancel || self_cancelled_by_executor ||
+                                   _deps.risk_monitor->isTradingHalted();
+        // 真拒单只认明确来源: onEntrust(false) 经 notifyEntrustFailed/notifyOrderTerminal 标记的集合
+        const bool explicit_reject = (_closeout_rejected_ids.erase(localid) > 0);
+
+        if (_deps.executor)
+            _deps.executor->notifyOrderTerminal(localid, leftQty, true); // 释放本地 inflight (无论何种撤单)
+        _closeout_pending_ids.erase(localid);
+
+        if (explicit_reject && !self_canceled && rm_active) {
+            WTSLogger::warn("[CLOSEOUT] sid={} TRUE order reject confirmed (onEntrust false): code={} localid={} "
+                            "left={}/{} -> markCloseoutFailed for bounded retry",
+                            _deps.strategy_id ? _deps.strategy_id : "", stdCode ? stdCode : "", localid,
+                            leftQty, total_qty);
+            _deps.risk_monitor->markCloseoutFailed(0);
+        } else {
+            WTSLogger::info("[CLOSEOUT] {} cancel terminal (self_canceled={}, explicit_reject={}) "
+                            "code={} localid={} left={}/{} -> release inflight & continue executor rounds",
+                            self_canceled ? "self-canceled" : "exchange/FAK remainder cancel",
+                            self_canceled, explicit_reject,
+                            stdCode ? stdCode : "", localid, leftQty, total_qty);
+        }
+        return;
+    }
+
+    // 非撤单回报: 把剩余未成交手数透传给 Executor 收缩本地在途 (leftQty<=0 全成终态自动移除)
+    if (_deps.executor)
+        _deps.executor->notifyOrderTerminal(localid, leftQty, false);
+
+    if (leftQty <= 0.0) {
+        _closeout_pending_ids.erase(localid);
+        if (rm_active && _deps.portfolio) {
+            bool flat_for_mode = false;
+            const bool hedge_only = _deps.executor && _deps.executor->getConfig().hedge_delta_only;
+            if (hedge_only) {
+                flat_for_mode = std::abs(_deps.portfolio->getNetDelta()) < 0.01;
+            } else {
+                flat_for_mode = !hasUnresolvedTargetPosition();
+            }
+            const bool no_local_inflight = !_deps.executor || _deps.executor->getTrackedInflightCount() == 0;
+            if (flat_for_mode && no_local_inflight) {
+                WTSLogger::info("[CLOSEOUT] sid={} all target positions reached and closeout orders terminal, "
+                                "marking COMPLETED", _deps.strategy_id ? _deps.strategy_id : "");
+                _deps.risk_monitor->markCloseoutCompleted(0);
+            }
+        }
+    }
+    (void)now_ms;
+}
+
+bool CloseoutOrchestrator::hasUnresolvedTargetPosition() const
+{
+    if (!_deps.portfolio)
+        return false;
+    for (const auto& c : _deps.portfolio->getAllContractsSnapshot()) {
+        if (std::abs(c.position - c.target_position) >= 0.5)
+            return true;
+    }
+    return false;
+}
+
+void CloseoutOrchestrator::checkNonTradingFailedFinalForState(bool is_trading_session)
+{
+    if (is_trading_session || !_deps.risk_monitor || !_deps.portfolio)
+        return;
+    if (_deps.risk_monitor->getCloseoutSub() != CloseoutSub::FAILED)
+        return;
+
+    const auto info = _deps.risk_monitor->getCloseoutSubInfo();
+    const bool residual = hasUnresolvedTargetPosition();
+    const bool budget_exhausted = (info.retry_count >= info.max_retries) || info.max_retry_reported;
+    if (!residual && !budget_exhausted)
+        return;
+
+    // 已置 max_retry_reported 时 markCloseoutUnresolvedFinal 只保持幂等不再重复告警
+    std::string codes;
+    for (const auto& c : _deps.portfolio->getAllContractsSnapshot()) {
+        if (std::abs(c.position - c.target_position) >= 0.5) {
+            if (!codes.empty()) codes += ",";
+            codes += c.code + ":" + std::to_string(static_cast<long long>(std::llround(c.position - c.target_position)));
+        }
+    }
+    const std::string detail = fmt::format(
+        "sid={} non-trading session closeout unresolved: residual={} budget_exhausted={} retries={}/{} legs=[{}]",
+        _deps.strategy_id ? _deps.strategy_id : "",
+        residual, budget_exhausted, info.retry_count, info.max_retries, codes);
+
+    _deps.risk_monitor->markCloseoutUnresolvedFinal(detail);
 }
 
 void CloseoutOrchestrator::finalizeAtSessionEnd(uint64_t now_ms)
 {
     RecursiveSpinGuard _g(_lock);
-    // session_end closeout 状态强制收尾
-    // 根因:closeout FLATTENING → COMPLETED 仅在 on_order 回调 + getTotalDelta()<0.01
-    // 这一条路径上转移。若 hedge 单未全成、或成交后 Delta 因取整/口径残留(如 1 手)
-    // 不到阈值,state 卡 FLATTENING。session 结束是硬边界:此后不可能再有 tick/order
-    // 推动状态,必须当场强制收尾,避免下一日 resetCloseout 被状态机拒绝(canTransitionTo
-    // 仅允许 COMPLETED→IDLE)导致 state 永久死锁。
+    if (!_deps.risk_monitor)
+        return;
     auto cs_at_end = _deps.risk_monitor->getCloseoutSub();
     if (cs_at_end != CloseoutSub::IDLE && cs_at_end != CloseoutSub::COMPLETED) {
-        WTSLogger::warn("UftFutuMmStrategy[{}] session end with non-terminal closeout state={}, force-finalizing",
-                        _deps.strategy_id,
-                        static_cast<int>(cs_at_end));
-        // 走 markCloseoutFailed:FLATTENING/RETRYING 都允许转 FAILED;TRIGGERED 不允许,
-        // 但 TRIGGERED 在 session_end 出现属异常,仍走 force reset 兜底
+        WTSLogger::warn("UftFutuMmStrategy[{}] session end with non-terminal closeout state={}, force mark FAILED",
+                        _deps.strategy_id, static_cast<int>(cs_at_end));
         _deps.risk_monitor->markCloseoutFailed(now_ms);
-        // 同步清守卫(防止 stale ids 跨 session 污染 on_order 路径)
-        _closeout_pending_ids.clear();
-        _closeout_hedge_pending = false;
-        _closeout_hedge_wait_ticks = 0;
-        _closeout_hedge_executed = false;
+        if (hasUnresolvedTargetPosition()) {
+            _deps.risk_monitor->markCloseoutUnresolvedFinal(
+                fmt::format("sid={} session_end residual positions not flattened", _deps.strategy_id ? _deps.strategy_id : ""));
+        }
     }
+    resetExecutionTrackingLocked();
+    if (_deps.executor)
+        _deps.executor->reset();
 }
 
 void CloseoutOrchestrator::resetSession()
 {
     RecursiveSpinGuard _g(_lock);
-    _closeout_hedge_executed = false;
-    _closeout_hedge_pending = false;
-    _closeout_hedge_wait_ticks = 0;
-    _closeout_pending_ids.clear();
+    resetExecutionTrackingLocked();
+    _day_closeout_done = false;
+    _day_closeout_done_tdate = 0;
+    _completed_cancel_sent = false;
+    _session_resume_ready.store(false, std::memory_order_release);
+    _session_flag_valid = false;
+    _last_is_trading_session = true;
+    _observed_section_key.clear();
+    _observed_section_entry_min = 0;
+    _observed_section_entry_steady_ms = 0;
+    _failed_episode_active = false;
+    _failed_origin_section_key.clear();
+    _failed_cleanup_done_key.clear();
     if (_deps.executor)
         _deps.executor->reset();
 }

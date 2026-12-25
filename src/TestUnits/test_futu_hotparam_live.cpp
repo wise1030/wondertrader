@@ -52,9 +52,10 @@ namespace
 std::string makeTempDir(const std::string& tag)
 {
     static std::atomic<int> s_seq{0};
-    const std::string base = "/tmp/opencode/hp_live_ut_" + tag + "_" +
-                             std::to_string(static_cast<long long>(::getpid())) + "_" +
-                             std::to_string(s_seq.fetch_add(1));
+    const std::string base = (std::filesystem::temp_directory_path() /
+                              ("wt_ut_hp_live_" + tag + "_" +
+                               std::to_string(static_cast<long long>(::getpid())) + "_" +
+                               std::to_string(s_seq.fetch_add(1)))).string();
     std::filesystem::remove_all(base);
     std::filesystem::create_directories(base);
     return base;

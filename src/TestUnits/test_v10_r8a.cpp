@@ -33,9 +33,11 @@ struct Rig
     std::atomic<uint64_t> quoting_paused_since{0};
     std::atomic<uint32_t> order_error_count{0};
     RiskCoordinator coord;
+    uint64_t mono_ms = 1750700000000ULL;
 
     Rig()
     {
+        monitor.setMonotonicClockForTest([this]() { return mono_ms; });
         // 19.33: RiskCoordinator::Deps 已收编为 ApplicationDeps 统一聚合
         futu::ApplicationDeps deps;
         deps.portfolio = &portfolio;
@@ -51,6 +53,7 @@ struct Rig
     /// 须先对齐 monitor 的 replay 时钟 (recordOrder/prune 均以其为窗口基准)
     void storm(uint64_t ts_ms)
     {
+        mono_ms = ts_ms;
         monitor.setCurrentTime(ts_ms);
         for (int i = 0; i < 60; ++i)
             monitor.recordOrder();
@@ -58,6 +61,8 @@ struct Rig
 
     TickContext tick(uint64_t ts_ms)
     {
+        mono_ms = ts_ms; // 同步推进单调滑窗时钟, 使无违规 tick 后 1s 滑窗真实 prune
+        monitor.setCurrentTime(ts_ms);
         TickContext tc;
         tc.code = "SHFE.ao2609";
         tc.timestamp = ts_ms;
@@ -93,9 +98,17 @@ TEST(test_v10_r8a, SustainedRateBreachTriggersErrorSingleTrack)
     EXPECT_EQ(rig.state.qphase.load(), QuotingPhase::ERROR);
     // D1 单轨语义: 不动 haltTrading (恢复预算不被消耗)
     EXPECT_FALSE(rig.monitor.isTradingHalted());
-    // 恢复挂钩已注入: 暂停起点/错误计数落位 (退避试探恢复依赖)
+    // 恢复挂钩已注入: 暂停起点落位; P0 起 ORDER_RATE 用独立 errorOrigin, 绝不污染拒单 _order_error_count
     EXPECT_EQ(rig.quoting_paused_since.load(), T0 + 3500);
-    EXPECT_EQ(rig.order_error_count.load(), 1u);
+    EXPECT_EQ(rig.order_error_count.load(), 0u) << "ORDER_RATE 与拒单 error 计数解耦 (order_error_count 保持 0)";
+    EXPECT_EQ(rig.state.errorOrigin(), TradingState::ERR_ORIGIN_ORDER_RATE);
+    EXPECT_EQ(rig.state.qphase.load(), QuotingPhase::ERROR);
+
+    // P0 新增自恢复验证: 单调时钟前进 2s 使 1s 速率滑窗清空, 无需等指数退避即自动回 NORMAL 并清来源
+    rig.coord.checkRisk(nullptr, rig.tick(T0 + 6000), false);
+    EXPECT_EQ(rig.state.qphase.load(), QuotingPhase::NORMAL) << "速率滑窗恢复后 ORDER_RATE ERROR 必须自动恢复 NORMAL";
+    EXPECT_EQ(rig.state.errorOrigin(), TradingState::ERR_ORIGIN_NONE);
+    EXPECT_EQ(rig.order_error_count.load(), 0u);
 }
 
 TEST(test_v10_r8a, TransientBreachDoesNotTrigger)
@@ -107,9 +120,15 @@ TEST(test_v10_r8a, TransientBreachDoesNotTrigger)
     // 单 tick 风暴后恢复正常 → 起点清零, 后续重新计时
     rig.storm(T0);
     rig.coord.checkRisk(nullptr, rig.tick(T0), false);
-    rig.coord.checkRisk(nullptr, rig.tick(T0 + 60000), false); // 无违规 tick (ring 已被 prune)
+    rig.coord.checkRisk(nullptr, rig.tick(T0 + 60000), false); // 无违规 tick (ring 已被单调时钟 prune)
+    EXPECT_NE(rig.state.qphase.load(), QuotingPhase::ERROR)
+        << "瞬时违规未达持续阈值后滑窗清空, 60s 后不得仍判持续违规进 ERROR";
     rig.storm(T0 + 61000);
     rig.coord.checkRisk(nullptr, rig.tick(T0 + 61000), false); // 新起点
+    rig.storm(T0 + 63000);
+    rig.coord.checkRisk(nullptr, rig.tick(T0 + 63000), false); // 61000 起持续超限 2000ms (<3000) 仍不触发
+    EXPECT_NE(rig.state.qphase.load(), QuotingPhase::ERROR);
+    rig.storm(T0 + 65000); // 1s 滑窗内持续补单保持真实连续违规 (否则 61s 旧单在 65s 已被 1s 滑窗淘汰)
     rig.coord.checkRisk(nullptr, rig.tick(T0 + 65000), false);
     // 61000 起点后 65000-61000=4000ms >= 3000 → 触发 (验证重新计时正确,
     // 而非沿用 T0 旧起点导致的立即触发)

@@ -7,6 +7,7 @@
 #include <cstring>
 #include <cmath>
 #include <cstdlib>
+#include <cerrno>
 
 namespace futu
 {
@@ -67,7 +68,43 @@ uint32_t FutuConfig::readUInt32(wtp::WTSVariant* cfg, const char* key, uint32_t 
         return defVal;
     ConfigAudit::instance().noteRead(cfg, key); // F-core P1-4: 审计
     wtp::WTSVariant* node = cfg->get(key);
-    return isInvalidScalar(node) ? defVal : node->asUInt32();
+    if (isInvalidScalar(node))
+        return defVal;
+
+    // C3-01: 旧 node->asUInt32() 内部是 atof 强转 —— "abc"→0, "-1"→0 或超界回绕, 均不回落 defVal。
+    switch (node->type())
+    {
+    case wtp::WTSVariant::VT_String:
+    case wtp::WTSVariant::VT_Int32:
+    case wtp::WTSVariant::VT_Uint32:
+    case wtp::WTSVariant::VT_Int64:
+    case wtp::WTSVariant::VT_Uint64:
+    {
+        const char* s = node->asCString();
+        const char* p = s;
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (*p == '-' || *p == '\0')
+            return defVal;
+        errno = 0;
+        char* end = nullptr;
+        unsigned long long v = std::strtoull(p, &end, 10);
+        if (end == p || *end != '\0' || errno == ERANGE || v > static_cast<unsigned long long>(UINT32_MAX))
+            return defVal;
+        return static_cast<uint32_t>(v);
+    }
+    case wtp::WTSVariant::VT_Real:
+    {
+        const double d = node->asDouble();
+        if (!std::isfinite(d) || d < 0.0 || d > static_cast<double>(UINT32_MAX) || std::floor(d) != d)
+            return defVal;
+        return static_cast<uint32_t>(d);
+    }
+    case wtp::WTSVariant::VT_Boolean:
+        return node->asBoolean() ? 1u : 0u;
+    default:
+        return defVal;
+    }
 }
 
 bool FutuConfig::readBool(wtp::WTSVariant* cfg, const char* key, bool defVal)
@@ -78,23 +115,31 @@ bool FutuConfig::readBool(wtp::WTSVariant* cfg, const char* key, bool defVal)
     wtp::WTSVariant* node = cfg->get(key);
     if (isInvalidScalar(node))
         return defVal;
-    // V8-R5: asBoolean 只认 "true"/"yes" 字符串, YAML 数值 1 会被读成 false。
-    // 数值型按 !=0 判定, 字符串/布尔型走原语义 (true/yes, 兼容 on/1)。
+    // C3-05: 支持 true/yes/on/1 与 false/no/off/0 (字符串与数值), 无法识别字符串回落 defVal
+    // (旧实现对任意非 true 字符串一律返回 false, 会把拼错的 "ture" 静默读成 false)。
     switch (node->type())
     {
     case wtp::WTSVariant::VT_Int32:
     case wtp::WTSVariant::VT_Uint32:
     case wtp::WTSVariant::VT_Int64:
     case wtp::WTSVariant::VT_Uint64:
-    case wtp::WTSVariant::VT_Real:
-        return node->asDouble() != 0.0;
-    case wtp::WTSVariant::VT_String: {
+    case wtp::WTSVariant::VT_Real: {
+        const double v = node->asDouble();
+        return std::isfinite(v) ? (v != 0.0) : defVal;
+    }
+    case wtp::WTSVariant::VT_String:
+    case wtp::WTSVariant::VT_Boolean: {
         const char* s = node->asCString();
-        return wt_stricmp(s, "true") == 0 || wt_stricmp(s, "yes") == 0 || wt_stricmp(s, "on") == 0 ||
-               strcmp(s, "1") == 0;
+        if (wt_stricmp(s, "true") == 0 || wt_stricmp(s, "yes") == 0 || wt_stricmp(s, "on") == 0 ||
+            strcmp(s, "1") == 0)
+            return true;
+        if (wt_stricmp(s, "false") == 0 || wt_stricmp(s, "no") == 0 || wt_stricmp(s, "off") == 0 ||
+            strcmp(s, "0") == 0)
+            return false;
+        return defVal;
     }
     default:
-        return node->asBoolean();
+        return defVal;
     }
 }
 

@@ -21,6 +21,7 @@
 #include "MomentumSignalSource.h"
 #include "LeadLagSignalSource.h"
 #include "ICWeightTracker.h"
+#include "../FutuTime.h"
 #include "ISignalCombiner.h"  // B9: combiner + source registries
 #include "../../WTSTools/WTSLogger.h"
 
@@ -71,8 +72,9 @@ struct SignalAggregatorConfig
     uint32_t rolling_interval = 20;   ///< p95 重算间隔 (tick)
     uint32_t ic_update_interval = 50; ///< IC 更新间隔 (tick)
 
-    // B5(2026-08-24②): alpha 时效老化 (0=关闭保行为; 仅作用于持久化 last-value 的 LEAD_LAG 通道)
-    uint32_t lead_lag_max_age_ms = 0;
+    // B5(2026-08-24②) / Wave1-T: alpha 时效老化 (仅作用于持久化 last-value 的 LEAD_LAG 通道;
+    // 安全默认 3000ms；配置 0 也由 LeadLagSignalSource 回落安全默认 3000ms，不再永不超时)
+    uint32_t lead_lag_max_age_ms = 3000;
 
     uint32_t warmup_ticks = 50;
 
@@ -117,7 +119,7 @@ struct SignalAggregatorConfig
             if (ll) {
                 c.use_lead_lag = true;
                 c.lead_lag_window = FutuConfig::readUInt32(ll, "window", 50);
-                c.lead_lag_max_age_ms = FutuConfig::readUInt32(ll, "maxAgeMs", 0); // B5: 0=关闭
+                c.lead_lag_max_age_ms = FutuConfig::readUInt32(ll, "maxAgeMs", 3000); // 0 运行时回落 3000ms
             }
         }
 
@@ -183,6 +185,16 @@ struct SignalAggregatorConfig
         //------------------------------------------------------------
         c.warmup_ticks = FutuConfig::readUInt32(v, "warmupTicks", 50);
 
+        // C3-02: 节律模数加载期收敛为非零默认，杜绝运行时 % 0 SIGFPE
+        if (c.rolling_interval == 0) {
+            WTSLogger::warn("SignalAggregator: rollingInterval=0 invalid, fallback 20");
+            c.rolling_interval = 20;
+        }
+        if (c.ic_update_interval == 0) {
+            WTSLogger::warn("SignalAggregator: icUpdateInterval=0 invalid, fallback 50");
+            c.ic_update_interval = 50;
+        }
+
         return c;
     }
 };
@@ -200,16 +212,21 @@ public:
     void setConfig(const SignalAggregatorConfig& cfg)
     {
         _cfg = cfg;
+        if (_cfg.rolling_interval == 0)
+            _cfg.rolling_interval = 20;
+        if (_cfg.ic_update_interval == 0)
+            _cfg.ic_update_interval = 50;
         _warmup_ticks = cfg.warmup_ticks;
+        _scale_trackers_initialized = false;
         initializeSignalSources();
         // Initialize adaptive weight framework
         AdaptiveWeightFramework::Config wcfg;
-        wcfg.base_ofi = cfg.ofi_weight;
-        wcfg.base_trade = cfg.trade_weight;
-        wcfg.base_book = cfg.book_imbalance_weight;
-        wcfg.base_mom = cfg.momentum_weight;
-        wcfg.base_ll = cfg.lead_lag_weight;
-        wcfg.ic_update_interval = cfg.ic_update_interval; // B3: 节律可配
+        wcfg.base_ofi = _cfg.ofi_weight;
+        wcfg.base_trade = _cfg.trade_weight;
+        wcfg.base_book = _cfg.book_imbalance_weight;
+        wcfg.base_mom = _cfg.momentum_weight;
+        wcfg.base_ll = _cfg.lead_lag_weight;
+        wcfg.ic_update_interval = _cfg.ic_update_interval; // B3: 节律可配 (已收敛非零)
         _weight_framework = std::make_unique<AdaptiveWeightFramework>(wcfg);
     }
 
@@ -253,9 +270,10 @@ public:
         _ctx.ask_depth = book.getAskDepth();
         _ctx.liquidity_score = book.estimateLiquidity();
 
-        // Update all sources
-        for (auto& pair : _sources) {
-            pair.second->update(book);
+        // Update all sources (预构建定序裸指针列表，消除每拍 unordered_map 遍历开销)
+        for (ISignalSource* src : _source_list) {
+            if (src)
+                src->update(book);
         }
 
         // Extract results from signal sources
@@ -280,11 +298,20 @@ public:
     /// Called when a lead/anchor contract tick arrives, feeding its mid price
     /// to this aggregator's LeadLagSignalSource so it can compute cross-contract
     /// predictive signals.
-    void updateLeadContract(const std::string& code, double mid, uint64_t timestamp)
+    /// @param ts_ms 当日线性毫秒 (调用方若持 tick->actiontime() HHMMSSmmm 须先经 linearMsOfDay 转换)
+    void updateLeadContract(const std::string& code, double mid, uint64_t ts_ms)
     {
         // A1: use cached pointer (was per-anchor-tick find+dynamic_cast)
         if (_ll_source) {
-            _ll_source->updateLeadContract(code, mid, timestamp);
+            _ll_source->updateLeadContract(code, mid, ts_ms);
+        }
+    }
+
+    /// 显式接收 HHMMSSmmm actiontime 的 Lead 更新便利入口 (内部转线性 ms)
+    void updateLeadContractActionTime(const std::string& code, double mid, uint32_t actiontime)
+    {
+        if (_ll_source) {
+            _ll_source->updateLeadContract(code, mid, futu::linearMsOfDay(actiontime));
         }
     }
 
@@ -308,7 +335,7 @@ public:
             pair.second->reset();
         _prev_alpha = 0.0;
         if (_weight_framework)
-            _weight_framework->resetTickState(); // V8-S1/S2: 簿记已迁入权重框架
+            _weight_framework->reset(); // B4-02: 完整 reset (含 IC pending/history + tick 簿记)，不只 resetTickState
         _dynamic_weights.fill(0.0);
         _weights_valid = false;
         _scale_trackers_initialized = false;
@@ -322,6 +349,12 @@ private:
     {
         _sources.clear();
         _signal_slots.clear();
+        _source_list.clear();
+        _vol_source = nullptr;
+        _ll_source = nullptr;
+        _ofi_source = nullptr;
+        _flow_source = nullptr;
+        _imb_source = nullptr;
 
         // Volatility signal source (always enabled, 辅助信号不参与加权)
         if (_cfg.use_volatility) {
@@ -330,6 +363,7 @@ private:
             vol->setVolThresholds(_cfg.vol_elevated, _cfg.vol_extreme);
             vol->setStatsLogInterval(_cfg.vol_stats_log_interval);
             _vol_source = vol.get();
+            _source_list.push_back(vol.get());
             _sources[SignalType::VOLATILITY] = std::move(vol);
         }
 
@@ -338,6 +372,8 @@ private:
             OFISignalSource::Config ofi_cfg;
             ofi_cfg.window = _cfg.ofi_window;
             auto src = std::make_unique<OFISignalSource>(ofi_cfg);
+            _ofi_source = src.get();
+            _source_list.push_back(src.get());
             registerSlot(
                 SignalType::OFI,
                 WeightedSignalType::OFI,
@@ -358,6 +394,8 @@ private:
             flow_cfg.window = _cfg.trade_flow_window;
             flow_cfg.large_trade_threshold = _cfg.large_trade_threshold;
             auto src = std::make_unique<TradeFlowSignalSource>(flow_cfg);
+            _flow_source = src.get();
+            _source_list.push_back(src.get());
             registerSlot(
                 SignalType::TRADE_FLOW,
                 WeightedSignalType::TRADE_FLOW,
@@ -377,6 +415,8 @@ private:
             BookImbalanceSignalSource::Config imb_cfg;
             imb_cfg.dominant_threshold = _cfg.book_imbalance_threshold;
             auto src = std::make_unique<BookImbalanceSignalSource>(imb_cfg);
+            _imb_source = src.get();
+            _source_list.push_back(src.get());
             registerSlot(
                 SignalType::BOOK_IMBALANCE,
                 WeightedSignalType::BOOK_IMBALANCE,
@@ -397,6 +437,7 @@ private:
             mom_cfg.window = _cfg.momentum_window;
             mom_cfg.ema_alpha = _cfg.momentum_ema_alpha;
             auto src = std::make_unique<MomentumSignalSource>(mom_cfg);
+            _source_list.push_back(src.get());
             registerSlot(
                 SignalType::MOMENTUM,
                 WeightedSignalType::MOMENTUM,
@@ -414,8 +455,9 @@ private:
         if (_cfg.use_lead_lag) {
             LeadLagSignalSource::Config ll_cfg;
             ll_cfg.window = _cfg.lead_lag_window;
-            ll_cfg.max_age_ms = _cfg.lead_lag_max_age_ms; // B5: 时效老化 (0=关)
+            ll_cfg.max_age_ms = _cfg.lead_lag_max_age_ms; // 时效老化 (0 运行时回落 3000ms)
             auto src = std::make_unique<LeadLagSignalSource>(ll_cfg);
+            _source_list.push_back(src.get());
             // LL 不做幅度归一化 — LL 信号特性与其他信号不同:
             // 大部分 tick 是重复值(anchor tick 频率低), p95 归一化会爆炸.
             // LL 的 IC 虽然最高(0.09)但绝对值仍小, 放大幅度=放大噪声.
@@ -434,10 +476,12 @@ private:
         }
 
         // A1: Cache LeadLag pointer to eliminate per-anchor-tick dynamic_cast
-        auto ll_it = _sources.find(SignalType::LEAD_LAG);
-        _ll_source = (ll_it != _sources.end() && ll_it->second)
-            ? dynamic_cast<LeadLagSignalSource*>(ll_it->second.get())
-            : nullptr;
+        for (ISignalSource* src : _source_list) {
+            if (src && src->type() == SignalType::LEAD_LAG) {
+                _ll_source = dynamic_cast<LeadLagSignalSource*>(src);
+                break;
+            }
+        }
 
         // V8-A5: 信号装配掩码 (供权重归一化排除未启用信号)
         _wtype_enabled.fill(false);
@@ -485,28 +529,25 @@ private:
             _ctx.volatility = _vol_source->getVolatility();
         }
 
-        // OFI
-        auto ofi_it = _sources.find(SignalType::OFI);
-        if (ofi_it != _sources.end() && ofi_it->second) {
-            const auto& result = ofi_it->second->result();
+        // OFI (缓存裸指针，消除每拍 map find)
+        if (_ofi_source) {
+            const auto& result = _ofi_source->result();
             if (result.valid && result.type == SignalType::OFI) {
                 _ctx.ofi = static_cast<const OFISignalResult&>(result);
             }
         }
 
         // TradeFlow
-        auto flow_it = _sources.find(SignalType::TRADE_FLOW);
-        if (flow_it != _sources.end() && flow_it->second) {
-            const auto& result = flow_it->second->result();
+        if (_flow_source) {
+            const auto& result = _flow_source->result();
             if (result.valid && result.type == SignalType::TRADE_FLOW) {
                 _ctx.trade_flow = static_cast<const TradeFlowSignalResult&>(result);
             }
         }
 
         // BookImbalance
-        auto imb_it = _sources.find(SignalType::BOOK_IMBALANCE);
-        if (imb_it != _sources.end() && imb_it->second) {
-            const auto& result = imb_it->second->result();
+        if (_imb_source) {
+            const auto& result = _imb_source->result();
             if (result.valid && result.type == SignalType::BOOK_IMBALANCE) {
                 _ctx.book_imbalance = static_cast<const BookImbalanceSignalResult&>(result);
             }
@@ -539,6 +580,8 @@ private:
             bool ok = false;
             double v = slot.extract(_ctx, slot.source, ok);
             size_t idx = static_cast<size_t>(slot.wtype);
+            if (idx >= 5)
+                continue;
             slot_vals[idx] = v;
             slot_ok[idx] = ok;
         }
@@ -546,8 +589,8 @@ private:
         // IC 簿记 + regime 检测 + 动态权重 (V8-S1/S2: 收拢进权重框架,
         // 消除 Layer2 输入与权重框架的层次耦合; 逐语句搬迁同序同值)
         if (_weight_framework) {
-            // EC 跨期品种 → LeadLag regime factor 升权
-            bool is_cross_term = (_sources.find(SignalType::LEAD_LAG) != _sources.end());
+            // EC 跨期品种 → LeadLag regime factor 升权 (用缓存指针，消除每拍 map find)
+            bool is_cross_term = (_ll_source != nullptr);
             _weights_valid = _weight_framework->processTick(slot_vals,
                                                             _wtype_enabled.data(),
                                                             _ctx.mid_price,
@@ -630,8 +673,11 @@ private:
                 }
                 strength = (total_weight > 0) ? strength / total_weight : 0.0;
 
-                // 3. 预热完成度：线性增长
-                double warmup_factor = std::min(1.0, static_cast<double>(_tick_count) / _warmup_ticks);
+                // 3. 预热完成度：线性增长 (warmup_ticks=0 时视为已完成预热，避免 0/0 NaN)
+                double warmup_factor =
+                    (_warmup_ticks > 0)
+                        ? std::min(1.0, static_cast<double>(_tick_count) / static_cast<double>(_warmup_ticks))
+                        : 1.0;
 
                 // 综合置信度
                 confidence = consistency * strength * warmup_factor;
@@ -676,8 +722,12 @@ private:
     SignalAggregatorConfig _cfg;
     SignalContext _ctx;
     std::unordered_map<SignalType, std::unique_ptr<ISignalSource>> _sources;
+    std::vector<ISignalSource*> _source_list; ///< 固定注册顺序的裸指针缓存，消除每拍 unordered_map 遍历
     VolatilitySignalSource* _vol_source = nullptr;
     LeadLagSignalSource* _ll_source = nullptr; ///< A1: cached to eliminate per-tick dynamic_cast
+    ISignalSource* _ofi_source = nullptr;
+    ISignalSource* _flow_source = nullptr;
+    ISignalSource* _imb_source = nullptr;
 
     //==========================================================================
     // 加权信号槽位 (表驱动, 替代 computeAlpha 中的 5 段硬编码分量)
@@ -720,19 +770,18 @@ private:
 
     // Signal amplitude normalization (rolling p95 scale)
     // 确保 Mom/LL 等小幅信号不被 OFI/Trade 饱和信号淹没
-    std::unordered_map<WeightedSignalType, RollingScaleTracker> _scale_trackers;
+    static constexpr size_t kWeightedTypeCount = static_cast<size_t>(WeightedSignalType::COUNT);
+    std::array<RollingScaleTracker, kWeightedTypeCount> _scale_trackers;
     bool _scale_trackers_initialized = false;
 
     void initScaleTrackers()
     {
         if (_scale_trackers_initialized)
             return;
-        for (uint8_t i = 0; i < static_cast<uint8_t>(WeightedSignalType::COUNT); i++) {
-            auto type = static_cast<WeightedSignalType>(i);
-            // B3: 窗口/间隔可配 (原 500/20 常量)
-            // V10-P3-3: emplace 对已存在 key 是 no-op —— reset() 后再 init 时
-            // 旧 p95 历史与 _tick_count 会残留; 显式赋值保证真重置
-            _scale_trackers[type] = RollingScaleTracker(_cfg.rolling_window, _cfg.rolling_interval, 0.95, 0.01);
+        const uint32_t rolling_interval = _cfg.rolling_interval > 0 ? _cfg.rolling_interval : 20;
+        for (size_t i = 0; i < kWeightedTypeCount; ++i) {
+            // B3: 窗口/间隔可配 (原 500/20 常量); 显式赋值保证 reset 后真重置
+            _scale_trackers[i] = RollingScaleTracker(_cfg.rolling_window, rolling_interval, 0.95, 0.01);
         }
         _scale_trackers_initialized = true;
     }
@@ -740,11 +789,11 @@ private:
     double normalizeSignal(WeightedSignalType type, double raw_value)
     {
         initScaleTrackers();
-        auto it = _scale_trackers.find(type);
-        if (it == _scale_trackers.end())
+        const size_t idx = static_cast<size_t>(type);
+        if (idx >= kWeightedTypeCount)
             return raw_value;
-        it->second.record(raw_value);
-        return it->second.normalize(raw_value);
+        _scale_trackers[idx].record(raw_value);
+        return _scale_trackers[idx].normalize(raw_value);
     }
 
     /// Get dynamic weight (falls back to fixed weight if framework not active)

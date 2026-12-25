@@ -39,17 +39,26 @@
 | 变量 | 默认/线上值 | 说明 |
 |---|---|---|
 | `WTFUTU_UI_TOKEN` | 必配（非空） | 查看口令（种 HttpOnly Cookie `wtfutu_ui`） |
-| `WTFUTU_CONTROL_TOKEN` | 必配（启用写时） | 独立写口令；与策略 `params.hotparam.controlToken` 一致。未配置时写接口一律 503 fail-closed |
-| `WTFUTU_BRIDGE_TOKEN` | 回落 `WTFUTU_UI_TOKEN` | 静态 env 桥的默认查看 token（自动发现优先用各策略自己的 `ui.token`） |
+| `WTFUTU_CONTROL_TOKEN` | 启用写时配置 | HTTP `X-WT-Control-Token` 校验口令（未配置时写接口 503 fail-closed），同时作为桥写口令兜底 |
+| `WTFUTU_BRIDGE_TOKEN` | 回落 `WTFUTU_UI_TOKEN` | 静态 env 桥的默认查看 token（自动发现优先用各策略自己的 `ui.token`；尊重 `hello.auth_required`，免密桥不发 `auth`） |
 | `WTFUTU_BRIDGES` | 线上留空 `` | 可选静态固定桥列表（格式 `LABEL:PORT,...`）；留空则纯 `config.yaml` 自动发现 |
 | `WTFUTU_AUTO_DISCOVER` | `1` | 是否从 `config.yaml` 自动发现策略 |
 | `WTFUTU_DISCOVER_INTERVAL_SEC` | `8` | 自动发现轮询间隔秒 |
 | `WTFUTU_PARAM_STORE_DIR` | `<dist>/generated/param_store` | 快照/审计/history 目录（rollback 与 audit 接口读取） |
 | `WTFUTU_PRESET_DIR` | `<dist>/presets` | 场景套参 yaml 目录（被动一次读取，绝不监听） |
-| `WTFUTU_LISTEN_HOST` / `WTFUTU_LISTEN_PORT` | 线上 `0.0.0.0` / `8080` | 中间件直连监听地址；非回环无查看口令拒绝启动 |
+| `WTFUTU_LISTEN_HOST` / `WTFUTU_LISTEN_PORT` | `0.0.0.0` / `8080` | 中间件直连监听地址（端口兼容旧变量 `WTFUTU_UI_PORT` 回退）；非回环无查看口令拒绝启动 |
+| `WTFUTU_WATCHDOG_ALERTS_FILE` | `<futu-ui>/logs/watchdog_alerts.jsonl` | `/wd/alert` 巡检告警落盘 JSONL（超 ~2000 行截尾保留最近 1000 行，启动回放最近 200 条） |
+
+## 告警、连接角色与写命令并发口径
+
+- **按策略写口令**：writer 连桥 `admin_auth` 口令优先取该策略 `config.yaml` 的 `params.hotparam.controlToken`，缺省回落 `WTFUTU_CONTROL_TOKEN`。
+- **连接角色与流量裁剪**：monitor 连接声明 `want_market_data=true`（收 `snapshot`/`events`/`param_state`），writer 连接在 `auth`/`admin_auth` 携带 `role:"writer"`、`want_market_data=false`（只收 `param_state`/`param_ack`/`admin_authed` 等控制帧，不重复拉 `get_params`）。monitor 仅在 `authed` 后 2s 内未收到桥主动推来的 `param_state` 时兜底发一次 `get_params`。
+- **告警来源与合并**：`/wd/alert` 支持可选 `source`（默认 `external`）、`project`（默认 `futu`）；`/api/state` 保留 `watchdogAlerts`（每条带 `source`/`project`）并提供过滤掉期权来源（`project=="option"` 或 `source` 以 `option` 开头）的 `futu_watchdog_alerts`（及驼峰别名 `futuWatchdogAlerts`），另含桥 `risk_alert` 事件 `riskAlerts`。前端默认隐藏期权来源（勾选「显示期权来源」可显示），合并展示桥 `risk_alert` 并对 `CLOSEOUT_FAILED_FINAL` / `closeout_failed_final` 标红。
+- **乐观并发 CAS**：前端确认弹窗按钮按 dry-run 返回的 `changed` 启用；正式提交携带预览时的 `version` 作为 `ref_version`，C++ 执行器校验 `ref_version == 当前版本`，不符返回 `version_conflict`（前端提示版本冲突并重新拉取参数状态，绝不盲目重发旧值）。`rollback` 的历史目标版本放 `history_version`，与 CAS `ref_version` 分离。
 
 ## 构建/测试自检
 
-- 前端无构建步骤（原生 JS/CSS/HTML），修改后通过 `scripts` 部署包 `deploy_ui.sh` 同步并重启 UI 中间件（绝不重启交易 Runner）。
+- 前端无构建步骤（原生 JS/CSS/HTML），修改后通过 `deploy_ui.sh` 同步并重启 UI 中间件（绝不重启交易 Runner）。
 - 协议字段自检：`python3 src/WtFutuCore/ui/futu-ui/check_fields_sync.py`（核对 C++ JSON 输出键、前端引用与 `node --check`）。
-- 中间件与反代集成测试：`cd src/WtFutuCore/ui/futu-ui/middleware && python3 test_hotparam_api.py`（9 项隔离测试，不触碰线上端口）。
+- 中间件 / 写通道 / 告警持久化 / 应急 CLI 隔离集成测试（全部在 127.0.0.1 临时端口，不触碰线上端口）：
+  `cd src/WtFutuCore/ui/futu-ui/middleware && python3 test_hotparam_api.py`

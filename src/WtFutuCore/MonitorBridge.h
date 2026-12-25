@@ -3,14 +3,14 @@
  * \project    WtFutuCore
  *
  * \brief    监控数据桥: 向 generated/stradata/{straId}.json 与 outputs/{straId}/trades.csv
- *            落地持仓/资金/成交流水快照, 供 wtpy WtMonSvr GUI 读取。
+ *            落地持仓/资金/成交流水快照 (原 MonSvr CSV/JSON 格式契约; FutuConsole 不消费, 仅供离线工具)。
  *
  * 2026-12-22 异步化改造 (降低策略热路径开销, 契约格式完全不变):
  * - 原实现: on_tick 到期在回调线程内做 RapidJSON PrettyWriter + fopen/write/rename;
  *           on_trade 逐笔在 TdSpi 线程 open/write/close 写 CSV —— 直接占用行情/交易回调时间。
  * - 现实现: 回调线程只做 ① 1Hz 一次的轻量 POD 快照拷贝投递 / ② 逐笔 POD 入队 push_back
  *           （无 JSON、无文件 IO、临界区仅微秒/纳秒级）; 独立 writer 线程负责序列化与写盘。
- * - 文件格式与 WtMonSvr DataMgr 契约保持逐字段一致; 停止时 stop() 排空队列并 join 线程。
+ * - 文件格式沿用原 MonSvr CSV/JSON 字段契约 (仅离线工具读取; 实时 UI 走 FutuUiBridge); stop() 排空队列并 join。
  */
 #pragma once
 
@@ -54,6 +54,9 @@ public:
     void init(const char* straId, const FutuPortfolio* portfolio, const Config& cfg);
     void maybeFlush(wtp::IUftStraCtx* ctx);
     void onSessionEnd(wtp::IUftStraCtx* ctx, uint32_t uTDate);
+    /// @param isLong 持仓方向 (true=多 LONG, false=空 SHORT), 方向语义已核实绝不取反
+    /// @param curTime 调用方 (FutuRuntimeOps) 传入的时间整数 (当前入参语义: date*10000 + stra_get_time()/100),
+    ///                桥内原样透传落盘, 不做二次时区/时域换算
     void appendTrade(const char* stdCode, bool isLong, bool isOpen, uint64_t curTime,
                      double price, double qty, const char* tag);
 

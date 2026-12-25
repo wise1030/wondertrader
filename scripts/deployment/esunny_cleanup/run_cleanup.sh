@@ -101,23 +101,35 @@ if [[ "$MODE" != "check" && "$ASSUME_YES" != "1" ]]; then
   exit 12
 fi
 
-LOG_DIR="/tmp/es_cleanup_runs"
+LOG_DIR="${CLEANUP_LOG_DIR:-/tmp/es_cleanup_runs}"
 mkdir -p "$LOG_DIR"
 LOG="$LOG_DIR/run_$(date +%Y%m%d_%H%M%S)_$$.log"
 
 CMD=("$BIN" "$MODE")
 if [[ -n "$BAND" ]]; then CMD+=(--band "$BAND"); fi
 if [[ "$MODE" == "clean" ]]; then
+  # 仅按用户显式传入的 --spec 执行 clean 目标; 按用户裁定不加持仓匹配 (柜台净仓==本地 membin) 硬闸。
   [[ ${#SPECS[@]} -gt 0 ]] || { echo "ERROR: --mode clean requires at least one --spec EXCH.CODE:REF:TARGET_NET" >&2; exit 2; }
   CMD+=("${SPECS[@]}")
 fi
 
-echo "[run] $(date '+%F %T') executing: ${CMD[*]} (cwd=$DIST, log=$LOG)"
+# 超时包装: 防 esunny_cleanup 挂死导致 Runner 永远停机无人管。
+# timeout 超时退出码 124 (TERM 后超时) 或 137 (-k 后 SIGKILL) 均非 0, 会走下方 SUCCESS!=1 fail-safe 退出 20 而不重启。
+TIMEOUT_SEC="${CLEANUP_TIMEOUT_SEC:-120}"
+KILL_AFTER_SEC="${CLEANUP_KILL_AFTER_SEC:-5}"
+TIMEOUT_CMD=()
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD=(timeout -k "${KILL_AFTER_SEC}s" "${TIMEOUT_SEC}s")
+else
+  echo "WARN: 'timeout' command not found; running without timeout guard (install coreutils)" >&2
+fi
+
+echo "[run] $(date '+%F %T') executing: ${TIMEOUT_CMD[*]} ${CMD[*]} (cwd=$DIST, log=$LOG, timeout=${TIMEOUT_SEC}s kill-after=${KILL_AFTER_SEC}s)"
 set +e
 (
   cd "$DIST"
   export LD_LIBRARY_PATH="$DIST:$DIST/traders:$DIST/uft:${LD_LIBRARY_PATH:-}"
-  "${CMD[@]}"
+  "${TIMEOUT_CMD[@]}" "${CMD[@]}"
 ) > "$LOG" 2>&1
 RC=$?
 set -e

@@ -10,13 +10,30 @@
 #include "../../WTSTools/WTSLogger.h"
 #include "SpinLockGuard.h"
 #include "../../Share/TimeUtils.hpp"
+#include "../FutuTime.h"
 #include "ThetaGridStrategy.h"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <thread>
 
 namespace futu
 {
+namespace
+{
+inline void intentSpinPause() noexcept
+{
+#if defined(__i386__) || defined(__x86_64__) || defined(_M_IX86) || defined(_M_X64)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+inline std::string makeAlertKey(const RiskAlert& a)
+{
+    return std::to_string(static_cast<int>(a.level)) + "#" + std::to_string(static_cast<int>(a.type)) + "#" + a.pair_id;
+}
+} // namespace
 
 //==============================================================================
 // 内置策略注册 (新增策略在此追加一行即可, 无需改 Manager 其他代码)
@@ -79,14 +96,14 @@ std::vector<std::string> SpreadArbitrageManager::getSpreadPairs() const
 void SpreadArbitrageManager::onTick(const std::string& code, double price, uint64_t timestamp, double bid, double ask,
                                     uint32_t wall_hms, uint32_t wall_date)
 {
-    if (!_config.enabled)
+    if (!_enabled_atomic.load(std::memory_order_acquire))
         return;
 
     // 跨腿上下文：与策略同生共死的 arb tick 流驱动（§20 迁移v2）。
     // mid 口径与 markToMarket 一致：双边有效取中, 单边锁板回退 last。
     {
         double mid = (bid > 0 && ask > 0) ? (bid + ask) / 2.0 : price;
-        _cross_leg_ctx.onTick(code, mid, timestamp);
+        _cross_leg_ctx.onLegActionTime(code, mid, timestamp); // T 契约: 外部 HHMMSSmmm 显式转线性 ms 入口 (timestamp 其它消费者仍用原格式)
     }
 
     // Update calculators
@@ -160,24 +177,13 @@ std::vector<SpreadSignal> SpreadArbitrageManager::generateSignals(uint64_t curre
 {
     std::vector<SpreadSignal> signals;
 
-    if (!_config.enabled)
-        return signals;
+    // CORE-12c: 风控监控与新开仓信号分离 —— 即使 disable()/halt_new_signals 激活,
+    // 组合 PnL (对 0 净亏口径) 与 drawdown 止损告警仍每拍更新, 不在停新信号后变瞎。
+    updateRiskMonitoringInternal();
 
-    // F4: 接线 portfolio PnL → SpreadRiskManager drawdown 计算.
-    // 此前 updatePortfolioPnL 无调用者 → _current_drawdown 恒 0 → portfolio_stop_loss
-    // 阈值永久失效 → STOP_LOSS alert (EMERGENCY 级) 不可达.
-    // generateSignals 在 arb 线程执行, 每 arb 周期调用一次 (5ms interval), 频率足够.
-    // A2 fix: 使用 atomic 快照避免 arb 线程与主线程的 data race.
-    // 主线程通过 publishPnLSnapshot() 每 tick 更新这两个 atomic<double>.
-    if (_portfolio_ptr && _risk_manager) {
-        double unrealized = _portfolio_ptr->getSnapshotUnrealizedPnL();
-        double total = _portfolio_ptr->getSnapshotTotalPnL();
-        double realized = total - unrealized;
-        // updatePortfolioPnL 写 _current_drawdown 等, 主线程 updateAlerts 读这些字段,
-        // 必须持 _pair_states_spin 与写端(updatePairState)对齐, 避免 data race.
-        SpinLockGuard lock(_pair_states_spin);
-        _risk_manager->updatePortfolioPnL(unrealized, realized);
-    }
+    if (!_enabled_atomic.load(std::memory_order_acquire) ||
+        _halt_new_signals.load(std::memory_order_acquire))
+        return signals;
 
     for (const auto& kv : _strategies) {
         const auto& pair_id = kv.first;
@@ -189,8 +195,34 @@ std::vector<SpreadSignal> SpreadArbitrageManager::generateSignals(uint64_t curre
         }
     }
 
-    checkRiskAlerts();
     return signals;
+}
+
+void SpreadArbitrageManager::updateRiskMonitoringOnly()
+{
+    updateRiskMonitoringInternal();
+}
+
+void SpreadArbitrageManager::updateRiskMonitoringInternal()
+{
+    if (!_risk_manager)
+        return;
+    if (_portfolio_ptr) {
+        const double unrealized = _portfolio_ptr->getSnapshotUnrealizedPnL();
+        const double total = _portfolio_ptr->getSnapshotTotalPnL();
+        const double realized = total - unrealized;
+        SpinLockGuard lock(_pair_states_spin);
+        _risk_manager->updatePortfolioPnL(unrealized, realized);
+    }
+    checkRiskAlerts();
+}
+
+bool SpreadArbitrageManager::hasActivePortfolioStopLossAlert() const
+{
+    if (!_risk_manager)
+        return false;
+    SpinLockGuard lock(_pair_states_spin);
+    return _risk_manager->hasActivePortfolioStopLossAlert();
 }
 
 SpreadSignal SpreadArbitrageManager::generateSignal(const std::string& pair_id, uint64_t current_time)
@@ -199,7 +231,8 @@ SpreadSignal SpreadArbitrageManager::generateSignal(const std::string& pair_id, 
     signal.pair_id = pair_id;
     signal.timestamp = current_time;
 
-    if (!_config.enabled)
+    if (!_enabled_atomic.load(std::memory_order_acquire) ||
+        _halt_new_signals.load(std::memory_order_acquire))
         return signal;
 
     // P8: 合并 3 次只读 spinlock 获取为 1 次 (原: 读 last_time / 读 state / canOpenPosition
@@ -333,7 +366,8 @@ QuotingAdjustment SpreadArbitrageManager::getQuotingAdjustment(const std::string
 {
     QuotingAdjustment adj;
 
-    if (!_config.enabled || !_config.enhance_market_making)
+    if (!_enabled_atomic.load(std::memory_order_acquire) || _halt_new_signals.load(std::memory_order_acquire) ||
+        !_config.enhance_market_making)
         return adj;
 
     // Get state (read lock - arb thread also writes to this map)
@@ -882,13 +916,64 @@ void SpreadArbitrageManager::dispatchSignal(const SpreadSignal& signal)
 
 void SpreadArbitrageManager::checkRiskAlerts()
 {
-    // _active_alerts 由 updatePairState(主线程, 持 _pair_states_spin) -> updateAlerts 写入,
-    // 此处在 arb 线程读取, 必须持同一锁, 否则 vector copy ctor 与 clear/push_back 并发 -> SIGSEGV.
-    SpinLockGuard lock(_pair_states_spin);
-    auto alerts = _risk_manager->generateAlerts();
-    for (const auto& alert : alerts) {
-        if (_alert_callback) {
-            _alert_callback(alert);
+    // §4.4: alerts 在 _pair_states_spin 内拷贝快照, 回调必须在锁外执行 (回调可能 disable/halt 或反查 manager,
+    // 锁内回调会造成跨线程自旋锁嵌套/死锁与 PnL 快照竞态)。
+    if (!_risk_manager)
+        return;
+    std::vector<RiskAlert> alerts;
+    {
+        SpinLockGuard lock(_pair_states_spin);
+        alerts = _risk_manager->generateAlerts();
+    }
+
+    RiskAlertCallback cb;
+    std::vector<RiskAlert> to_emit;
+    const uint64_t now_s = steadyNowMs();
+    {
+        std::lock_guard<std::mutex> lk(_alert_cb_mtx);
+        cb = _alert_callback;
+
+        // EMERGENCY 边沿闩锁清理: 触发源已消除的 key 移除, 下次再越限可重新触发一次
+        std::unordered_set<std::string> cur_em;
+        for (const auto& a : alerts) {
+            if (a.level == RiskAlert::Level::EMERGENCY)
+                cur_em.insert(makeAlertKey(a));
+        }
+        for (auto it = _active_emergency_keys.begin(); it != _active_emergency_keys.end();) {
+            if (cur_em.find(*it) == cur_em.end())
+                it = _active_emergency_keys.erase(it);
+            else
+                ++it;
+        }
+
+        for (const auto& a : alerts) {
+            if (!cb)
+                break;
+            const std::string key = makeAlertKey(a);
+            if (a.level == RiskAlert::Level::EMERGENCY) {
+                // 持续越限只发一次 (disable/halt 已生效, 不重复每 5ms 调 handler 刷日志/撤单); 消除后再越限重发
+                if (_active_emergency_keys.insert(key).second)
+                    to_emit.push_back(a);
+                continue;
+            }
+            const uint64_t win = arbAlertThrottleWindowMs(a.level);
+            if (win > 0) {
+                auto it = _alert_last_emit_steady_ms.find(key);
+                if (it != _alert_last_emit_steady_ms.end() && now_s >= it->second && now_s - it->second < win)
+                    continue;
+                _alert_last_emit_steady_ms[key] = now_s;
+            }
+            to_emit.push_back(a);
+        }
+    } // 释放 _alert_cb_mtx 与 _pair_states_spin 后才调外部回调
+
+    if (!cb)
+        return;
+    for (const auto& a : to_emit) {
+        try {
+            cb(a);
+        } catch (...) {
+            WTSLogger::error("SpreadArbMgr alert callback threw exception (type={})", static_cast<int>(a.type));
         }
     }
 }
@@ -918,11 +1003,18 @@ void SpreadArbitrageManager::reset()
     // B1/B5: 清理平仓 intent 与过冲冷却 (session 级复位)
     {
         while (_intent_spin.test_and_set(std::memory_order_acquire)) {
+            intentSpinPause();
         }
         _active_close_intents.clear();
+        _active_close_intent_count.store(0, std::memory_order_release);
         _overshoot_cooldowns.clear();
         _overshoot_pairs.clear();
         _intent_spin.clear(std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(_alert_cb_mtx);
+            _alert_last_emit_steady_ms.clear();
+            _active_emergency_keys.clear();
+        }
     }
 
     // B7 fix: 同步清理 B-3 在途状态, 否则 stale in_flight_qty>0.5
@@ -975,16 +1067,20 @@ void SpreadArbitrageManager::setActiveCloseIntent(const std::string& pair_id,
     intent.set_time = now_ms;
 
     while (_intent_spin.test_and_set(std::memory_order_acquire)) {
+        intentSpinPause();
     }
     _active_close_intents[pair_id] = intent;
+    _active_close_intent_count.store(_active_close_intents.size(), std::memory_order_release);
     _intent_spin.clear(std::memory_order_release);
 }
 
 void SpreadArbitrageManager::clearActiveCloseIntent(const std::string& pair_id)
 {
     while (_intent_spin.test_and_set(std::memory_order_acquire)) {
+        intentSpinPause();
     }
     _active_close_intents.erase(pair_id);
+    _active_close_intent_count.store(_active_close_intents.size(), std::memory_order_release);
     _intent_spin.clear(std::memory_order_release);
 }
 
@@ -995,11 +1091,9 @@ bool SpreadArbitrageManager::hasActiveCloseIntent(const std::string& leg_code) c
 
 int SpreadArbitrageManager::getArbCloseDirection(const std::string& leg_code) const
 {
-    // 1:N 映射: 该合约所属全部 pair。
-    // V8-A13: 旧实现 any-match 取无序遍历首个 intent — 一合约多 pair 且方向
-    // 相反时静默丢信息, QuotePolicyChain 单侧抑制依据不确定。现全量遍历:
-    // 全部活跃 intent 方向一致才返回该方向, 冲突返回 kArbCloseConflict
-    // (消费方双侧抑制)。
+    // 空计数无锁 fast-path: 全组合无平仓 intent 时免自旋锁直接返回 0
+    if (_active_close_intent_count.load(std::memory_order_acquire) == 0)
+        return 0;
     if (!_calculator_manager)
         return 0;
     const auto& pairs = _calculator_manager->getPairsForContract(leg_code);
@@ -1007,6 +1101,11 @@ int SpreadArbitrageManager::getArbCloseDirection(const std::string& leg_code) co
         return 0;
 
     while (_intent_spin.test_and_set(std::memory_order_acquire)) {
+        intentSpinPause();
+    }
+    if (_active_close_intents.empty()) {
+        _intent_spin.clear(std::memory_order_release);
+        return 0;
     }
     int result = 0;
     for (const auto& pid : pairs) {
@@ -1016,9 +1115,7 @@ int SpreadArbitrageManager::getArbCloseDirection(const std::string& leg_code) co
         auto cfg_it = _pair_configs.find(pid);
         if (cfg_it == _pair_configs.end())
             continue;
-        // 平多 (dir=+1): 卖 leg1 买 leg2; 平空 (dir=-1): 买 leg1 卖 leg2
         bool is_leg1 = (cfg_it->second.leg1_code == leg_code);
-        // leg 方向: dir=+1 → leg1=-1(卖), leg2=+1(买); dir=-1 → 反
         int leg_dir = (it->second.direction > 0) ? (is_leg1 ? -1 : +1) : (is_leg1 ? +1 : -1);
         if (result == 0) {
             result = leg_dir;
@@ -1055,6 +1152,7 @@ void SpreadArbitrageManager::onOvershootDetected(const std::string& leg_code)
         bool has_intent;
         {
             while (_intent_spin.test_and_set(std::memory_order_acquire)) {
+                intentSpinPause();
             }
             has_intent = (_active_close_intents.find(pid) != _active_close_intents.end());
             if (has_intent) {
@@ -1080,7 +1178,12 @@ void SpreadArbitrageManager::onOvershootDetected(const std::string& leg_code)
         clearActiveCloseIntent(pid);
 
         // 告警外发 (复用 RiskAlert 回调通道, 由策略层转发 EventNotifier)
-        if (_alert_callback) {
+        RiskAlertCallback cb;
+        {
+            std::lock_guard<std::mutex> lk(_alert_cb_mtx);
+            cb = _alert_callback;
+        }
+        if (cb) {
             RiskAlert alert;
             alert.type = RiskAlert::Type::STOP_LOSS;
             alert.level = RiskAlert::Level::CRITICAL;
@@ -1089,7 +1192,7 @@ void SpreadArbitrageManager::onOvershootDetected(const std::string& leg_code)
             alert.value = 0;
             alert.threshold = 0;
             alert.timestamp = now_ms;
-            _alert_callback(alert);
+            cb(alert);
         }
     }
 }
@@ -1124,6 +1227,7 @@ bool SpreadArbitrageManager::convertLegQtyToOpposite(
 bool SpreadArbitrageManager::isInOvershootCooldown(const std::string& pair_id) const
 {
     while (_intent_spin.test_and_set(std::memory_order_acquire)) {
+        intentSpinPause();
     }
     auto it = _overshoot_cooldowns.find(pair_id);
     bool in_cd = (it != _overshoot_cooldowns.end()) &&
@@ -1136,6 +1240,7 @@ bool SpreadArbitrageManager::isInOvershootCooldown(const std::string& pair_id) c
 bool SpreadArbitrageManager::popOvershootPairs(std::vector<std::string>& out_pairs)
 {
     while (_intent_spin.test_and_set(std::memory_order_acquire)) {
+        intentSpinPause();
     }
     if (_overshoot_pairs.empty()) {
         _intent_spin.clear(std::memory_order_release);

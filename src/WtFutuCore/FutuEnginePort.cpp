@@ -35,4 +35,11 @@ void notifyAlert(wtp::EventNotifier* notifier, const char* topic, const char* me
     notifier->notify(topic, message);
 }
 
+bool isLiveEngineContext(wtp::IUftStraCtx* ctx)
+{
+    if (ctx == nullptr)
+        return false;
+    return dynamic_cast<wtp::UftStraContext*>(ctx) != nullptr;
+}
+
 } // namespace futu

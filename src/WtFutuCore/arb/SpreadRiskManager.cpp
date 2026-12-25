@@ -12,7 +12,7 @@ namespace futu
 
 SpreadRiskManager::SpreadRiskManager()
     : _portfolio_unrealized_pnl(0), _portfolio_realized_pnl(0), _portfolio_peak_pnl(0), _current_drawdown(0),
-      _last_alert_time(0), _current_date(0)
+      _portfolio_net_loss(0), _last_alert_time(0), _current_date(0)
 {}
 
 //==============================================================================
@@ -69,6 +69,10 @@ void SpreadRiskManager::updatePortfolioPnL(double unrealized_pnl, double realize
     }
 
     _current_drawdown = std::max(0.0, _portfolio_peak_pnl - total_pnl);
+    // CORE-12c 复核纠偏: 原 portfolioStopLoss 用 peak-to-current drawdown, 早盘盈利 +10 万回吐到 0 也误触发
+    // EMERGENCY; 现止损判据改为对 0 的净亏损 max(0, -total_pnl), drawdown 保留仅作遥测。
+    _portfolio_net_loss = std::max(0.0, -total_pnl);
+    updateAlerts();
 }
 
 SpreadRiskMetrics SpreadRiskManager::calculatePairRisk(const std::string& pair_id) const
@@ -107,7 +111,11 @@ SpreadRiskMetrics SpreadRiskManager::calculatePairRisk(const std::string& pair_i
 
     // Convergence risk
     if (state.hasPosition()) {
-        double zscore_risk = std::abs(state.zscore) / _config.max_divergence_zscore;
+        const double max_dz = (_config.max_divergence_zscore > 0.0 && std::isfinite(_config.max_divergence_zscore))
+                                  ? _config.max_divergence_zscore : 5.0;
+        double zscore_risk = std::abs(state.zscore) / max_dz;
+        if (!std::isfinite(zscore_risk))
+            zscore_risk = 1.0; // 先清洗 NaN 再进 std::min, 防 NaN 污染 convergence_risk
         risk.convergence_risk = std::min(zscore_risk, 1.0);
     }
 
@@ -145,14 +153,14 @@ void SpreadRiskManager::updateAlerts()
 {
     _active_alerts.clear();
 
-    // Check portfolio-level risks
-    if (_current_drawdown > _config.portfolio_stop_loss * 0.8) {
+    // Check portfolio-level risks: 对 0 净亏损口径 (盈利回吐 +10 万→0 时 net_loss=0 不触发)
+    if (_config.portfolio_stop_loss > 0.0 && _portfolio_net_loss > _config.portfolio_stop_loss * 0.8) {
         RiskAlert alert;
-        alert.level = (_current_drawdown > _config.portfolio_stop_loss) ? RiskAlert::Level::EMERGENCY
-                                                                        : RiskAlert::Level::CRITICAL;
+        alert.level = (_portfolio_net_loss > _config.portfolio_stop_loss) ? RiskAlert::Level::EMERGENCY
+                                                                          : RiskAlert::Level::CRITICAL;
         alert.type = RiskAlert::Type::STOP_LOSS;
-        alert.message = "Portfolio drawdown approaching/exceeding stop loss";
-        alert.value = _current_drawdown;
+        alert.message = "Portfolio net loss vs 0 approaching/exceeding stop loss";
+        alert.value = _portfolio_net_loss;
         alert.threshold = _config.portfolio_stop_loss;
         _active_alerts.push_back(alert);
     }
@@ -236,6 +244,7 @@ void SpreadRiskManager::reset()
     _portfolio_realized_pnl = 0;
     _portfolio_peak_pnl = 0;
     _current_drawdown = 0;
+    _portfolio_net_loss = 0;
     _active_alerts.clear();
     _last_alert_time = 0;
 }

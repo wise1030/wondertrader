@@ -17,7 +17,9 @@
 
 #include "WTSLogger.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 
 namespace futu
@@ -124,12 +126,16 @@ uint32_t ThetaGridStrategy::hmsOf(uint64_t ts_us) const { return hmsOfUs(ts_us);
 
 double ThetaGridStrategy::quantile(const std::vector<double>& vals, double q) const
 {
-    if (vals.empty())
+    if (vals.empty() || !std::isfinite(q))
         return 0.0;
     std::vector<double> s = vals;
     std::sort(s.begin(), s.end());
-    size_t idx = static_cast<size_t>(q * (s.size() - 1));
-    return s[idx];
+    const double qc = std::clamp(q, 0.0, 1.0);
+    size_t idx = static_cast<size_t>(qc * static_cast<double>(s.size() - 1));
+    if (idx >= s.size())
+        idx = s.size() - 1;
+    const double v = s[idx];
+    return std::isfinite(v) ? v : 0.0;
 }
 
 void ThetaGridStrategy::loadDailyLambda()
@@ -149,8 +155,21 @@ void ThetaGridStrategy::loadDailyLambda()
         if (p1 == std::string::npos)
             continue;
         size_t p2 = line.find(',', p1 + 1);
-        double q = atof(line.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1).c_str());
-        if (q > 0)
+        const std::string field = line.substr(p1 + 1, p2 == std::string::npos ? std::string::npos : p2 - p1 - 1);
+        char* endptr = nullptr;
+        const char* begin = field.c_str();
+        double q = std::strtod(begin, &endptr);
+        const bool has_digits = (endptr != begin);
+        // strtod 允许前导空白，尾部也必须仅剩空白（拒绝 "0.5abc" 这类半截解析）
+        char* tail = endptr;
+        while (tail && *tail != '\0' && std::isspace(static_cast<unsigned char>(*tail)))
+            ++tail;
+        if (!has_digits || !tail || *tail != '\0' || !std::isfinite(q)) {
+            // 解析失败/NaN/inf 绝不静默入 lambda 缓存比价：走安全回退（跳过该坏行）并 WARN
+            WTSLogger::warn("[ThetaGrid] invalid lambda csv q80 field '{}' in {}, skip row", field, path);
+            continue;
+        }
+        if (q > 0.0)
             _daily_q_cache.push_back(q);
     }
     _lambda_loaded = true;
@@ -177,7 +196,7 @@ void ThetaGridStrategy::flushDailyLambda()
             f << _last_wall_date << "," << q80 << "," << q90 << "," << _abs_theta_samples.size() << "\n";
     }
     // 并入缓存（截断到回看窗）
-    if (q80 > 0)
+    if (q80 > 0 && std::isfinite(q80))
         _daily_q_cache.push_back(q80);
     while (_daily_q_cache.size() > _cfg.lambda_lookback_days)
         _daily_q_cache.erase(_daily_q_cache.begin());
@@ -191,8 +210,9 @@ double ThetaGridStrategy::computeLambda() const
     if (!_daily_q_cache.empty()) {
         double sum = 0;
         for (double v : _daily_q_cache)
-            sum += v;
-        return sum / _daily_q_cache.size();
+            sum += std::isfinite(v) ? v : 0.0;
+        const double avg = sum / _daily_q_cache.size();
+        return std::isfinite(avg) && avg > 0.0 ? avg : 0.0;
     }
     if (!_abs_theta_samples.empty()) {
         std::vector<double> s = _abs_theta_samples;

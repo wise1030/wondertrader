@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include "RiskLiquidator.h"   // _liquidator 值成员 + clampReduceQty
 #include "FutuRiskMonitor.h"  // FutuRiskMonitor / RiskViolation / CloseoutSub / RiskAction
 namespace wtp { class IUftStraCtx; }
@@ -50,20 +51,66 @@ public:
     /// 自成交校准衰减)。
     bool checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bool in_cooloff);
 
+    /// 任意状态硬闸监控入口 (供 processTick 各早退分支调用, 保证早退期 IRREVERSIBLE 强平收敛与 halt 硬闸升级不中断):
+    ///   ① 驱动 IRREVERSIBLE / _pending_force_flat 持续强平收敛 (复用 _drivePersistentForceFlat: 自带 500ms steady
+    ///      节流与 isCloseoutActivelyFlattening 让位, 与 checkRisk 同窗口重复调用幂等不超发);
+    ///   ② isTradingHalted() 且非 IRREVERSIBLE (REVERSIBLE halt) 时执行 _monitorHardGatesWhileHalted,
+    ///      绝不用 isCloseoutActiveForMmPause() 拦截硬闸升级 (closeout 非 IDLE 只拦恢复报价, 不拦强平升级);
+    ///   ③ 非 halt 且非 _pending_force_flat 时轻量直接返回。
+    void monitorHardGatesAnyState(wtp::IUftStraCtx* ctx, const TickContext& tc);
+
+    /// CORE-12: IRREVERSIBLE 持续强平收敛待完成标志 (持仓全部归零后自动清除)
+    bool hasPendingForceFlat() const { return _pending_force_flat; }
+    /// 风控 WARN case 已处理计数 (非静默 default, 便于巡检与单测断言)
+    uint64_t getWarnActionCount() const { return _warn_action_count; }
+
+    /// 非虚测试接缝: 注入持续强平节流/告警限频用的单调时钟 (默认 steadyNowMs)
+    void setMonotonicClockForTest(std::function<uint64_t()> clock_fn);
+
 private:
-    /// §20.9 批 2(2026-11-12): halt 期硬闸监视子集 —— 恢复被拒/仍 halt 的 else 分支内
-    ///   调用。持仓硬顶/日亏盯市在 halt 期继续评估, 恶化到 IRREVERSIBLE 类别即升级
-    ///   (升级链与正常 HALT 路径一致)。报价闸门与恢复求值照旧跳过 (19.16 原则③不变);
-    ///   closeout 窗口由入口提前 return 覆盖 (平仓期持仓有意非零, 不监视)。
+    /// CORE-12: halt 期间持续收敛强平 (≥500ms 节流, 交易时段与盘口有效门, closeout 活跃时安全让位)
+    uint64_t monotonicNowMs() const;
+    void _drivePersistentForceFlat(wtp::IUftStraCtx* ctx, const TickContext& tc, bool force_immediate = false);
+    /// 单轮补平: 扣除该合约同方向未终态 RISK_REDUCE 在途量后逐合约 reduceContract
+    double _forceFlatPass(wtp::IUftStraCtx* ctx, const char* reason);
+    /// §20.9 批 2 / B-10 (2026-12-24): halt 期硬闸监视子集 —— 在 REVERSIBLE halt 未恢复分支与
+    ///   monitorHardGatesAnyState 中调用 (closeout 非 IDLE 不再拦截硬闸监视)。持仓硬顶/日亏盯市在 halt 期
+    ///   继续评估, 恶化到 IRREVERSIBLE 类别即升级 (升级后 state 立即变为 IRREVERSIBLE, 下次调用首行 return,
+    ///   升级动作天然幂等; 强平经 _drivePersistentForceFlat 自带 500ms 节流与 closeout 让位)。
     void _monitorHardGatesWhileHalted(wtp::IUftStraCtx* ctx, const TickContext& tc);
 
 private:
     ApplicationDeps _deps;  // 19.33: 按值切片 (消费点 _deps.xxx 零改动)
-    std::unordered_map<std::string, uint64_t> _last_taker_reduce;   // 2a: taker 限频
+    struct CooldownStamp
+    {
+        uint64_t ts_ms = 0;
+        uint64_t cooldown_ms = 0;
+    };
+    std::unordered_map<std::string, CooldownStamp> _last_taker_reduce; // 2a: taker 冷却戳 + 每次对应冷却时长
+    std::unordered_map<std::string, bool> _taker_cover_today_prefer;  // CoverToday 平今/平昨交替游标
+    struct ReduceCandidate {
+        std::string code;
+        double position;
+        double max_position;
+        double target;
+        double qty;
+        double price;
+        bool is_long;
+        double util;
+    };
+    std::vector<ReduceCandidate> _taker_candidates; // 成员复用消除每拍 malloc
     RiskLiquidator _liquidator;                  // 2b: 统一强平原语 (从 coordinator 迁入)
     uint64_t _last_halt_log_ms = 0;              // 2b: halted 日志限频 (从 coordinator 迁入)
     std::vector<RiskViolation> _violations_buf;  // 2b: 风控违规复用缓冲 (从 coordinator 迁入)
     uint32_t _close_basis_alert_date = 0;        // 2026-12-22: 日亏锚缺失 ERROR 告警的每日去重戳
     uint64_t _rate_breach_since_ms = 0;          // V10-R8-a: ORDER_RATE 持续违规起点 (0=无违规; Md 单写者)
+    bool _pending_force_flat = false;            // CORE-12: IRREVERSIBLE 强平持续收敛目标激活
+    uint64_t _last_force_flat_attempt_ms = 0;    // steadyNowMs 单调域上次补平时间
+    uint64_t _last_ff_session_warn_ms = 0;       // 非交易时段待平告警限频 (steady 域)
+    bool _warn_edge_active = false;              // WARN action 边沿/限频跟踪
+    uint64_t _last_warn_action_ms = 0;           // WARN action 上次日志 steady ms
+    uint64_t _warn_action_count = 0;             // WARN case 触发处理次数 (边沿/限频后实际处理)
+    std::function<uint64_t()> _clock_fn;         // 测试单调时钟注入 (受 _clock_mtx 保护)
+    mutable std::mutex _clock_mtx;
 };
 } // namespace futu

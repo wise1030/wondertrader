@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cmath>
 #include <mutex>
+#include <functional>
 #include <array>
 #include <algorithm>
 #include <unordered_map>
@@ -30,6 +31,7 @@
 #include "SpinLockGuard.h"
 #include "HaltReason.h" // F-core P1-6 阶段 1: 原因位图镜像 (影子模式)
 #include "../Share/LockFreeRingBuffer.hpp"
+#include "../WTSTools/WTSLogger.h"
 
 NS_WTP_BEGIN
 class EventNotifier;
@@ -175,12 +177,13 @@ struct CloseoutSubInfo
     uint64_t retry_interval_ms; ///< Interval between retries in ms (default 5000)
     bool is_night_closeout;     ///< was this triggered by night session closeout?
     bool night_closeout_done;   ///< night closeout already executed this session
-    bool max_retry_reported;    ///< 12-06 U2-3: 重试耗尽已一次性升级 (FAILED_FINAL 语义闩锁)
+    bool max_retry_reported;    ///< 12-06 U2-3: 重试耗尽/收盘未平已一次性升级 (FAILED_FINAL 语义闩锁)
+    bool closeout_unresolved_final; ///< §6.5: 收盘非交易时段仍有未平残仓的终态未达标标志 (UI 标红用)
 
     CloseoutSubInfo()
         : state(CloseoutSub::IDLE), trigger_time(0), flatten_start(0), complete_time(0), fail_time(0), retry_count(0),
           max_retries(3), retry_interval_ms(5000), is_night_closeout(false), night_closeout_done(false),
-          max_retry_reported(false)
+          max_retry_reported(false), closeout_unresolved_final(false)
     {}
 
     inline bool canTransitionTo(CloseoutSub next) const
@@ -223,9 +226,26 @@ public:
 
     void setRateLimits(const RateLimits& limits)
     {
-        _rate_limits = limits;
+        // 频控环容量 MAX_TIMESTAMPS=2048 槽, SPSC 留一空位区分满/空 → 最多存 MAX_TIMESTAMPS-1=2047 笔。
+        // 若配置 >2047 不截断, 环满后 size() 封顶在 2047, 阈值永不触发 (静默失效)。此处防御性 clamp + WARN。
+        const uint32_t max_ring_samples = static_cast<uint32_t>(MAX_TIMESTAMPS - 1);
+        auto clamp_ring_limit = [max_ring_samples](uint32_t v, const char* name) -> uint32_t {
+            if (v > max_ring_samples) {
+                WTSLogger::warn("[RISK] {}={} exceeds rate ring max samples {}, clamp to reachable ceiling",
+                                name, v, max_ring_samples);
+                return max_ring_samples;
+            }
+            return v;
+        };
+        RateLimits eff = limits;
+        eff.max_orders_per_sec = clamp_ring_limit(limits.max_orders_per_sec, "maxOrdersPerSec");
+        eff.max_cancels_per_sec = clamp_ring_limit(limits.max_cancels_per_sec, "maxCancelsPerSec");
+        eff.max_trades_per_sec = clamp_ring_limit(limits.max_trades_per_sec, "maxTradesPerSec");
+        _rate_limits = eff;
+
         SideFillBreakerConfig breaker_cfg;
         breaker_cfg.max_consecutive_same_side = limits.max_consecutive_same_side;
+        breaker_cfg.max_window_qty = limits.side_breaker_max_window_qty;
         breaker_cfg.window_ms = limits.same_side_window_ms;
         breaker_cfg.pause_ms = limits.same_side_pause_ms;
         _side_fill_breaker.setConfig(breaker_cfg);
@@ -285,11 +305,26 @@ public:
 
     void setCloseoutConfig(const CloseoutConfig& config)
     {
+        RecursiveSpinGuard _g(_halt_domain_lock);
         _closeout_config = config;
         _closeout_state.max_retries = config.max_retries;
         _closeout_state.retry_interval_ms = config.retry_interval_ms;
     }
 
+    /// CORE-09: 告警桥 sink (UI bridge / 外送), 拷贝调用不占 RM 锁, 不替代原 Notifier 通道。
+    void setAlertBridgeSink(std::function<void(const std::string& alertType, const std::string& detail)> sink);
+    /// CORE-12c: 额外恢复门 (如 arb drawdown 触发源是否已消除; 返回 true=允许恢复)。锁外回调执行。
+    void setRecoveryExtraGate(std::function<bool(const FutuPortfolio*)> gate);
+    /// 非虚测试接缝: 注入单调时钟 (默认 nullptr 回退 steadyNowMs())，生产代码勿调用。
+    void setMonotonicClockForTest(std::function<uint64_t()> clock_fn);
+
+    /// P0-BT 频控滑窗时钟模式: false (默认, 实盘)=单调 steadyNowMs() (tick 冻结时滑窗仍推进);
+    /// true (回测 replay)=业务回放时钟 _current_time (随回放 tick 推进, 整场回测可复现且不会因真实墙钟 <1s 跑完而不 prune)。
+    /// 测试注入 setMonotonicClockForTest (_clock_fn) 时恒优先于本开关。只影响频控滑窗, 不影响 closeout/告警节流时钟域。
+    void setRateWindowReplayClock(bool enable) { _rate_replay_clock.store(enable, std::memory_order_release); }
+    bool rateWindowReplayClock() const { return _rate_replay_clock.load(std::memory_order_acquire); }
+
+    /// 业务/回放当前时间 (供 delta 速率/恢复冷却/业务时间戳与告警节流); 频控滑窗时钟用单调 monotonicNowMs()
     void setCurrentTime(uint64_t time) { _current_time.store(time, std::memory_order_relaxed); }
 
     /// Set event notifier for risk alerts (optional)
@@ -302,6 +337,10 @@ public:
     void recordOrder();
     void recordCancel();
     void recordTrade();
+    /// B4-07: 记录一次「发出的撤单请求」(区别于收到撤成 ack 的 recordCancel)。供 S Wave 2 在 stra_cancel 发出处调用。
+    void recordCancelRequest() { recordCancel(); }
+    /// B4-06: closeout 发出有效平仓委托计入下单速率环。
+    void recordCloseoutOrder() { recordOrder(); }
 
     /// V8-P0-2: 批量计入 n 笔报单 (MM 路径 refreshQuotes 返回的实际挂单数;
     /// 单次加锁, 避免逐笔 recordOrder 的重复临界区开销)
@@ -311,9 +350,10 @@ public:
     /// 返回 true 表示本次触发了熔断（调用方应立即撤该合约全部报价）。
     /// 暂停到期自动恢复；CLOSEOUT 阶段由调用方豁免（不调用本方法）。
     /// adds_inventory=false 的减仓成交只打断反侧序列, 不累计熔断。
-    bool onSideFill(const std::string& code, bool is_buy, uint64_t now_ms, bool adds_inventory = true)
+    bool onSideFill(const std::string& code, bool is_buy, uint64_t now_ms,
+                    bool adds_inventory = true, double qty = 1.0)
     {
-        return _side_fill_breaker.onFill(code, is_buy, now_ms, adds_inventory);
+        return _side_fill_breaker.onFill(code, is_buy, now_ms, adds_inventory, qty);
     }
 
     /// 查询该合约是否处于熔断暂停期（合约级双边暂停，报价路径每 tick 调用）
@@ -327,6 +367,7 @@ public:
 
     /// 读侧剔除过期样本 — 旧实现只在 record 时推进窗口,
     /// 停止报单后旧时间戳永不过期 → RATE 误报持续存在.
+    /// 参数 now 须与 record* 写入时钟同域 (rateWindowNowMs(): 实盘 steady / 回测 _current_time / 测试 _clock_fn)。
     void pruneRateWindows(uint64_t now);
 
     //==========================================================================
@@ -405,24 +446,31 @@ public:
     /// Halt trading with category (irreversible risks need manual recovery)
     /// @param category Risk category (reversible/irreversible)
     /// @param pnl_snapshot Current PnL at halt time (for loss-based recovery check)
-    void haltTrading(RiskCategory category = RiskCategory::REVERSIBLE, double pnl_snapshot = 0);
+    void haltTrading(RiskCategory category = RiskCategory::REVERSIBLE, double pnl_snapshot = 0,
+                     bool loss_triggered = false);
 
     /// Resume trading (only for reversible risks)
     /// Returns true if successfully resumed, false if IRREVERSIBLE
     bool resumeTrading();
 
-    /// Block opening long positions
+    /// Block opening long positions (幂等: 仅 false→true 边沿广播告警, 已 blocked 只确保原因位)
     void blockLong()
     {
-        _long_blocked.store(true, std::memory_order_relaxed);
+        if (_long_blocked.exchange(true, std::memory_order_relaxed)) {
+            _hrRaise(HR_LONG_BLOCKED);
+            return;
+        }
         _hrRaise(HR_LONG_BLOCKED); // §20.9 批 1: 实例位图
         broadcastAlert("LONG_BLOCKED", "Opening long positions has been blocked");
     }
 
-    /// Block opening short positions
+    /// Block opening short positions (幂等: 仅 false→true 边沿广播告警, 已 blocked 只确保原因位)
     void blockShort()
     {
-        _short_blocked.store(true, std::memory_order_relaxed);
+        if (_short_blocked.exchange(true, std::memory_order_relaxed)) {
+            _hrRaise(HR_SHORT_BLOCKED);
+            return;
+        }
         _hrRaise(HR_SHORT_BLOCKED); // §20.9 批 1: 实例位图
         broadcastAlert("SHORT_BLOCKED", "Opening short positions has been blocked");
     }
@@ -440,6 +488,10 @@ public:
         _short_blocked.store(false, std::memory_order_relaxed);
         _hrClear(HR_SHORT_BLOCKED); // §20.9 批 1
     }
+
+    /// 实际发出的软告警计数 (仅 log_soft=true 且命中告警分支时递增, 不受重复节流调用影响)
+    uint64_t getPendingDrainWarnCount() const { return _pending_drain_warn_count.load(std::memory_order_relaxed); }
+    uint64_t getStrategyCapWarnCount() const { return _strategy_cap_warn_count.load(std::memory_order_relaxed); }
 
     /// Pause quoting (reversible)
     void pauseQuoting();
@@ -489,13 +541,39 @@ public:
         return _closeout_state.state == CloseoutSub::COMPLETED;
     }
 
-    /// Check if currently in executor-managed active states (V8-R6/WS-A: 锁内读)
+    /// Check if currently in active closeout execution states (对齐活跃子集: TRIGGERED/DRAINING/ASSESSING/EXECUTING/RETRYING)
     inline bool isCloseoutFlattening() const
     {
-        RecursiveSpinGuard _g(_halt_domain_lock);
-        return _closeout_state.state == CloseoutSub::DRAINING || _closeout_state.state == CloseoutSub::ASSESSING ||
-               _closeout_state.state == CloseoutSub::EXECUTING;
+        return isCloseoutActivelyFlattening();
     }
+
+    /// CORE-02: 真正活跃平仓执行/排队子集 —— 强平 defer 与 forceFlat 让位专用; 绝不含 COMPLETED 与终态 FAILED。
+    inline bool isCloseoutActivelyFlattening() const
+    {
+        RecursiveSpinGuard _g(_halt_domain_lock);
+        return _closeout_state.state == CloseoutSub::TRIGGERED ||
+               _closeout_state.state == CloseoutSub::DRAINING ||
+               _closeout_state.state == CloseoutSub::ASSESSING ||
+               _closeout_state.state == CloseoutSub::EXECUTING ||
+               _closeout_state.state == CloseoutSub::RETRYING;
+    }
+
+    /// CORE-02: MM 停报门禁口径 —— closeout 未完成 session 复位前 (含 COMPLETED/FAILED) 保持不报价。
+    inline bool isCloseoutActiveForMmPause() const
+    {
+        RecursiveSpinGuard _g(_halt_domain_lock);
+        return _closeout_state.state != CloseoutSub::IDLE;
+    }
+
+    /// FAILED 终态升级标志 (重试耗尽 max_retry_reported 或非交易时段收盘未平 unresolved_final 均置位)。
+    inline bool isCloseoutFailedFinal() const
+    {
+        RecursiveSpinGuard _g(_halt_domain_lock);
+        return _closeout_state.state == CloseoutSub::FAILED && _closeout_state.max_retry_reported;
+    }
+
+    /// §6.5: 非交易时段仍未平残仓/不再重试时显式置 FAILED_FINAL 并发一次 CLOSEOUT_FAILED_FINAL (detail 可带 sid)。
+    void markCloseoutUnresolvedFinal(const std::string& detail = "");
 
     /// Transition closeout state (with validation)
     /// @return true if transition successful, false otherwise
@@ -525,6 +603,17 @@ public:
     ///              (e.g. stuck FLATTENING due to hedge fill not fully closing delta)
     ///              must be wiped clean rather than blocked.
     void resetCloseout(bool force = false);
+
+    /// 跨 section 善后专用 (CloseoutOrchestrator 在确认组合残余已平、且处于新有效交易 section 时调用):
+    /// 仅当当前为 FAILED 时在 _halt_domain_lock 内直接复位至 IDLE 并清重试/FAILED_FINAL 闩锁;
+    /// 不改公共 canTransitionTo 白名单 (普通 transitionCloseoutSub(FAILED→IDLE) 仍被拒绝)。返回是否执行了复位。
+    bool resetCloseoutForNewSection();
+
+    /// 跨 section 善后专用 (确认新有效交易 section 首次善后且仍有残余持仓时调用):
+    /// 在 _halt_domain_lock 内将 FAILED 的 retry_count 清零、max_retry_reported/closeout_unresolved_final 清位,
+    /// fail_time 刷新为当前单调时钟; 不改变 state==FAILED (调用方随后走正常 checkCloseoutRetry 有界重试)。
+    /// 每个 section 键最多调用一次 (由调用方去重), 防止同 section 每 tick 重置预算导致无限重试。
+    bool resetCloseoutRetryBudgetForSection();
 
     //==========================================================================
     // Delta Rate Tracking (Delta变化速率监控)
@@ -560,6 +649,7 @@ public:
 
     /// 19.26 F1①: 恢复被拒统一出口 — 计数+记因+30s 节流日志(as_warn=true 时 WARN)。
     /// 调用点须持有 _halt_domain_lock(canRecover 顶层 RecursiveSpinGuard 已保证)。
+    // 自持 _halt_domain_lock (递归锁, 已持锁重入安全)
     void rejectRecovery(const char* gate, const std::string& detail, bool as_warn = false) const;
 
     //==========================================================================
@@ -582,16 +672,21 @@ private:
                                              const UnifiedOrderTracker* tracker,
                                              uint64_t now_ms) const;
     /// 风控层实现：position 硬闸门、同侧成交熔断、pending drain
+    /// log_soft_hint: -1=本段自行节流计算 (单独调用兼容语义); 0/1=checkPreTradePositionImpl 单拍统一预算
     RiskVerdict checkHardPositionRisk(const std::string& code,
                                      const ContractState* cs,
                                      double pending_buy,
                                      double pending_sell,
-                                     uint64_t now_ms) const;
-    /// 策略层实现：util、义务报价、flexible block_add
+                                     uint64_t now_ms,
+                                     int log_soft_hint = -1) const;
+    /// 策略层实现：util、义务报价、flexible block_add (log_soft_hint 语义同上)
     StrategyInputs computeInventoryStrategyInputs(const std::string& code,
                                                  const ContractState* cs,
                                                  double pending_buy,
-                                                 double pending_sell) const;
+                                                 double pending_sell,
+                                                 int log_soft_hint = -1) const;
+    /// 在 _soft_warn_lock 内判定一次 log_soft 并更新 last_soft (单拍预算消费的唯一入口)
+    bool computeSoftWarnLogOnce(const std::string& code) const;
     RecoveryConfig _recovery_config;
 
     // Lock-free atomic counters for rate tracking
@@ -600,7 +695,7 @@ private:
 
     // Timestamp tracking using fixed-size RingBuffer (no dynamic allocation)
     // This prevents memory reallocation and potential data races
-    static constexpr size_t MAX_TIMESTAMPS = 256; // Enough for 1 second at 200Hz
+    static constexpr size_t MAX_TIMESTAMPS = 2048; // B4-06: 256 会在配置 maxOrdersPerSec=300~500 时封顶失真
     wtp::LockFreeRingBuffer<uint64_t, MAX_TIMESTAMPS> _order_times;
     wtp::LockFreeRingBuffer<uint64_t, MAX_TIMESTAMPS> _cancel_times;
     wtp::LockFreeRingBuffer<uint64_t, MAX_TIMESTAMPS> _trade_times;
@@ -637,7 +732,8 @@ private:
     // Recovery tracking (受 _halt_domain_lock 保护)
     uint32_t _recovery_count{0};     ///< Number of auto-recoveries this session
     double _halt_pnl_snapshot{0};    ///< PnL at halt time (for loss-based halt)
-    bool _was_loss_triggered{false}; ///< Whether halt was triggered by daily loss
+    bool _was_loss_triggered{false}; ///< Whether halt was triggered by daily loss (降级 REVERSIBLE 也保留)
+    mutable std::atomic<bool> _pending_loss_action{false}; ///< determineAction 检测到 DAILY_LOSS CRITICAL 供随后 haltTrading 读取
 
     // 19.26 F1①/F3③: 恢复闸拒绝观测 (canRecover 内计数+记因, PERF 摘要输出;
     // 读侧为日志快照, 无锁 char 缓冲, 容忍逐字节竞争)。2026-09-24 下午停摆 87min
@@ -685,6 +781,8 @@ private:
     mutable std::atomic<uint64_t> _last_cost_stale_alert_ms{0};
     mutable std::atomic<uint64_t> _last_rate_warn_ms{0};
     mutable std::unordered_map<std::string, uint64_t> _last_soft_warn_ms;
+    mutable std::atomic<uint64_t> _pending_drain_warn_count{0};
+    mutable std::atomic<uint64_t> _strategy_cap_warn_count{0};
 
     // B+ 修复(P1-1): 双线程 (数据/交易) 并发访问的软状态 map 均以自旋锁保护。
     // _zombie_halt: setZombieHalt/clearZombieHalts/retainZombieHalts 写,
@@ -705,7 +803,32 @@ private:
     // Event notifier (optional)
     wtp::EventNotifier* _event_notifier = nullptr;
 
-    /// Broadcast risk alert via EventNotifier
+    // CORE-09: 告警桥 sink (独立小锁只保护 std::function 拷贝, 调 sink 时不持任何 RM 锁)
+    mutable std::mutex _alert_sink_mtx;
+    std::function<void(const std::string&, const std::string&)> _alert_sink;
+    // emitAlertSink 防风暴轻节流 (仅由 _alert_sink_mtx 保护): 非白名单同 alertType 1s 内只推 1 次
+    std::unordered_map<std::string, uint64_t> _alert_sink_last_ms;
+    std::unordered_map<std::string, uint64_t> _alert_sink_suppressed;
+    std::atomic<bool> _rate_replay_clock{false}; // 回测频控滑窗用 _current_time 回放时钟 (生产实盘恒 false)
+    mutable std::mutex _clock_fn_mtx;
+    std::function<uint64_t()> _clock_fn; // 测试注入单调时钟, 默认空
+    std::function<bool(const FutuPortfolio*)> _recovery_extra_gate; // 受 _halt_domain_lock 保护
+
+    // CORE-09: LOSS_CRITICAL / EXPOSURE_BREACH 边沿首报 + 60s 节流 (steady 单调时钟)
+    mutable std::atomic<bool> _loss_breach_active{false};
+    mutable std::atomic<uint64_t> _last_loss_alert_steady_ms{0};
+    mutable std::atomic<bool> _exposure_breach_active{false};
+    mutable std::atomic<uint64_t> _last_exposure_alert_steady_ms{0};
+    std::atomic<uint64_t> _last_mirror_loss_diag_ms{0};
+
+    uint64_t monotonicNowMs() const;
+    uint64_t rateWindowNowMs() const; // 频控滑窗专用时钟: _clock_fn > (回放? _current_time : steadyNowMs())
+    void pruneRateWindowsLocked(uint64_t now);
+    bool shouldEmitBreachAlert(std::atomic<bool>& active_flag, std::atomic<uint64_t>& last_ms,
+                               bool breached, uint64_t window_ms) const;
+    void emitAlertSink(const std::string& alertType, const std::string& message);
+
+    /// Broadcast risk alert via EventNotifier (并在锁外转发 alert sink)
     void broadcastAlert(const std::string& alertType, const std::string& message);
 };
 

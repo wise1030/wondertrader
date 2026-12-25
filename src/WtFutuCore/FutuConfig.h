@@ -38,7 +38,7 @@ struct Range
     double min_val;
     double max_val;
 };
-// base_spread: tick 数 (半宽 tick 倍数), 统一区间 [0.5, 20.0]
+// base_spread: tick 数 (全宽 tick 数, SpreadOptimizer 内部 half = base_spread/2; 原注释误写半宽已纠正), 统一区间 [0.5, 20.0]
 constexpr Range BASE_SPREAD{0.5, 20.0};
 // base_qty: 手数, 统一区间 (0, 100] (用 1e-6 下界适配浮点判等)
 constexpr Range BASE_QTY{1e-6, 100.0};

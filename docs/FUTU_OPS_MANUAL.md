@@ -75,7 +75,7 @@
 40 20 * * 1-5 /home/ubuntu/projects/wondertrader/dist/monitor/wt_restart.sh >> /home/ubuntu/projects/wondertrader/dist/monitor/logs/wt_restart.log 2>&1
 # 期货通道/静默监控（每 2 分钟；只告警不自动重启）
 */2 * * * 1-5 bash /home/ubuntu/projects/wondertrader/dist/monitor/channel_watchdog.sh >> /dev/null 2>&1
-# FutuConsole Web UI 中间件进程守护（2026-12-23 上线，只重启 UI :8003 进程，绝不影响 Runner）
+# FutuConsole Web UI 中间件进程守护（2026-12-23 上线，只重启 UI :8080 进程，绝不影响 Runner）
 */2 * * * * bash /home/ubuntu/projects/wondertrader/dist/monitor/futu_ui_guard.sh >> /dev/null 2>&1
 
 # 以下为期权脚本（不要误当作期货任务修改/删除）:
@@ -85,7 +85,7 @@
 日志入口：
 - **nohup/控制台主日志软链**：`/tmp/wt_uft_cron_restart.log`（指向当次独立的 `/tmp/wt_uft_cron_restart_YYYYmmdd_HHMMSS_<pid>.log`，重启不再互相截断）。
 - **告警落盘**：`dist/WtRunnerFutu/Logs/channel_watchdog.log`、`dist/monitor/logs/`。
-- `channel_watchdog.sh` 监控时段当前设为 `09:00–11:30 / 13:30–15:00 / 21:00–22:55`（已去除凌晨 00:00–00:59 误报与 22:56 后 closeout 静默误报；若恢复跨零点夜盘品种需单独调时段）。
+- `channel_watchdog.sh` 时段内行情/管线探针时段为 `09:00–11:30 / 13:30–15:00 / 21:00–22:55`（周六全天休、周日晚 `21:00–22:55` 按周一交易日夜盘窗口进入时段监控；注：现有 crontab `1-5` 周六/周日不触发 cron，若需周日晚自动触发须人工把该行 cron 星期域改为 `1-5,7`）。登录态 `TD-DEAD` 与 `CLOSEOUT_FAILED_FINAL` 不受 `in_session` 早退吞掉；`NO-PROCESS` 进程死亡检测在值守窗（工作日 08:50–15:05 / 20:50–22:55，周日晚 20:50–22:55）运行，避开 08:40/20:40 重启与 20:00–20:42 计划维护窗。告警统一推 FutuConsole `:8080` `/wd/alert` + `Logs/channel_watchdog.log` + syslog。
 
 ---
 
@@ -153,17 +153,22 @@ rsync -a src/WtFutuCore/ ~/wt_src/WtFutuCore/
 # 新增/修改的测试文件单独拷贝（不要无差别把含期权改动的框架头同步进去）
 cp src/TestUnits/test_per_contract_params.cpp ~/wt_src/TestUnits/
 
-# 2) 重配 cmake（刷新 GLOB）并编译目标
+# 2) 重配 cmake（GLOB 已带 CONFIGURE_DEPENDS）并编译三测试目标（共享机器建议 -j2）
 cmake ~/wt_src -B ~/build/u2rel -DCMAKE_BUILD_TYPE=Release
-cmake --build ~/build/u2rel --target WtFutuCore TestUnits TestUnitsUft -j$(nproc)
+cmake --build ~/build/u2rel --target WtFutuCore TestUnits TestUnitsCore TestUnitsUft -j2
 
-# 3) 跑测试（结尾有 press enter key to exit，务必 < /dev/null 防挂住）
+# 3) 跑测试（main.cpp 已改为仅 TTY 才等待回车，非 TTY / < /dev/null 立即退出不挂住；仍建议 < /dev/null 显式）
+# 注意：改了类布局头文件后必须全量重编受影响库（暖缓存 .o 与头文件混布局会出现假错位/段错误）
 cd ~/build/u2rel/build_x64/Release/bin
 timeout 600 ./TestUnits/TestUnits < /dev/null
+timeout 120 ./TestUnits/TestUnitsCore < /dev/null
 timeout 60  ./TestUnits/TestUnitsUft < /dev/null
 ```
 
-当前测试基线（2026-12-22）：`TestUnits` **291 通过 + 1 个历史遗留失败 `test_session.test_allday`**（含 UI 桥/异步桥与复核专项测试）；`TestUnitsUft` **20/20 通过**。内置 gtest 无 `GTEST_SKIP` 宏，需要跳过的用 `printf("[  SKIPPED ] ...\n"); return;`。若失败集合超出上述基线，**先查明原因，不得带伤发布**。
+测试拆分与基线（2026-12-23 Wave 1-Ops 治理后）：
+- **ODR 隔离**：`WtCore`（STATIC 库，含 `wtp::TraderAdapter` 强符号）已从 `TestUnits` 移除——`TestUnits` 链 `WtFutuCore + WtUftCore`（用 `nm -D --defined-only .../TestUnits | grep TraderAdapter` 检查无 `T` 强符号定义）；`test_cancel_reject_contract.cpp` 与 `test_quote_gateway_decoupling.cpp` 连同 `EsunnyQuoteState.cpp` 移入独立目标 **`TestUnitsCore`**（链 `WtCore WTSTools WTSUtils WtShareHelper`，不链 `WtUftCore`/`WtFutuCore`）；`TestUnitsUft` 仍专测 UFT `TraderAdapter`。
+- **已实测基线**：本沙箱源快照实测 `TestUnits` 290 跑 / **289 通过**（唯一失败为已知框架 bug **`test_session.test_allday`**，含 `KNOWN-FRAMEWORK-BUG` trace，保留原断言）；`TestUnitsCore` **52/52 通过**；`TestUnitsUft` **20/20 通过**；三个二进制均 **0 个 SKIPPED**。合入主树新增测试文件后总数相应增加，验收判据是**除 `test_session.test_allday` 外全部通过、0 SKIPPED**（`test_theta_grid` 已改为合成确定性数据真实驱动，禁止再用 `printf("[ SKIPPED ]"); return;` 缺文件假 PASS）。
+- 若失败集合超出上述基线，**先查明原因，不得带伤发布**。
 
 ### 3.3 上传、原子替换与重启
 
@@ -238,7 +243,7 @@ bash /home/ubuntu/projects/wondertrader/dist/monitor/wt_restart.sh
 
 ### 4.3 常用操作：UI 热参工作台（首选）
 
-公网入口：`http://129.211.5.54:8080/?token=<查看口令>` → 点击顶部「**热参工作台**」页签（或直连 `:8003` 需安全组放行/SSH 隧道）。
+公网入口：`http://129.211.5.54:8080/?token=<查看口令>` → 点击顶部「**热参工作台**」页签（内网/本机亦为 `:8080`，如 `http://127.0.0.1:8080/`）。
 
 1. **解锁写权限**：输入写口令（`controlToken`）点「解锁写权限」（验证通过后仅存当前浏览器 tab 的 `sessionStorage`，关 tab 即失效）；填「操作人」。
 2. **修改参数**：在「全局热参」表或「per-合约报价覆盖」表修改数值——输入框**默认留空（`留空=不修改`），占位提示显示当前生效值**；只有填了新值的行会亮琥珀色并计入「待提交 N 项」。可多行一起改（未提交前 1Hz 推送不会覆盖已填或正在聚焦的输入框），然后点「**提交执行变更**」；改错想重填点「清空待提交输入」。
@@ -427,16 +432,20 @@ python3 /home/ubuntu/projects/wondertrader/dist/monitor/hotparam_cli.py export -
 | 仓库源文件 | 线上部署路径 | 用途 | 同步方式 |
 |---|---|---|---|
 | `scripts/deployment/wt_restart.sh` | `dist/monitor/wt_restart.sh` | 定时/手动重启，登录检测，连续 3 窗失败自动停 crontab 值守行 | `sync_ops_scripts.sh` |
-| `scripts/deployment/channel_watchdog.sh` | `dist/monitor/channel_watchdog.sh` | settlement 卡死/管线静默/行情心跳/登录态告警（MonSvr + syslog） | `sync_ops_scripts.sh` |
+| `scripts/deployment/channel_watchdog.sh` | `dist/monitor/channel_watchdog.sh` | settlement 卡死(仅 CTP)/管线静默/行情心跳/登录态(TD-DEAD)/进程死亡/closeout 终态/ERROR-PAUSED 停报告警（FutuConsole `:8080` `/wd/alert` + `Logs/channel_watchdog.log` + syslog） | `sync_ops_scripts.sh` |
 | `scripts/deployment/wt_runner_start.sh` | `dist/WtRunnerFutu/start.sh` | 自包含目录启动包装（设置 `LD_LIBRARY_PATH` 并 `exec WtUftRunner`） | `sync_ops_scripts.sh` |
-| `scripts/convert_trades.py` | `dist/WtRunnerFutu/convert_trades.py` | 成交记录转监控 CSV（原子写，防 truncate 竞争） | `sync_ops_scripts.sh` |
+| `scripts/convert_trades.py` | `dist/WtRunnerFutu/convert_trades.py` | `trade.membin` 全量重建对照 CSV `trades_membin_reconcile.csv`（原子替换，默认**不覆盖**实时 `trades.csv`；仅停机离线才用 `--in-place`） | `sync_ops_scripts.sh` |
 | `scripts/deployment/read_position_membin.py` | `dist/monitor/read_position_membin.py` | 只读解析 `position.membin` 本地持仓（不触碰交易会话） | `sync_ops_scripts.sh` |
-| `scripts/deployment/futu_ui_guard.sh` | `dist/monitor/futu_ui_guard.sh` | FutuConsole UI middleware 守护（端口在听不动，挂掉拉起，连错 5 次暂停） | `sync_ops_scripts.sh` |
-| `scripts/deployment/esunny_cleanup/` | `dist/monitor/esunny_cleanup/` | 应急撤全账户挂单、平差额对账工具（源码+构建+安全包装） | `sync_ops_scripts.sh`（可加 `--with-binary`） |
+| `scripts/deployment/futu_ui_guard.sh` | `dist/monitor/futu_ui_guard.sh` | FutuConsole UI middleware 守护（默认端口 `:8080`，优先读 `WTFUTU_LISTEN_PORT`；在听不动，挂掉拉起，连错 5 次暂停并 POST `/wd/alert`） | `sync_ops_scripts.sh` |
+| `scripts/deployment/esunny_cleanup/` | `dist/monitor/esunny_cleanup/` | 应急撤全账户挂单、平差额对账工具（源码+构建+安全包装；超时 120s fail-safe，不加持仓匹配硬闸） | `sync_ops_scripts.sh`（可加 `--with-binary`） |
+| `scripts/deployment/reconcile_journals.py` | `dist/monitor/reconcile_journals.py` | 按 `config.yaml` 全部 `active:true` 策略对账 `trade.membin`；logcfg 非 debug 时输出 `INFO_DEBUG_TRADE_LOG_DISABLED`（exit 0 不误报），真实差异推 `/wd/alert` | `sync_ops_scripts.sh` |
+| `scripts/deployment/validate_mannual.py` | `dist/monitor/validate_mannual.py` | 只读校验 `mannual.yaml`（真实键 `exchg`/`code`/`direct`/`volume`/`openprice`），不修改文件 | `sync_ops_scripts.sh` |
+| `scripts/check_yaml_dupkeys.py` | `dist/monitor/check_yaml_dupkeys.py` | YAML 重复键预检（`wt_restart.sh` kill 旧进程前自动调用） | `sync_ops_scripts.sh` |
 
 其他已有脚本说明：
-- `scripts/check_yaml_dupkeys.py`：yaml 重复键检查（与线上一致）；`scripts/check_abi_headers.py`：ABI 头文件引用检查（**仓库版更新**，线上 `dist/monitor/` 下的同名副本为旧版，需要时从仓库覆盖）；`scripts/deployment/reconcile_journals.py`：成交日志对账（与线上一致）。
-- `scripts/deployment/deploy-futu.sh` 与 `manage_linux.sh`：面向**早期共享 `bin/`+`conf/` 目录布局**的构建部署管理脚本（默认部署到 `~/projects/wondertrader/futu`），**不是当前生产自包含目录 `dist/WtRunnerFutu` 的发布脚本**。生产发布请按本手册 §3 执行。
+- `scripts/check_abi_headers.py`：ABI 头文件引用检查（**仓库版更新**，线上 `dist/monitor/` 下的同名副本为旧版，需要时从仓库覆盖）；`reconcile_journals.py`、`validate_mannual.py`、`check_yaml_dupkeys.py` 均已纳入 `sync_ops_scripts.sh` 映射表。
+- 新增 `scripts/deployment/build_futu_release.sh`（构建机本地执行，不经 `sync_ops_scripts.sh`）：原生 Linux fs 构建（`--workdir` 非 `/mnt` 且非 drvfs/9p，`--out` 不存在或为空目录）产出 5 件套（`WtUftRunner`、`libWtUftCore.so`、`uft/libWtFutuCore.so`、`traders/libTraderEsunny.so`、`parsers/libParserEsunny.so`）+ `manifest.json`（git commit、编译器、CXXFLAGS、各文件 sha256、ABI 槽位备注与不可单库混用红字警告）+ `MANIFEST.md`。可选 `--deploy-dist ... --confirm-stopped-deploy` 仅在 `pgrep -x WtUftRunner` 为空时备份到 `bak_<时间戳>/` 并以 `.new_release` 临时名 + `mv` 原子替换落盘（绝不原地覆盖 inode，不自动启动 Runner）。
+- `scripts/deployment/deploy-futu.sh` 与 `manage_linux.sh`：**已废弃并加默认硬阻断（默认直接 `exit 1`）**——二者面向早期共享 `bin/`+`conf/` 布局，会非原子覆盖、优先选 Debug 产物、`rm -rf parsers/traders` 改软链摧毁自包含布局（`deploy-futu.sh` 内明文密码已清零，改走环境变量 `SSHPASS`）。生产发布请用 `build_futu_release.sh` 或本手册 §3；确需历史参考才传 `--i-know-legacy`（另需显式 `SSHPASS`）/ `--i-know-deprecated`。
 
 ### `sync_ops_scripts.sh` 用法
 
@@ -468,8 +477,11 @@ tail -F /tmp/wt_uft_cron_restart.log
 # 查风控/强平/收盘平仓事件
 grep -E "RISK|LIQUIDATE|CLOSEOUT" /tmp/wt_uft_cron_restart.log | tail -50
 
-# 查热参 watcher 应用与拒收原因
-grep -E "FutuHotParamManager|Effective " /tmp/wt_uft_cron_restart.log | tail -30
+# 查 live 热参回执/生效值与拒收原因（旧 yaml watcher 已删除下线）
+grep -E "hotparam kernel ready|HOTPARAM|FutuHotParam\[|Effective |risk_forbidden|out of range" /tmp/wt_uft_cron_restart.log | tail -30
+# 查看覆盖状态/来源标签与审计流水（持久化文件）:
+#   python3 /home/ubuntu/projects/wondertrader/dist/monitor/hotparam_cli.py show --label MA
+#   tail -20 /home/ubuntu/projects/wondertrader/dist/WtRunnerFutu/generated/param_store/hotparam_audit_<sid>.jsonl
 
 # 查看最近 crontab（确认 DISABLED-LOGINFAIL 是否触发）
 crontab -l | grep -E "wt_restart|watchdog|update_contracts"
@@ -493,7 +505,7 @@ crontab -l | grep -E "wt_restart|watchdog|update_contracts"
 - **不动其它监控**：`:8081` 的 CTA turtle 监控（`wt-turtle-monitor.service`）、`:8002` 的期权监控、`:8710` 的期权策略桥均保持原样运行，互不影响。
 - **巡检告警无缝接管（不停告警通道）**：
   - 原期货巡检脚本 `channel_watchdog.sh`（cron 每 2 分钟）和 `wt_update_contracts.sh`（08:25/20:25）都向 `http://127.0.0.1:8080/wd/alert` POST `{"message": "..."}`。
-  - FutuConsole 中间件**原生提供 `/wd/alert`**：强制校验对端 IP 必须回环（非回环返回 403 `localhost only`，与原 MonSvr 完全一致），无需 Cookie，返回 `{"result":0}`。因此巡检脚本**零修改继续工作**，告警内容在 FutuConsole「实时监控」页底部的「**巡检 / 看门狗告警**」面板实时显示（最近 10 分钟内有告警时顶部亮琥珀色提醒）。
+  - FutuConsole 中间件**原生提供 `/wd/alert`**：强制校验对端 IP 必须回环（非回环返回 403 `localhost only`，与原 MonSvr 完全一致），无需 Cookie，返回 `{"result":0}`。因此巡检脚本**零修改继续工作**（脚本 POST 体里也带 `source`/`project` 字段），告警内容在 FutuConsole「实时监控」页底部的「**巡检 / 看门狗告警**」面板实时显示（最近 10 分钟内有告警时顶部亮琥珀色提醒）。页面告警同时落盘到 middleware 的 `logs/watchdog_alerts.jsonl`（超限轮转、启动自动回放最近 200 条），并透传 `source`/`project` 来源标签（前端默认折叠/过滤期权来源、合并显示桥 `risk_alert` 策略风险告警）；`Logs/channel_watchdog.log` 文件继续作为本地底账。
 - **鉴权（三层）**：
   1. 查看口令 `WTFUTU_UI_TOKEN`（`futu_ui.env`，0600）：种 HttpOnly Cookie，保护除 `/wd/alert`（仅回环）外的全部 HTTP 与 WS 路径；非回环监听无此口令拒绝启动。
   2. 热参写口令 `WTFUTU_CONTROL_TOKEN`（`futu_ui.env`）：HTTP 写接口要求请求头 `X-WT-Control-Token`（前端「解锁写权限」后存 tab 级 sessionStorage）。

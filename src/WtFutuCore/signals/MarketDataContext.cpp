@@ -3,6 +3,7 @@
  * \brief Order Book Depth Analysis Implementation
  */
 #include "MarketDataContext.h"
+#include "../FutuTime.h"
 #include "../../Includes/WTSDataDef.hpp"
 #include <algorithm>
 #include <numeric>
@@ -33,7 +34,8 @@ void OrderBookStateTracker::onTick(wtp::WTSTickData* tick)
     if (!tick)
         return;
 
-    _snapshot.timestamp = tick->actiontime();
+    // CORE-11b: 在 tick 边界一次把 HHMMSSmmm 转为当日线性毫秒，下游信号源/窗口全部在线性域差分
+    _snapshot.timestamp = futu::linearMsOfDay(tick->actiontime());
     _snapshot.bids.clear();
     _snapshot.asks.clear();
 
@@ -96,6 +98,9 @@ double OrderBookStateTracker::calculateImbalance() const
 
 double OrderBookStateTracker::calculateDepthImbalance() const
 {
+    if (!(_tick_size > 0.0) || !std::isfinite(_tick_size))
+        return 0;
+
     // Weight by price distance from mid
     double weighted_bid = 0, weighted_ask = 0;
 
@@ -146,15 +151,11 @@ void TradeFlowTracker::setConfig(double tickSize, double largeTradeThreshold)
 
 void TradeFlowTracker::onTickInference(wtp::WTSTickData* tick, double tickSize)
 {
-    auto& tickStruct = tick->getTickStruct();
-    double bid1 = tickStruct.bid_prices[0];
-    double ask1 = tickStruct.ask_prices[0];
-    double last_price = tickStruct.price;
-    double total_vol = tickStruct.total_volume;
+    if (!tick)
+        return;
 
-    // 推断成交方向
-    InferredTransaction inferred = _tick_inferer.inferFromTick(
-        bid1, ask1, tickStruct.bid_qty[0], tickStruct.ask_qty[0], last_price, total_vol, tickStruct.action_time);
+    // 经 WTSTickData 重载在边界统一把 action_time 转线性 ms，rec.timestamp 与 inferer 内部同为线性域
+    InferredTransaction inferred = _tick_inferer.inferFromTick(tick);
 
     // 默认推断置信度阈值为 0.3
     if (inferred.confidence >= 0.3 && inferred.volume > 0) {
@@ -166,7 +167,7 @@ void TradeFlowTracker::onTickInference(wtp::WTSTickData* tick, double tickSize)
         rec.signed_flow = signed_flow;
         rec.volume = inferred.volume;
         rec.is_large = is_large;
-        rec.timestamp = static_cast<uint64_t>(tickStruct.action_time);
+        rec.timestamp = static_cast<uint64_t>(inferred.timestamp);
         _inference_window.push_back(rec);
 
         // 累加
@@ -182,7 +183,8 @@ void TradeFlowTracker::onTickInference(wtp::WTSTickData* tick, double tickSize)
         // 在趋势行情中导致 TradeFlow IC=-0.83 (系统性反向).
         while (!_inference_window.empty()) {
             const auto& front = _inference_window.front();
-            bool too_old = (rec.timestamp > front.timestamp + _window_ms);
+            bool too_old =
+                (rec.timestamp < front.timestamp || rec.timestamp - front.timestamp > _window_ms);
             bool too_many = (_inference_window.size() > _window_size);
             if (too_old || too_many) {
                 _net_trade_flow -= front.signed_flow;
@@ -230,7 +232,7 @@ void TradeFlowTracker::onTransaction(wtp::WTSTransData* data)
     rec.signed_flow = signed_qty;
     rec.volume = qty;
     rec.is_large = is_large;
-    rec.timestamp = static_cast<uint64_t>(trans.action_time);
+    rec.timestamp = futu::linearMsOfDay(trans.action_time);
     _inference_window.push_back(rec);
 
     _net_trade_flow += signed_qty;
@@ -242,7 +244,7 @@ void TradeFlowTracker::onTransaction(wtp::WTSTransData* data)
     // 滑窗衰减: 移除超过时间窗口或数量窗口的旧记录
     while (!_inference_window.empty()) {
         const auto& front = _inference_window.front();
-        bool too_old = (rec.timestamp > front.timestamp + _window_ms);
+        bool too_old = (rec.timestamp < front.timestamp || rec.timestamp - front.timestamp > _window_ms);
         bool too_many = (_inference_window.size() > _window_size);
         if (too_old || too_many) {
             _net_trade_flow -= front.signed_flow;

@@ -24,11 +24,13 @@
 #include <string>
 #include <vector>
 #include <set>
+#include <atomic>
 #include <cstdint>
 #include <cmath>
 #include <chrono>
 #include "../Includes/FasterDefs.h"
 #include "SpinLockGuard.h"
+#include "FutuTime.h"
 #include "../Includes/WTSMarcos.h"
 
 NS_WTP_BEGIN
@@ -113,6 +115,8 @@ struct UnifiedOrderInfo
     uint64_t last_check;
     uint64_t last_inv_cancel_check;
     uint64_t cancel_time;        ///< 最近一次撤单发送/重试的时刻 (B+: mark 时写入, 重试时刷新)
+    uint64_t place_steady_ns;    ///< 单调时钟下单登记时刻 (steady_clock ns, 供真实 ORDER_TO_ACK; 不动业务 place_time)
+    uint64_t cancel_steady_ns;   ///< 单调时钟首次撤单时刻 (首次 mark 写入, 重试不刷新; 供真实 CANCEL_TO_ACK)
     uint32_t cancel_retry_count; ///< 撤单重试次数 (>= cancel_max_retries 置 IS_ZOMBIE)
     OrderFlags flags;
     CancelReason cancel_reason;
@@ -126,9 +130,12 @@ struct UnifiedOrderInfo
 
     inline void setPendingCancel(CancelReason reason, uint64_t now = 0)
     {
+        const bool was_pending = isPendingCancel();
         flags = flags | OrderFlags::PENDING_CANCEL;
         cancel_reason = reason;
         cancel_time = now; // 0 = 未知, checkAutoCancel 首次观察时懒赋值兜底
+        if (!was_pending || cancel_steady_ns == 0)
+            cancel_steady_ns = futu::steadyNowNs(); // 首次进入撤单时打点, 重试只刷 cancel_time 不刷此值
         cancel_retry_count = 0;
     }
 
@@ -137,14 +144,15 @@ struct UnifiedOrderInfo
         flags =
             static_cast<OrderFlags>(static_cast<uint8_t>(flags) & ~static_cast<uint8_t>(OrderFlags::PENDING_CANCEL));
         cancel_reason = CancelReason::NONE;
+        cancel_steady_ns = 0; // 本轮撤单失败结束, 下次重新 mark 重新计首次撤单 RTT
     }
 
     inline void setZombie() { flags = flags | OrderFlags::IS_ZOMBIE; }
 
     UnifiedOrderInfo()
         : order_id(0), level_index(0), price(0), qty(0), filled_qty(0), original_qty(0), place_mid(0), place_time(0),
-          last_check(0), last_inv_cancel_check(0), cancel_time(0), cancel_retry_count(0), flags(OrderFlags::NONE),
-          cancel_reason(CancelReason::NONE)
+          last_check(0), last_inv_cancel_check(0), cancel_time(0), place_steady_ns(0), cancel_steady_ns(0),
+          cancel_retry_count(0), flags(OrderFlags::NONE), cancel_reason(CancelReason::NONE)
     {
         memset(code, 0, MAX_CODE_LEN);
     }
@@ -492,13 +500,37 @@ public:
         return _order_count;
     }
 
-    /// 订单集世代号: track/untrack 时递增。
-    /// 调用方(如策略主线程)可缓存上次同步的世代号, 未变化时跳过
-    /// MM 订单快照的全量深拷贝(updateMMOrders), 消除热路径无效拷贝.
-    uint64_t getGeneration() const
+    /// 是否已被本 tracker 跟踪的 MM 单 (供上层判断撤单终态归属是否 MM)
+    inline bool isTrackedMMOrder(uint32_t orderId) const
     {
         RecursiveSpinGuard _g(_lock);
-        return _generation;
+        auto it = _order_index.find(orderId);
+        return it != _order_index.end() && _orders[it->second].isMMOrder();
+    }
+
+    /// 首次下单登记单调时钟时刻 (ns, steady_clock); 未跟踪返回 0。O(1) 锁内查询
+    uint64_t getPlaceSteadyNs(uint32_t orderId) const
+    {
+        RecursiveSpinGuard _g(_lock);
+        auto it = _order_index.find(orderId);
+        return it != _order_index.end() ? _orders[it->second].place_steady_ns : 0;
+    }
+
+    /// 首次撤单单调时钟时刻 (ns, steady_clock; 重试刷新业务 cancel_time 不覆盖此值); 未撤/未跟踪返回 0
+    uint64_t getCancelSteadyNs(uint32_t orderId) const
+    {
+        RecursiveSpinGuard _g(_lock);
+        auto it = _order_index.find(orderId);
+        return it != _order_index.end() ? _orders[it->second].cancel_steady_ns : 0;
+    }
+
+    /// 订单集世代号: track/untrack/clear 时递增。
+    /// 调用方(如策略主线程)可缓存上次同步的世代号, 未变化时跳过
+    /// MM 订单快照的全量深拷贝(updateMMOrders), 消除热路径无效拷贝。
+    /// P-3: relaxed atomic, 每拍读世代号免拿 tracker 自旋锁。
+    uint64_t getGeneration() const
+    {
+        return _generation.load(std::memory_order_relaxed);
     }
 
     //==========================================================================
@@ -634,6 +666,14 @@ public:
         _pending_sell_all.clear(); // F9
         _best_buy_price.clear();
         _best_sell_price.clear();
+        _actions_buf.clear();
+        _stale_buf.clear();
+        _stale_slots_buf.clear();
+        _zombie_codes_buf.clear();
+        _zombie_alive_buf.clear();
+        _zombie_escalated.clear();
+        _order_count = 0;
+        _generation.fetch_add(1, std::memory_order_relaxed);
         _stats = UnifiedTrackerStats();
     }
 
@@ -670,11 +710,12 @@ private:
     std::vector<uint32_t> _free_slots;
     wtp::wt_hashmap<uint32_t, uint32_t> _order_index; // orderId -> vector index
     uint32_t _order_count;
-    uint64_t _generation = 0; ///< 订单集世代号(track/untrack 递增)
+    std::atomic<uint64_t> _generation{0}; ///< 订单集世代号(track/untrack/clear 递增, relaxed 原子读)
+    uint64_t _last_dup_track_warn_ms = 0;   ///< 重复 localid 忽略告警限频 (steadyNowMs, 锁内访问)
 
     // checkAutoCancel 复用缓冲 (每 tick 调用, 避免重复堆分配; 主线程单线程访问)
+    // CORE-05: 已删除跨调用累积的活跃下标中转成员, 直接按 _active_by_code[code] 槽位升序遍历
     std::vector<CancelAction> _actions_buf;
-    std::vector<size_t> _active_indices_buf;
     std::vector<uint32_t> _stale_buf;
     std::vector<uint32_t> _stale_slots_buf; // §20.7-S2: scan1 内待迁移 zombie 的槽位
 

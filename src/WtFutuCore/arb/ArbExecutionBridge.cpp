@@ -7,6 +7,7 @@
 #include "AsyncArbitrageExecutor.h"
 #include "SpreadArbitrageManager.h"
 #include "OrderRouter.h"
+#include "OrderIdUtils.h"
 #include "UnifiedOrderTracker.h"
 #include "SelfTradePrevention.h"
 #include "FutuPortfolio.h"
@@ -115,25 +116,26 @@ void ArbExecutionBridge::onTick(wtp::IUftStraCtx* ctx, const char* stdCode, wtp:
         // ==========================================================
         // 【核心风控与防死循环】 检查是否有挂单，并防止同价位无限撤单替换
         // ==========================================================
-        double undone = ctx->stra_get_undone(order.code.c_str());
-        if (undone > 0) {
-            auto it = _arb_last_order_price.find(order.code);
-            if (it != _arb_last_order_price.end()) {
-                // 如果挂单仍在，且新信号要求的价格和目前挂单价完全一致，
-                // 则直接丢弃新信号，避免触发 WT 底层的【自动撤销并重下相同单】机制，
-                // 从而保护订单在交易所撮合队列中的排队优先级。
-                if (std::abs(it->second - order.price) < 1e-6) {
-                    WTSLogger::debug("AsyncArb skipped: {} already has {} pending at identical price {}",
-                                     order.code,
-                                     undone,
-                                     order.price);
-                    // B13 fix: drop 时同步释放 B-3 in_flight 闸门,
-                    // 否则该 pair 冻结至 60s 超时 (1:N 聚合下多 pair 共享 leg 同价时触发)
-                    if (_deps.arb_manager)
-                        _deps.arb_manager->onArbSignalDropped(order.pair_id, order.is_close); // V8-A3: 按通道
-                    return;
-                }
+        // D1-06: 删除 ctx->stra_get_undone(order.code) 判 arb 在途 —— 账户级 undone 无买卖正负且包含 MM 常驻挂单,
+        // MM 挂单使其恒正污染 arb 同价去重。只查 OrderRouter 中 Source::ARBITRAGE 的有效活跃单 (排除 pending_cancel),
+        // mock/无 router 时安全回退为 0 (不崩溃也不误抑制新信号)。
+        double arb_pending_qty = 0.0;
+        bool arb_same_price_pending = false;
+        if (_deps.order_router) {
+            for (const auto& o : _deps.order_router->getActiveOrders(Source::ARBITRAGE)) {
+                if (!futu::isValidLocalId(o.localid) || o.code != order.code.c_str() || o.qty <= 0)
+                    continue;
+                arb_pending_qty += o.qty;
+                if (std::abs(o.price - order.price) < 1e-6)
+                    arb_same_price_pending = true;
             }
+        }
+        if (arb_pending_qty > 0.0 && arb_same_price_pending) {
+            WTSLogger::debug("AsyncArb skipped: {} already has {} arb pending at identical price {}",
+                             order.code, arb_pending_qty, order.price);
+            if (_deps.arb_manager)
+                _deps.arb_manager->onArbSignalDropped(order.pair_id, order.is_close);
+            return;
         }
 
         _arb_last_order_price[order.code] = order.price;
@@ -207,27 +209,34 @@ void ArbExecutionBridge::onTick(wtp::IUftStraCtx* ctx, const char* stdCode, wtp:
                 ctx, order.code.c_str(), exe_price, exe_qty, Source::ARBITRAGE, order.order_flag);
             if (router_result.rejected)
                 WTSLogger::warn("AsyncArb BUY {} rejected - invalid price={}", order.code, exe_price);
-            else if (!router_result.localids.empty())
+            else if (futu::countValidDistinctLocalIds(router_result.localids) > 0)
                 WTSLogger::debug("AsyncArb BUY {} {}@{} via OrderRouter", order.code, exe_qty, exe_price);
         } else {
             router_result = _deps.order_router->submitSell(
                 ctx, order.code.c_str(), exe_price, exe_qty, Source::ARBITRAGE, order.order_flag);
             if (router_result.rejected)
                 WTSLogger::warn("AsyncArb SELL {} rejected - invalid price={}", order.code, exe_price);
-            else if (!router_result.localids.empty())
+            else if (futu::countValidDistinctLocalIds(router_result.localids) > 0)
                 WTSLogger::debug("AsyncArb SELL {} {}@{} via OrderRouter", order.code, exe_qty, exe_price);
         }
 
-        // M3: 腿失败兜底 — rejected(价格非法) 或空 localids(引擎下单失败/STP 调价后
+        std::vector<uint32_t> valid_localids;
+        valid_localids.reserve(router_result.localids.size());
+        for (uint32_t lid : router_result.localids) {
+            if (futu::isValidLocalId(lid))
+                valid_localids.push_back(lid);
+        }
+
+        // M3: 腿失败兜底 — rejected(价格非法) 或无有效 localids(0/UINT_MAX 不算成功腿!)
         //     price<=0 被 OrderRouter 拒) 与 rate_limited/self_trade_blocked 同为单腿失败:
         //     必须撤对侧 + 标记残腿, 否则已推出的另一条腿裸奔至 in_flight 超时 (60-120s)。
-        if ((router_result.rejected || router_result.localids.empty()) && !router_result.rate_limited &&
+        if ((router_result.rejected || valid_localids.empty()) && !router_result.rate_limited &&
             !router_result.self_trade_blocked) {
             if (!order.pair_id.empty()) {
-                WTSLogger::warn("AsyncArb leg FAILED for pair={} (rejected={}, empty_ids={}), canceling opposite leg",
+                WTSLogger::warn("AsyncArb leg FAILED for pair={} (rejected={}, no_valid_ids={}), canceling opposite leg",
                                 order.pair_id,
                                 router_result.rejected,
-                                router_result.localids.empty());
+                                valid_localids.empty());
                 _deps.order_router->cancelByPair(ctx, order.pair_id); // A7
                 markLegRejected(order.pair_id, order.qty, order.code);
             }
@@ -236,7 +245,7 @@ void ArbExecutionBridge::onTick(wtp::IUftStraCtx* ctx, const char* stdCode, wtp:
 
         // Scheme B-3: tag each returned localid with the pair_id so on_trade can
         // route fills to SpreadArbMgr::onArbOrderFilled (in-flight tracking).
-        if (!router_result.localids.empty() && !order.pair_id.empty()) {
+        if (!valid_localids.empty() && !order.pair_id.empty() && !router_result.rate_limited && !router_result.self_trade_blocked) {
             // B1 根治: 新信号订单提交成功 = 旧孤儿腿 hedge-on-fill 条目 (original_qty==0)
             // 已过期. 不清除则 2s 窗口内新 leg1 成交会被 onTradeFill 错误对冲 (旧条目
             // 按全 vol 对冲, 无视这是新信号的开仓而非旧孤儿腿的残余成交).
@@ -252,7 +261,7 @@ void ArbExecutionBridge::onTick(wtp::IUftStraCtx* ctx, const char* stdCode, wtp:
                     _arb_hedge_on_fill.erase(hit);
                 }
             }
-            for (uint32_t lid : router_result.localids) {
+            for (uint32_t lid : valid_localids) {
                 _deps.async_arb->tagOrderPair(lid, order.pair_id);
                 _deps.order_router->registerPairOrder(lid, order.pair_id, order.is_close); // A7 + V10-P2-10 通道标记
                 // A8: 录入 UnifiedOrderTracker (此前 trackArbOrder 全项目无调用者,
@@ -532,6 +541,8 @@ void ArbExecutionBridge::onTradeFill(
 void ArbExecutionBridge::noteHedgeOrderLocked(const std::string& pair_id, const std::vector<uint32_t>& localids)
 {
     for (uint32_t id : localids) {
+        if (!futu::isValidLocalId(id))
+            continue;
         if (id != 0)
             _hedge_fill_index[id] = pair_id;
     }

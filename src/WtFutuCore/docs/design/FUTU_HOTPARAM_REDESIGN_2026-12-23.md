@@ -363,13 +363,13 @@ struct HotState {                 // 内存中的完整参数状态（纯定长 
 
 **事件经过（如实复盘）**：
 - 编排脚本按计划于 13:29:45 停掉旧 Runner，13:29:54 拉起 `esunny_cleanup --mode cancel`。就在**停机后、清理工具完成登录查询前的几秒内**，上午 11:29:51 `SECTION_BREAK` 并发残留的 4 笔买单（共 22 手：MA701 11 手、MA705 11 手）在午后开盘撮合中**全部成交**。因此清理工具查到 `initial working orders = 0` 并返回 `CANCEL_OK`（无单可撤），随后于 13:30:11 启动了新 Runner。
-- 新 Runner（PID 2130911）的热参内核本身完全正常（新 `.so` sha256 `e85eb46c` 自注册 `ui_bridges.json`、参数 `restored_from_snapshot=true` 且原值恢复、5 审计源 `unknown=0`），但**本地持仓账本从旧 `position.membin` 恢复（MA701=1、MA705=0）**，未包含停机窗口成交的 22 手，造成策略账本与柜台严重背离（策略误以为自己低库存而继续挂买单，叠加保证金被占，EC 2.5 分钟内累计 440+ 笔 `ErrCode=20018` 拒单；而策略自身的 `POSITION-DRIFT` 对比的是同源自洽的引擎影子仓，二者一起错反而未触发告警）。
+- 新 Runner（PID 2130911）的热参内核本身完全正常（新 `.so` sha256 `e85eb46c` 自注册 `ui_bridges.json`、参数 `restored_from_snapshot=true` 且原值恢复、5 审计源 `unknown=0`），但**本地持仓账本从旧 `position.membin` 恢复（MA701=1、MA705=0）**，未包含停机窗口成交的 22 手，造成策略账本与柜台严重背离（策略误以为自己低库存而继续挂买单，叠加保证金被占，EC 2.5 分钟内累计 440+ 笔 `ErrCode=20018` 拒单；而当前策略内**未实现** `POSITION-DRIFT` 柜台对账告警；UI 的 `position`、`shadow_net`、`pos_bod` 均派生自同一本地账本，三者相等只代表本地账本自洽、不代表与柜台账实相符，因此当时没有任何策略内柜台对账告警能发现这一背离）。
 - **保护处置**：13:32:58 立即停机 Runner（未改任何持仓），13:33:39 用 `cancel` 撤光场内全部剩余挂单（撤单前后快照确认持仓未变），把系统冻结在“Runner 停机 + 场内挂单 0 笔”的无新成交安全态。停机后柜台精确持仓为 MA701 多 14、MA705 多 21（期间剩余挂单又成交了少量）、EC 空 1/多 6；本地账本 MA701=1/MA705=0。
 
 **按用户拍板的方案 B 恢复（14:03–14:05 完成）**：
 1. Runner 保持停机，`esunny_cleanup --mode clean` 仅指定 `CZCE.MA701:...:0` 与 `CZCE.MA705:...:0`（不传 EC）平掉全部净多仓：一轮 FAK 即成交（MA701 14 手 @3434.00、MA705 21 手 @2989.00，成交价优于原持仓均价），`CLEAN_OK`；独立二次 `check` 确认**柜台 MA701=0、MA705=0、场内挂单=0，且 EC 持仓（`ec2612` 空 1 / `ec2701` 多 6）分毫未变**；
 2. 在停机状态下把本地 MA 旧的 `position.membin` 与 `order.membin` 移入备份归档 `/home/ubuntu/projects/wondertrader/dist/backup/ma_zero_recovery_20261223_140515/`（**不删除可回退**；`trade.membin` 与 `trades.csv` 不动，成交历史完整保留），使本地 MA 账本从 0 干净重建；
-3. `wt_restart.sh` 启动新纯热参 Runner（新 PID 2146900）：实测 **MA701/MA705 三方（策略账本 `position`、引擎 `shadow_net`、柜台同步锚 `pos_bod`）全部 = 0**，`MA close_basis_valid=True`、`phase=QUOTING`、`qphase=NORMAL`、`halted=False`；**EC 三方均为 6 / -1 完全一致**；热参恢复 `restored_from_snapshot=true`（MA v13 / EC v7 原值不变）；`ui_bridges.json` 自注册 PID 正确；0 条 `POSITION-DRIFT`；MA 拒单归零，残留少量 `20018` 仅来自 EC 且与今早（09 时 5710 笔 / 10 时 2728 笔）既有仿真资金模型现象同源；`t2q_p99` 约 600–704µs（正常基线内）。
+3. `wt_restart.sh` 启动新纯热参 Runner（新 PID 2146900）：实测 **MA701/MA705 三方（策略账本 `position`、引擎 `shadow_net`、柜台同步锚 `pos_bod`）全部 = 0**，`MA close_basis_valid=True`、`phase=QUOTING`、`qphase=NORMAL`、`halted=False`；**EC 三方均为 6 / -1 完全一致**；热参恢复 `restored_from_snapshot=true`（MA v13 / EC v7 原值不变）；`ui_bridges.json` 自注册 PID 正确；**未实现** `POSITION-DRIFT` 柜台对账告警（故不存在「0 条 POSITION-DRIFT」可作证——UI 的 `position`、`shadow_net`、`pos_bod` 均派生自同一本地账本，三者相等不代表与柜台账实相符，账实核对须停机确认进程退出后独立查柜台持仓与本地 `position.membin` 比对）；MA 拒单归零，残留少量 `20018` 仅来自 EC 且与今早（09 时 5710 笔 / 10 时 2728 笔）既有仿真资金模型现象同源；`t2q_p99` 约 600–704µs（正常基线内）。
 4. **口径说明**：因本地 MA `position.membin` 清零重锚，FutuConsole 上 MA 的本地日盈亏显示从 14:05 恢复锚点（0 仓基准）起算；晨间及当日真实成交与柜台结算盈亏仍以柜台结算和本地保留的 `trade.membin`/`trades.csv` 为准。
 
 **以后必须遵守的重启/清场铁律（已同步写入运维手册）**：

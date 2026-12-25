@@ -137,26 +137,37 @@ public:
     // Configuration
     //==========================================================================
 
-    void setConfig(const TickInfererConfig& config) { _config = config; }
+    void setConfig(const TickInfererConfig& config)
+    {
+        _config = config;
+        if (!(_config.tick_size > 0.0))
+            _config.tick_size = 1.0;
+    }
     const TickInfererConfig& getConfig() const { return _config; }
 
     void setContract(const std::string& code) { _code = code; }
     const std::string& getContract() const { return _code; }
 
-    void setTickSize(double tickSize) { _config.tick_size = tickSize; }
+    void setTickSize(double tickSize)
+    {
+        if (tickSize > 0.0)
+            _config.tick_size = tickSize;
+    }
 
     //==========================================================================
     // Data Input
     //==========================================================================
 
-    /// Infer transaction from tick data
+    /// Infer transaction from explicit fields.
+    /// @param ts_ms 当日线性毫秒时间戳 (调用方若持 HHMMSSmmm 须先用 linearMsOfDay 转换；
+    ///              标量接口契约为线性 ms，内部不再重复转换，兼容线性 mock 时间戳)
     InferredTransaction inferFromTick(double bid_px,
                                       double ask_px,
                                       double bid_vol,
                                       double ask_vol,
                                       double last_price,
                                       double last_vol,
-                                      uint64_t timestamp);
+                                      uint64_t ts_ms);
 
     /// Infer from WTSTickData
     InferredTransaction inferFromTick(wtp::WTSTickData* tick);

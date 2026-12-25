@@ -35,6 +35,41 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# 仓内防回冲预检: 防止线上 12-22 热修的通道/登录检测被仓库旧版反向覆盖回潮。
+# 在 --apply 任何 ssh/scp 动作之前执行; 任一不满足立即非零退出, 绝不发起远程连接。
+precheck_repo_scripts() {
+  local wd="$SCRIPT_DIR/channel_watchdog.sh"
+  local wr="$SCRIPT_DIR/wt_restart.sh"
+  [[ -f "$wd" ]] || { echo "ERROR: precheck missing $wd" >&2; return 1; }
+  [[ -f "$wr" ]] || { echo "ERROR: precheck missing $wr" >&2; return 1; }
+  if ! grep -q "initialization failed" "$wd"; then
+    echo "ERROR: precheck failed: $wd missing 'initialization failed' (would roll back TD-DEAD Esunny fix)" >&2
+    return 1
+  fi
+  if ! grep -q "FAILED_FINAL" "$wd"; then
+    echo "ERROR: precheck failed: $wd missing 'FAILED_FINAL' (would roll back TD-DEAD failed_final fix)" >&2
+    return 1
+  fi
+  if ! grep -q "Runner_" "$wr"; then
+    echo "ERROR: precheck failed: $wr missing 'Runner_' log login check (would roll back Runner log login check)" >&2
+    return 1
+  fi
+  if grep -Eq 'START_LOG.*Login succeed|Login succeed.*START_LOG' "$wr"; then
+    echo "ERROR: precheck failed: $wr still checks Login succeed only on \$START_LOG (legacy pattern forbidden)" >&2
+    return 1
+  fi
+  # C1-S1 / D1-03: 禁止把缺失策略 id/合约唯一性预检的旧脚本回推到线上
+  local su="$SCRIPT_DIR/check_strategy_uniqueness.py"
+  local ws="$SCRIPT_DIR/wt_runner_start.sh"
+  [[ -f "$su" ]] || { echo "ERROR: precheck missing $su" >&2; return 1; }
+  [[ -f "$ws" ]] || { echo "ERROR: precheck missing $ws" >&2; return 1; }
+  if ! grep -q "STRATEGY_UNIQUENESS" "$su" || ! grep -q "strategy_uniqueness_precheck" "$wr" || ! grep -q "STRATEGY_UNIQUENESS" "$ws"; then
+    echo "ERROR: precheck failed: strategy uniqueness precheck missing in sync scripts" >&2
+    return 1
+  fi
+  return 0
+}
+
 SSH_CMD=(ssh -o StrictHostKeyChecking=no)
 SCP_CMD=(scp -q -o StrictHostKeyChecking=no)
 if [[ -n "${SSHPASS:-}" ]]; then
@@ -44,14 +79,21 @@ if [[ -n "${SSHPASS:-}" ]]; then
 fi
 
 # local_rel|remote_abs
+# 映射核对 (local_rel|remote_abs):
+#   - convert_trades.py 源为仓库 scripts/convert_trades.py, 目标为自包含 Runner 根目录 $RUNNER_DIR/convert_trades.py
+#     (不是 dist/monitor/; 同步后用绝对路径调用 $RUNNER_DIR/convert_trades.py, 默认扫描该目录 generated/outputs)。
 MAPPINGS=(
   "scripts/deployment/wt_restart.sh|$MON_DIR/wt_restart.sh"
   "scripts/deployment/channel_watchdog.sh|$MON_DIR/channel_watchdog.sh"
   "scripts/deployment/wt_runner_start.sh|$RUNNER_DIR/start.sh"
   "scripts/convert_trades.py|$RUNNER_DIR/convert_trades.py"
   "scripts/deployment/read_position_membin.py|$MON_DIR/read_position_membin.py"
+  "scripts/deployment/reconcile_journals.py|$MON_DIR/reconcile_journals.py"
+  "scripts/deployment/validate_mannual.py|$MON_DIR/validate_mannual.py"
   "scripts/deployment/futu_ui_guard.sh|$MON_DIR/futu_ui_guard.sh"
   "scripts/deployment/hotparam_cli.py|$MON_DIR/hotparam_cli.py"
+  "scripts/check_yaml_dupkeys.py|$MON_DIR/check_yaml_dupkeys.py"
+  "scripts/deployment/check_strategy_uniqueness.py|$MON_DIR/check_strategy_uniqueness.py"
   "scripts/deployment/esunny_cleanup/esunny_cleanup.cpp|$MON_DIR/esunny_cleanup/esunny_cleanup.cpp"
   "scripts/deployment/esunny_cleanup/build.sh|$MON_DIR/esunny_cleanup/build.sh"
   "scripts/deployment/esunny_cleanup/run_cleanup.sh|$MON_DIR/esunny_cleanup/run_cleanup.sh"
@@ -61,6 +103,20 @@ if [[ -n "$WITH_BINARY" ]]; then
   [[ -f "$WITH_BINARY" ]] || { echo "ERROR: --with-binary not found: $WITH_BINARY" >&2; exit 2; }
   BIN_ABS="$(cd "$(dirname "$WITH_BINARY")" && pwd)/$(basename "$WITH_BINARY")"
   MAPPINGS+=("__ABS__$BIN_ABS|$MON_DIR/esunny_cleanup/esunny_cleanup")
+fi
+
+# --apply 前强制仓内预检 + 全部本地映射文件存在性检查 (任何 SSH/SCP 之前)
+if [[ "$APPLY" == "1" || "${SYNC_OPS_PRECHECK_ONLY:-0}" == "1" ]]; then
+  precheck_repo_scripts || exit 3
+  for m in "${MAPPINGS[@]}"; do
+    l="${m%%|*}"
+    if [[ "$l" == __ABS__* ]]; then l="${l#__ABS__}"; else l="$REPO_ROOT/$l"; fi
+    [[ -f "$l" ]] || { echo "ERROR: local file missing before apply: $l" >&2; exit 3; }
+  done
+  if [[ "${SYNC_OPS_PRECHECK_ONLY:-0}" == "1" ]]; then
+    echo "Precheck OK (no sync performed)"
+    exit 0
+  fi
 fi
 
 TS="$(date +%Y%m%d_%H%M%S)"

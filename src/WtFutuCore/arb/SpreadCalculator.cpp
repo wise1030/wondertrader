@@ -118,7 +118,7 @@ void SpreadCalculator::updateStatistics()
     // For stationary spreads (same-variant arb), converges similarly to Welford.
     // For non-stationary spreads (cross-variant), tracks local statistics better.
 
-    if (std::isnan(_current_spread)) {
+    if (!std::isfinite(_current_spread)) {
         return;
     }
 
@@ -140,7 +140,7 @@ void SpreadCalculator::updateStatistics()
         _ema_spread = _config.ema_alpha * _current_spread + (1.0 - _config.ema_alpha) * _ema_spread;
     }
 
-    _spread_std = std::sqrt(_ewma_var);
+    _spread_std = std::sqrt(std::max(0.0, _ewma_var));
 
     if (_spread_std > 1e-10) {
         _zscore = (_current_spread - _spread_mean) / _spread_std;
@@ -171,7 +171,7 @@ void SpreadCalculator::updateStatistics()
 double SpreadCalculator::calculateCorrelation() const
 {
     size_t n = std::min(_leg1_history.size(), _leg2_history.size());
-    if (n < _config.min_samples + 1) // 需要 n+1 个价格计算 n 个 return
+    if (n < static_cast<size_t>(_config.min_samples) + 1) // 需要 n+1 个价格计算 n 个 return
         return 0;
 
     // 使用 log return 计算相关性（解决非平稳序列问题）
@@ -199,11 +199,11 @@ double SpreadCalculator::calculateCorrelation() const
         valid_count++;
     }
 
-    if (valid_count < _config.min_samples)
+    if (valid_count == 0 || valid_count < _config.min_samples)
         return 0;
 
-    mean1 /= valid_count;
-    mean2 /= valid_count;
+    mean1 /= static_cast<double>(valid_count);
+    mean2 /= static_cast<double>(valid_count);
 
     double cov = 0, var1 = 0, var2 = 0;
 
@@ -226,16 +226,17 @@ double SpreadCalculator::calculateCorrelation() const
         var2 += d2 * d2;
     }
 
-    if (var1 < 1e-10 || var2 < 1e-10)
+    if (!(var1 >= 1e-10) || !(var2 >= 1e-10))
         return 0;
 
-    return cov / std::sqrt(var1 * var2);
+    const double corr = cov / std::sqrt(var1 * var2);
+    return std::isfinite(corr) ? corr : 0.0;
 }
 
 double SpreadCalculator::calculateBeta() const
 {
     size_t n = std::min(_leg1_history.size(), _leg2_history.size());
-    if (n < _config.min_samples + 1) // 需要 n+1 个价格计算 n 个 return
+    if (n < static_cast<size_t>(_config.min_samples) + 1) // 需要 n+1 个价格计算 n 个 return
         return 1.0;
 
     // OLS regression on log returns: ret_Y = alpha + beta * ret_X + epsilon
@@ -271,14 +272,16 @@ double SpreadCalculator::calculateBeta() const
         valid_count++;
     }
 
-    if (valid_count < _config.min_samples)
+    if (valid_count == 0 || valid_count < _config.min_samples)
         return 1.0;
 
     double denom = valid_count * sum_xx - sum_x * sum_x;
-    if (std::abs(denom) < 1e-10)
+    if (!(std::abs(denom) >= 1e-10) || !std::isfinite(denom))
         return 1.0;
 
     double beta = (valid_count * sum_xy - sum_x * sum_y) / denom;
+    if (!std::isfinite(beta))
+        return 1.0;
 
     // Beta 解释：
     // beta ≈ 1.0 表示两合约收益率高度同步（同品种跨期）
@@ -294,7 +297,7 @@ void SpreadCalculator::computeCorrelationAndBeta()
     // 消除原 calculateCorrelation(2 pass) + calculateBeta(1 pass) 共 6 次/元素 的重复 std::log.
     // 数学公式与原两方法完全一致 (valid 过滤/skip 逻辑相同).
     size_t n = std::min(_leg1_history.size(), _leg2_history.size());
-    if (n < _config.min_samples + 1) // 需要 n+1 个价格计算 n 个 return
+    if (n < static_cast<size_t>(_config.min_samples) + 1) // 需要 n+1 个价格计算 n 个 return
     {
         _correlation = 0;
         _beta = 1.0;
@@ -317,7 +320,7 @@ void SpreadCalculator::computeCorrelationAndBeta()
     }
 
     size_t valid_count = _ret1_buf.size();
-    if (valid_count < _config.min_samples) {
+    if (valid_count == 0 || valid_count < _config.min_samples) {
         _correlation = 0;
         _beta = 1.0;
         return;
@@ -330,7 +333,7 @@ void SpreadCalculator::computeCorrelationAndBeta()
         mean2 += _ret2_buf[i];
     }
     mean1 /= valid_count;
-    mean2 /= valid_count;
+    mean2 /= static_cast<double>(valid_count);
 
     double cov = 0, var1 = 0, var2 = 0;
     double sum_x = 0, sum_y = 0, sum_xy = 0, sum_xx = 0;
@@ -349,13 +352,17 @@ void SpreadCalculator::computeCorrelationAndBeta()
         sum_xx += r2 * r2;
     }
 
-    _correlation = (var1 < 1e-10 || var2 < 1e-10) ? 0.0 : cov / std::sqrt(var1 * var2);
+    _correlation = (var1 >= 1e-10 && var2 >= 1e-10) ? cov / std::sqrt(var1 * var2) : 0.0;
+    if (!std::isfinite(_correlation))
+        _correlation = 0.0;
 
     double denom = valid_count * sum_xx - sum_x * sum_x;
-    if (std::abs(denom) < 1e-10) {
+    if (!(std::abs(denom) >= 1e-10) || !std::isfinite(denom)) {
         _beta = 1.0;
     } else {
         _beta = (valid_count * sum_xy - sum_x * sum_y) / denom;
+        if (!std::isfinite(_beta))
+            _beta = 1.0;
     }
 }
 
@@ -392,20 +399,20 @@ double SpreadCalculator::estimateHalfLife() const
     // V8-A11: 零方差 (价差恒定) 时分母为 0 -> theta=0/0=NaN, `NaN >= 0` 恒 false
     // 滑过下方守卫 -> half_life=NaN 绕过 MeanReversion 半衰期过滤。
     double denom = sum_xx - count * mean_x * mean_x;
-    if (denom < 1e-12)
+    if (!(denom >= 1e-12) || !std::isfinite(denom))
         return 0;
 
     // Calculate theta (slope)
     double theta = (sum_x_dx - count * mean_x * mean_dx) / denom;
 
     // theta should be negative for mean-reverting process
-    if (theta >= 0)
+    if (!std::isfinite(theta) || theta >= 0)
         return 0; // Not mean-reverting
 
     // Half-life = ln(2) / |theta|
     double half_life = std::log(2.0) / std::abs(theta);
 
-    return half_life;
+    return std::isfinite(half_life) ? half_life : 0.0;
 }
 
 bool SpreadCalculator::isMeanReverting() const

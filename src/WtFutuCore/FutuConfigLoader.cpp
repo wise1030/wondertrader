@@ -9,11 +9,66 @@
 #include "../WTSUtils/WTSCfgLoader.h"
 #include <string>
 #include <vector>
-#include "../WTSUtils/WTSCfgLoader.h"
-#include <vector>
+#include <algorithm>
+#include <cmath>
 
 namespace futu
 {
+
+bool FutuConfigLoader::normalizeTwoSegCode(const std::string& in, std::string& out)
+{
+    size_t b = 0, e = in.size();
+    while (b < e && (in[b] == ' ' || in[b] == '\t'))
+        ++b;
+    while (e > b && (in[e - 1] == ' ' || in[e - 1] == '\t'))
+        --e;
+    const std::string s = in.substr(b, e - b);
+
+    const size_t firstDot = s.find('.');
+    if (firstDot == std::string::npos)
+    {
+        WTSLogger::fatal("FutuConfigLoader: invalid contract code '{}' (bare code without exchange dot, expect EXCH.CODE)",
+                         in);
+        return false;
+    }
+    const size_t lastDot = s.rfind('.');
+    const size_t dotCount = static_cast<size_t>(std::count(s.begin(), s.end(), '.'));
+    if (dotCount == 1)
+    {
+        const std::string exch = s.substr(0, firstDot);
+        const std::string code = s.substr(firstDot + 1);
+        if (exch.empty() || code.empty())
+        {
+            WTSLogger::fatal("FutuConfigLoader: invalid two-seg contract code '{}' (empty exchange or contract segment)",
+                             in);
+            return false;
+        }
+        out = exch + "." + code;
+        return true;
+    }
+    if (dotCount == 2)
+    {
+        const std::string exch = s.substr(0, firstDot);
+        const std::string seg2 = s.substr(firstDot + 1, lastDot - firstDot - 1);
+        const std::string code = s.substr(lastDot + 1);
+        if (exch.empty() || seg2.empty() || code.empty())
+        {
+            WTSLogger::fatal("FutuConfigLoader: invalid three-seg contract code '{}' (empty segment)", in);
+            return false;
+        }
+        // 兼容两种常见三段写法: EXCH.product.CODE (INE.ec.ec2607, 末段已含品种字母) 与 EXCH.product.NUM (INE.ec.2607, 末段纯数字)。
+        // 末段以数字开头时必须把中间品种字母段拼回, 否则会错误产出无品种前缀的合约 (如 INE.2607)。
+        const std::string bare = (code[0] >= '0' && code[0] <= '9') ? (seg2 + code) : code;
+        out = exch + "." + bare;
+        WTSLogger::warn("FutuConfigLoader: contract code '{}' normalized by strategy loader to two-seg '{}'", in, out);
+        return true;
+    }
+
+    WTSLogger::fatal("FutuConfigLoader: invalid contract code '{}' ({} dots, expect EXCH.CODE or EXCH.product.CODE)",
+                     in,
+                     dotCount);
+    return false;
+}
 
 namespace
 {
@@ -111,6 +166,10 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
                             std::vector<ContractInfo>& _contract_infos,
                             const char* id)
 {
+    if (!cfg) {
+        WTSLogger::error("UftFutuMmStrategy[{}] null config passed to FutuConfigLoader::load", id ? id : "");
+        return false;
+    }
     // 局部别名 (避免 using 声明在非类作用域的编译问题)
     auto readDouble = [](wtp::WTSVariant* v, const char* k, double d) { return FutuConfig::readDouble(v, k, d); };
     auto readUInt32 = [](wtp::WTSVariant* v, const char* k, uint32_t d) { return FutuConfig::readUInt32(v, k, d); };
@@ -147,11 +206,29 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
     ConfigAudit::instance().beginSource(audit_src, cfg);
     if (cfg->has("baseParamsFile"))
         ConfigAudit::instance().noteRead(cfg, "baseParamsFile");
-    if (cfg->has("baseParamsFile"))
-        ConfigAudit::instance().noteRead(cfg, "baseParamsFile");
-    _config.anchor_code = cfg->getCString("anchorCode");
-    ConfigAudit::instance().noteRead(cfg, "anchorCode"); // getCString 直读, 手动记账
+
+    // B4-03: use_signal_aggregator=false 属危险假开关 (legacy 信号架构已删除, false 会暗关 MARKET/TOXICITY 风控相位),
+    // 权威入口在 coordinator.yaml (assembler 亦 fail-closed 拒绝), 此处拒绝 config.yaml 中同名/驼峰假开关。
+    if ((cfg->has("use_signal_aggregator") && !readBool(cfg, "use_signal_aggregator", true)) ||
+        (cfg->has("useSignalAggregator") && !readBool(cfg, "useSignalAggregator", true)))
+    {
+        WTSLogger::fatal("UftFutuMmStrategy[{}] use_signal_aggregator/useSignalAggregator=false is forbidden "
+                         "(legacy signal architecture removed) -> fail-closed",
+                         id);
+        return false;
+    }
+
     _config.is_backtest = readBool(cfg, "isBacktest", false);
+    const char* rawAnchor = cfg->getCString("anchorCode");
+    _config.anchor_raw_code = rawAnchor ? rawAnchor : "";
+    _config.anchor_code = _config.anchor_raw_code;
+    ConfigAudit::instance().noteRead(cfg, "anchorCode"); // getCString 直读, 手动记账
+    if (!_config.anchor_code.empty()) {
+        std::string norm_anchor;
+        if (!FutuConfigLoader::normalizeTwoSegCode(_config.anchor_code, norm_anchor))
+            return false;
+        _config.anchor_code = norm_anchor;
+    }
 
     //------------------------------------------------------------
     // 读取配置文件路径
@@ -167,16 +244,37 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
     if (cfgContracts && cfgContracts->type() == WTSVariant::VT_Array) {
         for (uint32_t i = 0; i < cfgContracts->size(); i++) {
             WTSVariant* cfgItem = cfgContracts->get(i);
+            if (!cfgItem || cfgItem->type() != WTSVariant::VT_Object) {
+                WTSLogger::fatal("UftFutuMmStrategy[{}] contracts[{}] is not an object -> refusing to load", id, i);
+                return false;
+            }
 
             ContractInfo ci;
-            ci.code = cfgItem->getCString("code");
+            const char* rawCode = cfgItem->getCString("code");
+            const std::string codeStr = rawCode ? rawCode : "";
             ConfigAudit::instance().noteRead(cfgItem, "code"); // getCString 直读, 手动记账
+            ci.raw_code = codeStr; // 原串备份供 on_init RTTI 定回测模式后恢复; loader 默认输出规范化两段码并拒绝裸码
+            ci.code = codeStr;
+            if (codeStr.empty() || !FutuConfigLoader::normalizeTwoSegCode(codeStr, ci.code)) {
+                WTSLogger::fatal("UftFutuMmStrategy[{}] contracts[{}] has missing/invalid code '{}' -> refusing to load",
+                                 id, i, codeStr);
+                return false;
+            }
             // multiplier 和 tickSize 可选，-1 表示未配置，后续从基础数据模块获取
             ci.multiplier = readDouble(cfgItem, "multiplier", -1.0);
             ci.tick_size = readDouble(cfgItem, "tickSize", -1.0);
             // 单合约限制，-1 表示未配置，使用全局默认值
             ci.max_position = readDouble(cfgItem, "maxPosition", -1.0);
             ci.max_delta = readDouble(cfgItem, "maxDelta", -1.0);
+            if (!std::isfinite(ci.max_position) || ci.max_position <= 0.0) {
+                // §4.5-3: 未配置/-1 绝不静默变 0 (max_position<=0 会让 RiskMonitor 跳过持仓硬顶与 side_pause 熔断查询)。
+                const double fallback = (std::isfinite(ci.max_delta) && ci.max_delta > 0.0)
+                                            ? std::floor(std::max(ci.max_delta * 2.0, 50.0))
+                                            : 50.0;
+                WTSLogger::warn("UftFutuMmStrategy[{}] contract {} maxPosition={} unset/<=0 -> fallback non-zero hard cap {}",
+                                id, ci.code, ci.max_position, fallback);
+                ci.max_position = fallback;
+            }
             // 单合约目标持仓，默认0（平衡），超过时报价倾向于减仓
             ci.target_position = readDouble(cfgItem, "targetPosition", 0.0);
             ci.base_spread = readNamedDouble(cfgItem, "baseSpreadTicks", "baseSpread", "base_spread", 0.0);
@@ -186,8 +284,14 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
                                 id, ci.code, ci.base_spread);
                 ci.base_spread = 0.0;
             }
-            if (ci.base_qty != 0.0 && !param_spec::inRange(ci.base_qty, param_spec::BASE_QTY)) {
-                WTSLogger::warn("UftFutuMmStrategy[{}] contract {} per-contract baseQty={} out of (0,100], ignored",
+            if (ci.base_qty > 0.0 && std::isfinite(ci.base_qty) && std::floor(ci.base_qty) != ci.base_qty) {
+                const double orig_qty = ci.base_qty;
+                ci.base_qty = std::floor(ci.base_qty);
+                WTSLogger::warn("UftFutuMmStrategy[{}] contract {} per-contract baseQty={} fractional -> truncated to integer {} lots",
+                                id, ci.code, orig_qty, ci.base_qty);
+            }
+            if (ci.base_qty != 0.0 && (ci.base_qty < 1.0 || !param_spec::inRange(ci.base_qty, param_spec::BASE_QTY))) {
+                WTSLogger::warn("UftFutuMmStrategy[{}] contract {} per-contract baseQty={} out of [1,100] integer, ignored",
                                 id, ci.code, ci.base_qty);
                 ci.base_qty = 0.0;
             }
@@ -290,6 +394,22 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
         _config.closeout.sweep_ticks = readUInt32(cfgCloseout, "sweepTicks", 3);
         _config.closeout.use_fak = readBool(cfgCloseout, "useFak", true);
         _config.closeout.close_only = readBool(cfgCloseout, "closeOnly", false); // V10-R7e/P1-2e
+        // CORE-02/§6.5: CloseoutExecConfig 可选执行参数 (config.yaml closeout.*)
+        _config.closeout.hedge_delta_only = readBool(cfgCloseout, "hedgeDeltaOnly", false);
+        _config.closeout.max_batch_size = readUInt32(cfgCloseout, "maxBatchSize", 20);
+        if (_config.closeout.max_batch_size == 0)
+            _config.closeout.max_batch_size = 20;
+        _config.closeout.settle_quiesce_ms = readUInt32(cfgCloseout, "settleQuiesceMs", 200);
+        _config.closeout.max_slip_ticks = readDouble(cfgCloseout, "maxSlipTicks", 20.0);
+        if (!std::isfinite(_config.closeout.max_slip_ticks) || _config.closeout.max_slip_ticks <= 0.0) {
+            WTSLogger::warn("UftFutuMmStrategy[{}] invalid closeout.maxSlipTicks={}, fallback to 20.0",
+                            id, _config.closeout.max_slip_ticks);
+            _config.closeout.max_slip_ticks = 20.0;
+        }
+        _config.closeout.inflight_timeout_ms = readUInt32(cfgCloseout, "inflightTimeoutMs", 5000);
+        if (_config.closeout.inflight_timeout_ms == 0)
+            _config.closeout.inflight_timeout_ms = 5000;
+        _config.closeout.retry_backoff_ms = readUInt32(cfgCloseout, "retryBackoffMs", 200);
     }
     _config.closeout.close_time = 150000;  // 默认值，on_init 中会从 anchor_code 更新
     _config.closeout.night_close_time = 0; // 默认无夜盘，on_init 中会从 anchor_code 更新
@@ -328,7 +448,16 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
     //------------------------------------------------------------
     WTSVariant* cfgPerformance = cfg->get("performance");
     if (cfgPerformance) {
-        _config.perf.monitor_latency_threshold = (uint64_t)readDouble(cfgPerformance, "latencyThreshold", 100000);
+        {
+            // C3-01: 先取 double 判 finite/非负/合理上限再强转 uint64 (负 double 旧强转变 1.8e19)
+            double lat_ns = readDouble(cfgPerformance, "latencyThreshold", 100000.0);
+            if (!std::isfinite(lat_ns) || lat_ns < 0.0 || lat_ns > 1e12) {
+                WTSLogger::warn("UftFutuMmStrategy[{}] invalid performance.latencyThreshold={}, fallback to 100000",
+                                id, lat_ns);
+                lat_ns = 100000.0;
+            }
+            _config.perf.monitor_latency_threshold = static_cast<uint64_t>(lat_ns);
+        }
         _config.perf.enabled = readBool(cfgPerformance, "enabled", true);
         _config.perf.log_interval = readUInt32(cfgPerformance, "logInterval", 1000);
         _config.perf.warn_threshold_ns = readUInt32(cfgPerformance, "warnThresholdNs", 10000);
@@ -415,9 +544,19 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
                 "UftFutuMmStrategy[{}] invalid baseSpread: {}, expected [0.5, 20] (param_spec)", id, _config.quoting.base_spread);
             return false;
         }
+        if (!std::isfinite(_config.quoting.base_qty) || _config.quoting.base_qty < 1.0) {
+            WTSLogger::error(
+                "UftFutuMmStrategy[{}] invalid baseQty: {}, expected >= 1 integer lots", id, _config.quoting.base_qty);
+            return false;
+        }
+        if (std::floor(_config.quoting.base_qty) != _config.quoting.base_qty) {
+            WTSLogger::warn("UftFutuMmStrategy[{}] global baseQty={} fractional -> truncated to integer {} lots",
+                            id, _config.quoting.base_qty, std::floor(_config.quoting.base_qty));
+            _config.quoting.base_qty = std::floor(_config.quoting.base_qty);
+        }
         if (!param_spec::inRange(_config.quoting.base_qty, param_spec::BASE_QTY)) {
             WTSLogger::error(
-                "UftFutuMmStrategy[{}] invalid baseQty: {}, expected (0, 100] (param_spec)", id, _config.quoting.base_qty);
+                "UftFutuMmStrategy[{}] invalid baseQty: {}, expected [1, 100] integer (param_spec)", id, _config.quoting.base_qty);
             return false;
         }
         if (_config.quoting.obligation_min_qty <= 0) {
@@ -499,7 +638,7 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
     // 注意：业务模块初始化移到 on_init 中，以便从基础数据管理模块获取合约参数
 
     //------------------------------------------------------------
-    // MonitorBridge (WtMonSvr GUI 数据桥) — 可选, 默认关
+    // MonitorBridge (原 MonSvr 格式契约，仅供离线工具（FutuConsole 不读）) — 可选, 默认关
     //------------------------------------------------------------
     {
         WTSVariant* cfgMon = cfg->get("monitor");

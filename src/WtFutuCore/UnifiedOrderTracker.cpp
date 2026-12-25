@@ -28,6 +28,26 @@ uint32_t UnifiedOrderTracker::trackOrderInternal(uint32_t orderId,
                                                  bool isArb)
 {
     RecursiveSpinGuard _g(_lock);
+    // CORE-08: 无效 localid (0=无单号, UINT32_MAX=柜台同步拒发哨兵) 直接忽略, 不占槽不计 pending
+    if (orderId == 0 || orderId == UINT32_MAX)
+        return UINT32_MAX;
+
+    // CORE-08: localid 重复 (重发/回报重入) 幂等忽略 — 不重开槽、不累加 _order_count / _pending_*。
+    // 返回既有槽位下标 (成功 track 亦返回槽位下标, 失败返回 UINT32_MAX)。
+    auto dupIt = _order_index.find(orderId);
+    if (dupIt != _order_index.end()) {
+        const uint64_t warnNow = futu::steadyNowMs();
+        if (_last_dup_track_warn_ms == 0 || warnNow < _last_dup_track_warn_ms ||
+            warnNow - _last_dup_track_warn_ms >= 5000) {
+            _last_dup_track_warn_ms = warnNow;
+            WTSLogger::warn("UnifiedOrderTracker: duplicate localid {} track ignored (slot {} kept)", orderId, dupIt->second);
+        }
+        return dupIt->second;
+    }
+
+    if (!std::isfinite(qty))
+        qty = 0.0; // 防御 NaN 手数污染 _pending_buy/sell_all 增量账
+
     // Get or allocate slot
     uint32_t index = !_free_slots.empty() ? _free_slots.back() : static_cast<uint32_t>(_orders.size());
     if (!_free_slots.empty())
@@ -49,6 +69,10 @@ uint32_t UnifiedOrderTracker::trackOrderInternal(uint32_t orderId,
     order.place_time = placeTime;
     order.last_check = placeTime;
     order.last_inv_cancel_check = 0;
+    order.cancel_time = 0;
+    order.cancel_retry_count = 0;
+    order.place_steady_ns = futu::steadyNowNs();
+    order.cancel_steady_ns = 0;
 
     // Set flags
     order.flags = OrderFlags::IS_ACTIVE;
@@ -82,7 +106,7 @@ uint32_t UnifiedOrderTracker::trackOrderInternal(uint32_t orderId,
     }
 
     _order_count++;
-    _generation++;
+    _generation.fetch_add(1, std::memory_order_relaxed);
     _stats.orders_placed++;
 
     return index;
@@ -129,7 +153,7 @@ void UnifiedOrderTracker::untrackOrder(uint32_t orderId, uint64_t currentTime)
     if (timeIt != _order_place_times.end()) {
         uint64_t placeTime = timeIt->second;
         uint64_t now = currentTime > 0 ? currentTime : placeTime;
-        double lifetime = static_cast<double>(now - placeTime);
+        double lifetime = static_cast<double>(now >= placeTime ? now - placeTime : 0);
         if (_stats.orders_placed > 0) {
             _stats.avg_order_lifetime_ms =
                 (_stats.avg_order_lifetime_ms * (_stats.orders_placed - 1) + lifetime) / _stats.orders_placed;
@@ -204,7 +228,7 @@ void UnifiedOrderTracker::untrackOrder(uint32_t orderId, uint64_t currentTime)
     _free_slots.push_back(index);
     _order_index.erase(it);
     _order_count--;
-    _generation++;
+    _generation.fetch_add(1, std::memory_order_relaxed);
 }
 
 //==============================================================================
@@ -373,9 +397,9 @@ const std::vector<CancelAction>& UnifiedOrderTracker::checkAutoCancel(const std:
 
     // B+: 卡死的 pending_cancel 单 — 超时**重发撤单**而非遗忘 (旧实现 force untrack
     //   是 2026-08-19 僵尸单事故根源: 撤单被 CTP 前置流控静默吞掉后策略遗忘活单,
-    //   其在交易所存续/幽灵成交污染簿记)。重试 cancel_max_retries 次仍无 ack →
-    //   置 IS_ZOMBIE (保留跟踪+计入 pending), 经 getZombieEscalations 升级处置:
-    //   告警 + 合约 halt + stra_cancel_all(fullCode) 引擎侧兜底。**永不遗忘活单**。
+    //   其在交易所存续/幽灵成交污染簿记)。
+    // D1-08: 自动撤单重试 / zombie 升级只作用于 MM 单; arb/router 非 MM 单由 OrderRouter
+    //   escalateStaleCancels 等各自属主管控, 本 tracker 仅保留其状态统计/STP 可见性, 不抢撤。
     if (_cfg.pending_cancel_timeout_ms > 0) {
         _zombie_codes_buf.clear();
         // §20.7-S2: scan1 由全量扫描改活跃索引驱动 (槽位升序, 相对顺序不变);
@@ -383,22 +407,30 @@ const std::vector<CancelAction>& UnifiedOrderTracker::checkAutoCancel(const std:
         _stale_slots_buf.clear();
         for (uint32_t i : _pending_cancel_slots) {
             UnifiedOrderInfo& order = _orders[i];
-            if (!order.isActive() || !order.isPendingCancel() || order.isZombie())
-                continue; // 不变量防御: 索引外状态漂移时跳过 (正常路径不触发)
+            if (!order.isActive() || !order.isPendingCancel() || order.isZombie() || !order.isMMOrder())
+                continue; // 非 MM 单或非 pending 状态跳过 (D1-08 / 不变量防御)
             if (order.cancel_time == 0) {
                 order.cancel_time = currentTime; // 懒赋值兜底 (mark 时未带时刻的路径)
+                if (order.cancel_steady_ns == 0)
+                    order.cancel_steady_ns = futu::steadyNowNs();
             } else {
-                // §20.8-B2(2026-11-02): 指数退避 — 开盘洪峰/排水共振下 CTP 撤单
-                //   ack 延迟可达数秒, 固定间隔×3 的重试预算(~3s, base=1000ms)过紧,
-                //   误升 ZOMBIE 触发闩锁 (10-22 09:02 实证 ec 双合约)。重试间隔 =
-                //   base << retry_count (1s→2s→4s), 总预算 7s; ack 真丢仍按预算内
-                //   升级 zombie, B+ "永不遗忘活单" 语义不变。
+                // §20.8-B2(2026-11-02) 指数退避 (B4-10 仅修正注释口径, 保持原安全时序不变):
+                //   第 1..K 次重发间隔 base<<0, base<<1, ... (默认 1s/2s/4s, 于 t=+1s/+3s/+7s 发出);
+                //   第 K 次重发发出后仍须给予 base<<K (默认 8s) 的 ack 确认宽限, 宽限耗尽仍无 ack 才升 zombie。
+                //   自首次标记 pending_cancel 起总升级预算 = sum_{j=0}^{K} base*2^j
+                //   = base*(2^(K+1)-1) (默认 K=3 为 15s, 旧注释误写为 7s 漏算了末次 8s ack 宽限)。
+                //   绝不压缩末次 ack 宽限(零宽限会让第 3 次重发失去意义并增加误升 zombie 停合约风险)。
                 const uint32_t shift = order.cancel_retry_count >= 3 ? 3 : order.cancel_retry_count;
-                const uint32_t interval = _cfg.pending_cancel_timeout_ms << shift;
-                if (currentTime - order.cancel_time >= interval) {
+                uint64_t interval = static_cast<uint64_t>(_cfg.pending_cancel_timeout_ms);
+                if (shift >= 32)
+                    interval = std::numeric_limits<uint64_t>::max() / 4; // 防左移溢出 UB
+                else
+                    interval <<= shift;
+                const uint64_t elapsed = (currentTime >= order.cancel_time) ? (currentTime - order.cancel_time) : 0;
+                if (elapsed >= interval) {
                     if (order.cancel_retry_count < _cfg.cancel_max_retries) {
                         order.cancel_retry_count++;
-                        order.cancel_time = currentTime; // 重试刷新计时
+                        order.cancel_time = currentTime; // 重试刷新业务计时 (不覆盖首次 cancel_steady_ns)
                         WTSLogger::warn("UnifiedOrderTracker: cancel ack timeout ({}ms), retry #{} order {}",
                                         interval,
                                         order.cancel_retry_count,
@@ -427,86 +459,75 @@ const std::vector<CancelAction>& UnifiedOrderTracker::checkAutoCancel(const std:
             _zombie_slots.insert(i);
         }
 
-        // B+ 修复(P2-3): 维护存活 zombie 合约集合; zombie 已清零 (被兜底 cancelAll
-        // 杀掉且回报清账) 的合约重置升级去重 -- 同合约再度出现 zombie 时可重新升级。
-        // §20.7-S2: 由全量扫描改 _zombie_slots 索引驱动 (槽位升序, codes 顺序不变)。
+        // B+ 修复(P2-3): 维护存活 MM zombie 合约集合; zombie 已清零 (被兜底 cancelAll
+        // 杀掉且回报清账) 的合约重置升级去重 -- 同合约再度出现 MM zombie 时可重新升级。
+        // D1-08: 只统计 MM zombie 合约, 供 retainZombieHalts 释放 MM 停合约闩锁, 不被非 MM zombie 误留。
         _zombie_alive_buf.clear();
         for (uint32_t i : _zombie_slots) {
             const UnifiedOrderInfo& order = _orders[i];
-            if (order.isActive() && order.isZombie()
-                && std::find(_zombie_alive_buf.begin(), _zombie_alive_buf.end(), order.code)
-                       == _zombie_alive_buf.end())
+            if (order.isActive() && order.isZombie() && order.isMMOrder() &&
+                std::find(_zombie_alive_buf.begin(), _zombie_alive_buf.end(), order.code) ==
+                    _zombie_alive_buf.end())
                 _zombie_alive_buf.push_back(order.code);
         }
         for (auto it = _zombie_escalated.begin(); it != _zombie_escalated.end();) {
-            if (std::find(_zombie_alive_buf.begin(), _zombie_alive_buf.end(), it->first)
-                == _zombie_alive_buf.end())
+            if (std::find(_zombie_alive_buf.begin(), _zombie_alive_buf.end(), it->first) ==
+                _zombie_alive_buf.end())
                 it = _zombie_escalated.erase(it);
             else
                 ++it;
         }
     }
 
-    // Create snapshot of active order indices
-    // §20.7-S2: 按合约索引直取 (槽位升序 = 原全扫的相对顺序); code 为空
-    //   (无实际调用方) 回退原全扫路径, 语义不变。    _active_indices_buf.clear();
-    const auto codeIt = _active_by_code.find(code);
-    if (!code.empty() && codeIt != _active_by_code.end()) {
-        for (uint32_t i : codeIt->second) {
-            const UnifiedOrderInfo& order = _orders[i];
-            if (order.isActive() && !order.isPendingCancel())
-                _active_indices_buf.push_back(i);
-        }
-    } else if (code.empty()) {
-        for (size_t i = 0; i < _orders.size(); ++i) {
-            const UnifiedOrderInfo& order = _orders[i];
-            if (order.isActive() && !order.isPendingCancel())
-                _active_indices_buf.push_back(i);
-        }
-    }
-    // code 非空但无活跃单: _active_indices_buf 为空, 与原全扫结果一致
-
-    // Process each order
-    for (size_t idx : _active_indices_buf) {
+    // CORE-05: STALE 检查直接遍历本合约 _active_by_code 索引 (std::set 槽位升序 = 原全扫相对顺序)。
+    // 旧实现把活跃下标缓冲的 clear() 误写在行尾 // 注释里, 缓冲跨调用/跨合约永久累积:
+    //   既 O(t²) 越扫越慢, 又把 A 合约订单拿到 B 合约 currentMid 下判 STALE (跨合约污染)。
+    // 现彻底删除该中转成员, 零跨调用状态累积; code 为空回退遍历 _orders 也不累积。
+    auto checkStaleSlot = [&](uint32_t idx) {
+        if (idx >= _orders.size())
+            return;
         UnifiedOrderInfo& order = _orders[idx];
-
-        if (!order.isActive() || order.isPendingCancel())
-            continue;
+        if (!order.isActive() || order.isPendingCancel() || !order.isMMOrder())
+            return; // D1-08: 自动超时/STALE 撤单仅 MM 单
+        if (!code.empty() && order.code != code)
+            return; // 防御: 索引与合约严格匹配, 绝不跨合约错用 mid
 
         order.last_check = currentTime;
-        CancelAction action;
-        action.order_id = order.order_id;
-
-        // ============================================================
-        // Priority 1: STALE - 订单过期
-        // 价格偏离检查已移至 FutuQuoter.refreshQuotes 的粘性报价逻辑
-        // FutuQuoter 比较 newPrice vs placePrice，更准确感知 skew/spread 变化
-        //
-        // 优化：如果价格仍在有效范围内（偏离小于 stale_extension_ticks），
-        //       不立即撤单，给订单更多成交机会
-        // (B1: 原隐式 sticky_threshold×2 显式化为独立键, 默认 2.0 行为保持)
-        // ============================================================
-        uint64_t age = currentTime - order.place_time;
+        uint64_t age = currentTime >= order.place_time ? currentTime - order.place_time : 0;
         if (age > _cfg.max_age_ms) {
-            // 价格有效性检查：如果价格仍在合理范围内，延迟撤单
-            double price_deviation = std::abs(order.price - currentMid) / tickSize;
+            // 价格有效性检查：如果价格仍在合理范围内，延迟撤单 (公式与阈值原样保持)
+            double price_deviation = tickSize > 0.0
+                                         ? std::abs(order.price - currentMid) / tickSize
+                                         : std::numeric_limits<double>::infinity();
 
             if (price_deviation <= _cfg.stale_extension_ticks) {
                 // 价格仍在有效范围内，延长订单寿命（给 50% 额外时间）
                 uint64_t extended_age = _cfg.max_age_ms + (_cfg.max_age_ms / 2);
                 if (age <= extended_age) {
                     // 在扩展时间内，不撤单
-                    continue;
+                    return;
                 }
             }
 
+            CancelAction action;
+            action.order_id = order.order_id;
             action.reason = CancelReason::STALE;
             _actions_buf.push_back(action);
             // B+: pendingCancel 仍计入全源 pending, 不再扣减; 撤单时刻=动作发出时刻
             order.setPendingCancel(CancelReason::STALE, currentTime);
-            _pending_cancel_slots.insert(static_cast<uint32_t>(idx)); // §20.7-S2
-            continue;
+            _pending_cancel_slots.insert(idx); // §20.7-S2
         }
+    };
+
+    if (!code.empty()) {
+        const auto codeIt = _active_by_code.find(code);
+        if (codeIt != _active_by_code.end()) {
+            for (uint32_t i : codeIt->second)
+                checkStaleSlot(i);
+        }
+    } else {
+        for (size_t i = 0; i < _orders.size(); ++i)
+            checkStaleSlot(static_cast<uint32_t>(i));
     }
 
     return _actions_buf;
@@ -616,7 +637,7 @@ bool UnifiedOrderTracker::shouldCancelDueToRate(uint64_t currentTime)
     if (_cfg.max_cancel_rate > 0) {
         auto it = _cancel_timestamps.begin();
         while (it != _cancel_timestamps.end()) {
-            if (currentTime - *it > 1000)
+            if (currentTime >= *it ? (currentTime - *it > 1000) : true)
                 it = _cancel_timestamps.erase(it);
             else
                 ++it;

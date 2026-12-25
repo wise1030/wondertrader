@@ -3,6 +3,7 @@
  * \brief Implementation of Tick-Level Transaction Inference
  */
 #include "TickTransactionInferer.h"
+#include "FutuTime.h"
 #include "signals/ISignalSource.h" // kSignalGapGuardMs (V10-P2-4)
 #include "../Includes/WTSDataDef.hpp"
 #include "../Includes/WTSContractInfo.hpp"
@@ -59,7 +60,7 @@ InferredTransaction TickTransactionInferer::inferFromTick(wtp::WTSTickData* tick
                          tickStruct.ask_qty[0],
                          tickStruct.price,
                          tickStruct.total_volume,
-                         tickStruct.action_time);
+                         futu::linearMsOfDay(tickStruct.action_time)); // tick 边界一次转线性 ms
 }
 
 InferredTransaction TickTransactionInferer::inferFromTick(double bid_px,
@@ -68,8 +69,9 @@ InferredTransaction TickTransactionInferer::inferFromTick(double bid_px,
                                                           double ask_vol,
                                                           double last_price,
                                                           double last_vol,
-                                                          uint64_t timestamp)
+                                                          uint64_t ts_ms)
 {
+    const uint64_t timestamp = ts_ms; // 契约: 当日线性毫秒
     InferredTransaction result;
     result.price = last_price;
     result.timestamp = timestamp;
@@ -88,7 +90,7 @@ InferredTransaction TickTransactionInferer::inferFromTick(double bid_px,
         return result;
     }
 
-    // V10-P2-4: 跨间隙/跨日守卫 —— 休市重开或换日(action_time 为日内 HHMMSSmmm 域,
+    // V10-P2-4: 跨间隙/跨日守卫 —— 休市重开或换日(ts_ms 为当日线性毫秒域,
     // 跨日回绕 ts<prev)的陈旧档位差分会把整档挂单量推断为一笔高置信"大单",
     // 污染 large_trade_ratio/trade 毒性通道。丢帧并重置 prev-state。
     {
@@ -102,6 +104,12 @@ InferredTransaction TickTransactionInferer::inferFromTick(double bid_px,
             _prev_state.ask_vol = ask_vol;
             _prev_state.last_price = last_price;
             _prev_state.timestamp = timestamp;
+            if (day_rollover) {
+                // 线性 ms 是当日内域，跨日回绕后昨日记录 timestamp 大于新 current_time，
+                // 仅靠 oldest < window_start 永不淘汰 -> 跨日显式清空累计与窗口。
+                _inference_history.clear();
+                resetAccumulation();
+            }
             result.method = InferenceMethod::UNKNOWN;
             result.confidence = 0;
             return result;
@@ -198,7 +206,7 @@ InferenceMethod TickTransactionInferer::detectMethod(
     double bid_px, double ask_px, double prev_bid_px, double prev_ask_px, double last_price, double prev_last_price)
 {
     double price_change = last_price - prev_last_price;
-    double tick_size = _config.tick_size;
+    double tick_size = (_config.tick_size > 0.0) ? _config.tick_size : 1.0;
 
     //==========================================================================
     // Lee-Ready 算法（优先级最高）
@@ -266,7 +274,7 @@ double TickTransactionInferer::calculateConfidence(InferenceMethod method,
                                                    double price_change)
 {
     double confidence = 0.0;
-    double tick_size = _config.tick_size;
+    double tick_size = (_config.tick_size > 0.0) ? _config.tick_size : 1.0;
 
     switch (method) {
     case InferenceMethod::ASK_DEPLETION:
@@ -431,7 +439,9 @@ void TickTransactionInferer::deductRecord(const InferenceRecord& rec)
 
 void TickTransactionInferer::pruneHistory(uint64_t current_time)
 {
-    uint64_t window_start = current_time - _config.imbalance_window_ms;
+    const uint64_t window_ms = _config.imbalance_window_ms;
+    // 饱和减法: 小时间戳 (开盘后前 window_ms 内或线性小 mock) 不再 uint64 下溢误清空窗口
+    const uint64_t window_start = (current_time > window_ms) ? (current_time - window_ms) : 0;
 
     // Remove old records
     while (!_inference_history.empty()) {

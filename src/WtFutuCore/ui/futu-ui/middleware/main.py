@@ -34,15 +34,16 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from futu_ui_client import FutuUiClient
+from futu_ui_client import FutuUiClient, DISCONNECT_UNCERTAIN_HINT
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 logger = logging.getLogger("FutuUiMiddleware")
 
 UI_TOKEN = os.environ.get("WTFUTU_UI_TOKEN", "")
 BRIDGE_TOKEN = os.environ.get("WTFUTU_BRIDGE_TOKEN") or UI_TOKEN
-LISTEN_HOST = os.environ.get("WTFUTU_LISTEN_HOST", "127.0.0.1")
-LISTEN_PORT = int(os.environ.get("WTFUTU_LISTEN_PORT", "8003"))
+# 监听默认统一 0.0.0.0:8080（lifespan 强制：非回环监听未配置 WTFUTU_UI_TOKEN 拒绝启动）；兼容旧变量 WTFUTU_UI_PORT
+LISTEN_HOST = os.environ.get("WTFUTU_LISTEN_HOST", "0.0.0.0")
+LISTEN_PORT = int(os.environ.get("WTFUTU_LISTEN_PORT") or os.environ.get("WTFUTU_UI_PORT") or "8080")
 
 DEFAULT_BASE = "/home/ubuntu/projects/wondertrader/dist/WtRunnerFutu"
 BRIDGES_SPEC = os.environ.get("WTFUTU_BRIDGES", "")  # 默认空：纯 config.yaml / 桥自注册自动发现（不固定任何品种）
@@ -84,8 +85,91 @@ _clients_by_label = {}       # label -> 监控 FutuUiClient（镜像）
 _writer_clients_by_label = {} # label -> 写 FutuUiClient（镜像）
 clients = {}                 # websocket -> {"last_mid": int}
 events_deque = deque(maxlen=1000)
-watchdog_alerts = deque(maxlen=200)  # 接管本地巡检脚本 /wd/alert 告警
+watchdog_alerts = deque(maxlen=200)  # 接管本地巡检脚本 /wd/alert 告警（与 logs/watchdog_alerts.jsonl 同步持久化）
 _next_mid = 0
+
+# 与 start_ui.sh 日志目录习惯一致：futu-ui/logs/（middleware 的上一级目录下 logs/），可用环境变量覆盖
+WATCHDOG_ALERTS_FILE = os.environ.get(
+    "WTFUTU_WATCHDOG_ALERTS_FILE",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs", "watchdog_alerts.jsonl"),
+)
+_WD_PERSIST_TRIM_LINES = 2000
+_WD_PERSIST_KEEP_LINES = 1000
+_wd_persist_lock = threading.Lock()
+
+
+def _is_option_alert(a: dict) -> bool:
+    proj = str(a.get("project") or "").strip().lower()
+    src = str(a.get("source") or "").strip().lower()
+    return proj == "option" or src.startswith("option")
+
+
+def _persist_watchdog_alert(item: dict):
+    path = WATCHDOG_ALERTS_FILE
+    if not path:
+        return
+    try:
+        with _wd_persist_lock:
+            parent = os.path.dirname(os.path.abspath(path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(item, ensure_ascii=False) + "\n")
+            # 超 ~2000 行简单截尾保留最近 1000 行（尺寸门控避免每条告警全量数行）
+            if os.path.getsize(path) > 64 * 1024:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    lines = f.readlines()
+                if len(lines) > _WD_PERSIST_TRIM_LINES:
+                    tail = lines[-_WD_PERSIST_KEEP_LINES:]
+                    tmp = path + ".tmp.%d" % os.getpid()
+                    with open(tmp, "w", encoding="utf-8") as tf:
+                        tf.writelines(tail)
+                    os.replace(tmp, path)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("persist watchdog alert to %s failed: %s", path, exc)
+
+
+def _replay_watchdog_alerts():
+    """启动回放最近 maxlen(200) 条持久化告警（坏行/非 JSON 对象跳过）。"""
+    path = WATCHDOG_ALERTS_FILE
+    items = []
+    if path and os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if isinstance(obj, dict) and obj.get("message"):
+                        items.append(obj)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("replay watchdog alerts from %s failed: %s", path, exc)
+    watchdog_alerts.clear()
+    for it in items[-int(watchdog_alerts.maxlen or 200):]:
+        watchdog_alerts.append(it)
+    return len(watchdog_alerts)
+
+
+def _strategy_control_token(s_cfg: dict) -> str:
+    """各策略独立写口令：config 该策略 params.hotparam.controlToken 优先，缺省回落全局 WTFUTU_CONTROL_TOKEN。"""
+    hp = ((s_cfg or {}).get("params") or {}).get("hotparam") or {}
+    ct = hp.get("controlToken")
+    return str(ct) if ct else CONTROL_TOKEN
+
+
+def _opt_ref_version(body: dict):
+    rv = body.get("ref_version")
+    if isinstance(rv, int) and not isinstance(rv, bool) and rv > 0:
+        return rv
+    return None
+
+
+# 模块启动即回放持久化看门狗告警到内存 deque
+_replay_watchdog_alerts()
 
 
 def _derive_label_from_parts(anchor: str, sid: str, ui_label: str = "") -> str:
@@ -210,6 +294,7 @@ def _discover_from_config_sync():
             out.append({
                 "label": _derive_label_from_parts(anchor, sid, ui_cfg.get("label")),
                 "host": "127.0.0.1", "port": port, "token": tok, "sid": sid,
+                "control_token": _strategy_control_token(s_cfg),
             })
             seen_ports.add(port)
 
@@ -232,6 +317,7 @@ def _discover_from_config_sync():
         out.append({
             "label": derive_strategy_label(s),
             "host": "127.0.0.1", "port": port, "token": tok, "sid": sid,
+            "control_token": _strategy_control_token(s),
         })
         seen_ports.add(port)
     return out
@@ -279,6 +365,7 @@ def _compute_desired_endpoints() -> list:
         return None  # config 暂不可读/半写状态：本轮不做任何增删，保持现有桥连接不动
     by_port_token = {d["port"]: d["token"] for d in discovered}
     by_port_sid = {d["port"]: d["sid"] for d in discovered}
+    by_port_ctrl = {d["port"]: d.get("control_token") or CONTROL_TOKEN for d in discovered}
 
     desired = []
     used_labels = set()
@@ -292,7 +379,8 @@ def _compute_desired_endpoints() -> list:
         lb_final = _unique_label(lb, used_labels)
         used_labels.add(lb_final)
         desired.append({"key": key, "label": lb_final, "host": h, "port": p, "token": tok,
-                        "sid": by_port_sid.get(p, "")})
+                        "sid": by_port_sid.get(p, ""),
+                        "control_token": by_port_ctrl.get(p) or BRIDGE_ADMIN_TOKEN or CONTROL_TOKEN})
 
     for d in discovered:
         key = f"{d['host']}:{d['port']}"
@@ -362,7 +450,9 @@ def _on_entry_frame(entry: dict, frame: dict):
                 continue
             e = dict(item)
             e["label"] = entry["label"]
-            sid = st["snapshot"].get("sid") if st["snapshot"] else None
+            sid = ((st.get("snapshot") or {}).get("sid")
+                   or st.get("expected_sid")
+                   or (st.get("param_state") or {}).get("sid"))
             e["sid"] = sid
             _next_mid += 1
             e["midSeq"] = _next_mid
@@ -378,20 +468,23 @@ def _on_writer_frame_entry(entry: dict, frame: dict):
 
 
 def _spawn_entry_clients(entry: dict):
-    lbl = entry["label"]
     mc = FutuUiClient(entry["host"], entry["port"],
                       lambda fr, e=entry: _on_entry_frame(e, fr),
                       lambda st, e=entry: _on_entry_status(e, st),
-                      token=entry["token"])
+                      token=entry["token"], role="monitor", want_market_data=True)
     entry["monitor"] = mc
     t_mon = asyncio.create_task(mc.connect())
 
     wc = None
     t_wr = None
-    if BRIDGE_ADMIN_TOKEN:
+    w_ctrl_tok = entry.get("control_token")
+    if w_ctrl_tok is None:
+        w_ctrl_tok = BRIDGE_ADMIN_TOKEN or CONTROL_TOKEN
+    if w_ctrl_tok:
         wc = FutuUiClient(entry["host"], entry["port"],
                           lambda fr, e=entry: _on_writer_frame_entry(e, fr), None,
-                          token=entry["token"], admin_token=BRIDGE_ADMIN_TOKEN)
+                          token=entry["token"], admin_token=w_ctrl_tok,
+                          role="writer", want_market_data=False)
         entry["writer"] = wc
         t_wr = asyncio.create_task(wc.connect())
     entry["tasks"] = [t for t in (t_mon, t_wr) if t is not None]
@@ -452,6 +545,7 @@ async def _reconcile_bridges_once():
         if entry is None:
             entry = {
                 "key": key, "label": d["label"], "host": d["host"], "port": d["port"], "token": d["token"],
+                "control_token": d.get("control_token"),
                 "sid": d.get("sid") or "",
                 "state": {"status": "disconnected", "snapshot": None, "recv_ms": 0, "hello": None,
                           "param_state": None, "expected_sid": d.get("sid") or ""},
@@ -462,11 +556,13 @@ async def _reconcile_bridges_once():
             bridge_registry[key] = entry
             new_order[key] = entry
             continue
-        token_changed = (entry["token"] != d["token"])
+        d_ctrl = d.get("control_token")
+        token_changed = (entry["token"] != d["token"]) or (entry.get("control_token") != d_ctrl)
         if token_changed:
-            logger.info("Bridge %s token changed -> restarting its clients", key)
+            logger.info("Bridge %s view/control token changed -> restarting its clients", key)
             await _stop_entry_clients(entry)
             entry["token"] = d["token"]
+            entry["control_token"] = d_ctrl
             entry["state"] = {"status": "disconnected", "snapshot": None, "recv_ms": 0, "hello": None,
                               "param_state": None, "expected_sid": entry.get("sid") or ""}
             _spawn_entry_clients(entry)
@@ -519,6 +615,9 @@ def _strategy_payload(label: str):
 
 
 def _build_base_payload():
+    wd_all = list(watchdog_alerts)
+    futu_wd = [a for a in wd_all if not _is_option_alert(a)][-50:]
+    risk_evts = [e for e in list(events_deque) if (e.get("etype") or e.get("type")) == "risk_alert"][-100:]
     return {
         "type": "state",
         "ts": now_ms(),
@@ -527,7 +626,11 @@ def _build_base_payload():
         "discover_enabled": bool(AUTO_DISCOVER),
         "strategies": [_strategy_payload(label) for label in bridge_state],
         "inactiveStrategies": _unbridged_config_strategies_sync(),
-        "watchdogAlerts": list(watchdog_alerts)[-50:],
+        # 兼容原数组（含全部来源，每条带 source/project），同时提供过滤好期货来源的列表防前端误显期权告警
+        "watchdogAlerts": wd_all[-50:],
+        "futu_watchdog_alerts": futu_wd,
+        "futuWatchdogAlerts": futu_wd,
+        "riskAlerts": risk_evts,
     }
 
 
@@ -733,6 +836,9 @@ def _wrap_bridge_result(res: dict) -> JSONResponse:
         status = 403
     else:
         status = 200
+    if code == "bridge_disconnected" and DISCONNECT_UNCERTAIN_HINT not in str(res.get("message") or ""):
+        res = dict(res)
+        res["message"] = f"{res.get('message') or ''}；{DISCONNECT_UNCERTAIN_HINT}".strip("；")
     return JSONResponse(res, status_code=status)
 
 
@@ -751,12 +857,12 @@ async def _send_write(label: str, msg: dict) -> JSONResponse:
     if wc is None:
         return JSONResponse({
             "ok": False, "code": "writer_not_configured",
-            "message": "写通道未初始化（服务器未配置 WTFUTU_CONTROL_TOKEN 或 writer 未启动）",
+            "message": "写通道未初始化（服务器未配置 WTFUTU_CONTROL_TOKEN、策略未配 params.hotparam.controlToken 或 writer 未启动）",
         }, status_code=503)
     if not wc.connected or not wc.ready:
         return JSONResponse({
             "ok": False, "code": "bridge_disconnected",
-            "message": f"策略 {label} 桥连接未就绪（状态={st_entry.get('status', 'unknown')}），未发送写命令",
+            "message": f"策略 {label} 桥连接未就绪（状态={st_entry.get('status', 'unknown')}）；{DISCONNECT_UNCERTAIN_HINT}",
         }, status_code=503)
     if exp_sid and wc.hello and wc.hello.get("sid") and wc.hello.get("sid") != exp_sid:
         return JSONResponse({
@@ -777,12 +883,33 @@ async def _send_write(label: str, msg: dict) -> JSONResponse:
             "message": f"策略 {label} 桥写权限未就绪：{detail}",
         }, status_code=403)
     res = await wc.call_cmd(msg, timeout=3.5)
-    # 若 ok 且非 dry-run 且组件状态已在 param_state 缓存之前，主动触发一次 get_params 让缓存尽快追平
+    # 写成功后信任桥广播的新 param_state（监控连接按 version 更新缓存）；仅 2s 兜底检查仍未见到新版本才补拉一次
     if res.get("ok") and not res.get("dry_run"):
-        mc = _clients_by_label.get(label)
-        if mc is not None and mc.connected:
-            asyncio.create_task(mc.send({"cmd": "get_params"}))
+        asyncio.create_task(_post_write_params_fallback(entry, res))
     return _wrap_bridge_result(res)
+
+
+async def _post_write_params_fallback(entry: dict | None, res: dict):
+    try:
+        await asyncio.sleep(2.0)
+        if entry is None:
+            return
+        st = entry.get("state") or {}
+        if st.get("sid_mismatch"):
+            return
+        cur_ps = st.get("param_state") or {}
+        try:
+            cur_ver = int(cur_ps.get("version") or 0)
+            ack_ver = int(res.get("version") or 0)
+        except (TypeError, ValueError):
+            cur_ver, ack_ver = 0, 0
+        if cur_ps and cur_ver >= ack_ver and ack_ver > 0:
+            return  # 桥已推送最新 param_state（即使 ack 先于 state 到达也已追平），不重复 get_params
+        mc = entry.get("monitor")
+        if mc is not None and mc.connected and mc.ready:
+            await mc.send({"cmd": "get_params"})
+    except asyncio.CancelledError:
+        pass
 
 
 def _audit_params(req_body: dict, default_actor: str = "web") -> tuple[str, str]:
@@ -848,6 +975,26 @@ async def api_params_verify(request: Request):
     })
 
 
+@app.post("/api/params/refresh")
+async def api_params_refresh(request: Request):
+    """只读参数状态刷新（版本冲突或手动刷新后调用）：经监控连接请求 get_params 并返回最新 param_state 缓存。"""
+    body, berr = await _parse_body(request)
+    if berr is not None:
+        return berr
+    label, lerr = _resolve_label_or_404(body.get("label") or body.get("strategy") or body.get("sid"))
+    if lerr is not None:
+        return lerr
+    mc = _clients_by_label.get(label)
+    before_cnt = getattr(mc, "_param_state_count", 0) if mc is not None else 0
+    if mc is not None and mc.connected and mc.ready:
+        await mc.send({"cmd": "get_params"})
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline and getattr(mc, "_param_state_count", 0) <= before_cnt:
+            await asyncio.sleep(0.02)
+    ps = bridge_state.get(label, {}).get("param_state")
+    return {"ok": True, "label": label, "param_state": ps}
+
+
 @app.post("/api/params/set")
 async def api_params_set(request: Request):
     err = _require_control_token(request)
@@ -870,6 +1017,9 @@ async def api_params_set(request: Request):
                              "message": "正式修改必须填写操作原因（reason）"}, status_code=400)
     msg = {"cmd": "set_params", "values": values, "reason": reason or "(dry-run)",
            "actor": actor, "source": str(body.get("source") or "ui")[:12], "dry_run": dry_run}
+    rv = _opt_ref_version(body)
+    if rv is not None:
+        msg["ref_version"] = rv
     return await _send_write(label, msg)
 
 
@@ -897,6 +1047,9 @@ async def api_params_reset(request: Request):
                              "message": "恢复基线必须填写操作原因（reason）"}, status_code=400)
     msg = {"cmd": "reset_to_base", "keys": keys, "reason": reason or "(dry-run)",
            "actor": actor, "source": "ui", "dry_run": dry_run}
+    rv = _opt_ref_version(body)
+    if rv is not None:
+        msg["ref_version"] = rv
     return await _send_write(label, msg)
 
 
@@ -918,6 +1071,9 @@ async def api_params_undo(request: Request):
                              "message": "撤销操作必须填写操作原因（reason）"}, status_code=400)
     msg = {"cmd": "undo_last", "reason": reason or "(dry-run)",
            "actor": actor, "source": "ui", "dry_run": dry_run}
+    rv = _opt_ref_version(body)
+    if rv is not None:
+        msg["ref_version"] = rv
     return await _send_write(label, msg)
 
 
@@ -967,11 +1123,16 @@ async def api_params_rollback(request: Request):
     if not dry_run and not reason:
         return JSONResponse({"ok": False, "code": "reason_required",
                              "message": "回滚必须填写操作原因（reason）"}, status_code=400)
+    # 注意：ref_version 在 C++ 执行器里专用于「预览时当前版本」乐观 CAS（正式执行须等于 ld.version），
+    # 历史目标版本 tv 绝不能塞进 ref_version/target_version（否则被当作当前版本校验必报 version_conflict）。
     msg = {"cmd": "restore_state",
            "fixed": data.get("fixed") or {},
            "per_contract": data.get("per_contract") or {},
-           "ref_version": tv,
+           "history_version": tv,
            "reason": reason or f"rollback to v{tv}", "actor": actor, "source": "rollback", "dry_run": dry_run}
+    rv = _opt_ref_version(body)
+    if rv is not None:
+        msg["ref_version"] = rv
     return await _send_write(label, msg)
 
 
@@ -1085,6 +1246,9 @@ async def api_params_preset(request: Request):
                              "message": "套用套参必须填写操作原因（reason）"}, status_code=400)
     msg = {"cmd": "set_params", "values": values, "reason": reason or f"preset:{preset}",
            "actor": actor, "source": "preset", "dry_run": dry_run}
+    rv = _opt_ref_version(body)
+    if rv is not None:
+        msg["ref_version"] = rv
     return await _send_write(label, msg)
 
 
@@ -1126,6 +1290,9 @@ async def api_params_import(request: Request):
                              "message": "导入参数必须填写操作原因（reason）"}, status_code=400)
     msg = {"cmd": "set_params", "values": values, "reason": reason or "import params file",
            "actor": actor, "source": "import", "dry_run": dry_run}
+    rv = _opt_ref_version(body)
+    if rv is not None:
+        msg["ref_version"] = rv
     return await _send_write(label, msg)
 
 
@@ -1215,7 +1382,11 @@ async def wd_alert_ingest(req: Request):
         return JSONResponse({"result": -1, "message": "bad json"}, status_code=400)
     msg = str(body.get("message") or "")[:500]
     if msg:
-        watchdog_alerts.append({"ts": now_ms(), "source": "watchdog", "message": msg})
+        src = str(body.get("source") or "external").strip()[:64] or "external"
+        proj = str(body.get("project") or "futu").strip()[:32] or "futu"
+        item = {"ts": now_ms(), "source": src, "project": proj, "message": msg}
+        watchdog_alerts.append(item)
+        await asyncio.to_thread(_persist_watchdog_alert, item)
     return {"result": 0}
 
 

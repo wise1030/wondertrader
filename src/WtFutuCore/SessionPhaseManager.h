@@ -75,6 +75,55 @@ public:
         return sess->isInTradingTime(hhmmss);
     }
 
+    /// 是否在真实连续交易节内 (优先 WTSSessionInfo 严格分钟判定, 无 session 回退常见连续节)
+    bool isInTradingSection(const std::string& code, uint32_t hhmmss) const
+    {
+        wtp::WTSSessionInfo* sess = getSession(code);
+        if (sess) {
+            uint32_t hour = 0, min = 0;
+            if (!parseHhmm(hhmmss, hour, min))
+                return false;
+            const uint32_t hm = hour * 100 + min;
+            return sess->isInTradingTime(hm, true) && !sess->isInAuctionTime(hm);
+        }
+        return isInContinuousTradingWindow(hhmmss);
+    }
+
+    /// 常见商品期货连续交易窗口 (静态兜底, 不含集合竞价/小节休市/收盘整分钟):
+    ///   白盘 09:00-10:14, 10:30-11:29, 13:30-14:59; 夜盘 21:00-23:59, 00:00-02:29。
+    /// 注意: 这是通用兜底, 精确节边界优先用 isInTradingSection 或上层 is_trading_session。
+    static bool isInContinuousTradingWindow(uint32_t hhmmss)
+    {
+        uint32_t hour = 0, min = 0;
+        if (!parseHhmm(hhmmss, hour, min))
+            return false;
+        const uint32_t m = hour * 60 + min;
+        if (m >= 540 && m < 615) return true;   // 09:00-10:14
+        if (m >= 630 && m < 690) return true;   // 10:30-11:29
+        if (m >= 810 && m < 900) return true;   // 13:30-14:59
+        if (m >= 1260) return true;             // 21:00-23:59
+        if (m < 150) return true;               // 00:00-02:29
+        return false;
+    }
+
+    /// 夜盘新交易 section 开盘窗口 (21:00-21:14), 用于白盘 closeout 完成后的跨节恢复判定
+    static bool isNightSessionStartWindow(uint32_t hhmmss)
+    {
+        uint32_t hour = 0, min = 0;
+        if (!parseHhmm(hhmmss, hour, min))
+            return false;
+        return hour == 21 && min < 15;
+    }
+
+    /// 白盘新交易 section 开盘窗口 (09:00-09:14), 用于夜盘 closeout 完成后次日白盘恢复判定
+    static bool isDaySessionStartWindow(uint32_t hhmmss)
+    {
+        uint32_t hour = 0, min = 0;
+        if (!parseHhmm(hhmmss, hour, min))
+            return false;
+        return hour == 9 && min < 15;
+    }
+
     /// 中间节休息窗口: 每节收盘前 N 秒 (最后一节归 closeout, 跳过)
     /// @param hhmmss 当前时间 HHMM/HHMMSS (stra_get_time)
     /// @param secs_in_min 分钟内秒数 0-59 (stra_get_secs/1000)

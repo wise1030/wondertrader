@@ -7,6 +7,7 @@
   let stratFilter = "ALL";
   let evtTypeFilter = "ALL";
   let evtLabelFilter = "ALL";
+  let showOptionAlerts = false;
   let ws = null;
   let wsAlive = false;
   let pollTimer = null;
@@ -53,6 +54,7 @@
 
   function phasePillCls(snap) {
     const e = snap.engine || {};
+    if (snap.closeout_failed_final || e.closeout_failed_final) return "pill-red";
     if (e.halted && e.halt_category_str === "IRREVERSIBLE") return "pill-red";
     if (e.halted || e.qphase_str === "RISK_HALTED") return "pill-amber";
     if (e.phase_str === "CLOSEOUT" || e.closeout_sub !== 0) return "pill-blue";
@@ -89,8 +91,99 @@
     }
   }
 
+  function isOptionAlert(a) {
+    const p = String((a && a.project) || "").toLowerCase();
+    const s = String((a && a.source) || "").toLowerCase();
+    return p === "option" || s.indexOf("option") === 0;
+  }
+
+  function isFinalCloseoutText(t) {
+    return String(t || "").indexOf("CLOSEOUT_FAILED_FINAL") >= 0;
+  }
+
+  function collectBridgeRiskAlerts(st) {
+    const out = [];
+    const seen = {};
+    const pools = [];
+    if (eventsBuf) pools.push(eventsBuf);
+    if (st && Array.isArray(st.events)) pools.push(st.events);
+    if (st && Array.isArray(st.riskAlerts)) pools.push(st.riskAlerts);
+    const strats = (st && st.strategies) || [];
+    pools.forEach(function (arr) {
+      arr.forEach(function (e) {
+        if (!e || (e.etype || e.type) !== "risk_alert") return;
+        const key = e.midSeq ? ("mid:" + e.midSeq)
+          : ("k:" + (e.label || "") + "|" + (e.ts || 0) + "|" + (e.code || "") + "|" + (e.text || ""));
+        if (seen[key]) return;
+        seen[key] = true;
+        let sid = e.sid || "";
+        if (!sid && e.label) {
+          const s0 = strats.find(function (x) { return x.label === e.label; });
+          if (s0) sid = hpStrategySid(s0) || s0.sid || "";
+        }
+        if (!sid && e.text) {
+          const m = String(e.text).match(/sid[=:\s]+([A-Za-z0-9_.-]+)/);
+          if (m) sid = m[1];
+        }
+        const topic = e.code || "risk_alert";
+        const detail = e.text || "";
+        out.push({
+          kind: "bridge",
+          ts: e.ts || 0,
+          source: "bridge-risk",
+          project: e.project || "futu",
+          sid: sid,
+          label: e.label || "",
+          typeLabel: topic,
+          text: (e.code ? ("[" + e.code + "] ") : "") + detail,
+          danger: isFinalCloseoutText(detail) || isFinalCloseoutText(topic)
+        });
+      });
+    });
+    return out;
+  }
+
+  function collectWatchdogMerged(st, includeOption) {
+    let wdPool;
+    if (!includeOption && (st.futu_watchdog_alerts || st.futuWatchdogAlerts)) {
+      wdPool = st.futu_watchdog_alerts || st.futuWatchdogAlerts;
+    } else {
+      wdPool = st.watchdogAlerts || [];
+    }
+    const items = [];
+    wdPool.forEach(function (x) {
+      if (!x) return;
+      if (!includeOption && isOptionAlert(x)) return;
+      const msg = x.message || "";
+      items.push({
+        kind: "watchdog",
+        ts: x.ts || 0,
+        source: x.source || "external",
+        project: x.project || "futu",
+        sid: x.sid || "",
+        label: "",
+        typeLabel: x.source || "watchdog",
+        text: msg,
+        danger: isFinalCloseoutText(msg) || isFinalCloseoutText(x.type)
+      });
+    });
+    collectBridgeRiskAlerts(st).forEach(function (r) {
+      if (!includeOption && isOptionAlert(r)) return;
+      items.push(r);
+    });
+    items.sort(function (a, b) { return (b.ts || 0) - (a.ts || 0); });
+    return items;
+  }
+
   function renderAlerts(st) {
     const out = [];
+    const allMerged = collectWatchdogMerged(st, true);
+    const finalFailedKeys = {};
+    allMerged.forEach(function (it) {
+      if (!it.danger) return;
+      const ks = [it.sid || "", it.label || ""].filter(function (x) { return !!x; });
+      ks.forEach(function (k) { finalFailedKeys[k] = it; });
+    });
     (st.strategies || []).forEach(function (s) {
       const name = s.label;
       if (s.status === "sid_mismatch" || s.sid_mismatch) {
@@ -98,6 +191,14 @@
         out.push('<div class="alert-bar red">⛔ ' + esc(name) + " 桥身份不匹配（期望 sid=" + esc(mm.expected || "?") +
           "，实际桥 sid=" + esc(mm.actual || "?") + "）——已隔离其数据展示并拒绝对它写热参，请立即检查 config.yaml 的 ui.port 是否与其它策略填重/填错。</div>");
         return;
+      }
+      const snapCf = s.snapshot || {};
+      const snapEng = snapCf.engine || {};
+      const sKeys = [s.sid || "", name, (snapCf.sid || "")].filter(function (x) { return !!x; });
+      const hitFinalEvt = sKeys.some(function (k) { return !!finalFailedKeys[k]; });
+      if (snapCf.closeout_failed_final || snapEng.closeout_failed_final || hitFinalEvt) {
+        out.push('<div class="alert-bar red">⛔ ' + esc(name) +
+          " CLOSEOUT_FAILED_FINAL 平仓最终失败（closeout 终态失败/重试预算耗尽）—— 请立即人工核查日志与残余持仓并处置！</div>");
       }
       if (s.status !== "connected" || !s.snapshot) {
         out.push('<div class="alert-bar amber">⚠ ' + esc(name) + " 上游桥链路未就绪（状态: " + esc(s.status) +
@@ -157,7 +258,10 @@
         '</div>' +
         '<div class="meta-grid">' +
           '<div class="meta-item"><span class="k">qphase / phase</span><span class="v">' + esc(e.qphase_str) + " / " + esc(e.phase_str) + '</span></div>' +
-          '<div class="meta-item"><span class="k">closeout 子态</span><span class="v">' + esc(e.closeout_str) + '</span></div>' +
+          '<div class="meta-item"><span class="k">closeout 子态</span><span class="v">' +
+            ((snap.closeout_failed_final || e.closeout_failed_final)
+              ? '<span style="color:var(--red);font-weight:700">' + esc(e.closeout_str || "FAILED") + " / CLOSEOUT_FAILED_FINAL</span>"
+              : esc(e.closeout_str)) + '</span></div>' +
           '<div class="meta-item"><span class="k">积压等级 backlog</span><span class="v">' + esc(e.backlog_level) + '</span></div>' +
           '<div class="meta-item"><span class="k">锚/成本基标志</span><span class="v">' +
             (e.close_basis_valid ? '<span style="color:var(--green)">锚正常</span>' : '<span style="color:var(--amber)">锚缺失</span>') + " / " +
@@ -245,20 +349,36 @@
   }
 
   function renderWatchdogAlerts(st) {
-    const items = (st.watchdogAlerts || []).slice().reverse();
-    $("wd-count").textContent = items.length ? ("最近 " + Math.min(items.length, 30) + " 条 / 共缓存 " + items.length + " 条") : "";
+    const merged = collectWatchdogMerged(st, !!showOptionAlerts);
+    $("wd-count").textContent = merged.length ? ("显示最近 " + Math.min(merged.length, 50) + " 条 / 当前可见共 " + merged.length + " 条") : "";
     const now = Date.now();
-    const recent = items.filter(function (x) { return x.ts && now - x.ts < 10 * 60 * 1000; });
-    $("wd-top-alert").innerHTML = recent.length
-      ? '<div class="alert-bar amber" style="margin:8px 14px 0">⚠ 最近 10 分钟内有 ' + recent.length + ' 条巡检看门狗告警，最新：' + esc(recent[0].message) + '</div>'
-      : "";
-    $("wd-alerts-body").innerHTML = items.length ? items.slice(0, 30).map(function (x) {
-      return "<tr><td>" + esc(hhmmss(x.ts)) + "</td><td style='font-family:var(--mono);font-size:12px'>" + esc(x.message) + "</td></tr>";
-    }).join("") : '<tr><td colspan="2" class="empty">暂无巡检看门狗告警（本机巡检脚本正常时无输出）</td></tr>';
+    const recent = merged.filter(function (x) { return x.ts && now - x.ts < 10 * 60 * 1000; });
+    const recentDanger = recent.filter(function (x) { return x.danger; });
+    if (recentDanger.length) {
+      $("wd-top-alert").innerHTML = '<div class="alert-bar red" style="margin:8px 14px 0">⛔ 最近 10 分钟内有 ' +
+        recentDanger.length + ' 条终态失败/严重告警（含 CLOSEOUT_FAILED_FINAL 风险项），最新：' + esc(recentDanger[0].text) + '</div>';
+    } else {
+      $("wd-top-alert").innerHTML = recent.length
+        ? '<div class="alert-bar amber" style="margin:8px 14px 0">⚠ 最近 10 分钟内有 ' + recent.length + ' 条巡检/风控告警，最新：' + esc(recent[0].text) + '</div>'
+        : "";
+    }
+    $("wd-alerts-body").innerHTML = merged.length ? merged.slice(0, 50).map(function (x) {
+      const srcTag = '<span class="src-badge">' + esc(x.source || "external") + "</span>";
+      const projTag = (x.project && x.project !== "futu")
+        ? '<span class="src-badge" style="color:var(--amber)">' + esc(x.project) + "</span>" : "";
+      const sidTxt = x.sid ? '<div class="hint" style="font-size:11px">' + esc(x.sid) + "</div>" : "";
+      const kindHint = x.kind === "bridge"
+        ? '<div class="hint" style="font-size:11px">桥风控事件 · ' + esc(x.typeLabel || "risk_alert") + '</div>' : "";
+      const rowCls = x.danger ? ' class="wd-row-danger"' : "";
+      const msgStyle = x.danger ? "font-family:var(--mono);font-size:12px;color:var(--red);font-weight:700"
+                                : "font-family:var(--mono);font-size:12px";
+      return "<tr" + rowCls + "><td>" + esc(hhmmss(x.ts)) + "</td><td>" + srcTag + projTag + kindHint + sidTxt +
+        "</td><td style='" + msgStyle + "'>" + esc(x.text) + "</td></tr>";
+    }).join("") : '<tr><td colspan="3" class="empty">暂无告警（含桥 risk_alert 与本地 /wd/alert 看门狗告警；默认仅显示期货来源）</td></tr>';
   }
 
   function renderEvents(st) {
-    const evtTypes = { trade: "成交", phase_change: "相位", halt_change: "停机", closeout: "收盘", backlog: "积压", basis_change: "日亏锚" };
+    const evtTypes = { trade: "成交", phase_change: "相位", halt_change: "停机", closeout: "收盘", backlog: "积压", basis_change: "日亏锚", risk_alert: "风控告警" };
     let droppedSum = 0, noClientSum = 0;
     (st.strategies || []).forEach(function (s) {
       if (s.snapshot && s.snapshot.ui_health) {
@@ -276,12 +396,14 @@
     }).slice(-220).reverse();
 
     $("events-body").innerHTML = filtered.length ? filtered.map(function (e) {
+      const et = e.etype || e.type || "";
+      const dangerTxt = et === "risk_alert" || isFinalCloseoutText(e.text);
       return "<tr>" +
         "<td>" + hhmmss(e.ts) + "</td>" +
         "<td>" + esc(e.label) + "</td>" +
-        "<td><span class='etype etype-" + esc(e.etype) + "'>" + esc(evtTypes[e.etype] || e.etype) + "</span></td>" +
+        "<td><span class='etype etype-" + esc(et) + "'>" + esc(evtTypes[et] || et) + "</span></td>" +
         "<td>" + esc(e.code || "-") + "</td>" +
-        "<td style='font-family:inherit'>" + esc(e.text || "") + "</td>" +
+        "<td style='font-family:inherit" + (dangerTxt ? ";color:var(--red);font-weight:700" : "") + "'>" + esc(e.text || "") + "</td>" +
       "</tr>";
     }).join("") : '<tr><td colspan="5" class="empty">暂无匹配事件</td></tr>';
   }
@@ -382,6 +504,13 @@
     evtLabelFilter = e.target.value;
     if (lastState) renderEvents(lastState);
   });
+  const wdOptChk = $("wd-show-option");
+  if (wdOptChk) {
+    wdOptChk.addEventListener("change", function (e) {
+      showOptionAlerts = !!e.target.checked;
+      if (lastState) renderWatchdogAlerts(lastState);
+    });
+  }
 
   // ==================== 热参工作台模块 ====================
   const BAD_NUM = "\u0000BADNUM";
@@ -644,6 +773,9 @@
       if (sp && (v < sp.lo || v > sp.hi)) {
         return { values: {}, error: "参数 " + k + "=" + v + " 超出允许范围 [" + sp.lo + ", " + sp.hi + "]" };
       }
+      if (k === "base_qty" && (!Number.isInteger(v) || v < 1)) {
+        return { values: {}, error: "参数 base_qty 必须为 >=1 的整数手（不支持小数手），当前输入: " + raw };
+      }
       values[k] = v;
     }
     return { values: values, error: null };
@@ -661,6 +793,9 @@
       if (hpPcDraft[k] === BAD_NUM) return { values: {}, error: "合约覆盖参数 " + k + " 的数字格式无效/不完整" };
       const v = Number(raw);
       if (!isFinite(v) || v <= 0) return { values: {}, error: "合约覆盖参数 " + k + " 必须是 >0 的有效数字: " + raw };
+      if (k.indexOf("base_qty.") === 0 && (!Number.isInteger(v) || v < 1)) {
+        return { values: {}, error: "合约覆盖参数 " + k + " 必须为 >=1 的整数手（不支持小数手），当前输入: " + raw };
+      }
       values[k] = v;
     }
     return { values: values, error: null };
@@ -691,7 +826,9 @@
       $("hp-modal-warns").innerHTML = warns.map(function (w) {
         return '<div class="alert-bar amber">⚠ 量纲/交叉复查提示（非硬拒）：' + esc(w) + "</div>";
       }).join("");
-      $("hp-modal-note").textContent = opts.note || (dry.diff_total === 0 ? "预览结果：与当前状态一致（0 项差异）。" : "");
+
+      const hasChange = (dry.changed !== undefined && dry.changed !== null) ? !!dry.changed : (Number(diffTotal) !== 0);
+      $("hp-modal-note").textContent = opts.note || (!hasChange ? "预览结果：与当前状态一致（无参数变化）。" : "");
 
       const diffArr = dry.diff || [];
       $("hp-modal-diff-body").innerHTML = diffArr.length ? diffArr.map(function (d) {
@@ -712,7 +849,7 @@
         okBtn.disabled = false;
         okBtn.textContent = "关闭预览（未修改任何参数）";
       } else {
-        okBtn.disabled = (dry.diff_total === 0 && !opts.allowZeroDiff);
+        okBtn.disabled = (!opts.allowZeroDiff && !hasChange);
         if (okBtn.disabled) okBtn.textContent = "无参数变更，无需执行";
         else okBtn.textContent = "确认执行（原子一批生效）";
       }
@@ -729,6 +866,29 @@
     if (r) r(val);
   }
 
+  // 正式命令携带预览 version 作为 ref_version（供 C++ 执行器做乐观 CAS，防止预览后他人改参被覆盖）
+  function withRefVersion(bodyObj, dry, refVersion) {
+    const v = Number(refVersion);
+    if (!dry && v > 0 && isFinite(v)) bodyObj.ref_version = Math.floor(v);
+    return bodyObj;
+  }
+
+  async function refreshParamStateAfterConflict(targetRef) {
+    try {
+      const res = await hpApi("api/params/refresh", "POST", { label: targetRef });
+      if (res && res.ok && res.param_state && lastState) {
+        const target = (lastState.strategies || []).find(function (x) {
+          return hpTargetRef(x) === targetRef || x.label === targetRef || hpStrategySid(x) === targetRef;
+        });
+        if (target) target.param_state = res.param_state;
+        renderHotParamAll(false);
+      } else if (lastState) {
+        renderHotParamAll(false);
+      }
+      loadAudit(true);
+    } catch (e) { /* 拉取失败不影响错误提示 */ }
+  }
+
   // 通用：dry-run 预览 -> 弹窗确认 old→new 与 reason -> 正式执行
   async function runWithPreview(opts) {
     if (hpActionBusy) { showToast("已有预览/确认流程正在进行，请先处理或关闭当前弹窗", true); return; }
@@ -736,21 +896,23 @@
     try {
       const selS = hpSelectedStrategy();
       const targetSid = selS ? (hpStrategySid(selS) || selS.sid || "") : "";
-      // opts: { title, note, defaultReason, fallbackReason, send: async (dryRun, reason, actor) => res, onSuccess }
+      const targetRef = selS ? hpTargetRef(selS) : targetSid;
+      // opts: { title, note, defaultReason, fallbackReason, send: async (dryRun, reason, actor, refVersion) => res, onSuccess }
       const actor = ($("hp-actor").value || "").trim() || "web";
       const defaultReason = opts.defaultReason || ($("hp-reason").value || "").trim() || opts.fallbackReason || "UI 调参";
-      const dry = await opts.send(true, defaultReason || "(dry-run)", actor);
+      const dry = await opts.send(true, defaultReason || "(dry-run)", actor, 0);
       if (!dry || !dry.ok) {
         if (dry && (dry.code === "bad_control_token" || dry._httpStatus === 403)) hpUnlocked = false;
         showToast("预览未通过 [" + ((dry && dry.code) || "?") + "] " + ((dry && (dry.message || dry.detail)) || "失败"), true);
         return;
       }
+      const previewVersion = (dry.version !== undefined && dry.version !== null) ? Number(dry.version) : 0;
       const conf = await openConfirmModal({
         title: opts.title, dryRes: dry, defaultReason: defaultReason, sid: targetSid,
         note: opts.note, allowZeroDiff: opts.allowZeroDiff
       });
       if (!conf) return;
-      const res = await opts.send(false, conf.reason, conf.actor);
+      const res = await opts.send(false, conf.reason, conf.actor, previewVersion);
       if (res && res.ok) {
         if (!opts.keepDraft) { hpFixedDraft = {}; hpPcDraft = {}; }
         const applyUs = (res.apply_us !== undefined && res.apply_us !== null) ? (" · 锁内耗时 " + Number(res.apply_us).toFixed(1) + "µs") : "";
@@ -759,11 +921,15 @@
         if (lastState) renderHotParamAll(true);
         loadAudit(true);
         if (opts.onSuccess) opts.onSuccess(res);
+      } else if (res && res.code === "version_conflict") {
+        showToast("参数已被其它入口修改（版本冲突），请重新预览后再确认", true);
+        // 自动重新拉取最新参数状态并刷新展示，绝不盲目重发旧值
+        refreshParamStateAfterConflict(targetRef);
       } else {
         showToast("执行被拒绝 [" + ((res && res.code) || res && res._httpStatus || "?") + "] " + ((res && (res.message || res.detail)) || "失败"), true);
         loadAudit(true);
       }
-  
+
     } finally {
       hpActionBusy = false;
     }
@@ -868,7 +1034,7 @@
       al.push('<div class="alert-bar amber">⚠ 策略 ' + esc(s.label) + ' 桥链路状态为 ' + esc(s.status) + '（未连接时写请求不会执行）。</div>');
     }
     if (!ps) {
-      al.push('<div class="alert-bar amber">⚠ 未收到策略 param_state：策略可能尚未重启到新热参内核（legacy 模式），本工作台暂不可写。</div>');
+      al.push('<div class="alert-bar amber">⚠ 未收到 param_state 桥快照，暂不可写。</div>');
     } else if (!ps.control_enabled) {
       al.push('<div class="alert-bar amber">⚠ 策略 ' + esc(s.label) + ' 当前 params.hotparam.controlEnabled=false（或未通过桥下发）——本页可查看当前参数，写操作会被策略拒绝。</div>');
     }
@@ -1058,8 +1224,8 @@
       title: "恢复参数到静态基线: " + key,
       fallbackReason: "UI 单键恢复基线: " + key,
       note: "该键（仅该全局键）将回落 config/coordinator 静态基线值，并清除其显式覆盖标记；其它键不变。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/reset", "POST", { label: targetRef, keys: [key], dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/reset", "POST", withRefVersion({ label: targetRef, keys: [key], dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });
@@ -1076,8 +1242,8 @@
       title: "清除合约覆盖: " + code,
       fallbackReason: "清除合约覆盖 " + code,
       note: "清除 " + code + " 的 base_spread/base_qty 合约覆盖，回落到静态合约配置或当前全局生效值；不影响其它合约与全局键。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/reset", "POST", { label: targetRef, keys: keys, dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/reset", "POST", withRefVersion({ label: targetRef, keys: keys, dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });
@@ -1119,8 +1285,8 @@
     runWithPreview({
       title: "提交批量热参变更（策略 " + lb + "）",
       note: "整批原子生效（同一执行器一次性试算+交叉校验+刷组件+回读校验）。若任一键越界或区间倒置，整批拒绝、零部分生效。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/set", "POST", { label: targetRef, values: col.values, dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/set", "POST", withRefVersion({ label: targetRef, values: col.values, dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });
@@ -1133,8 +1299,8 @@
     runWithPreview({
       title: "Undo 撤销上一批正式变更（策略 " + lb + "）",
       note: "使用内存中保存的上一批状态快照恢复（不重新读取文件），也会产生一次新版本与新审计。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/undo", "POST", { label: targetRef, dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/undo", "POST", withRefVersion({ label: targetRef, dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });
@@ -1147,8 +1313,8 @@
     runWithPreview({
       title: "【重要】全部恢复静态基线（策略 " + lb + "）",
       note: "警告：将清除所有全局显式覆盖和所有 per-合约覆盖，全部 24 项回落 config/coordinator 静态基线（例如 max_delta 回到 config 静态值而非此前热参值）。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/reset", "POST", { label: targetRef, keys: [], dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/reset", "POST", withRefVersion({ label: targetRef, keys: [], dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });
@@ -1167,8 +1333,8 @@
     runWithPreview({
       title: "清除全部合约级覆盖（保留全局键设置）",
       note: "将清除以下合约覆盖键：" + keys.join(", ") + "。全局 base_spread/base_qty 等固定键不受影响。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/reset", "POST", { label: targetRef, keys: keys, dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/reset", "POST", withRefVersion({ label: targetRef, keys: keys, dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });
@@ -1185,8 +1351,8 @@
       title: "套用场景套参: " + name,
       fallbackReason: "preset:" + name,
       note: "套参文件被动读取一次并转成 set_params 批执行（仅修改套参文件里列出的键）。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/preset", "POST", { label: targetRef, preset: name, dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/preset", "POST", withRefVersion({ label: targetRef, preset: name, dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });
@@ -1225,8 +1391,8 @@
         title: "导入参数包文件: " + f.name,
         fallbackReason: "导入参数包 " + f.name,
         note: "文件只在本次请求被读取一次并转成 set_params 批，绝不启动文件监听。可先核对下方 old→new 差异再确认。",
-        send: function (dry, reason, actor) {
-          return hpApi("api/params/import", "POST", { label: targetRef, content: content, dry_run: dry, reason: reason, actor: actor });
+        send: function (dry, reason, actor, refVersion) {
+          return hpApi("api/params/import", "POST", withRefVersion({ label: targetRef, content: content, dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
         }
       });
     };
@@ -1249,8 +1415,8 @@
       fallbackReason: "回滚到 v" + ver + " 状态",
       allowZeroDiff: false,
       note: "从本地 history/v_" + ver + ".json 读取当时覆盖集合并全量原子替换当前覆盖集合（未列出的当前覆盖会清回静态基线）；执行后版本号递增（不会倒退版本号）。",
-      send: function (dry, reason, actor) {
-        return hpApi("api/params/rollback", "POST", { label: targetRef, version: ver, dry_run: dry, reason: reason, actor: actor });
+      send: function (dry, reason, actor, refVersion) {
+        return hpApi("api/params/rollback", "POST", withRefVersion({ label: targetRef, version: ver, dry_run: dry, reason: reason, actor: actor }, dry, refVersion));
       }
     });
   });

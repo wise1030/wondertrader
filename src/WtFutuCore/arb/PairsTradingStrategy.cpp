@@ -3,6 +3,7 @@
  * \brief Pairs Trading Strategy Implementation
  */
 #include "PairsTradingStrategy.h"
+#include "WTSLogger.h"
 #include <cmath>
 #include <algorithm>
 
@@ -17,6 +18,8 @@ PairsTradingStrategy::PairsTradingStrategy()
 
 void PairsTradingStrategy::updatePrices(double price1, double price2, uint64_t timestamp)
 {
+    if (!std::isfinite(price1) || !std::isfinite(price2))
+        return;
     _price1_history.push(price1);
     _price2_history.push(price2);
     _last_update = timestamp;
@@ -84,28 +87,39 @@ void PairsTradingStrategy::updateSpread()
 
     // Calculate residual statistics
     double sum = 0, sq_sum = 0;
-    size_t start = std::max(0, (int)res_n - (int)_config.lookback_window);
+    const size_t lb = std::max<uint32_t>(_config.lookback_window, 2);
+    size_t start = (res_n > lb) ? (res_n - lb) : 0;
+    const size_t span = res_n - start;
+    if (span < 2) {
+        _residual_std = 0;
+        _current_zscore = 0;
+        return;
+    }
 
     for (size_t i = start; i < res_n; ++i) {
         sum += _residual_history[i];
     }
-    _residual_mean = sum / (res_n - start);
+    _residual_mean = sum / static_cast<double>(span);
 
     for (size_t i = start; i < res_n; ++i) {
         double diff = _residual_history[i] - _residual_mean;
         sq_sum += diff * diff;
     }
-    size_t df = res_n - start - 1; // 自由度
-    if (df > 0) {
-        _residual_std = std::sqrt(sq_sum / static_cast<double>(df));
+    size_t df = span - 1; // 自由度 (>0 已由 span>=2 保证)
+    if (df > 0 && std::isfinite(sq_sum)) {
+        _residual_std = std::sqrt(std::max(0.0, sq_sum) / static_cast<double>(df));
     } else {
         _residual_std = 0;
+        _current_zscore = 0;
         return; // 样本不足，不计算zscore
     }
 
     // Calculate Z-Score
-    if (_residual_std > 1e-10) {
-        _current_zscore = (residual - _residual_mean) / _residual_std;
+    if (_residual_std > 1e-10 && std::isfinite(residual)) {
+        const double z = (residual - _residual_mean) / _residual_std;
+        _current_zscore = std::isfinite(z) ? z : 0.0;
+    } else {
+        _current_zscore = 0.0;
     }
 }
 
@@ -117,12 +131,15 @@ double PairsTradingStrategy::calculateResidual(double price1, double price2) con
 bool PairsTradingStrategy::checkPairValidity() const
 {
     size_t n = _price1_history.size();
-    if (n < _config.min_samples)
+    if (n < 2 || n < _config.min_samples)
         return false;
 
     // 只使用 lookback_window 内的数据计算相关性（与 beta 估计一致）
-    size_t start = (n > _config.lookback_window) ? (n - _config.lookback_window) : 0;
+    const uint32_t lb_cfg = std::max<uint32_t>(_config.lookback_window, 2);
+    size_t start = (n > lb_cfg) ? (n - lb_cfg) : 0;
     size_t count = n - start;
+    if (count < 2)
+        return false;
 
     // Calculate correlation
     double mean1 = 0, mean2 = 0;
@@ -144,6 +161,10 @@ bool PairsTradingStrategy::checkPairValidity() const
 
     // 修复：将相关性存储到 _current_correlation（之前是局部变量，从未赋值）
     _current_correlation = (var1 > 1e-10 && var2 > 1e-10) ? cov / std::sqrt(var1 * var2) : 0;
+    if (!std::isfinite(_current_correlation)) {
+        _current_correlation = 0.0;
+        return false;
+    }
 
     // Check validity criteria
     if (std::abs(_current_correlation) < _config.min_correlation)
@@ -170,7 +191,13 @@ SpreadSignal PairsTradingStrategy::generateSignal(const SpreadState& state, uint
 
     // No position - check for entry
     if (!state.hasPosition()) {
-        if (_current_zscore > _config.entry_z_threshold) {
+        const double ez = _config.entry_z_threshold;
+        if (!(ez > 0.0) || !std::isfinite(ez) || !std::isfinite(_current_zscore)) {
+            if (!_warned_entry_z) {
+                _warned_entry_z = true;
+                WTSLogger::warn("PairsTradingStrategy: entry_z_threshold={} invalid, suppress entry", ez);
+            }
+        } else if (_current_zscore > ez) {
             // Residual too high - expect mean reversion
             signal.type = SpreadSignalType::OPEN_SHORT_SPREAD;
             signal.confidence = calculateConfidence(_current_zscore);
@@ -179,7 +206,7 @@ SpreadSignal PairsTradingStrategy::generateSignal(const SpreadState& state, uint
             signal.target_zscore = _config.exit_z_threshold;
             signal.reason = "Residual above threshold, expecting mean reversion";
             _entry_zscore = _current_zscore;
-        } else if (_current_zscore < -_config.entry_z_threshold) {
+        } else if (_current_zscore < -ez) {
             signal.type = SpreadSignalType::OPEN_LONG_SPREAD;
             signal.confidence = calculateConfidence(_current_zscore);
             signal.suggested_size = calculatePositionSize(_current_zscore);
@@ -219,23 +246,61 @@ SpreadSignal PairsTradingStrategy::generateSignal(const SpreadState& state, uint
         }
     }
 
+    const bool is_open_signal = (signal.type == SpreadSignalType::OPEN_LONG_SPREAD ||
+                                 signal.type == SpreadSignalType::OPEN_SHORT_SPREAD);
+    if (is_open_signal) {
+        if (!std::isfinite(signal.suggested_size)) {
+            signal.type = SpreadSignalType::NONE;
+            signal.suggested_size = 0.0;
+        } else {
+            signal.suggested_size = std::floor(signal.suggested_size);
+            if (signal.suggested_size < 1.0) {
+                signal.type = SpreadSignalType::NONE;
+                signal.suggested_size = 0.0;
+            }
+        }
+    }
+    if (!std::isfinite(signal.confidence))
+        signal.confidence = 0.0;
+
     _last_signal_time = current_time;
     return signal;
 }
 
 double PairsTradingStrategy::calculatePositionSize(double zscore) const
 {
+    const double ez = _config.entry_z_threshold;
+    if (!(ez > 0.0) || !std::isfinite(ez))
+        return 0.0;
     double abs_z = std::abs(zscore);
-    double ratio = abs_z / _config.entry_z_threshold;
+    if (!std::isfinite(abs_z))
+        return 0.0;
+    double ratio = abs_z / ez;
+    if (!std::isfinite(ratio))
+        return 0.0;
     double size = _config.base_qty * (0.8 + 0.4 * std::min(ratio - 1.0, 1.0));
-    return std::min(size, _config.max_position);
+    if (!std::isfinite(size) || size <= 0.0)
+        return 0.0;
+    const double capped = std::min(size, _config.max_position);
+    if (!std::isfinite(capped) || capped <= 0.0)
+        return 0.0;
+    const double q = std::floor(capped);
+    return (q >= 1.0) ? q : 0.0;
 }
 
 double PairsTradingStrategy::calculateConfidence(double zscore) const
 {
+    const double ez = _config.entry_z_threshold;
+    if (!(ez > 0.0) || !std::isfinite(ez))
+        return 0.0;
     double abs_z = std::abs(zscore);
-    double ratio = abs_z / _config.entry_z_threshold;
-    return std::min(0.5 + (ratio - 1.0) * 0.25, 0.95);
+    if (!std::isfinite(abs_z))
+        return 0.0;
+    double ratio = abs_z / ez;
+    if (!std::isfinite(ratio))
+        return 0.0;
+    const double c = std::min(0.5 + (ratio - 1.0) * 0.25, 0.95);
+    return std::isfinite(c) ? c : 0.0;
 }
 
 void PairsTradingStrategy::reset()
@@ -254,6 +319,7 @@ void PairsTradingStrategy::reset()
     _current_correlation = 0;
     _last_signal_time = 0;
     _entry_zscore = 0;
+    _warned_entry_z = false;
 }
 
 } // namespace futu

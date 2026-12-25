@@ -16,6 +16,59 @@ namespace futu
 SelfTradeCalibrator::SelfTradeCalibrator() {}
 
 //------------------------------------------------------------------------------
+// Configuration
+//------------------------------------------------------------------------------
+
+void SelfTradeCalibrator::setConfig(const SelfTradeCalibratorConfig& config)
+{
+    RecursiveSpinGuard _g(_lock);
+    _config = config;
+    if (_config.min_samples == 0)
+        _config.min_samples = 5; // B4-04: 配置直灌 minSamples=0 同样回落默认 5
+    if (!(_config.tick_size > 0.0) || !std::isfinite(_config.tick_size))
+        _config.tick_size = 1.0;
+    if (!(_config.retreat_ticks >= 0.0) || !std::isfinite(_config.retreat_ticks))
+        _config.retreat_ticks = 2.0;
+    for (auto it = _contract_states.begin(); it != _contract_states.end(); ++it)
+        it->second.cache_dirty = true;
+}
+
+void SelfTradeCalibrator::setTickSize(double tickSize)
+{
+    if (!(tickSize > 0.0) || !std::isfinite(tickSize))
+        return;
+    RecursiveSpinGuard _g(_lock);
+    _config.tick_size = tickSize;
+    for (auto it = _contract_states.begin(); it != _contract_states.end(); ++it)
+        it->second.cache_dirty = true;
+}
+
+void SelfTradeCalibrator::setContractTickSize(const std::string& code, double tickSize)
+{
+    if (code.empty() || !(tickSize > 0.0) || !std::isfinite(tickSize))
+        return;
+    RecursiveSpinGuard _g(_lock);
+    _code_tick_sizes[code] = tickSize;
+    auto it = _contract_states.find(code);
+    if (it != _contract_states.end())
+        it->second.cache_dirty = true;
+}
+
+double SelfTradeCalibrator::getContractTickSize(const std::string& code) const
+{
+    RecursiveSpinGuard _g(_lock);
+    return tickSizeForCode(code);
+}
+
+double SelfTradeCalibrator::tickSizeForCode(const std::string& code) const
+{
+    auto it = _code_tick_sizes.find(code);
+    if (it != _code_tick_sizes.end() && it->second > 0.0 && std::isfinite(it->second))
+        return it->second;
+    return (_config.tick_size > 0.0 && std::isfinite(_config.tick_size)) ? _config.tick_size : 1.0;
+}
+
+//------------------------------------------------------------------------------
 // Reset
 //------------------------------------------------------------------------------
 
@@ -23,6 +76,7 @@ void SelfTradeCalibrator::reset()
 {
     RecursiveSpinGuard _g(_lock); // V8-R6 收官
     _contract_states.clear();
+    _retreat_states.clear();
 }
 
 
@@ -164,6 +218,7 @@ void SelfTradeCalibrator::analyzeFills(const std::string& code) const
     // Calculate statistics by iterating through RingBuffer
     CalibrationResult result;
     double total_adverse_move = 0;
+    const double code_tick_size = tickSizeForCode(code); // B4-04: per-code tick_size (受外层 _lock 保护)
     uint32_t adverse_count = 0;
     uint32_t buy_count = 0;
     uint32_t sell_count = 0;
@@ -198,7 +253,7 @@ void SelfTradeCalibrator::analyzeFills(const std::string& code) const
         if (is_adverse) {
             adverse_count++;
             double move = current_mid - fill.mid_at_fill;
-            double move_ticks = move / _config.tick_size;
+            double move_ticks = move / code_tick_size;
             total_adverse_move += std::abs(move_ticks);
 
             if (fill.is_buy) {
@@ -230,6 +285,14 @@ void SelfTradeCalibrator::analyzeFills(const std::string& code) const
         result.toxicity_level = static_cast<double>(adverse_count) / total_count;
     }
 
+    // B4-04: 所有 std::min/std::max 前先 isfinite 清洗 NaN，NaN 输入保守归 0
+    if (!std::isfinite(result.buy_adverse_ratio))
+        result.buy_adverse_ratio = 0.0;
+    if (!std::isfinite(result.sell_adverse_ratio))
+        result.sell_adverse_ratio = 0.0;
+    if (!std::isfinite(result.toxicity_level))
+        result.toxicity_level = 0.0;
+
     // Calculate direction bias
     // Positive = we're getting adverse on buys (market moving against us after buying)
     // Negative = we're getting adverse on sells (market moving against us after selling)
@@ -251,12 +314,20 @@ void SelfTradeCalibrator::analyzeFills(const std::string& code) const
         result.recommended_side = 0;
     }
 
-    // Calculate confidence
-    if (result.sample_size >= _config.min_samples) {
-        result.confidence = std::min(1.0, result.sample_size / (_config.min_samples * 2.0));
+    // Calculate confidence (min_samples 恒 >=1，绝不出现 0/(0*2) NaN → std::min(1.0, NaN)=1.0)
+    const double min_samples = static_cast<double>(_config.min_samples > 0 ? _config.min_samples : 5);
+    if (!std::isfinite(result.sample_size) || result.sample_size < 0.0) {
+        result.confidence = 0.0;
+    } else if (result.sample_size >= min_samples) {
+        result.confidence = result.sample_size / (min_samples * 2.0);
     } else {
-        result.confidence = result.sample_size / _config.min_samples;
+        result.confidence = result.sample_size / min_samples;
     }
+    if (!std::isfinite(result.confidence))
+        result.confidence = 0.0;
+    result.confidence = std::max(0.0, std::min(1.0, result.confidence));
+    if (!std::isfinite(result.direction_bias))
+        result.direction_bias = 0.0;
 
     // Cache result
     state.cached_result = result;
@@ -266,7 +337,10 @@ void SelfTradeCalibrator::analyzeFills(const std::string& code) const
 bool SelfTradeCalibrator::checkAdverse(const SelfFillRecord& fill, double current_mid) const
 {
     double move = current_mid - fill.mid_at_fill;
-    double move_ticks = move / _config.tick_size;
+    const double ts = tickSizeForCode(fill.code.empty() ? std::string() : fill.code);
+    double move_ticks = move / ts;
+    if (!std::isfinite(move_ticks))
+        return false;
 
     // For buys: adverse if price went down after we bought
     // For sells: adverse if price went up after we sold
@@ -375,7 +449,14 @@ FillRetreat SelfTradeCalibrator::getFillRetreat(const std::string& code, uint64_
     }
 
     auto& rs = it->second;
-    double retreat_price_offset = _config.retreat_ticks * _config.tick_size;
+    const double ts = tickSizeForCode(code); // B4-04: per-code tick_size (EC 0.5 不再用全局 1.0 放大成 6 tick)
+    double retreat_ticks = std::isfinite(_config.retreat_ticks) ? _config.retreat_ticks : 2.0;
+    retreat_ticks = std::max(0.0, std::min(retreat_ticks, 1e6));
+    // 向上对齐到整数 tick 数，使价格偏移量恰为 tick_size 整数倍
+    const double aligned_ticks = std::ceil(retreat_ticks - 1e-9);
+    double retreat_price_offset = aligned_ticks * ts;
+    if (!std::isfinite(retreat_price_offset))
+        return retreat;
     uint64_t now_ms = current_time; // 已是 epoch ms (统一于 recordFill 入口)
 
     double last_buy_price = rs.buy_price.load(std::memory_order_relaxed);

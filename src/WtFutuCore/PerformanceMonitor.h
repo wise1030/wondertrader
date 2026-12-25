@@ -18,6 +18,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cmath>
+#include <mutex>
+#include <vector>
 #include "../Share/RingBuffer.hpp"
 #include "../Includes/WTSMarcos.h"
 
@@ -230,11 +232,13 @@ struct ThroughputStats
     // V8-R6 收官: 全部字段原子化 —— record*(Md: tick/quote; Td: fill/order 补挂路径)
     // 双线程写防护(历史去大锁阻断项收编产物, §20.7 起保留为常态保护)。统计口径允许字段间
     // 微撕裂 (监控用途), 单字段不再 torn/lost-update。
-    std::atomic<uint64_t> ticks_processed{0};
-    std::atomic<uint64_t> quotes_placed{0};
-    std::atomic<uint64_t> orders_placed{0};
-    std::atomic<uint64_t> cancels_sent{0};
-    std::atomic<uint64_t> fills_received{0};
+    // P-7/P-9: 5 个高频写计数各占独立 64B 缓存行 (alignas 写在声明前, mutable 不放在 alignas 前),
+    // 消除 Md/Td 双线程递增不同计数时的 false sharing。
+    alignas(64) std::atomic<uint64_t> ticks_processed{0};
+    alignas(64) std::atomic<uint64_t> quotes_placed{0};
+    alignas(64) std::atomic<uint64_t> orders_placed{0};
+    alignas(64) std::atomic<uint64_t> cancels_sent{0};
+    alignas(64) std::atomic<uint64_t> fills_received{0};
 
     std::atomic<uint64_t> last_second_ticks{0};
     std::atomic<uint64_t> last_second_quotes{0};
@@ -364,6 +368,25 @@ public:
     /// V10-R7e/WS-F: TdSpi onOrder 取 quoter 锁阻塞时长 (Td 单写)
     void recordOrderCbWait(uint64_t latencyNs);
 
+    /// P-7: 回调大锁 (_cb_mtx) 等待时长 — 同步计入 ORDER_CB_WAIT 通道并累计 KPI 计数
+    void recordCbLockWait(uint64_t latencyNs);
+    /// P-7: on_tick 全时长 (RAII 或显式调用, 含早退路径; 独立统计不污染 _win_signal_to_order 告警窗)
+    void recordOnTickFull(uint64_t latencyNs);
+    /// P-7: on_tick 早退原因计数 (0..14 独立桶, >=15 归入桶 15 "其它"; 定长原子数组免分配)
+    void recordEarlyExit(uint32_t reasonCode);
+    static constexpr uint32_t EARLY_EXIT_REASON_BUCKETS = 16;
+
+    // 兼容别名 (内部方案文档曾用 ...Ns 命名)
+    void recordCbLockWaitNs(uint64_t latencyNs) { recordCbLockWait(latencyNs); }
+    void recordOnTickTotalNs(uint64_t latencyNs) { recordOnTickFull(latencyNs); }
+
+    uint64_t getEarlyExitCount(uint32_t reasonCode) const;
+    uint64_t getEarlyExitTotal() const;
+
+    /// P-7: 注入策略 sid; 非空时 formatKpi() 末尾追加 " sid=<tag>", 默认空串时保持原格式完全不变
+    void setStrategyTag(const std::string& sid) { _strategy_tag = sid; }
+    const std::string& getStrategyTag() const { return _strategy_tag; }
+
     //==========================================================================
     // Throughput Recording
     //==========================================================================
@@ -442,18 +465,47 @@ private:
     // 环保留供调试/getLatencyStats; 摘要口径 = 自 reset() 起累计。
     OnlineQuantiles _online[LATENCY_CHANNEL_COUNT];
 
-    // Current latency (for quick checks)
-    std::atomic<uint64_t> _current_latency_ns[5] = {};
+    // Current latency (for quick checks) — alignas(64) 写在声明前
+    alignas(64) std::atomic<uint64_t> _current_latency_ns[5] = {};
 
     // Throughput counters
     ThroughputStats _throughput;
 
-    // Start time point for latency measurement
-    using Clock = std::chrono::high_resolution_clock;
+    // Start time point for latency measurement — P-7: 单调时钟 CLOCK_MONOTONIC, 防 NTP 回拨负差转 uint64 爆炸
+    using Clock = std::chrono::steady_clock;
     Clock::time_point _start_time;
 
-    /// Calculate statistics from a history buffer
+    // P-7: 新埋点统计 (早退计数定长原子数组; on_tick 全时长独立 P2 在线分位, 不混入告警窗口环)
+    OnlineQuantiles _on_tick_full_online;
+    std::atomic<uint64_t> _cb_lock_wait_n{0};
+    std::atomic<uint64_t> _cb_lock_wait_sum_ns{0};
+    std::atomic<uint64_t> _on_tick_full_n{0};
+    std::atomic<uint64_t> _on_tick_full_sum_ns{0};
+    std::atomic<uint64_t> _on_tick_full_max_ns{0};
+    std::atomic<uint64_t> _early_exit_counts[EARLY_EXIT_REASON_BUCKETS] = {};
+    std::string _strategy_tag; ///< 默认空 -> formatKpi 输出格式完全不变
+
+    // P-7: calculateStats 成员复用预分配 scratch (reserve 一次, resize 不反复 malloc);
+    // 保留原 std::sort 与线性插值公式, 统计值逐比特不变。_stats_mtx 保护共享 scratch/缓存并发安全。
+    mutable std::mutex _stats_mtx;
+    mutable std::vector<uint64_t> _stats_scratch;
+
+    // 60s 结窗与 1s 阈值检查同拍共享窗口统计缓存 (以窗口写入序号失效; 新样本 push / 结窗清空必递增序号)
+    std::atomic<uint64_t> _win_seq[2] = {};
+    struct WindowStatsCache
+    {
+        uint64_t seq = 0;
+        LatencyStats stats{};
+        bool valid = false;
+    };
+    mutable WindowStatsCache _win_cache[2];
+
+    /// Calculate statistics from a history buffer (内部加 _stats_mtx 保护 scratch)
     LatencyStats calculateStats(const RingBuffer<uint64_t, LATENCY_HISTORY_SIZE>& history) const;
+    /// 调用方须已持 _stats_mtx
+    LatencyStats calculateStatsUnlocked(const RingBuffer<uint64_t, LATENCY_HISTORY_SIZE>& history) const;
+    /// 窗口统计 (带同拍缓存, channelIdx 0=_win_tick_to_quote / 1=_win_signal_to_order)
+    LatencyStats getWindowStatsCached(int channelIdx, const RingBuffer<uint64_t, LATENCY_HISTORY_SIZE>& win) const;
 };
 
 //==============================================================================
@@ -464,14 +516,17 @@ class ScopedTimer
 {
 public:
     ScopedTimer(PerformanceMonitor& monitor, LatencyType type)
-        : _monitor(monitor), _type(type), _start(std::chrono::high_resolution_clock::now())
+        : _monitor(monitor), _type(type), _start(std::chrono::steady_clock::now())
     {}
 
     ~ScopedTimer()
     {
         if (_monitor.isEnabled()) {
-            auto end = std::chrono::high_resolution_clock::now();
-            auto duration = std::chrono::duration_cast<std::chrono::nanoseconds>(end - _start);
+            auto end = std::chrono::steady_clock::now();
+            // 防时钟负差 -> 负 duration.count() 转 uint64 变 1.84e19
+            auto duration = (end >= _start)
+                                ? std::chrono::duration_cast<std::chrono::nanoseconds>(end - _start)
+                                : std::chrono::nanoseconds(0);
 
             switch (_type) {
             case LatencyType::TICK_TO_QUOTE:
@@ -496,7 +551,7 @@ public:
 private:
     PerformanceMonitor& _monitor;
     LatencyType _type;
-    std::chrono::high_resolution_clock::time_point _start;
+    std::chrono::steady_clock::time_point _start;
 };
 
 //==============================================================================

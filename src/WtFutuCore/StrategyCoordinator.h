@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include "../Includes/WTSMarcos.h"
+#include "../Includes/WTSTypes.h" // WTSCancelRejectType (on_cancel_reject 框架枚举)
 #include "../Includes/FasterDefs.h"
 
 // 必须包含此头文件以获取 PortfolioContext 和 ModuleParams 的定义
@@ -67,11 +68,15 @@ struct TickContext
     uint64_t timestamp;
     uint32_t time_hms;
     uint32_t date;
-    uint32_t secs_in_min; ///< §20.7-S3: 入口一次性 stra_get_secs()/1000, 全链复用
+    uint32_t secs_in_min; ///< §20.7-S3: 分钟内秒 (0..59), 当前拍刷新
+    uint32_t actiontime = 0; ///< 当前 tick actiontime (HHMMSSmmm), 回测休市/时段判定同源时间源
 
     bool is_trading_session;
     bool market_state_paused;
     bool toxicity_paused;
+    // B4-06: preCheck 只读记录频控超限但不提前 return false (不截胡 checkRisk 的 ORDER_RATE/R8-a),
+    // 由 processQuoting 据此停发新 MM 单 (常规限频仍有停发新单效果)。
+    bool rate_limit_exceeded = false;
     double tick_size;
     double upper_limit; ///< P0-2: 涨停价
     double lower_limit; ///< P0-2: 跌停价
@@ -183,6 +188,8 @@ struct CoordinatorConfig
     // FutuMmConfig.closeout 形成第二填充链, 与 CloseoutTrigger/SessionPhase 判定存在分叉风险)
     uint32_t closeout_max_retries;       // closeout 最大重试次数
     uint32_t closeout_retry_interval_ms; // closeout 重试间隔
+    /// cold_start 置信度阈值 (无量纲, 默认 0.1) —— 不再乘 alpha_sensitivity (B4-05)
+    double cold_start_confidence = 0.1;
 
     // §20.9 批 3(2026-11-12): OrderRouter 分源限速 (原 FutuModuleAssembler 硬编码;
     //   默认=历史值 30/30/0/1000, 行为零变化; yaml 键 orderRouter.* 可选覆盖)
@@ -284,6 +291,55 @@ public:
     /// 复现性。参数化以便单测注入伪时钟。
     void setLiveWallclock(std::function<uint32_t()> fn) { _wallclock_hhmm = std::move(fn); }
 
+    //==========================================================================
+    // 非虚测试接缝与只读观测 (仅单测使用, 不改变类虚表/vtable 布局)
+    //==========================================================================
+    /// 注入模拟墙钟 (hhmm 4位 HHMM, sec_in_min 分钟内秒 0..59); 设置后按实盘墙钟口径判定时段/休市。
+    void setWallClockForTest(std::function<void(uint32_t& hhmm, uint32_t& sec_in_min)> fn)
+    {
+        _wallclock_hms_test = std::move(fn);
+    }
+    /// 显式指定回测/实盘时钟模式 (bt=true 用 tick actiontime, bt=false 用墙钟); 默认自动推断。
+    void setBacktestModeForTest(bool bt) { _bt_mode_override = bt ? 1 : 0; }
+    /// 注入单调时钟 (ms), 驱动撤单维护/休市补撤/停报撤单/zombie 温和重探与告警节流 (默认 steadyNowMs)。
+    void setSteadyClockForTest(std::function<uint64_t()> fn) { _test_steady_ms = std::move(fn); }
+    /// 注入 requote 节流墙钟 epoch ms (默认 TimeUtils::getLocalTimeNow)。
+    void setRequoteClockForTest(std::function<uint64_t()> fn) { _test_requote_wall_ms = std::move(fn); }
+
+    bool getLastColdStartForTest(const std::string& code) const
+    {
+        RecursiveSpinGuard _g(_last_quote_lock);
+        auto it = _last_quote_params.find(code);
+        return it != _last_quote_params.end() && it->second.valid && it->second.cold_start;
+    }
+    bool getCachedQuoteForTest(const std::string& code, double& l0_bid, double& l0_ask, double& spread_mult) const
+    {
+        RecursiveSpinGuard _g(_last_quote_lock);
+        auto it = _last_quote_params.find(code);
+        if (it == _last_quote_params.end() || !it->second.valid)
+            return false;
+        l0_bid = it->second.l0_bid;
+        l0_ask = it->second.l0_ask;
+        spread_mult = it->second.spread_mult;
+        return true;
+    }
+    uint64_t getLastRequoteMsForTest(const std::string& code) const
+    {
+        auto it = _last_requote_ms.find(code);
+        return it != _last_requote_ms.end() ? it->second : 0;
+    }
+    bool isMarketPauseCodeForTest(const std::string& code) const
+    {
+        return _market_pause_codes.count(code) > 0;
+    }
+    bool isToxicPauseCodeForTest(const std::string& code) const
+    {
+        return _toxic_pause_codes.count(code) > 0;
+    }
+    bool isToxicPauseActiveForTest() const { return _toxic_pause_active; }
+    bool isRateBreachActiveForTest() const { return _risk_coord.isRateBreachActive(); }
+    uint64_t getHaltShadowMismatchCountForTest() const { return _halt_shadow_mismatch; }
+
     /// V10-R9: 补挂限频判定 (纯函数, 单测锁定)。单向窗口 now < last+interval → 拦截;
     /// 等值/冻结/回拨时钟均拦截。interval_ms=0 → 禁用 (恒放行)。
     static bool requoteThrottleAllow(uint64_t& last, uint64_t now_ms, uint32_t interval_ms);
@@ -302,6 +358,31 @@ private:
     /// F-core D2(2026-09-16): 排空周期行 I/O 积压 (段末 + 每 5min 周期采点各一次)
     void flushBilateralIoBacklog();
     void logBilateralStatsPeriodic(wtp::IUftStraCtx* ctx, const TickContext& tc);
+
+    // CORE-07: 撤单确认/超时重发/zombie 升级与释放/router 撤单升级/槽位收敛 单一事实源。
+    // 在 processTick 所有早退 (Stage0 closeout / Stage0.5 break / preCheck / checkRisk) 之前调用;
+    // 正常报价态每拍执行并做本合约 STALE 检查, 非报价态按 1s steady 外层节拍执行超时重发与 zombie 维护
+    // (STALE 属报价优化仅在正常路径做; 超时重发与 zombie 托管在任何态都不冻结)。
+    void processCancelMaintenance(wtp::IUftStraCtx* ctx, uint64_t now_ms,
+                                  bool allow_stale = false, const std::string& stale_code = std::string(),
+                                  double stale_mid = 0.0, double stale_tick_size = 1.0,
+                                  bool force_run = false);
+
+    // CORE-01/11d: 当前时段判定时间源 —— 实盘优先墙钟 (wallHhmmSecNow/localtime_r 防断供滞后),
+    // 回测用 tick actiontime (保可复现性)。out_hhmm 为 4 位 HHMM, out_sec 为分钟内秒 0..59。
+    bool useLiveWallClock() const;
+    void currentSessionTime(wtp::IUftStraCtx* ctx, uint32_t actiontime, uint32_t& out_hhmm, uint32_t& out_sec) const;
+    bool isHhmmOrderable(const std::string& code, uint32_t hhmm) const;
+    bool isInSectionBreakNow(wtp::IUftStraCtx* ctx, const std::string& code, uint32_t actiontime) const;
+    bool canQuoteForCode(const std::string& code) const;
+    uint64_t maintSteadyNowMs() const;
+    uint64_t requoteWallNowMs() const;
+    std::string resolveOrderCodeForCancelAll(const std::string& code) const;
+    void sampleHaltShadow(uint64_t now_ms);
+    // P0: processTick 所有返回路径的 RAII 收尾 (早退也结窗/输出 KPI 摘要; t2q 样本只在正常完成时记录)
+    void finishProcessTickPerf(uint64_t start_steady_ns, bool completed_normally,
+                               ProcessingResult& result, uint64_t tsc_tick0);
+    void tryConsumeCloseoutResume();
 
 public:
     /// V10-R8-a: 策略层恢复状态挂钩注入 (须在 wireDeps 之前调用)
@@ -364,6 +445,11 @@ public:
     /// v7.1: session 休息段检查 — 每节收盘前 section_break_minutes_before 分钟
     /// 进入休息段: 撤全部报价+arb在途单, 停报价/套利; 下一节开始自动恢复。
     /// 每日最后一节跳过 (由 closeout 状态机处理).
+public:
+    /// 撤单被拒统一处理入口 (由 UftFutuMmStrategy::on_cancel_reject 在 _cb_mtx 域内调用; CORE-07)。
+    /// 仅按框架枚举 WTSCancelRejectType 分发, 不解析任何柜台错误码/文本。
+    void handleCancelReject(uint32_t localid, WTSCancelRejectType type);
+
     bool processSectionBreak(wtp::IUftStraCtx* ctx,
                              TickContext& tc); // v7.7 A4: 非 const (F7 session 缓存写入, 消除 const_cast)
     /// 当前是否处于 session 休息段 (供策略层门控 arb tick 喂入)
@@ -524,6 +610,7 @@ private:
         PreTradeDecision decision;  ///< verdict(风控闸门) + strategy(策略输入)
         double upper_limit = 0, lower_limit = 0, best_bid = 0, best_ask = 0;
         uint64_t timestamp = 0;
+        bool cold_start = false;
         bool valid = false;
     };
     // v7.6 阶段2: 小锁 — processQuoting(MdSpi) 写 / requoteAfterFill(TdSpi) 读
@@ -535,10 +622,11 @@ private:
     std::unordered_map<std::string, int> _last_bilateral_section;  ///< 19.26 F3②: 上次统计flush所属交易节(-1=未知)
     uint64_t _last_bilateral_silence_warn_ms{0}; ///< 19.26 F3②: 统计沉默告警节流(10min)
 
-    // F-core Z3(2026-09-15): zombie 闩锁生命周期观测与限时重探
-    //   _zombie_latch_ms: code -> 上次重探的 tick 时刻(ms), 仅作重探倒计时;
-    //   isZombieHalted==false 即清除 (Md 线程单写: processAutoCancel 唯一触碰点, 无需加锁)
+    // F-core Z3(2026-09-15) / CORE-07: zombie 闩锁生命周期观测与重探
+    //   _zombie_latch_ms: code -> 上次重探的 steady ms (仅作重探倒计时);
+    //   isZombieHalted==false 即清除 (_cb_mtx 域 processCancelMaintenance 唯一触碰点)
     std::unordered_map<std::string, uint64_t> _zombie_latch_ms;
+    std::unordered_map<std::string, uint64_t> _zombie_persist_alert_ms; ///< code -> 上次 ZOMBIE_PERSISTENT 告警 steady ms
     // §20.8-B1/B3(2026-11-02): 计时原点/封顶/长闩锁升级收编 ZombieLatchPolicy —
     //   原点用 steady 墙钟 (抗 MdSpi 积压灌水, 10-22 实证), "本次连续持有"语义;
     //   原 _zombie_latch_since_ms(emplace 永不重置) 与 _zombie_latch_capped 由该类承接。
@@ -564,10 +652,38 @@ private:
     // (安静期) 一次性写盘。仅 MdSpi 线程触碰, 无需加锁。
     std::vector<std::pair<uint32_t, std::string>> _bilateral_io_backlog;
 
-    // V8-R6/P2-2 + V10-R10: 暂停边沿触发 —— 仅进入任一暂停(MARKET/TOXICITY)的首 tick
-    // 撤一次全单; 两源皆消复位。(旧实现 qphase==MARKET 期间每 tick 重发 cancelAll,
-    // 首轮后槽内全为 pendingCancel, 后续每 tick 白白抢 quoter 自旋锁+遍历)
+    // V8-R6/P2-2 + V10-R10: 兼容保留字段 (原全局暂停边沿标志); 实际停报撤单已由下方按合约集合 + 500ms 节流驱动
     bool _pause_cancel_active = false;
+
+    // §6.4 CORE-13: TOXICITY/MARKET 按合约维护的暂停集合 (消除单布尔跨合约互踩)。
+    // A 触发只加 A, B 正常 tick 只移除 B; qphase 对外镜像由集合聚合 (A 未解除不被 B 抹成 NORMAL)。
+    std::unordered_set<std::string> _toxic_pause_codes;
+    std::unordered_set<std::string> _market_pause_codes;
+    // P0 / 1E①: 本拍 processQuoting 计算出的 SpreadOptimizer pause_quoting 合约集合 (只供事件补挂 requoteAfterFill
+    // 查询防撤后补挂回; 故意不放进 canQuoteForCode 以免 processQuoting 入口早退导致永不再重算恢复)。
+    std::unordered_set<std::string> _pause_quoting_codes;
+    std::unordered_map<std::string, uint64_t> _pause_cancel_steady_ms; ///< code -> 上次停报存量撤单 steady ms (500ms 节流)
+    std::unordered_map<std::string, uint64_t> _side_pause_warn_steady_ms; // side_pause WARN 1s 节流
+
+    // CORE-07: 撤单维护与休市补撤节流 (steady ms 域, 不受 replay/行情断供冻结影响)
+    uint64_t _last_break_cancel_steady_ms = 0;
+    uint64_t _last_cancel_maint_steady_ms = 0;
+    uint64_t _last_slot_reconcile_steady_ms = 0;
+    bool _last_maint_canceled = false;
+
+    // handleCancelReject 即时重撤非拥有 ctx 缓存 (processTick/onCloseoutTimer/requoteAfterFill 刷新, 生命周期随 engine ctx)
+    wtp::IUftStraCtx* _last_uft_ctx = nullptr;
+    uint32_t _last_tick_actiontime = 0;
+    uint64_t _last_tick_biz_ms = 0;
+    uint64_t _last_tick_biz_steady_ms = 0;
+    std::unordered_map<uint32_t, uint64_t> _reject_retry_steady_ms; ///< localid -> 上次 REJECTED_LIVE 即时重撤 steady ms (200ms 保护)
+    uint64_t _last_unknown_rej_log_steady_ms = 0;
+
+    // 非虚测试时钟接缝 (默认空/-1 = 生产行为)
+    std::function<void(uint32_t&, uint32_t&)> _wallclock_hms_test;
+    std::function<uint64_t()> _test_steady_ms;
+    std::function<uint64_t()> _test_requote_wall_ms;
+    int _bt_mode_override = -1; ///< -1=自动 (_wallclock_hhmm 非空视为实盘), 0=实盘墙钟, 1=回测 tick 时间
 };
 
 } // namespace futu

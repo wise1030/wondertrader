@@ -90,6 +90,9 @@ struct TradingState
     // v7.6: 全字段原子 (MdSpi/TdSpi 双线程读写, 见文件头 THREADING CONTRACT)
     std::atomic<MmPhase> phase{MmPhase::QUOTING};
     std::atomic<QuotingPhase> qphase{QuotingPhase::NORMAL};
+    // P0-ERROR-ORIGIN: QuotingPhase::ERROR 触发源标记 (0=非ERROR/未标, 1=拒单错误 ORDER_REJECT, 2=频控 ORDER_RATE)
+    // 与 qphase 分离原子变量: 读取用于恢复分流; 写入在相位 CAS 成功后立即更新。
+    std::atomic<int> _error_origin{0};
 
     // 方向级软禁（正交，两阶段都适用）
     std::atomic<bool> long_blocked{false};
@@ -155,10 +158,21 @@ struct TradingState
     /// QuotingPhase 转移校验
     /// RISK_HALTED → NORMAL 仅允许通过 resumeFromRisk()
     /// 其他状态间自由转移（互相抢占）
+    static constexpr int ERR_ORIGIN_NONE = 0;
+    static constexpr int ERR_ORIGIN_ORDER_REJECT = 1;
+    static constexpr int ERR_ORIGIN_ORDER_RATE = 2;
+
+    int errorOrigin() const { return _error_origin.load(std::memory_order_acquire); }
+
     bool canTransitionQuoting(QuotingPhase next) const
     {
-        if (qphase.load(std::memory_order_acquire) == QuotingPhase::RISK_HALTED)
+        const QuotingPhase cur = qphase.load(std::memory_order_acquire);
+        if (cur == QuotingPhase::RISK_HALTED)
             return next == QuotingPhase::NORMAL;
+        // P0: ERROR 退避态只允许回 NORMAL (经 tryResumeFrom / 受控恢复) 或升级 RISK_HALTED,
+        // 不允许被 TOXICITY/MARKET 静默抢占覆盖留下脏退避起点或提前逃逸退避。
+        if (cur == QuotingPhase::ERROR)
+            return next == QuotingPhase::NORMAL || next == QuotingPhase::RISK_HALTED || next == QuotingPhase::ERROR;
         return true;
     }
 
@@ -168,16 +182,32 @@ struct TradingState
     /// @return true=转移成功(含同态幂等) false=被校验拒绝（RISK_HALTED 不可直接抢占）
     bool setQuotingPhase(QuotingPhase q)
     {
+        return setQuotingPhaseWithErrorOrigin(q, q == QuotingPhase::ERROR ? ERR_ORIGIN_ORDER_REJECT : ERR_ORIGIN_NONE);
+    }
+
+    /// 带 ERROR 来源的相位写入 (R8-a ORDER_RATE 用 ERR_ORIGIN_ORDER_RATE, 拒单用 ERR_ORIGIN_ORDER_REJECT)。
+    /// 同源或非 ERROR 目标幂等时不覆盖已存在的非零来源, 防止 ORDER_RATE 被普通调用覆盖为拒单来源。
+    bool setQuotingPhaseWithErrorOrigin(QuotingPhase q, int origin)
+    {
         _check_writer_thread();
         QuotingPhase cur = qphase.load(std::memory_order_acquire);
         for (;;) {
-            if (cur == q)
+            if (cur == q) {
+                if (q == QuotingPhase::ERROR) {
+                    int expected_o = ERR_ORIGIN_NONE;
+                    if (origin != ERR_ORIGIN_NONE)
+                        _error_origin.compare_exchange_strong(expected_o, origin, std::memory_order_acq_rel);
+                } else {
+                    _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
+                }
                 return true; // idempotent
-            // v7.7 C2: 复用 canTransitionQuoting (单一校验逻辑, 防两处漂移)
-            if (cur == QuotingPhase::RISK_HALTED && !canTransitionQuoting(q))
-                return false; // RISK_HALTED 不可直接抢占
+            }
+            // 复用 canTransitionQuoting (单一校验逻辑, 防两处漂移; 覆盖 RISK_HALTED 与 ERROR 守卫)
+            if (!canTransitionQuoting(q))
+                return false;
             if (qphase.compare_exchange_weak(cur, q, std::memory_order_acq_rel, std::memory_order_acquire))
             {
+                _error_origin.store(q == QuotingPhase::ERROR ? origin : ERR_ORIGIN_NONE, std::memory_order_release);
                 mirrorQPhase(q); // F-core P1-6 阶段 1: 影子镜像
                 return true;
             }
@@ -197,12 +227,26 @@ struct TradingState
     bool tryResumeFrom(QuotingPhase expected)
     {
         _check_writer_thread();
-        // v7.6: CAS 天然等价 "qphase == expected 才翻 NORMAL" 的原子判定
-        const bool ok = qphase.compare_exchange_strong(
-            expected, QuotingPhase::NORMAL, std::memory_order_acq_rel, std::memory_order_acquire);
-        if (ok)
-            mirrorQPhase(QuotingPhase::NORMAL); // F-core P1-6 阶段 1
-        return ok;
+        // P-3: 稳态恢复检查 (如 NORMAL 下反复 tryResumeFrom(TOXICITY/MARKET)) 先只读预退,
+        // 避免每拍 1~2 次必败的 lock cmpxchg; 仅当前值==expected 才进入原 CAS 语义。
+        QuotingPhase cur = qphase.load(std::memory_order_acquire);
+        if (cur != expected)
+            return false;
+        if (cur == QuotingPhase::NORMAL) {
+            // 保持原 CAS(NORMAL->NORMAL) 幂等成功 + 镜像刷新语义
+            mirrorQPhase(QuotingPhase::NORMAL);
+            return true;
+        }
+        for (;;) {
+            if (qphase.compare_exchange_weak(cur, QuotingPhase::NORMAL, std::memory_order_acq_rel, std::memory_order_acquire))
+            {
+                _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
+                mirrorQPhase(QuotingPhase::NORMAL); // F-core P1-6 阶段 1
+                return true;
+            }
+            if (cur != expected)
+                return false; // 并发下已被其它线程改离 expected, 与原 strong CAS 失败语义一致
+        }
     }
 
     /// 风控恢复（RISK_HALTED → NORMAL 的唯一合法路径）
@@ -210,6 +254,7 @@ struct TradingState
     {
         _check_writer_thread();
         qphase.store(QuotingPhase::NORMAL, std::memory_order_release);
+        _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
         mirrorQPhase(QuotingPhase::NORMAL); // F-core P1-6 阶段 1
     }
 
@@ -222,6 +267,7 @@ struct TradingState
         _check_writer_thread();
         phase.store(MmPhase::QUOTING, std::memory_order_release);
         qphase.store(QuotingPhase::NORMAL, std::memory_order_release);
+        _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
         long_blocked.store(false, std::memory_order_release);
         short_blocked.store(false, std::memory_order_release);
         // F-core P1-6 阶段 1 影子镜像复位 + §20.9 批 1 实例位图复位

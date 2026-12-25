@@ -18,7 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <deque>
-#include <unordered_map>
+#include <vector>
 #include "../../WTSTools/WTSLogger.h"
 
 namespace futu
@@ -99,13 +99,72 @@ struct MarketRegime
     }
 };
 
+namespace detail
+{
+/// P-5: 预分配固定容量的连续环形缓冲 — 逻辑顺序与 std::deque 完全一致 (front 在 index 0)。
+/// 容量固定不扩容，满时 push_back 覆盖最旧并推进 head (等价于 deque push_back + 超限 pop_front)。
+struct FixedRing
+{
+    std::vector<double> buf;
+    size_t head = 0;
+    size_t len = 0;
+    size_t cap = 0;
+
+    explicit FixedRing(size_t capacity = 0) : buf(capacity, 0.0), cap(capacity) {}
+
+    size_t size() const noexcept { return len; }
+    bool empty() const noexcept { return len == 0; }
+
+    void clear() noexcept
+    {
+        head = 0;
+        len = 0;
+    }
+
+    void push_back(double v) noexcept
+    {
+        if (cap == 0)
+            return;
+        if (len < cap) {
+            size_t pos = head + len;
+            if (pos >= cap)
+                pos -= cap; // idx < cap => head + idx < 2*cap，一次减法即可
+            buf[pos] = v;
+            ++len;
+        } else {
+            buf[head] = v;
+            head = (head + 1 == cap) ? 0 : head + 1;
+        }
+    }
+
+    void pop_front() noexcept
+    {
+        if (len == 0)
+            return;
+        head = (head + 1 == cap) ? 0 : head + 1;
+        --len;
+    }
+
+    double front() const noexcept { return buf[head]; }
+
+    /// 逻辑下标 0..len-1（与 deque 顺序一致）
+    double operator[](size_t idx) const noexcept
+    {
+        size_t pos = head + idx;
+        if (pos >= cap)
+            pos -= cap;
+        return buf[pos];
+    }
+};
+} // namespace detail
+
 //==========================================================================
 // Rolling IC tracker for one signal
 //==========================================================================
 struct RollingIC
 {
-    std::deque<double> signal_history;
-    std::deque<double> return_history;
+    detail::FixedRing signal_history;
+    detail::FixedRing return_history;
     uint32_t window;
     uint32_t horizon;
     std::deque<double> pending_signals; // signals waiting for future return
@@ -113,7 +172,19 @@ struct RollingIC
     double current_ir = 0.0;
     uint32_t update_counter = 0;
 
-    explicit RollingIC(uint32_t w = 2000, uint32_t h = 5) : window(w), horizon(h) {}
+    explicit RollingIC(uint32_t w = 2000, uint32_t h = 5)
+        : signal_history(w), return_history(w), window(w), horizon(h)
+    {}
+
+    void reset()
+    {
+        signal_history.clear();
+        return_history.clear();
+        pending_signals.clear(); // B4-02: 清空待配对信号，杜绝 reset 前后跨段配对污染 IC
+        current_ic = 0.0;
+        current_ir = 0.0;
+        update_counter = 0;
+    }
 
     /// Record a signal value (return will be filled later when horizon expires)
     void recordSignal(double signal_val)
@@ -155,7 +226,7 @@ struct RollingIC
         double ic = computeCorr();
 
         // Compute IR: split window into segments, compute IC per segment
-        uint32_t num_segments = 10;
+        constexpr uint32_t num_segments = 10;
         uint32_t seg_size = signal_history.size() / num_segments;
         if (seg_size < 10) {
             current_ic = ic;
@@ -163,24 +234,29 @@ struct RollingIC
             return;
         }
 
-        std::vector<double> segment_ics;
+        // P-5: 栈上定长数组替代堆分配 vector（段数恒为 10）
+        double segment_ics[num_segments];
         for (uint32_t s = 0; s < num_segments; s++) {
             uint32_t start = s * seg_size;
             uint32_t end = (s == num_segments - 1) ? signal_history.size() : start + seg_size;
 
             double seg_ic = computeCorrRange(start, end);
-            segment_ics.push_back(seg_ic);
+            segment_ics[s] = seg_ic;
         }
 
         double mean_ic = 0;
-        for (double v : segment_ics)
+        for (uint32_t s = 0; s < num_segments; ++s) {
+            double v = segment_ics[s];
             mean_ic += v;
-        mean_ic /= segment_ics.size();
+        }
+        mean_ic /= num_segments;
 
         double std_ic = 0;
-        for (double v : segment_ics)
+        for (uint32_t s = 0; s < num_segments; ++s) {
+            double v = segment_ics[s];
             std_ic += (v - mean_ic) * (v - mean_ic);
-        std_ic = std::sqrt(std_ic / segment_ics.size());
+        }
+        std_ic = std::sqrt(std_ic / num_segments);
 
         current_ic = ic;
         current_ir = (std_ic > 1e-6) ? mean_ic / std_ic : 0.0;
@@ -191,6 +267,7 @@ private:
 
     double computeCorrRange(size_t start, size_t end) const
     {
+        // 浮点累加顺序严格保持逻辑下标 start..end-1 升序，与改动前 deque 逐比特一致
         if (end - start < 10)
             return 0;
 
@@ -228,7 +305,7 @@ private:
 //==========================================================================
 class RollingScaleTracker
 {
-    std::deque<double> _abs_history;
+    detail::FixedRing _abs_history;
     std::vector<double> _sorted_cache; // for percentile computation
     uint32_t _window;
     uint32_t _update_interval;
@@ -242,7 +319,8 @@ public:
                                  uint32_t update_interval = 20,
                                  double percentile = 0.95,
                                  double min_scale = 0.01)
-        : _window(window), _update_interval(update_interval), _min_scale(min_scale), _percentile(percentile)
+        : _abs_history(window), _window(window), _update_interval(update_interval > 0 ? update_interval : 20),
+          _min_scale(min_scale), _percentile(percentile)
     {}
 
     void record(double signal_val)
@@ -260,15 +338,19 @@ public:
         if (_abs_history.size() < 20)
             return 1.0; // warmup: no scaling
 
-        // 按 update_interval 节流: 旧代码 _cache_dirty 每次 record 都置 true,
-        // 导致下面的跳过条件永不成立 — 每 tick 都对 500 元素做拷贝+全排序.
-        if (_tick_count % _update_interval != 0) {
+        // 按 update_interval 节流 + 模零防御 (配置直灌 0 也不会 SIGFPE)
+        const uint32_t interval = _update_interval > 0 ? _update_interval : 20;
+        if (_tick_count % interval != 0) {
             return _cached_scale;
         }
 
         // Compute percentile of absolute values
         // nth_element 为 O(n), 替代 std::sort 的 O(n log n) — 分位数只需定位单个元素
-        _sorted_cache.assign(_abs_history.begin(), _abs_history.end());
+        // 预分配 _sorted_cache 复用容量，按逻辑顺序 0..n-1 顺序填充 (与 deque 拷贝顺序一致)
+        const size_t n = _abs_history.size();
+        _sorted_cache.resize(n);
+        for (size_t i = 0; i < n; ++i)
+            _sorted_cache[i] = _abs_history[i];
         size_t idx = static_cast<size_t>(_percentile * _sorted_cache.size());
         if (idx >= _sorted_cache.size())
             idx = _sorted_cache.size() - 1;
@@ -283,6 +365,10 @@ public:
     double normalize(double signal_val)
     {
         double scale = getScale();
+        if (!(scale > 0.0) || !std::isfinite(scale))
+            scale = 1.0;
+        if (!std::isfinite(signal_val))
+            return 0.0;
         return std::clamp(signal_val / scale, -1.0, 1.0);
     }
 
@@ -352,21 +438,29 @@ public:
         {}
     };
 
+    static constexpr size_t kTrackerCount = static_cast<size_t>(WeightedSignalType::COUNT);
+
     explicit AdaptiveWeightFramework(const Config& cfg = Config()) : _cfg(cfg)
     {
-        // Initialize IC trackers for each signal
-        for (uint8_t i = 0; i < static_cast<uint8_t>(WeightedSignalType::COUNT); i++) {
-            _ic_trackers[static_cast<WeightedSignalType>(i)] = RollingIC(cfg.ic_window, cfg.ic_horizon);
+        if (_cfg.ic_update_interval == 0)
+            _cfg.ic_update_interval = 50; // C3-02: 模零守卫默认回落 50
+        // Initialize IC trackers for each signal (定长数组替代 unordered_map)
+        for (size_t i = 0; i < kTrackerCount; ++i) {
+            _ic_trackers[i] = RollingIC(_cfg.ic_window, _cfg.ic_horizon);
         }
     }
 
     /// Record signal value for IC tracking (call every tick)
-    void recordSignal(WeightedSignalType type, double signal_val) { _ic_trackers[type].recordSignal(signal_val); }
+    void recordSignal(WeightedSignalType type, double signal_val)
+    {
+        if (auto* t = trackerPtr(type))
+            t->recordSignal(signal_val);
+    }
 
     /// Record future return to complete IC pairing (call `horizon` ticks later)
     void recordReturn(double future_return)
     {
-        for (auto& [type, tracker] : _ic_trackers) {
+        for (auto& tracker : _ic_trackers) {
             tracker.recordReturn(future_return);
         }
     }
@@ -374,7 +468,7 @@ public:
     /// Periodic IC update (call every ic_update_interval ticks)
     void updateIC()
     {
-        for (auto& [type, tracker] : _ic_trackers) {
+        for (auto& tracker : _ic_trackers) {
             tracker.update();
         }
     }
@@ -435,7 +529,8 @@ public:
             double regime_factor = getRegimeFactor(type, regime, is_cross_term);
 
             // Layer 3: Online confidence adjustment
-            double ir = _ic_trackers[type].current_ir;
+            const RollingIC* ic_tracker = trackerPtr(type);
+            double ir = ic_tracker ? ic_tracker->current_ir : 0.0;
             // IR → confidence factor: IR=0 → 1.0(中性, 不升不降), IR>1 → ~2.0, IR<-1 → floor 0.3
             // 旧公式 0.3+1.7*(0.5+0.5*tanh(ir*2)): IR=0 → 1.15 (无数据新信号免费升权 15%)
             double ic_factor = 1.0 + std::tanh(ir * 2.0);
@@ -483,14 +578,14 @@ public:
     /// Get current IC for a signal (for logging/debugging)
     double getIC(WeightedSignalType type) const
     {
-        auto it = _ic_trackers.find(type);
-        return (it != _ic_trackers.end()) ? it->second.current_ic : 0;
+        const RollingIC* t = trackerPtr(type);
+        return t ? t->current_ic : 0;
     }
 
     double getIR(WeightedSignalType type) const
     {
-        auto it = _ic_trackers.find(type);
-        return (it != _ic_trackers.end()) ? it->second.current_ir : 0;
+        const RollingIC* t = trackerPtr(type);
+        return t ? t->current_ir : 0;
     }
 
     const Config& getConfig() const { return _cfg; }
@@ -526,8 +621,9 @@ public:
             recordReturn(future_return);
         }
 
-        // 定期更新 IC
-        if (_tick_counter % _cfg.ic_update_interval == 0)
+        // 定期更新 IC (C3-02: 除数恒 >0 防御 SIGFPE)
+        const uint64_t ic_interval = _cfg.ic_update_interval > 0 ? _cfg.ic_update_interval : 50;
+        if (_tick_counter % ic_interval == 0)
             updateIC();
 
         // Regime trend 检测: 短/长窗口 mid 滚动均值 (O(1))
@@ -572,16 +668,32 @@ public:
         _cfg.base_ll = ll;
     }
 
+    /// 完整重置: 清空各 tracker 的 pending_signals/历史 IC 与 tick 簿记，保留 _cfg 配置权重
     void reset()
     {
-        for (auto& [type, tracker] : _ic_trackers) {
-            tracker = RollingIC(_cfg.ic_window, _cfg.ic_horizon);
+        for (auto& tracker : _ic_trackers) {
+            tracker.reset();
         }
+        resetTickState();
     }
 
 private:
+    static constexpr size_t kCountSentinel = static_cast<size_t>(WeightedSignalType::COUNT);
+
+    RollingIC* trackerPtr(WeightedSignalType type) noexcept
+    {
+        const size_t idx = static_cast<size_t>(type);
+        return idx < kCountSentinel ? &_ic_trackers[idx] : nullptr;
+    }
+
+    const RollingIC* trackerPtr(WeightedSignalType type) const noexcept
+    {
+        const size_t idx = static_cast<size_t>(type);
+        return idx < kCountSentinel ? &_ic_trackers[idx] : nullptr;
+    }
+
     Config _cfg;
-    std::unordered_map<WeightedSignalType, RollingIC> _ic_trackers;
+    std::array<RollingIC, kTrackerCount> _ic_trackers;
 
     // V8-S1/S2: 每 tick 簿记状态 (自 SignalAggregator 迁入)
     uint64_t _tick_counter = 0;

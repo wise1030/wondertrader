@@ -16,6 +16,8 @@
 #include <cstdint>
 #include <atomic>
 #include <map>
+#include <unordered_map>
+#include <cmath>
 #include "FutuConfig.h"
 #include "../Includes/FasterDefs.h"
 #include "../Share/RingBuffer.hpp"
@@ -133,6 +135,10 @@ struct SelfTradeCalibratorConfig
         c.move_threshold_ticks = FutuConfig::readDouble(v, "moveThresholdTicks", 1.0);
         c.retreat_ticks = FutuConfig::readDouble(v, "retreatTicks", 2.0);
         c.retreat_cooldown_ms = FutuConfig::readUInt32(v, "retreatCooldownMs", 3000);
+        if (c.min_samples == 0)
+            c.min_samples = 5; // B4-04: minSamples=0 回落默认非零样本数，杜绝 0 样本 NaN 置信度
+        if (!(c.retreat_ticks >= 0.0) || !std::isfinite(c.retreat_ticks))
+            c.retreat_ticks = 2.0;
         return c;
     }
 };
@@ -166,10 +172,17 @@ public:
     // Configuration
     //==========================================================================
 
-    void setConfig(const SelfTradeCalibratorConfig& config) { _config = config; }
+    void setConfig(const SelfTradeCalibratorConfig& config);
     const SelfTradeCalibratorConfig& getConfig() const { return _config; }
 
-    void setTickSize(double tickSize) { _config.tick_size = tickSize; }
+    /// 设置默认回退 tick_size（未配置 per-code tick_size 的合约使用）
+    void setTickSize(double tickSize);
+
+    /// B4-04: 按合约代码设置独立 tick_size（非虚接口；tickSize>0 且有限才生效，受 _lock 保护）
+    void setContractTickSize(const std::string& code, double tickSize);
+
+    /// 查询合约当前生效的 tick_size（per-code 优先，缺省回退默认 tick_size）
+    double getContractTickSize(const std::string& code) const;
 
     //==========================================================================
     // Data Input
@@ -235,6 +248,7 @@ private:
     mutable RecursiveSpinLock _lock;
 
     SelfTradeCalibratorConfig _config;
+    std::unordered_map<std::string, double> _code_tick_sizes; // B4-04: 由 _lock 保护
 
     // Fill history per contract (using RingBuffer for performance)
     struct ContractFillState
@@ -278,6 +292,9 @@ private:
 
     /// Prune old fills from history
     void pruneHistory(const std::string& code, uint64_t current_time);
+
+    /// 内部查找合约 tick_size（调用方须已持有 _lock；map 未命中回退默认 tick_size）
+    double tickSizeForCode(const std::string& code) const;
 };
 
 } // namespace futu

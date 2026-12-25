@@ -70,8 +70,8 @@ strategies:
         # ========================================================
         # 策略身份: 锚定合约 + 合约列表
         # ========================================================
-        # 合约代码两段式(fullCode, 生产口径)或三段式(stdCode)均可, 框架自动归一化;
-        # 以下为示例代码, 实际使用时替换为当前交易合约
+        # 推荐两段 EXCH.CODE；兼容写法 EXCH.product.CODE 由策略 loader 归一化为两段 EXCH.CODE；无点裸码拒绝加载
+        # 以下为示例代码, 实际使用时替换为当前活跃合约
         anchorCode: SHFE.ag2608
         isBacktest: false             # 回测模式 (on_trade 只撤不挂, 避免 _orders 迭代器失效; 生产=false)
 
@@ -147,7 +147,7 @@ strategies:
             widenThreshold: 1         # breachCount 触发 WIDEN_SPREAD
             # 同侧连续成交熔断 (风控硬闸门, 按合约独立计数):
             # 某合约同侧连续成交达阈值 -> 撤该合约全部报价 + 暂停报价, 到期自动恢复
-            maxConsecutiveSameSide: 3    # 同侧连续成交触发阈值 (0=禁用)
+            maxConsecutiveSameSide: 20    # 同侧窗口内加仓手数熔断阈值(手, 0=禁用; 亦可用 sideBreakerMaxWindowQty 显式指定手数)
             sameSideWindowMs: 3000       # 连续计数窗口 (ms)
             sameSidePauseMs: 5000        # 触发后暂停报价时长 (ms)
             # V10-R8-a: ORDER_RATE 持续违规护栏 —— 超频持续超过此毫秒数 -> 单轨 ERROR 暂停报价

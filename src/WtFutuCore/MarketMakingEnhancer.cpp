@@ -19,8 +19,8 @@ MarketMakingEnhancer::calculateAdjustment(const SpreadState& state, const Spread
     // Apply decay first
     applyDecay(current_time);
 
-    // Check confidence threshold
-    if (signal.confidence < _config.min_signal_confidence) {
+    // Check confidence threshold (NaN/Inf 置信度防御)
+    if (!std::isfinite(signal.confidence) || signal.confidence < _config.min_signal_confidence) {
         adj.confidence = 0;
         return adj;
     }
@@ -60,6 +60,13 @@ MarketMakingEnhancer::applySignal(const SpreadState& state, const SpreadSignal& 
     _quoting_state.suppress_ask = adj.suppress_ask;
 
     // Clamp values
+    if (!std::isfinite(_quoting_state.bid_skew))
+        _quoting_state.bid_skew = 0.0;
+    if (!std::isfinite(_quoting_state.ask_skew))
+        _quoting_state.ask_skew = 0.0;
+    if (!std::isfinite(_quoting_state.spread_multiplier))
+        _quoting_state.spread_multiplier = 1.0;
+
     _quoting_state.bid_skew =
         std::max(-_config.max_skew_adjustment, std::min(_config.max_skew_adjustment, _quoting_state.bid_skew));
     _quoting_state.ask_skew =
@@ -76,6 +83,11 @@ MarketMakingEnhancer::applySignal(const SpreadState& state, const SpreadSignal& 
 
 double MarketMakingEnhancer::calculateSkewAdjustment(double zscore, double confidence) const
 {
+    if (!std::isfinite(zscore))
+        return 0.0;
+    if (!std::isfinite(confidence))
+        confidence = 0.0;
+
     double abs_z = std::abs(zscore);
 
     // Only adjust if above threshold
@@ -86,17 +98,28 @@ double MarketMakingEnhancer::calculateSkewAdjustment(double zscore, double confi
     double excess = abs_z - _config.skew_z_threshold;
     double max_excess = _config.pause_z_threshold - _config.skew_z_threshold;
 
-    double adjustment = (excess / max_excess) * _config.max_skew_adjustment;
+    double adjustment = 0.0;
+    if (!std::isfinite(max_excess) || max_excess <= 1e-9) {
+        // C3-02: pause_z <= skew_z 或相等时无有效线性区间 -> 直接取饱和 skew 上限, 不除 0/负值
+        adjustment = _config.max_skew_adjustment;
+    } else {
+        adjustment = (excess / max_excess) * _config.max_skew_adjustment;
+    }
     adjustment *= confidence;
+    if (!std::isfinite(adjustment))
+        adjustment = 0.0;
 
     // Sign based on Z-Score direction
-    // Positive Z-Score = spread high = prefer to sell = negative skew (more aggressive on ask)
-    // Negative Z-Score = spread low = prefer to buy = positive skew (more aggressive on bid)
     return (zscore > 0) ? -adjustment : adjustment;
 }
 
 double MarketMakingEnhancer::calculateSpreadMultiplier(double zscore, double confidence) const
 {
+    if (!std::isfinite(zscore))
+        return 1.0;
+    if (!std::isfinite(confidence))
+        confidence = 0.0;
+
     double abs_z = std::abs(zscore);
 
     // Only widen if above threshold
@@ -107,10 +130,21 @@ double MarketMakingEnhancer::calculateSpreadMultiplier(double zscore, double con
     double excess = abs_z - _config.widen_z_threshold;
     double max_excess = _config.pause_z_threshold - _config.widen_z_threshold;
 
-    double widening = 1.0 + (excess / max_excess) * (_config.max_spread_multiplier - 1.0);
+    double widening = 1.0;
+    if (!std::isfinite(max_excess) || max_excess <= 1e-9) {
+        // C3-02: 退化区间兜底取 max_spread_multiplier, 不除 0/负值
+        widening = _config.max_spread_multiplier;
+    } else {
+        widening = 1.0 + (excess / max_excess) * (_config.max_spread_multiplier - 1.0);
+    }
     widening = 1.0 + (widening - 1.0) * confidence;
 
-    return std::min(widening, _config.max_spread_multiplier);
+    if (!std::isfinite(widening))
+        widening = 1.0;
+    const double maxMult = (std::isfinite(_config.max_spread_multiplier) && _config.max_spread_multiplier >= 1.0)
+                               ? _config.max_spread_multiplier
+                               : 1.0;
+    return std::min(std::max(1.0, widening), maxMult);
 }
 
 bool MarketMakingEnhancer::shouldSuppressBid(double zscore) const
@@ -127,7 +161,11 @@ bool MarketMakingEnhancer::shouldSuppressAsk(double zscore) const
 
 void MarketMakingEnhancer::applyDecay(uint64_t current_time)
 {
-    if (_last_decay_time == 0) {
+    if (_config.decay_interval_ms == 0) {
+        _last_decay_time = current_time; // 防除 0
+        return;
+    }
+    if (_last_decay_time == 0 || current_time < _last_decay_time) {
         _last_decay_time = current_time;
         return;
     }

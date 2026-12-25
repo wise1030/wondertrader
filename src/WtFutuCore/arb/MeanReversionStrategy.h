@@ -122,6 +122,10 @@ private:
     uint64_t _last_signal_time;
     SpreadSignalType _last_signal_type;
     double _entry_zscore;
+    mutable bool _warned_entry_z = false;
+
+    /// entry_z_threshold > 0 且有限才允许开仓/加仓与相关除法；非法时告警一次并返回 false
+    bool entryThresholdValid(bool log_warn) const;
 };
 
 } // namespace futu

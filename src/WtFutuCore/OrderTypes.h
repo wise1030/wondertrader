@@ -23,6 +23,7 @@ struct OrderSubmitResult
     bool rate_limited = false;       ///< True if blocked by rate limit
     bool self_trade_blocked = false; ///< True if blocked by self-trade check
     bool rejected = false;           ///< True if rejected (e.g. invalid price)
+    uint32_t cooldown_ms = 0;        ///< 调用方建议冷却(ms): STP 先撤本方冲突 MM 单时为短冷却(如200ms), 0=默认冷却
 };
 
 } // namespace futu

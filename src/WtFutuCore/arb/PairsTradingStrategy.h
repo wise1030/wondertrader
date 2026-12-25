@@ -199,6 +199,7 @@ private:
 
     uint64_t _last_signal_time;
     double _entry_zscore;
+    mutable bool _warned_entry_z = false;
 };
 
 } // namespace futu

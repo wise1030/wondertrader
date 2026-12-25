@@ -26,4 +26,9 @@ wtp::EventNotifier* resolveEventNotifier(wtp::IUftStraCtx* ctx);
 /// 该函数让策略侧不必包含 EventNotifier.h 即可发送告警。
 void notifyAlert(wtp::EventNotifier* notifier, const char* topic, const char* message);
 
+/// CORE-14: 判断策略上下文是否为实盘引擎宿主 (wtp::UftStraContext)。
+/// 返回 true = 实盘宿主 (UftStraContext)；false = 回测 mocker / mock / 空指针宿主。
+/// 供策略 on_init 校准真实 isBacktest，避免 yaml 漏配/错配导致回测按墙钟发单或写实盘热参快照。
+bool isLiveEngineContext(wtp::IUftStraCtx* ctx);
+
 } // namespace futu

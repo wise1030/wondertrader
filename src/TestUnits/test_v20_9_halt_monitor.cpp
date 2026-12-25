@@ -73,11 +73,17 @@ TEST(FutuHaltPeriodMonitor, WorsenedDailyLossEscalatesToIrreversible)
     ASSERT_TRUE(rig.monitor.isTradingHalted());
     ASSERT_EQ(rig.monitor.getHaltCategory(), RiskCategory::REVERSIBLE);
 
-    // halt 期内日亏恶化: 引擎 realized = -500 (远超 max_loss=10)。
-    // 先 addContract 建合约簿记, 再 setShadowFromEngine 注入引擎口径盈亏
-    // (shadow/updatePosition 对未知合约均静默跳过 —— 调试实证: 漏建合约则注入落空)
+    // CORE-12d (用户裁定): preclose<=0 的镜像失真日亏不驱动数值 DAILY_LOSS 熔断;
+    // 本用例测试「真实基准有效下的日亏恶化升级」, 故构造昨收锚有效(close_basis_anchor_valid && preclose=100>0,
+    // 持仓同步完成非 pending)的真实恒等式日亏: pos_bod=1, last_price 100 -> 50, multiplier=1 -> daily_pnl = -50 (< -max_loss=10)。
     rig.portfolio.addContract("SHFE.ao2609", 1.0, 0.2);
-    rig.portfolio.setShadowFromEngine("SHFE.ao2609", 1.0, -500.0, 0.0);
+    rig.portfolio.onPositionUpdate("SHFE.ao2609", 1.0);
+    rig.portfolio.markToMarket("SHFE.ao2609", 100.0);
+    rig.portfolio.resetDailyPnl();
+    rig.portfolio.seedDayAnchor("SHFE.ao2609", 100.0);
+    rig.portfolio.reanchorPosBodAfterSync(20260701);
+    ASSERT_FALSE(rig.portfolio.hasInvalidCloseBasis()) << "前置条件: 昨收锚与持仓同步基准必须有效";
+    rig.portfolio.markToMarket("SHFE.ao2609", 50.0);
 
     // checkRisk: cooldown 内恢复被拒 → else 分支 → 监视子集 → 升级
     rig.coord.checkRisk(nullptr, rig.tick(T0), false);

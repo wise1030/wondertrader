@@ -4,12 +4,25 @@
  */
 
 #include "PredictiveToxicity.h"
+#include "FutuTime.h"
 #include "../Includes/WTSDataDef.hpp"
 #include <algorithm>
 #include <cmath>
 
 namespace futu
 {
+
+namespace
+{
+void storeMaxAtomic(std::atomic<double>& slot, double v)
+{
+    if (!std::isfinite(v))
+        return;
+    double cur = slot.load(std::memory_order_relaxed);
+    while (v > cur && !slot.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {
+    }
+}
+} // namespace
 
 PredictiveToxicity::PredictiveToxicity() : _has_alpha_data(false), _cache_dirty(true) {}
 
@@ -121,22 +134,60 @@ void PredictiveToxicity::onTickVolume(const char* stdCode, const wtp::WTSTickDat
     if (!tick)
         return;
 
+    // 即使当前量无效也先维护 totalvolume 基线（防跨日/基线过期后一次性把累计量当单帧增量）
+    const std::string code_key =
+        (stdCode && *stdCode) ? std::string(stdCode) : std::string(tick->code() ? tick->code() : "");
+    const double tv_raw = tick->totalvolume();
+    const uint64_t tv = (tv_raw > 0.0 && std::isfinite(tv_raw)) ? static_cast<uint64_t>(tv_raw) : 0;
+    const uint32_t adate = tick->actiondate();
+    auto& base = _volume_baselines[code_key];
+    const bool date_changed = (base.actiondate != 0 && adate != 0 && adate != base.actiondate);
+
+    double qty = tick->volume();
+    if (qty > 0.0 && std::isfinite(qty)) {
+        // volume() 优先，同时把 totalvolume() 基线推进到本帧
+        if (date_changed || tv > 0) {
+            base.total_vol = tv;
+            base.actiondate = adate;
+            base.valid = (tv > 0);
+        }
+    } else {
+        // CORE-06: Esunny 等通道 tick volume() 恒 0，用 totalvolume() 差分恢复每拍成交量
+        if (date_changed)
+            base.valid = false;
+        if (tv == 0) {
+            if (adate != 0)
+                base.actiondate = adate;
+            _last_ticks[code_key] = {tick->bidprice(0), tick->askprice(0)}; // 维护盘口基准供首笔成交判向
+            return;
+        }
+        double delta_qty = 0.0;
+        if (base.valid && !date_changed && tv >= base.total_vol) {
+            delta_qty = static_cast<double>(tv - base.total_vol);
+        }
+        // 无论增量是否有效都推进基线：总量回落/清零绝不 uint 下溢，从当前 tv 重新起步
+        base.total_vol = tv;
+        base.actiondate = adate;
+        base.valid = true;
+        qty = delta_qty;
+        if (!(qty > 0.0)) {
+            _last_ticks[code_key] = {tick->bidprice(0), tick->askprice(0)};
+            return;
+        }
+    }
+
     if (_bucket_size <= 0) {
         setBucketSize(_cfg.vpin_bucket_size);
         if (_bucket_size <= 0)
             return;
     }
 
-    double qty = tick->volume();
-    if (qty <= 0)
-        return;
-
     double price = tick->price();
-    uint64_t timestamp = tick->actiontime();
+    uint64_t timestamp = futu::linearMsOfDay(tick->actiontime());
 
     // Infer trade direction
     bool isBuy = true;
-    auto it = _last_ticks.find(stdCode);
+    auto it = _last_ticks.find(code_key);
     if (it != _last_ticks.end()) {
         const LastTickInfo& last = it->second;
         double last_mid = (last.bid_px + last.ask_px) / 2.0;
@@ -153,13 +204,13 @@ void PredictiveToxicity::onTickVolume(const char* stdCode, const wtp::WTSTickDat
         } else {
             onTrade(price, qty / 2.0, true, timestamp);
             onTrade(price, qty / 2.0, false, timestamp);
-            _last_ticks[stdCode] = {tick->bidprice(0), tick->askprice(0)}; // 12-06 U5-A2: total_volume 死字段已删
+            _last_ticks[code_key] = {tick->bidprice(0), tick->askprice(0)};
             return;
         }
     }
 
     onTrade(price, qty, isBuy, timestamp);
-    _last_ticks[stdCode] = {tick->bidprice(0), tick->askprice(0)}; // 12-06 U5-A2: total_volume 死字段已删
+    _last_ticks[code_key] = {tick->bidprice(0), tick->askprice(0)};
 }
 
 //------------------------------------------------------------------------------
@@ -178,7 +229,8 @@ void PredictiveToxicity::updateCache() const
     // 导致 is_toxic 抖动锁死策略。要求至少 min_warmup_buckets 个完整桶后才启用 VPIN。
     // 期间 vpin=0, 但 alpha 通道(OFI/Trade/extreme)仍然生效 — 旧代码在此提前 return,
     // 与下方注释矛盾, 预热期形成保护真空.
-    const bool vpin_ready = (_buckets.size() >= _cfg.min_warmup_buckets);
+    const uint32_t min_warmup = (_cfg.min_warmup_buckets > 0) ? _cfg.min_warmup_buckets : 5;
+    const bool vpin_ready = (_buckets.size() >= min_warmup);
     _cached_result.vpin_ready = vpin_ready;
     _cached_result.vpin = vpin_ready ? _vpin : 0.0;
 
@@ -210,14 +262,32 @@ void PredictiveToxicity::updateCache() const
     double vpin_w = _cfg.vpin_weight;
     if (!(vpin_w >= 0.0 && vpin_w <= 1.0))
         vpin_w = 0.5;
-    _cached_result.combined_score = vpin_w * _cached_result.vpin + (1.0 - vpin_w) * _cached_result.alpha_toxicity;
+    if (vpin_ready) {
+        // VPIN ready 时保持原权重公式逐字不变
+        _cached_result.combined_score = vpin_w * _cached_result.vpin + (1.0 - vpin_w) * _cached_result.alpha_toxicity;
+    } else {
+        // !vpin_ready 时不再乘 0 稀释 alpha 通道：w_alpha/(w_alpha) * alpha = alpha（w_alpha<=0 防除 0）
+        const double alpha_w = 1.0 - vpin_w;
+        _cached_result.combined_score = (alpha_w > 0.0 && std::isfinite(alpha_w))
+                                            ? (alpha_w / alpha_w) * _cached_result.alpha_toxicity
+                                            : _cached_result.alpha_toxicity;
+    }
+    if (!std::isfinite(_cached_result.combined_score))
+        _cached_result.combined_score = 0.0;
 
     // 注意: extreme_signal 不在此叠加 — 由 ToxicFlowDetector 门面在 realized 加权后
     // 统一叠加, 避免双重放大(本类内部叠加一次 + 门面再叠加一次).
 
-    // Is toxic?
-    _cached_result.is_toxic = _cached_result.combined_score > _cfg.alpha_threshold ||
-                              (vpin_ready && _cached_result.vpin > _cfg.vpin_threshold);
+    // Shadow 观测统计：始终记录真实计算分布与超阈次数，供诊断验证 shadow 在算而非停用
+    storeMaxAtomic(_observed_max_vpin, _vpin);
+    storeMaxAtomic(_observed_max_score, _cached_result.combined_score);
+    const bool raw_above = _cached_result.combined_score > _cfg.alpha_threshold ||
+                           (vpin_ready && _cached_result.vpin > _cfg.vpin_threshold);
+    if (raw_above)
+        _observed_above_threshold_count.fetch_add(1, std::memory_order_relaxed);
+
+    // Is toxic? vpin_shadow_only=true (默认) 下不输出任何毒性硬停报；阈值标定完成后显式置 false 才启用。
+    _cached_result.is_toxic = _cfg.vpin_shadow_only ? false : raw_above;
 
     // V10-R10: toxic_side 已随单边抑制链路一并删除 — 毒性响应统一为
     // "检测即双边暂停"（StrategyCoordinator TOXICITY 相位），方向语义不再存在
@@ -241,6 +311,12 @@ double PredictiveToxicity::getToxicityScore() const
     return _cached_result.combined_score;
 }
 
+double PredictiveToxicity::getObservedToxicScore() const
+{
+    updateCache();
+    return _cached_result.combined_score;
+}
+
 //------------------------------------------------------------------------------
 // Reset
 //------------------------------------------------------------------------------
@@ -256,6 +332,10 @@ void PredictiveToxicity::reset()
     _current_bucket = VolumeBucket();
     _vpin = 0.0;
     _last_ticks.clear();
+    _volume_baselines.clear();
+    _observed_above_threshold_count.store(0, std::memory_order_relaxed);
+    _observed_max_vpin.store(0.0, std::memory_order_relaxed);
+    _observed_max_score.store(0.0, std::memory_order_relaxed);
 }
 
 } // namespace futu

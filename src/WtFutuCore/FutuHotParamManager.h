@@ -10,6 +10,8 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -65,7 +67,7 @@ enum HotParamIndex : uint32_t
 class FutuHotParamManager
 {
 public:
-    FutuHotParamManager() : _live(nullptr) {}
+    FutuHotParamManager();
     ~FutuHotParamManager();
     FutuHotParamManager(const FutuHotParamManager&) = delete;
     FutuHotParamManager& operator=(const FutuHotParamManager&) = delete;
@@ -81,26 +83,13 @@ public:
         const std::unordered_map<std::string, std::pair<double, double>>* per_contract_quotes = nullptr;
     };
 
-    /// 四层静态/覆盖优先级解析（纯函数）：hot_ov > static_ov > global
+    /// 四层静态/覆盖优先级解析（纯函数）：per合约热参(hot_ov) > per合约静态(static_ov) > 全局生效值(global_*)；
+    /// 内部直接委托生产使用的 effectivePcSpread / effectivePcQty（见 .cpp），保证测试与生产同一实现。
     static std::pair<double, double> resolveQuotingParams(
         const std::unordered_map<std::string, std::pair<double, double>>& static_ov,
         const std::string& code,
         const std::unordered_map<std::string, std::pair<double, double>>& hot_ov,
-        double global_base_spread, double global_base_qty)
-    {
-        double bs = global_base_spread;
-        double bq = global_base_qty;
-        auto apply = [&](const std::unordered_map<std::string, std::pair<double, double>>& m) {
-            auto it = m.find(code);
-            if (it != m.end()) {
-                if (it->second.first > 0) bs = it->second.first;
-                if (it->second.second > 0) bq = it->second.second;
-            }
-        };
-        apply(static_ov);
-        apply(hot_ov);
-        return {bs, bq};
-    }
+        double global_base_spread, double global_base_qty);
 
     static const char* const* paramNames();
 
@@ -158,6 +147,11 @@ public:
     void stopLivePersistence();
     void buildParamStatePOD(FutuUiParamStatePOD& out, bool control_enabled) const;
 
+    /// 注入各合约静态 contracts[].maxDelta 默认表（key 与 FutuPortfolio 合约 code 一致，如 "CZCE.MA701"）。
+    /// initLiveParams 也会按 contract_infos 自动补齐未显式注入的合约；仅当热参显式全局覆盖 contract_max_delta 时
+    /// 才统一应用到全部合约，否则逐合约恢复此表中的差异化静态值。
+    void setStaticContractMaxDelta(const std::map<std::string, double>& m);
+
     /// UI 来源标签（字面量指针，零字符串堆分配）：调用方在 _cb_mtx 内（或未初始化实例的只读测试）
     void getQuotingSourceTagsBatch(
         const std::vector<std::string>& codes,
@@ -168,7 +162,8 @@ public:
 
 protected:
     struct LiveData;
-    LiveData* _live;
+    std::unique_ptr<LiveData> _live;
+    std::map<std::string, double> _static_contract_max_delta;
     void livePersistenceLoop();
 };
 

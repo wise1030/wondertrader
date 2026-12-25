@@ -56,18 +56,36 @@ StatisticalFeatures StatisticalArbStrategy::calculateFeatures(const SpreadState&
     double w_v = _config.weight_volatility;
     double w_c = _config.weight_correlation;
 
+    // NaN 输入不得经 std::min/max 钳位滑过变成 ±1 强信号
+    if (!std::isfinite(feat.zscore) || !std::isfinite(feat.zscore_momentum) ||
+        !std::isfinite(feat.volatility_ratio) || !std::isfinite(feat.correlation_trend)) {
+        feat.is_valid = false;
+        return feat;
+    }
+
     // Normalize weights
     double w_sum = w_z + w_m + w_v + w_c;
-    if (w_sum > 0) {
+    if (w_sum > 0 && std::isfinite(w_sum)) {
         w_z /= w_sum;
         w_m /= w_sum;
         w_v /= w_sum;
         w_c /= w_sum;
+    } else if (!std::isfinite(w_sum)) {
+        w_z = 0.25;
+        w_m = 0.25;
+        w_v = 0.25;
+        w_c = 0.25;
     }
 
     // Composite signal
     feat.composite_signal = w_z * feat.zscore + w_m * feat.zscore_momentum + w_v * (feat.volatility_ratio - 1.0) +
                             w_c * feat.correlation_trend;
+    if (!std::isfinite(feat.composite_signal)) {
+        feat.composite_signal = 0.0;
+        feat.raw_composite_signal = 0.0;
+        feat.is_valid = false;
+        return feat;
+    }
 
     // V10-P2-8: 保留钳位前原始值供止损判据 (clamp 后 |sig|<=1, 与 >1 的阈值比较恒假)
     feat.raw_composite_signal = feat.composite_signal;
@@ -226,6 +244,24 @@ SpreadSignal StatisticalArbStrategy::generateSignal(const SpreadState& state, ui
         }
     }
 
+    // C3-05: 整数手取整，不足 1 手不产开仓单
+    const bool is_open_signal = (signal.type == SpreadSignalType::OPEN_LONG_SPREAD ||
+                                 signal.type == SpreadSignalType::OPEN_SHORT_SPREAD);
+    if (is_open_signal) {
+        if (!std::isfinite(signal.suggested_size)) {
+            signal.type = SpreadSignalType::NONE;
+            signal.suggested_size = 0.0;
+        } else {
+            signal.suggested_size = std::floor(signal.suggested_size);
+            if (signal.suggested_size < 1.0) {
+                signal.type = SpreadSignalType::NONE;
+                signal.suggested_size = 0.0;
+            }
+        }
+    }
+    if (!std::isfinite(signal.confidence))
+        signal.confidence = 0.0;
+
     _last_signal_time = current_time;
     return signal;
 }
@@ -233,13 +269,23 @@ SpreadSignal StatisticalArbStrategy::generateSignal(const SpreadState& state, ui
 double StatisticalArbStrategy::calculatePositionSize(const StatisticalFeatures& features) const
 {
     double signal_strength = std::abs(features.composite_signal);
+    if (!std::isfinite(signal_strength))
+        return 0.0;
     double size = _config.base_qty * (0.7 + 0.6 * signal_strength);
-    return std::min(size, _config.max_position);
+    if (!std::isfinite(size) || size <= 0.0)
+        return 0.0;
+    const double capped = std::min(size, _config.max_position);
+    if (!std::isfinite(capped) || capped <= 0.0)
+        return 0.0;
+    const double q = std::floor(capped);
+    return (q >= 1.0) ? q : 0.0;
 }
 
 double StatisticalArbStrategy::calculateConfidence(const StatisticalFeatures& features) const
 {
-    return features.signal_confidence;
+    return (std::isfinite(features.signal_confidence) && features.signal_confidence > 0.0)
+               ? std::min(1.0, features.signal_confidence)
+               : 0.0;
 }
 
 void StatisticalArbStrategy::reset()

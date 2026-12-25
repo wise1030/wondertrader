@@ -29,6 +29,7 @@
 #include "FutuUiBridge.h"
 #include <string>
 #include <vector>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -80,6 +81,9 @@ class SelfTradeCalibrator;
 struct ContractInfo
 {
     std::string code;
+    /// yaml 原始合约码备份 (D1-02/CORE-14: 实盘用两段 EXCH.CODE 供 TraderAdapter::getContract 切首点查合约;
+    /// 回测 HisDataReplayer 的 CodeHelper::extractStdCode 需要中间段为 pid 的三段 EXCH.pid.CODE 查 session 且 mocker 按订阅原串匹配)。
+    std::string raw_code;
     double multiplier;
     double tick_size;
     double max_position;       // 单合约最大持仓（硬限制）
@@ -101,6 +105,7 @@ struct ContractInfo
 struct FutuMmConfig
 {
     std::string anchor_code;
+    std::string anchor_raw_code; ///< yaml anchorCode 原串备份 (按最终 RTTI is_backtest 模式选择两段/原串)
     std::string coordinator_config;
     std::string spread_arbitrage_config;
     bool is_backtest = false;
@@ -175,6 +180,13 @@ struct FutuMmConfig
         uint32_t sweep_ticks;        // SWEEP档越过对手价tick数
         bool use_fak;                // 是否使用FAK下单
         bool close_only;             // V10-R7e/P1-2e: close-only 模式 (remaining 截到 anchor 实际仓位, 不翻向开仓)
+        // CORE-02/§6.5: CloseoutExecConfig 执行参数 (config.yaml closeout.* 可选覆盖, 默认与 CloseoutExecConfig 一致)
+        bool hedge_delta_only = false;
+        uint32_t max_batch_size = 20;
+        uint32_t settle_quiesce_ms = 200;
+        double max_slip_ticks = 20.0;
+        uint32_t inflight_timeout_ms = 5000;
+        uint32_t retry_backoff_ms = 200;
         Closeout()
             : minutes_before(5), flatten_position(true), max_retries(3), retry_interval_ms(5000), close_time(150000),
               night_close_time(0), night_minutes_before(5), drain_timeout_ms(3000), depth_ratio_passive(0.3),
@@ -237,7 +249,7 @@ struct FutuMmConfig
 
     struct Monitor
     {
-        bool enabled;               ///< MonitorBridge 总开关 (WtMonSvr GUI 数据桥)
+        bool enabled;               ///< MonitorBridge 总开关 (原 MonSvr 格式契约，仅供离线工具（FutuConsole 不读）)
         uint32_t flush_interval_ms; ///< stradata 落盘节流间隔
         Monitor() : enabled(false), flush_interval_ms(1000) {}
     } monitor;
@@ -323,6 +335,9 @@ public:
     /// 报单回报回调 - 处理报单错误（如保证金不足）
     virtual void on_entrust(uint32_t localid, bool bSuccess, const char* message) override;
 
+    /// 撤单被拒回调 (CORE-06: UftStraContext 直接同步调用, 策略内自行持 _cb_mtx 后转 coordinator 按框架枚举分派)
+    virtual void on_cancel_reject(uint32_t localid, WTSCancelRejectType type) override;
+
     /// 参数热更新回调
     virtual void on_params_updated() override;
 
@@ -354,15 +369,15 @@ private:
     /// R1: 处理 SpreadArbitrageManager 的 RiskAlert 回调, 转发到 EventNotifier
     void handleRiskAlert(const RiskAlert& alert);
 
-    /// 处理跨期价差套利信号
+    /// CORE-12c: ARB EMERGENCY 命令在 _cb_mtx 域内的完整处置体 (drainPendingCommands 调用)
+    void executeArbEmergencyLocked(double alert_value, const std::string& reason, wtp::IUftStraCtx* ctx);
+    /// CORE-12c: 触发源消除且非 IRREVERSIBLE halt 时恢复 arb manager (与 RiskResume 链配合)
+    void syncArbManagerWithHaltRecovery();
 
-    /// 处理套利成交回报
-    //==========================================================================
-    // on_tick 子函数 (P2-1a: 从 on_tick 拆出)
-    //==========================================================================
-
-    /// 报价暂停条件恢复（ERROR 状态指数退避恢复）
+    /// 报价暂停条件恢复（ERROR 状态指数退避恢复 + 试探恢复）
     void handleQuotingAutoResume();
+    /// 非 ERROR 正常报价持续 30s 无拒单后清零熔断轮数与错误计数
+    void maybeDecayErrorQuotingState();
 
     /// 更新行情数据（markToMarket + correlation + hedge_ratio）
     void handleMarketDataUpdate(const char* stdCode, WTSTickData* tick, double mid);
@@ -378,174 +393,39 @@ private:
     /// onOrderDone/untrackOrder 对不存在 id 均 no-op。
     void finalizeOrder(uint32_t localid);
 
+    /// §4.5-2: 静态合约 owner 表只移除 owner==本实例 id() 的条目
+    void releaseOwnedContractOwners();
+
+    /// CORE-09: 向 FutuUiBridge 推送 risk_alert 事件 (code=alertType, text 带 sid= 前缀); 无锁有界队列, 线程安全
+    void pushRiskAlertToBridge(const std::string& alert_type, const std::string& detail);
+
+    /// CORE-03: 拒单 localid 伴生识别与首 ack 去重 (_cb_mtx 内调用)
+    void recordRejectLocalId(uint32_t localid);
+    bool consumeRejectLocalId(uint32_t localid); // 非破坏性查询近 4096 拒单 localid (识别重复伪撤)
+
 private:
+    friend class FutuModuleAssembler;
+    friend class FutuRuntimeOps;
+    /// 单元测试受控观测/装配通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuMmLifecycleTestAccess;
+
+    //==========================================================================
+    // 成员声明顺序契约 (§4.4 C++ 逆序析构: 先声明者后析构, 后声明者先析构!)
+    //   1) 本组 (_cb_mtx / 停机标志 / _trading_state / _config / _hot_mgr / 运行时状态) 最先声明、最后析构,
+    //      保证所有引用它们的组件析构时锁与状态对象仍然存活;
+    //   2) _risk_monitor / _portfolio / _order_tracker / _order_router / _spread_arb_manager 等核心属主居中;
+    //   3) 桥/执行器/编排器/协调器后声明 -> 先析构; 其中 _async_arb 声明在 _arb_bridge / _order_router /
+    //      _spread_arb_manager 之后 -> _async_arb 最先析构 (成员析构期 stop+join 先于上述被引用对象销毁)。
+    //==========================================================================
+
+    // ---- 1. 锁、生命周期标志、共享状态与热参内核 (最后析构) ----
+    std::recursive_mutex _cb_mtx; // 回调串行化大锁, 保留不拆
+    std::atomic<bool> _shutting_down{false};
+    std::atomic<bool> _startup_aborted{false};
+    std::atomic<bool> _init_failed{false};
+
     FutuMmConfig _config;
 
-    /// 5A-3: 模块装配器 (initBusinessModules 外移, 引用别名绑定下列成员)
-    friend class FutuModuleAssembler;
-    /// 5A-3: 运行时事件处理 (on_trade/on_channel_ready 外移)
-    friend class FutuRuntimeOps;
-
-    //==========================================================================
-    // 业务模块实例
-    //==========================================================================
-
-    /// 组合风险管理（持仓、Delta、倾斜、对冲）
-    std::unique_ptr<FutuPortfolio> _portfolio;
-
-    /// 相关性管理器 (全局多合约)
-    std::unique_ptr<CorrelationManager> _correlation_manager;
-
-    /// 多档位报价引擎（每合约一个）
-    wtp::wt_hashmap<std::string, std::unique_ptr<FutuQuoter>> _quoters;
-
-    /// GLFT价差优化器（每合约一个）
-    wtp::wt_hashmap<std::string, std::unique_ptr<SpreadOptimizer>> _spread_optimizers;
-
-    /// 统一订单跟踪器 (FutuQuoter, AutoCancelPolicy, SelfTradePrevention 共享)
-    std::unique_ptr<UnifiedOrderTracker> _order_tracker;
-
-    /// 策略协调器 (核心处理流水线)
-    std::unique_ptr<StrategyCoordinator> _coordinator;
-
-    std::unordered_map<std::string, std::unique_ptr<MarketDataContext>> _market_data;
-
-    /// 信号聚合器 (新信号架构)
-    std::unordered_map<std::string, std::unique_ptr<SignalAggregator>> _signal_aggregators;
-
-    /// 风险监控
-    std::unique_ptr<FutuRiskMonitor> _risk_monitor;
-
-    /// R1: EventNotifier 指针 (WtUftRunner 注入; RiskMonitor 直达 + ArbManager 回调转发)
-    wtp::EventNotifier* _event_notifier = nullptr;
-
-    // 2026-08-26: arb 告警节流 —— 持续态 WARNING (如相关性破裂) 由 arb 评估循环
-    // 每 tick 触发一次, 2026-08-26 实测单日 3.4 万行刷爆日志且监控失效。
-    // 按 pair+type 键控 60s 节流; CRITICAL/EMERGENCY 不节流 (实时性优先)。
-    // 回调来源: live=arb 线程 / sync 模式=策略线程, 自旋锁保护。
-    std::unordered_map<std::string, int64_t> _arb_alert_last_ms;
-    std::atomic_flag _arb_alert_lock = ATOMIC_FLAG_INIT;
-
-    /// 收盘平仓编排器 (closeout 驱动职责, 架构重构 C3)
-    CloseoutOrchestrator _closeout_orch;
-
-    /// 渐进式收盘对冲执行器 (urgency-driven)
-    std::unique_ptr<CloseoutExecutor> _closeout_executor;
-
-    /// 毒性检测器 (VPIN)
-    std::unique_ptr<ToxicFlowDetector> _toxicity_detector;
-
-    //==========================================================================
-    // 综合信号组件 (for markets without L2 transaction data)
-    //==========================================================================
-
-    /// 自身成交校准器
-    std::unique_ptr<SelfTradeCalibrator> _self_trade_calibrator;
-    //==========================================================================
-    // 性能监控
-    //==========================================================================
-
-    /// 性能监控
-    std::unique_ptr<PerformanceMonitor> _performance_monitor;
-
-    /// 绩效分析器
-    std::unique_ptr<PerformanceAnalyzer> _perf_analyzer;
-
-    /// 监控数据桥 (WtMonSvr GUI: stradata/funds.csv 异步落盘, 默认关)
-    MonitorBridge _mon_bridge;
-
-    /// FutuConsole 只读实时 UI 桥 (127.0.0.1 JSON Lines, 默认关; 独立线程无命令通道)
-    FutuUiBridge _ui_bridge;
-
-    /// 跨期价差套利管理器
-    std::unique_ptr<SpreadArbitrageManager> _spread_arb_manager;
-
-    /// 自成交防护模块
-    std::unique_ptr<SelfTradePrevention> _stp;
-
-    /// 统一下单路由器 (套利/对冲/平仓)
-    std::unique_ptr<OrderRouter> _order_router;
-
-    /// 异步套利执行器
-    std::unique_ptr<AsyncArbitrageExecutor> _async_arb;
-
-    /// 套利执行桥 (套利下单编排/残腿对冲/快照同步, 架构重构 C4)
-    ArbExecutionBridge _arb_bridge;
-
-    //==========================================================================
-    // V8-R6/WS-E: 罕见重操作命令化 (channel/session 跨模块序列)
-    //   发布-单飞消费模型: 回调入口只 post + drain(自旋标志快速路径);
-    //   大锁基线下 post 后同回调内 claim 必然成功 => 行为与旧内联逐比特一致
-    //   (§20.7: none 双模式已退役, FUTU_CB_LOCK_BIG 宏删除, 大锁无条件化)。
-    //   V8-R6 收官修订(属主域拆分):
-    //   - Channel 类命令属 Td 域 (触达的 _violations_buf 等均为 Td 专属/自锁状态):
-    //     发布者即 TdSpi 线程, 允许自 drain => 行情静默期无滞留;
-    //     Td 检查点 (on_trade/on_order/on_entrust) 兜底。
-    //   - Session 类命令属 Md 域 (onSessionBegin/End 触达 coordinator resetSession/
-    //     quote_chain 等 Md 属主无锁状态): 由 on_tick (Md) 检查点消费 ——
-    //     session 切换后必有 tick 流入, 无静默期滞留。
-    struct PendingCommand
-    {
-        enum class Type : uint8_t
-        {
-            ChannelReady,
-            ChannelLost,
-            SessionBegin,
-            SessionEnd
-        };
-        Type type;
-        uint32_t uTDate;
-    };
-    void postCommand(PendingCommand::Type type, uint32_t uTDate);
-    /// session_domain=true 只消费 Session 类命令 (Md 检查点); false 只消费
-    /// Channel 类 (Td 检查点/发布者自 drain)。他域命令留队, 由属主检查点消费。
-    void drainPendingCommands(wtp::IUftStraCtx* ctx, bool session_domain);
-
-    std::mutex _cmd_mtx;
-    std::vector<PendingCommand> _pending_cmds;         // 仅 _cmd_mtx 内触碰
-    std::atomic<bool> _cmd_has_pending{false};          // 快速路径标志 (release/acquire)
-    std::atomic<uint8_t> _cmd_executing{0};             // 单飞 claim
-
-    std::vector<RiskViolation> _violations_buf; // 风控违规复用缓冲 (严格 TdSpi 专属: processTradeFill/onEntrust;
-                                                //   V8-R6 收官: onChannelReady 恢复序列已改局部缓冲 ——
-                                                //   拆大锁后该序列可能由 MdSpi 检查点 drain 执行。
-                                                //   coordinator 有独立成员供 MdSpi checkRisk, 双缓冲零共享)
-
-    //==========================================================================
-    // 辅助数据
-    //==========================================================================
-
-    // 合约信息缓存 (ContractInfo 已移至命名空间级)
-    std::vector<ContractInfo> _contract_infos;
-
-    // 当前 tick 中间价缓存 (v7.6: init 定码预填, 值原子; MdSpi 写/TdSpi 读,
-    //   init 后 map 结构不可变 — unordered_dense rehash 需移动元素, 原子值不可移动
-    //   故用 unique_ptr 包装)
-    struct MidSlot
-    {
-        std::atomic<double> v{0.0};
-    };
-    // V8-R4: _last_mid 副本已删, 单一属主 StrategyCoordinator (getLastMid)
-
-    // v7.4 P0-2: 回调串行化锁 — 框架源码核实实盘回调非单线程:
-    //   on_tick 系列=CTP MdSpi 线程, on_trade/on_order/on_entrust=CTP TdSpi
-    //   线程, on_session_end(盘中)=RtTicker 定时线程, 均同步直达策略无队列。
-    //   回测单线程, 此锁恒无竞争 ~20ns; 实盘竞争仅发生在成交/ tick 同时刻。
-    //   recursive: 防回调路径嵌套(如实盘 on_trade 内 stra_buy 的同步回执)。
-    //
-    // V8-R4/P0-3: FUTU_CALLBACK_LOCK=0 细粒度开关已删 (≥6 处假无锁, 生产恒用
-    // 大锁; 细粒度化需先建跨线程写点清单逐项加锁 -- 见 DIAGNOSTIC_REPORT_V8(已归档 docs/archive/)
-    std::recursive_mutex _cb_mtx;
-
-    // P0-1 (v7.4): 统一强平/减仓原语 (无状态, setDeps 即用)
-    RiskLiquidator _liquidator;
-
-    // C11: SPSC queue for deferring TdSpi fill-path logs to tick path
-    TdSpiLogQueue _tdspi_log_queue;
-    std::atomic<uint64_t> _tdspi_logs_dropped{0};  // C11: queue-full drop counter
-    void drainTdSpiLogs();
-
-    // 交易时段信息缓存（初始化时一次性缓存，避免每次 tick 重复查询）
     struct SessionCache
     {
         wtp::WTSCommodityInfo* commInfo;
@@ -555,69 +435,129 @@ private:
         SessionCache(wtp::WTSCommodityInfo* c, wtp::WTSSessionInfo* s) : commInfo(c), sessInfo(s) {}
     };
     wtp::wt_hashmap<std::string, SessionCache> _session_cache;
+    std::vector<ContractInfo> _contract_infos;
 
-    // PortfolioContext 缓存（避免每tick分配）
-    mutable std::atomic<bool> _portfolio_ctx_dirty{true}; // v7.6: MdSpi/TdSpi 双写
+    struct MidSlot
+    {
+        std::atomic<double> v{0.0};
+    };
 
-    // 运行状态 (v7.6: 全部原子化 — MdSpi/TdSpi 跨线程读写)
-    std::atomic<bool> _channel_ready{false};
-    uint64_t _channel_lost_since_ms{0};     ///< 19.26 F1: 通道未就绪起点(墙钟ms), onChannelLost 写入
-    uint64_t _last_channel_dark_warn_ms{0}; ///< 19.26 F1: dark 告警节流时间戳
-    std::atomic<bool> _price_stale{false}; ///< P1-4: 价格过期标志（channel恢复后到首tick之间）
-    TradingState _trading_state;           // 统一交易状态（替代5个bool）
+    // V8-R6 命令队列控制块 (声明靠前 -> 晚于组件析构; post 端只短暂持 _cmd_mtx, 不碰 _cb_mtx)
+    struct PendingCommand
+    {
+        enum class Type : uint8_t
+        {
+            ChannelReady,
+            ChannelLost,
+            SessionBegin,
+            SessionEnd,
+            ArbEmergency
+        };
+        Type type;
+        uint32_t uTDate = 0;
+        double alert_value = 0.0;
+        std::string reason;
+    };
+    void postCommand(PendingCommand::Type type, uint32_t uTDate, double alert_value = 0.0, const std::string& reason = std::string());
+    void drainPendingCommands(wtp::IUftStraCtx* ctx, bool session_domain);
 
-    // 保存ctx指针，供on_entrust等无ctx回调使用
-    IUftStraCtx* _main_ctx = nullptr;
+    std::mutex _cmd_mtx;
+    std::vector<PendingCommand> _pending_cmds;
+    std::atomic<bool> _cmd_has_pending{false};
+    std::atomic<uint8_t> _cmd_executing{0};
 
-    // 风险控制状态（由 FutuRiskMonitor 管理）
-    // V8-R6 收官: _blocked_contracts 已删除 —— 写-only 死字段 (全项目仅 3 处
-    // clear()、零读者), ticker/Td/channel 三线程并发 clear 在拆大锁后是形式 UB,
-    // 删除优于加锁。封锁语义由 TradingState long_blocked/short_blocked 承担。
-
-    // 下单错误处理（统一处理所有下单错误）
-    std::atomic<uint32_t> _order_error_count{0}; // 连续下单错误计数 (v7.6 原子)
-    // order_error_threshold: use _config.order_control.order_error_threshold directly
-    std::atomic<uint64_t> _quoting_paused_since{0}; // ERROR qphase 开始时间戳(ms)，0=未暂停
-
-    // 收盘前平仓状态 (now managed by FutuRiskMonitor state machine)
-
-    // 参数调优计数器
-    uint32_t _tick_count; // Tick计数器
-    std::atomic<uint64_t> _ui_next_pub_ms{0};         ///< 下次快照节流 steady ms（原子：定时器无锁预读 + _cb_mtx 内更新）
-    std::atomic<uint64_t> _ui_last_tick_steady_ms{0}; ///< 最近一次 tick 的 steady ms（供静默期兜底心跳门控）
-    uint64_t _ui_last_tick_wall_ms[UI_MAX_CONTRACTS] = {}; ///< 各合约最近 tick epoch ms（索引=_contract_infos 下标）
-    uint64_t _trade_log_count = 0; // 12-06 U2-6: 成交采样计数 (原 FutuRuntimeOps 函数级
-                                   // static, ao/ec 双实例共享导致采样口径失真, 收编为成员)
-    std::atomic<uint64_t> _exchange_time_ms{
-        0}; // v7.1: 最近 tick 的 replay 时间 (actiondate/actiontime 推出, 跨日单调; 节流统一时间基准)
-            // v7.6 原子: MdSpi 每 tick 写, TdSpi 读 (quote→fill 延迟/recordFill/untrack)
-    // 12-06 U3.5: 积压检测 offset 最小滤波基准 (墙钟−replay; min=无积压基准,
-    // session begin 重置; 仅 on_tick/_cb_mtx 内读写)
-    int64_t _backlog_offset_min_ms = std::numeric_limits<int64_t>::max();
-    uint64_t _tsc_tick0 = 0;         // P0: on_tick 入口 rdtsc (perf monitor 启用时), tick-to-quote 全链路测量
-    bool _is_backtest = false;       // 回测标志: on_trade 中只撤不挂(避免 _orders 迭代器失效)
-    uint32_t _param_update_interval; // 参数更新间隔(ticks)
-
-    //==========================================================================
-    // 热更新参数（运行时可修改，无需重启）
-    // 仅包含直接影响报价价格计算的参数
-    // 仓位管理/风控/对冲等参数需重启生效
-    //==========================================================================
-    // 热更新参数 (已拆分至 FutuHotParamManager, 架构重构 C2)
-    //==========================================================================
-    FutuHotParamManager _hot_mgr;
-    // 2026-12-22: 显式 per-合约报价覆盖表 (code -> (base_spread, base_qty), 仅收录 >0 的显式配置项)
-    // 生命周期随策略, 供 FutuHotParamManager::Targets 指针引用
+    TradingState _trading_state;
     std::unordered_map<std::string, std::pair<double, double>> _per_contract_quotes;
+    FutuHotParamManager _hot_mgr;
 
-    // 2026-12-22: closeout 定时器兜底 (修正版) —— 不走 _pending_cmds 队列, timer 线程
-    // 以 try_lock 获取回调大锁 _cb_mtx 后直接执行 (与 on_tick/on_order/on_trade 严格串行,
-    // 队列零堆积, 行情与订单双静默期也 100% 执行)。
+    // 运行状态 (原子量为主; 非原子字段仅在 _cb_mtx 内读写)
+    std::atomic<bool> _channel_ready{false};
+    uint64_t _channel_lost_since_ms{0};
+    uint64_t _last_channel_dark_warn_ms{0};
+    std::atomic<bool> _price_stale{false};
+    IUftStraCtx* _main_ctx = nullptr;
+    std::atomic<uint32_t> _session_tdate{0};
+
+    std::atomic<uint32_t> _order_error_count{0};
+    std::atomic<uint64_t> _quoting_paused_since{0};
+    std::atomic<uint32_t> _error_pause_streak{0};         ///< 连续进入 ERROR 的熔断轮数 (退避指数基准)
+    std::atomic<uint64_t> _last_order_error_steady_ms{0}; ///< 最近一次拒单的 steady ms (30s 无错衰减判据)
+    std::atomic<bool> _arb_disabled_by_emergency{false};  ///< arb manager/executor 是否被 EMERGENCY 禁用
+
+    std::vector<RiskViolation> _violations_buf;
+    TdSpiLogQueue _tdspi_log_queue;
+    std::atomic<uint64_t> _tdspi_logs_dropped{0};
+    void drainTdSpiLogs();
+
+    std::atomic<bool> _portfolio_ctx_dirty{true};
+    uint32_t _tick_count{0};
+    uint32_t _param_update_interval{100};
+    std::atomic<uint64_t> _ui_next_pub_ms{0};
+    std::atomic<uint64_t> _ui_last_pub_steady_ms{0}; ///< 最近一次快照实际成功发布的 steady ms (快照防冻结)
+    std::atomic<uint64_t> _ui_last_tick_steady_ms{0};
+    uint64_t _ui_last_tick_wall_ms[UI_MAX_CONTRACTS] = {};
+    uint64_t _trade_log_count = 0;
+    std::atomic<uint64_t> _exchange_time_ms{0};
+    int64_t _backlog_offset_min_ms = std::numeric_limits<int64_t>::max();
+    uint64_t _tsc_tick0 = 0;
+    bool _is_backtest = false;
+
     std::atomic<bool> _closeout_timer_stop{false};
-    std::thread _closeout_timer_thread;
+    std::thread _closeout_timer_thread;               // 析构函数体内先 join, 成员析构时恒非 joinable
     std::atomic<wtp::IUftStraCtx*> _timer_ctx{nullptr};
-    std::atomic<uint64_t> _last_tick_wall_ms{0}; // 心跳门控: 最近一次真实 on_tick 的墙钟(epoch ms)
+    std::atomic<uint64_t> _last_tick_wall_ms{0};
+    bool _closeout_failed_final_alerted = false;      // 仅 _cb_mtx 内访问 (timer 兜底告警边沿)
+
+    // CORE-03: 拒单伴生识别与首 ack 去重集合 (均只在 _cb_mtx 内访问)
+    std::deque<uint32_t> _rejected_ids_fifo;
+    std::unordered_set<uint32_t> _rejected_ids_set;
+    // 已消费的拒单伴生 localid 有界窗口 (不污染 _rejected_ids_set 消费即清的契约, 专门识别第二次及以后的重复伪撤回调)
+    std::deque<uint32_t> _consumed_reject_ids_fifo;
+    std::unordered_set<uint32_t> _consumed_reject_ids_set;
+    std::deque<uint32_t> _ack_ids_fifo;
+    std::unordered_set<uint32_t> _ack_ids_set;
+
+    // CORE-07: 通道恢复 zombie 撤单同步失败后保留 tracker/quoter 槽位并持续补撤的 id 清单 (_cb_mtx 内)
+    std::vector<uint32_t> _channel_cancel_resweep_ids;
+    uint64_t _last_cancel_resweep_steady_ms{0};
+
     void closeoutTimerLoop();
+
+    // ---- 2. 核心风险/账本/跟踪/监控属主 ----
+    std::unique_ptr<FutuRiskMonitor> _risk_monitor;
+    std::unique_ptr<FutuPortfolio> _portfolio;
+    std::unique_ptr<UnifiedOrderTracker> _order_tracker;
+    std::unique_ptr<PerformanceMonitor> _performance_monitor;
+    std::unique_ptr<PerformanceAnalyzer> _perf_analyzer;
+    std::unique_ptr<CorrelationManager> _correlation_manager;
+    std::unique_ptr<SelfTradeCalibrator> _self_trade_calibrator;
+    std::unique_ptr<ToxicFlowDetector> _toxicity_detector;
+
+    wtp::EventNotifier* _event_notifier = nullptr;
+    std::unordered_map<std::string, int64_t> _arb_alert_last_ms;
+    std::atomic_flag _arb_alert_lock = ATOMIC_FLAG_INIT;
+
+    // ---- 3. 引用第 1/2 组指针的业务模块 (声明在第 1/2 组之后 -> 先于第 1/2 组析构) ----
+    std::unique_ptr<OrderRouter> _order_router;
+    wtp::wt_hashmap<std::string, std::unique_ptr<FutuQuoter>> _quoters;
+    wtp::wt_hashmap<std::string, std::unique_ptr<SpreadOptimizer>> _spread_optimizers;
+    std::unique_ptr<SpreadArbitrageManager> _spread_arb_manager;
+    std::unique_ptr<CloseoutExecutor> _closeout_executor;
+    std::unique_ptr<SelfTradePrevention> _stp;
+    std::unordered_map<std::string, std::unique_ptr<MarketDataContext>> _market_data;
+    std::unordered_map<std::string, std::unique_ptr<SignalAggregator>> _signal_aggregators;
+
+    // ---- 4. 桥 / 执行器 / 编排器 / 协调器 (声明在后 -> 先析构) ----
+    ArbExecutionBridge _arb_bridge;                    // 声明在 _async_arb 之前 -> 晚于 _async_arb 析构
+    std::unique_ptr<AsyncArbitrageExecutor> _async_arb;  // 声明在 _arb_bridge/_order_router/_spread_arb_manager 之后 -> 先析构
+    RiskLiquidator _liquidator;
+    CloseoutOrchestrator _closeout_orch;
+    std::unique_ptr<StrategyCoordinator> _coordinator;
+
+    /// 监控数据桥 (原 MonSvr 格式契约，仅供离线工具（FutuConsole 不读）; 先于 _portfolio 析构)
+    MonitorBridge _mon_bridge;
+    /// FutuConsole 只读实时 UI 桥 (127.0.0.1 JSON Lines; 先于 _risk_monitor 析构, sink 已先断开)
+    FutuUiBridge _ui_bridge;
 };
 
 } // namespace futu

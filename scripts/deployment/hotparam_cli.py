@@ -94,10 +94,7 @@ def derive_strategy_label(strategy_cfg: dict) -> str:
     return sid or "STRAT"
 
 
-def resolve_strategy_from_config(cfg_path: str, label: str):
-    """返回 (port, bridge_token, control_token, sid)。支持派生 label（如 MA/AU）、ui.label、完整 id。"""
-    data = load_yaml_file(cfg_path) or {}
-    uft_list = ((data.get("strategies") or {}).get("uft")) or []
+def _find_strategy_entry(uft_list, label: str):
     target = None
     label_u = (label or "").upper()
     # Pass 1：精确匹配（完整 id 或派生/显式 label）——防 "AU" 子串误命中其它含 au 的 id
@@ -121,17 +118,84 @@ def resolve_strategy_from_config(cfg_path: str, label: str):
         matches = [s for s in uft_list if isinstance(s, dict) and label.lower() in str(s.get("id", "")).lower()]
         if len(matches) == 1:
             target = matches[0]
+    return target
+
+
+def _load_uft_list(cfg_path: str):
+    data = load_yaml_file(cfg_path) or {}
+    return ((data.get("strategies") or {}).get("uft")) or []
+
+
+def resolve_strategy_from_config(cfg_path: str, label: str):
+    """返回 (port, bridge_token, control_token, sid)。支持派生 label（如 MA/AU）、ui.label、完整 id。"""
+    target = _find_strategy_entry(_load_uft_list(cfg_path), label)
     if target is None:
         raise ValueError(f"strategy label/sid {label!r} not found in {cfg_path} strategies.uft")
     params = target.get("params") or {}
     ui = params.get("ui") or {}
     hp = params.get("hotparam") or {}
-    # 绝不默认回落 8721：未显式配置 ui.port 时返回 None，由 main 要求显式 --port 或先配 ui.port（防误连 MA 桥改错品种）
+    # 绝不默认回落 8721：未显式配置 ui.port 时返回 None，由 main 结合 ui_bridges.json / --port 解析
     port = int(ui["port"]) if ui.get("port") is not None else None
     token = str(ui.get("token") or "")
     ctrl = str(hp.get("controlToken") or "")
     sid = str(target.get("id") or "")
     return port, token, ctrl, sid
+
+
+def resolve_state_dir(cfg_path: str, strategy_cfg: dict | None = None, cli_state_dir: str | None = None) -> str:
+    """解析与 C++ 快照一致的 stateDir：显式 --state-dir > 策略 params.hotparam.stateDir > <runner_root>/generated/param_store。
+    相对路径按 runner 根目录（config.yaml 所在目录，即 Runner 工作目录）解析。"""
+    runner_root = os.path.dirname(os.path.abspath(cfg_path))
+    raw = cli_state_dir
+    if not raw and strategy_cfg:
+        raw = (((strategy_cfg.get("params") or {}).get("hotparam") or {}).get("stateDir"))
+    if not raw:
+        return os.path.join(runner_root, "generated", "param_store")
+    raw = str(raw)
+    if os.path.isabs(raw):
+        return os.path.normpath(raw)
+    return os.path.normpath(os.path.join(runner_root, raw))
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except Exception:
+        return False
+
+
+def lookup_registered_bridge_port(state_dir: str, sid: str) -> int | None:
+    """从 <state_dir>/ui_bridges.json 取匹配 sid 且 pid 存活的最晚一条自报监听端口（C++ upsert 将最新条目放末尾）。"""
+    if not state_dir or not sid:
+        return None
+    reg_path = os.path.join(state_dir, "ui_bridges.json")
+    if not os.path.isfile(reg_path):
+        return None
+    try:
+        with open(reg_path, "r", encoding="utf-8") as f:
+            reg = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(reg, dict) or not isinstance(reg.get("strategies"), list):
+        return None
+    found = None
+    for item in reg["strategies"]:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("sid") or "") != str(sid):
+            continue
+        try:
+            port = int(item.get("port"))
+            pid = int(item.get("pid"))
+        except (TypeError, ValueError):
+            continue
+        if port <= 0 or port > 65535 or pid <= 0:
+            continue
+        if not _pid_alive(pid):
+            continue
+        found = port  # 继续往后扫，保留最晚一条存活记录
+    return found
 
 
 class BridgeSession:
@@ -172,7 +236,8 @@ class BridgeSession:
         if self.hello is None:
             raise ConnectionError("did not receive hello frame from bridge")
 
-        if self.hello.get("auth_required") or self.token:
+        # 严格尊重桥握手 auth_required：仅 true 才发 auth 并等 authed；免密桥（false）即便本地 token 非空也绝不发 auth
+        if self.hello.get("auth_required"):
             if not self.token:
                 raise PermissionError("bridge requires view token but none provided (set --token or check config.yaml)")
             self._send({"cmd": "auth", "token": self.token})
@@ -235,7 +300,7 @@ class BridgeSession:
                 latest = obj
                 break
             if obj.get("type") == "error" and "param state unavailable" in str(obj.get("msg", "")):
-                raise RuntimeError("strategy bridge has no live param_state (strategy in legacy hotparam mode?)")
+                raise RuntimeError("strategy bridge has no live param_state published yet")
         if latest is None:
             raise TimeoutError("timed out waiting for param_state from strategy")
         return latest
@@ -403,19 +468,36 @@ def main() -> int:
     default_actor = f"cli:{getpass.getuser()}"
     actor = getattr(args, "actor", None) or default_actor
 
-    # 解析目标 port / token / sid
+    # 解析目标 port / token / sid / stateDir
     cfg_port, cfg_tok, cfg_ctrl, cfg_sid = None, None, None, None
+    matched_strategy_cfg = None
     try:
         if args.label:
             cfg_port, cfg_tok, cfg_ctrl, cfg_sid = resolve_strategy_from_config(args.config, args.label)
+            matched_strategy_cfg = _find_strategy_entry(_load_uft_list(args.config), args.label)
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
-    port = args.port or cfg_port
+    state_dir = resolve_state_dir(args.config, matched_strategy_cfg, args.state_dir)
+
+    # 端口优先级规则（注释明确）：
+    # 1) 显式 --port (>0) 最优先（运维手工指定逃生口）；
+    # 2) 指定了 --label/sid 时，其次取 stateDir/ui_bridges.json 中该 sid 且 pid 存活的最晚自报 port ——
+    #    因为 ui_bridges.json 记录的是 C++ 桥 bind 成功的实际 boundPort（config ui.port=0 动态分配时唯一可靠来源，
+    #    config 固定端口与桥自报不一致时以存活进程的桥自报为准）；
+    # 3) 再回落 config 中非 0 的 params.ui.port；仍为 0/空则明确报错（绝不回落 8721 防改错品种）。
+    port = args.port if (args.port and args.port > 0) else None
+    if not port and cfg_sid:
+        reg_port = lookup_registered_bridge_port(state_dir, cfg_sid)
+        if reg_port:
+            port = reg_port
+    if not port and cfg_port and cfg_port > 0:
+        port = cfg_port
     if not port:
         if args.label and cfg_sid:
-            print(f"ERROR: 策略 {cfg_sid} 未配置 params.ui.port，且未指定 --port（出于防改错品种安全考虑，不再默认回落 8721）", file=sys.stderr)
+            print(f"ERROR: 策略 {cfg_sid} 未配置 params.ui.port 且 ui_bridges.json 无存活注册端口，且未指定 --port"
+                  f"（出于防改错品种安全考虑，不再默认回落 8721；已查 stateDir={state_dir}）", file=sys.stderr)
         else:
             print("ERROR: specify --label (MA/EC/sid) or --port", file=sys.stderr)
         return 1
@@ -425,10 +507,10 @@ def main() -> int:
         return 1
 
     token = (args.token if args.token is not None else
-             (os.environ.get("WTFUTU_BRIDGE_TOKEN") or os.environ.get("WTFUTU_UI_TOKEN") or
-              cfg_tok or env_map.get("WTFUTU_BRIDGE_TOKEN") or env_map.get("WTFUTU_UI_TOKEN") or ""))
+             (cfg_tok or os.environ.get("WTFUTU_BRIDGE_TOKEN") or os.environ.get("WTFUTU_UI_TOKEN") or
+              env_map.get("WTFUTU_BRIDGE_TOKEN") or env_map.get("WTFUTU_UI_TOKEN") or ""))
     ctrl_tok = (args.control_token if args.control_token is not None else
-                (os.environ.get("WTFUTU_CONTROL_TOKEN") or cfg_ctrl or env_map.get("WTFUTU_CONTROL_TOKEN") or ""))
+                (cfg_ctrl or os.environ.get("WTFUTU_CONTROL_TOKEN") or env_map.get("WTFUTU_CONTROL_TOKEN") or ""))
 
     sess = BridgeSession(host, port, token, ctrl_tok, timeout=args.timeout)
     try:
@@ -437,8 +519,24 @@ def main() -> int:
         print(f"ERROR: bridge connect/auth failed: {exc}", file=sys.stderr)
         return 3
 
-    # 桥身份铁律：按 config 解析到目标 sid 时，桥自报的 hello.sid 必须与之完全一致，防端口填错改错品种
+    # 桥身份铁律：按 config 解析到目标 sid 时，桥自报的 hello.sid 必须与之完全一致，防端口填错改错品种；
+    # 只传 --port 未传 --label 时，也从 hello.sid（缺失时 get_param_state 的 sid）确认实际连接的 sid 并用于 history 定位。
     bridge_hello_sid = str((sess.hello or {}).get("sid") or "")
+    actual_sid = bridge_hello_sid
+    if not cfg_sid:
+        try:
+            ps_probe = sess.get_param_state()
+            ps_sid = str(ps_probe.get("sid") or "")
+            if bridge_hello_sid and ps_sid and bridge_hello_sid != ps_sid:
+                print(f"ERROR: sid mismatch — 桥 hello.sid='{bridge_hello_sid}' 与 param_state.sid='{ps_sid}' 不一致，已中止。", file=sys.stderr)
+                sess.close()
+                return 3
+            actual_sid = ps_sid or bridge_hello_sid
+        except Exception as exc:
+            print(f"ERROR: --port {port} 已连接但无法核对桥实际 sid（get_param_state 失败）: {exc}，为防改错品种已中止。", file=sys.stderr)
+            sess.close()
+            return 3
+        print(f"[INFO] --port {port} 直连未指定 --label，核对到桥实际 sid='{actual_sid}'", file=sys.stderr)
     if cfg_sid and bridge_hello_sid and bridge_hello_sid != cfg_sid:
         print(f"ERROR: sid mismatch — 端口 {port} 上的桥属于 sid='{bridge_hello_sid}'，但你指定的目标策略是 sid='{cfg_sid}'。"
               f"已中止，未发送任何读写命令（请检查 config.yaml 中该策略的 params.ui.port 是否填错）。", file=sys.stderr)
@@ -525,14 +623,15 @@ def main() -> int:
 
         elif cname == "rollback":
             ps = sess.get_param_state()
-            sid = ps.get("sid") or cfg_sid
-            state_dir = args.state_dir or os.path.join(
-                os.path.dirname(os.path.abspath(args.config)), "generated", "param_store")
+            sid = str(ps.get("sid") or cfg_sid or actual_sid or "")
+            if cfg_sid and ps.get("sid") and str(ps.get("sid")) != cfg_sid:
+                print(f"ERROR: sid mismatch — param_state sid={ps.get('sid')} != 期望 {cfg_sid}", file=sys.stderr)
+                return 3
             path = os.path.join(state_dir, str(sid), "history", f"v_{args.target_version}.json")
             try:
                 snap = load_yaml_file(path)
             except Exception as exc:
-                print(f"ERROR: cannot read history snapshot {path}: {exc}", file=sys.stderr)
+                print(f"ERROR: cannot read history snapshot {path} (stateDir={state_dir}): {exc}", file=sys.stderr)
                 return 1
             if not isinstance(snap, dict):
                 print(f"ERROR: bad history snapshot content in {path}", file=sys.stderr)
@@ -540,12 +639,17 @@ def main() -> int:
             if snap.get("sid") and str(snap.get("sid")) != str(sid):
                 print(f"ERROR: history file sid {snap.get('sid')} != current strategy sid {sid}", file=sys.stderr)
                 return 1
+            # ref_version 传当前版本（刚读到的 ps.version，CAS 防并发改参冲突）；目标历史版本放 history_version，
+            # 绝不放进 ref_version/target_version（C++ parseHotLiveCommandJson 会把二者都映射到 CAS ref_version）
             cmd = {"cmd": "restore_state",
                    "fixed": snap.get("fixed") or {},
                    "per_contract": snap.get("per_contract") or {},
-                   "ref_version": args.target_version,
+                   "history_version": args.target_version,
                    "dry_run": dry_run, "reason": reason or f"rollback to v{args.target_version}",
                    "actor": actor, "source": "rollback"}
+            cas_v = ps.get("version")
+            if isinstance(cas_v, int) and cas_v > 0:
+                cmd["ref_version"] = cas_v
 
         elif cname == "preset":
             if not _SAFE_PRESET_RE.match(args.name):

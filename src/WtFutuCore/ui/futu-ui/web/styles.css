@@ -69,6 +69,7 @@ html, body {
 }
 .alert-bar.red { background: rgba(239,68,68,.14); color: #fecaca; border-color: rgba(239,68,68,.45); }
 .alert-bar.amber { background: rgba(245,158,11,.13); color: #fde68a; border-color: rgba(245,158,11,.4); }
+.wd-row-danger td { background: rgba(239,68,68,.10); border-top-color: rgba(239,68,68,.35); }
 
 .container { padding: 14px 18px 30px; max-width: 1920px; margin: 0 auto; }
 

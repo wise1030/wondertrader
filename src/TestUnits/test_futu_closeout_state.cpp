@@ -59,18 +59,18 @@ TEST(FutuCloseoutState, TriggerChainAndTimestamps)
 	rm.markCloseoutTriggered(1000);
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::TRIGGERED);
 	EXPECT_TRUE(rm.isCloseoutTriggered());           // 非 IDLE 即视为"清算进行中"
-	EXPECT_EQ(rm.getCloseoutSubInfo().trigger_time, 1000u);
+	EXPECT_GT(rm.getCloseoutSubInfo().trigger_time, 0u); // CORE-11c: trigger_time 内部 steadyNowMs 域 (忽略外部 ts)
 	// 触发时 pauseQuoting() ⇒ P1-6 原因位图必须同步出现 QUOTING_PAUSED (跨阶段一致性)
 	EXPECT_TRUE(hr.has(HR_QUOTING_PAUSED));
 
 	rm.markCloseoutDraining(2000);
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::DRAINING);
-	EXPECT_EQ(rm.getCloseoutSubInfo().flatten_start, 2000u);
+	EXPECT_GE(rm.getCloseoutSubInfo().flatten_start, rm.getCloseoutSubInfo().trigger_time); // steady 单调不减
 
 	rm.markCloseoutCompleted(3000);
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::COMPLETED);
 	EXPECT_TRUE(rm.isCloseoutCompleted());
-	EXPECT_EQ(rm.getCloseoutSubInfo().complete_time, 3000u);
+	EXPECT_GE(rm.getCloseoutSubInfo().complete_time, rm.getCloseoutSubInfo().flatten_start); // steady 单调不减
 
 	hr.clearAll();
 }
@@ -100,16 +100,20 @@ TEST(FutuCloseoutState, FailedRetriesAreBoundedAndTimed)
 	FutuRiskMonitor rm;
 	HaltReasons hr;
 	rm.setHaltReasons(&hr);
+	uint64_t fake_steady = 100000; // CORE-11c: checkCloseoutRetry 内部只读单调时钟, 注入可控时钟替代外部 ts 参数
+	rm.setMonotonicClockForTest([&]() { return fake_steady; });
 	driveTo(rm, CloseoutSub::FAILED, 100);
 	ASSERT_EQ(rm.getCloseoutSub(), CloseoutSub::FAILED);
 	const auto info = rm.getCloseoutSubInfo();
 	ASSERT_GT(info.retry_interval_ms, 0u);
 
-	// 未到重试间隔 ⇒ 拒绝
+	// 未到重试间隔 ⇒ 拒绝 (同步推进注入的 fake_steady 到间隔前 1ms, 确保真实测试时间边界而非停在 fail_time)
+	fake_steady = info.fail_time + info.retry_interval_ms - 1;
 	EXPECT_FALSE(rm.checkCloseoutRetry(info.fail_time + info.retry_interval_ms - 1));
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::FAILED);
 
 	// 到点 ⇒ 进入 RETRYING
+	fake_steady = info.fail_time + info.retry_interval_ms;
 	EXPECT_TRUE(rm.checkCloseoutRetry(info.fail_time + info.retry_interval_ms));
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::RETRYING);
 
@@ -117,6 +121,8 @@ TEST(FutuCloseoutState, FailedRetriesAreBoundedAndTimed)
 	FutuRiskMonitor rm2;
 	HaltReasons hr2;
 	rm2.setHaltReasons(&hr2);
+	uint64_t fake_steady2 = 500000;
+	rm2.setMonotonicClockForTest([&]() { return fake_steady2; });
 	for (uint32_t i = 0; i < 5; ++i)
 	{
 		rm2.transitionCloseoutSub(CloseoutSub::TRIGGERED, 1 + i * 100000);
@@ -125,7 +131,9 @@ TEST(FutuCloseoutState, FailedRetriesAreBoundedAndTimed)
 		rm2.transitionCloseoutSub(CloseoutSub::RETRYING, 4 + i * 100000);
 	}
 	EXPECT_GE(rm2.getCloseoutSubInfo().retry_count, rm2.getCloseoutSubInfo().max_retries);
-	EXPECT_FALSE(rm2.checkCloseoutRetry(1'000'000'000ull));
+	// 将内部时钟推进到 retry_interval 之后: 仍拒绝重试才证明是预算耗尽闩锁拦截而非仅时间未到
+	fake_steady2 = rm2.getCloseoutSubInfo().fail_time + rm2.getCloseoutSubInfo().retry_interval_ms + 500;
+	EXPECT_FALSE(rm2.checkCloseoutRetry(fake_steady2));
 
 	hr.clearAll();
 }
@@ -213,10 +221,13 @@ TEST(FutuCloseoutState, MaxRetryExhaustionLatchesFailedFinalOnce)
 	ASSERT_EQ(rm.getCloseoutSub(), CloseoutSub::IDLE);
 	ASSERT_EQ(rm.getCloseoutSubInfo().retry_count, 0u);
 
+	uint64_t fake_steady = 50'000'000; // CORE-11c: 单调时钟注入验证退避间隔
+	rm.setMonotonicClockForTest([&]() { return fake_steady; });
 	driveTo(rm, CloseoutSub::FAILED, 2'000'000'000ull);
 	ASSERT_EQ(rm.getCloseoutSub(), CloseoutSub::FAILED);
 	const auto info = rm.getCloseoutSubInfo();
-	EXPECT_TRUE(rm.checkCloseoutRetry(info.fail_time + info.retry_interval_ms))
+	fake_steady = info.fail_time + info.retry_interval_ms;
+	EXPECT_TRUE(rm.checkCloseoutRetry(0)) // 外部时间戳参数被忽略 (传 0 亦只按内部单调时钟判)
 		<< "resetCloseout 后闩锁必须清除, 新周期首个重试应放行";
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::RETRYING);
 

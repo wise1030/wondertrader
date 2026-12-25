@@ -5,6 +5,7 @@
 #include "AsyncArbitrageExecutor.h"
 #include "SpreadArbitrageManager.h"
 #include "../../WTSTools/WTSLogger.h"
+#include "../../Share/fmtlib.h"
 #include "SpinLockGuard.h"
 
 #include <chrono>
@@ -32,7 +33,7 @@ namespace futu
 
 AsyncArbitrageExecutor::AsyncArbitrageExecutor()
     : _arb_manager(nullptr), _stp(nullptr), _tick_queue(std::make_unique<TickQueue>()),
-      _order_queue(std::make_unique<OrderQueue>()), _running(false), _stop_requested(false), _tick_available(false),
+      _order_queue(std::make_unique<OrderQueue>()), _running(false), _stop_requested(false), _tick_available(false), _waiting(false),
       _tick_count(0), _last_signal_time(0), _next_request_id(1), _signals_generated(0), _orders_executed(0)
 {}
 
@@ -116,9 +117,12 @@ bool AsyncArbitrageExecutor::pushTick(const std::string& code, double price, uin
         // 增加tick计数
         _tick_count.fetch_add(1, std::memory_order_relaxed);
 
-        // 唤醒套利线程 (busy polling 将检测到此标志; 事件驱动模式靠 notify)
+        // 唤醒套利线程 (busy polling 将检测到此标志; 事件驱动模式按需 notify 减少跨核 futex 抖动)
         _tick_available.store(true, std::memory_order_release);
-        _wait_cv.notify_one(); // F-core P0-A
+        // §4.4: 仅消费者已进入等待或队列深度超小批量阈值时 notify_one;
+        // 未 notify 时消费者 ≤5ms wait_for 兜底 + wait_for 前置谓词复查 _tick_available, 绝不丢唤醒。
+        if (_waiting.load(std::memory_order_acquire) || _tick_queue->size() > 32)
+            _wait_cv.notify_one();
     }
 
     return success;
@@ -279,6 +283,10 @@ void AsyncArbitrageExecutor::arbThreadFunc()
                     if (remain > 0 && remain < wait_us)
                         wait_us = remain;
                 }
+                // ≤5ms 兜底超时: 即使 pushTick 在 _waiting 翻转窗口未发 notify, 最迟 5ms 后醒来查队列
+                if (wait_us > 5000)
+                    wait_us = 5000;
+                _waiting.store(true, std::memory_order_release);
                 _wait_cv.wait_for(
                     lk,
                     std::chrono::microseconds(wait_us),
@@ -286,6 +294,9 @@ void AsyncArbitrageExecutor::arbThreadFunc()
                         return _tick_available.load(std::memory_order_acquire) ||
                                _stop_requested.load(std::memory_order_acquire);
                     });
+                _waiting.store(false, std::memory_order_release);
+            } else {
+                _waiting.store(false, std::memory_order_release);
             }
         }
 
@@ -365,8 +376,13 @@ void AsyncArbitrageExecutor::processTick(const ArbTickData& tick)
 
 void AsyncArbitrageExecutor::processSignals(uint64_t current_time)
 {
-    if (!_arb_manager || !_config.enabled.load(std::memory_order_relaxed))
+    if (!_arb_manager)
         return;
+    if (!_config.enabled.load(std::memory_order_relaxed)) {
+        // CORE-12c: executor 被 halt 禁用新单时, 组合 PnL 止损与回撤监控仍继续跑
+        _arb_manager->updateRiskMonitoringOnly();
+        return;
+    }
 
     // Generate signals
     auto signals = _arb_manager->generateSignals(current_time);
@@ -663,16 +679,32 @@ void AsyncArbitrageExecutor::executeSignal(const SpreadSignal& signal)
         }
     }
 
-    WTSLogger::debug("AsyncArb signal: pair={}, leg1={} {}@{} ({}), leg2={} {}@{} ({})",
-                    signal.pair_id,
-                    leg1_is_buy ? "BUY" : "SELL",
-                    signal.leg1_code,
-                    leg1_qty,
-                    leg1_price,
-                    leg2_is_buy ? "BUY" : "SELL",
-                    signal.leg2_code,
-                    leg2_qty,
-                    leg2_price);
+    WTSLogger::debug("{}", formatAsyncArbSignalLog(signal.pair_id,
+                                                   leg1_is_buy, signal.leg1_code, leg1_qty, leg1_price,
+                                                   leg2_is_buy, signal.leg2_code, leg2_qty, leg2_price));
+}
+
+std::string AsyncArbitrageExecutor::formatAsyncArbSignalLog(const std::string& pair_id,
+                                                             bool leg1_is_buy, const std::string& leg1_code,
+                                                             double leg1_qty, double leg1_price,
+                                                             bool leg2_is_buy, const std::string& leg2_code,
+                                                             double leg2_qty, double leg2_price)
+{
+    // 9 标签占位 ↔ 9 实参严格同序: side/code 分离, qty/price 各自对位
+    return fmt::format("AsyncArb signal: pair={} side1={} leg1={} qty1={} price1={} side2={} leg2={} qty2={} price2={}",
+                       pair_id,
+                       leg1_is_buy ? "BUY" : "SELL", leg1_code, leg1_qty, leg1_price,
+                       leg2_is_buy ? "BUY" : "SELL", leg2_code, leg2_qty, leg2_price);
+}
+
+std::string AsyncArbitrageExecutor::formatOrphanLegLog(const char* tag, const OrphanLeg& leg,
+                                                       int64_t age_ms, uint64_t limit_ms)
+{
+    // 10 标签占位 ↔ 10 实参严格同序: 显式 hedge_leg2 输出真实对冲合约 leg2_code (旧版被 fmt 丢弃)
+    return fmt::format("OrphanLeg {}: pair={} side={} leg1={} qty={} price={} age_ms={} limit_ms={} ratio={} hedge_leg2={}",
+                       tag ? tag : "?", leg.pair_id,
+                       leg.leg1_is_buy ? "BUY" : "SELL", leg.leg1_code, leg.leg1_qty, leg.leg1_price,
+                       age_ms, limit_ms, leg.delta_ratio, leg.leg2_code);
 }
 
 //==============================================================================
@@ -767,47 +799,19 @@ size_t AsyncArbitrageExecutor::processOrphanLegs(OrphanHedgeCallback callback,
 
         if (age_ms >= static_cast<int64_t>(effective_force)) {
             // Level 3: 超过force_ms → 强制市价对冲（最紧急）
-            WTSLogger::error("OrphanLeg URGENT: pair={}, leg1={}{}@{}, "
-                             "age={}ms > force={}ms (delta_ratio={:.2f}) → force market hedge on {}",
-                             leg.pair_id,
-                             leg.leg1_is_buy ? "BUY" : "SELL",
-                             leg.leg1_code,
-                             leg.leg1_qty,
-                             leg.leg1_price,
-                             age_ms,
-                             effective_force,
-                             leg.delta_ratio,
-                             leg.leg2_code);
+            WTSLogger::error("{}", formatOrphanLegLog("URGENT", leg, age_ms, effective_force));
 
             if (tryHedge(leg, /*urgent=*/true))
                 ++processed;
         } else if (age_ms >= static_cast<int64_t>(effective_timeout)) {
             // Level 2: 超过timeout_ms → 对手价对冲（积极减仓）
-            WTSLogger::warn("OrphanLeg HEDGE: pair={}, leg1={}{}@{}, "
-                            "age={}ms > timeout={}ms (delta_ratio={:.2f}) → aggressive hedge on {}",
-                            leg.pair_id,
-                            leg.leg1_is_buy ? "BUY" : "SELL",
-                            leg.leg1_code,
-                            leg.leg1_qty,
-                            leg.leg1_price,
-                            age_ms,
-                            effective_timeout,
-                            leg.delta_ratio,
-                            leg.leg2_code);
+            WTSLogger::warn("{}", formatOrphanLegLog("HEDGE", leg, age_ms, effective_timeout));
 
             if (tryHedge(leg, /*urgent=*/false))
                 ++processed;
         } else {
             // Level 1: 未超时 → 保留等待（给leg2重试机会）
-            WTSLogger::debug("OrphanLeg DEFERRED: pair={}, leg1={}{}@{}, "
-                             "age={}ms < timeout_ms={}ms, waiting",
-                             leg.pair_id,
-                             leg.leg1_is_buy ? "BUY" : "SELL",
-                             leg.leg1_code,
-                             leg.leg1_qty,
-                             leg.leg1_price,
-                             age_ms,
-                             timeout_ms);
+            WTSLogger::debug("{}", formatOrphanLegLog("DEFERRED", leg, age_ms, effective_timeout));
             still_deferred.push_back(std::move(leg));
         }
     }

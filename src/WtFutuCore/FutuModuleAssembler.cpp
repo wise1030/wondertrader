@@ -40,6 +40,11 @@
 #include "../Share/CodeHelper.hpp"
 #include "../Share/TimeUtils.hpp"
 #include "../Includes/WTSContractInfo.hpp"
+#include "../WTSUtils/WTSCfgLoader.h"
+#include "FutuTime.h"
+#include "FutuConfig.h"
+#include "FutuConfigLoader.h"
+#include <cmath>
 
 namespace
 {
@@ -62,6 +67,13 @@ namespace futu
 
 void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
 {
+    if (s._shutting_down.load(std::memory_order_acquire)) {
+        s._startup_aborted.store(true, std::memory_order_release);
+        return;
+    }
+    bool ok = true;
+    std::string fail_reason;
+
     // 引用别名: 绑定策略成员, 保持原 initBusinessModules 函数体不变
     auto& _config = s._config;
     auto& _coordinator = s._coordinator;
@@ -105,6 +117,24 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     {
         CoordinatorConfig coord_cfg = _coordinator->getConfig();
         const size_t mapped = FutuConfigMap::applyStrategyOverrides(coord_cfg, _config);
+        // B4-05: coldStartConfidence 不走 applyStrategyOverrides 13 字段计数契约 (test_futu_config_map 断言 13),
+        // 直接从 coordinator.yaml raw variant 读取 (根级 coldStartConfidence > cold_start_confidence > pipeline.coldStartConfidence)。
+        double cold_start_conf = 0.1;
+        if (wtp::WTSVariant* raw0 = coord_cfg._raw_variant) {
+            if (raw0->has("coldStartConfidence")) {
+                cold_start_conf = FutuConfig::readDouble(raw0, "coldStartConfidence", 0.1);
+            } else if (raw0->has("cold_start_confidence")) {
+                cold_start_conf = FutuConfig::readDouble(raw0, "cold_start_confidence", 0.1);
+            } else if (wtp::WTSVariant* pipe0 = raw0->get("pipeline")) {
+                if (pipe0->has("coldStartConfidence"))
+                    cold_start_conf = FutuConfig::readDouble(pipe0, "coldStartConfidence", 0.1);
+            }
+        }
+        if (!std::isfinite(cold_start_conf) || cold_start_conf <= 0.0 || cold_start_conf >= 1.0) {
+            WTSLogger::warn("FutuModuleAssembler: coldStartConfidence={} out of (0,1), fallback to 0.1", cold_start_conf);
+            cold_start_conf = 0.1;
+        }
+        coord_cfg.cold_start_confidence = cold_start_conf;
         _coordinator->setConfig(coord_cfg);
         if (mapped != 13)
             WTSLogger::warn("FutuConfigMap: {} strategy-override field(s) mapped (expected 13) -- "
@@ -122,7 +152,7 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     // V10-R9: 实盘注入 live 墙钟 —— 会话门 (isOrderSubmissionAllowed) 用本地墙钟,
     // 休市期 ctx tick 时间冻结会把整个休市窗口判为可交易; 回测保持 tick 钟复现。
     if (!s._is_backtest)
-        _coordinator->setLiveWallclock([] { return TimeUtils::getCurMin() / 100; });
+        _coordinator->setLiveWallclock([] { return futu::wallHhmmNow(); }); // localtime_r HHMM, 消除 localtime /etc/localtime stat
 
     // 从 Coordinator 获取模块开关（来自 coordinator.yaml）
     const auto& coord_cfg = _coordinator->getConfig();
@@ -133,29 +163,21 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
 
     //==========================================================================
     // 模块开关统一解析 (单一权威来源):
-    //   coordinator.yaml 根级是以下 7 个开关的唯一位置, 不再 fallback 到
+    //   coordinator.yaml 根级是以下开关的唯一位置, 不再 fallback 到
     //   modules 节点或 config.yaml — 避免多源错配.
-    //     useMarketMaking / useSpreadArbitrage / useAsyncArbThread
-    //     usePerformanceMonitor / usePerformanceAnalyzer
-    //     use_signal_aggregator / useHedging
-  //   2 个模块级开关(toxicityDetector/spreadOptimizer; adaptiveParam 已于 V8-R3 整体删除) 只读
-    //   modules.<name>.enabled, 由 StrategyCoordinator::loadConfigFromVariant 解析.
-    //   下方 coordBool 找不到键时使用编译期默认(见 Modules 构造函数).
+    //     useMarketMaking / useSpreadArbitrage: 直接采用 StrategyCoordinator::loadConfigFromVariant
+    //       经 FutuConfig::readBool 读入的最终 coord_cfg (消除 coordinator 与 assembler 双源分裂 B-11/C3-01b).
+    //     useAsyncArbThread / usePerformanceMonitor / usePerformanceAnalyzer: coordBool 统一走
+    //       FutuConfig::readBool (支持 1/on/yes/true, 内部已 ConfigAudit::noteRead, 外层不重复记账).
+  //   模块级开关(toxicityDetector/spreadOptimizer) 读 modules.<name>.enabled, 由 loadConfigFromVariant 解析.
     //==========================================================================
     {
         wtp::WTSVariant* raw = coord_cfg._raw_variant;
         auto coordBool = [&](const char* key, bool compile_time_default) -> bool {
-            if (raw) {
-                // F-core P1-4(2026-09-19): 模块开关经此处读取 → 记账 (否则审计误报 unknown)
-                ConfigAudit::instance().noteRead(raw, key);
-                wtp::WTSVariant* node = raw->get(key);
-                if (node)
-                    return node->asBoolean();
-            }
-            return compile_time_default;
+            return FutuConfig::readBool(raw, key, compile_time_default);
         };
-        _config.modules.use_market_making = coordBool("useMarketMaking", true);
-        _config.modules.use_spread_arbitrage = coordBool("useSpreadArbitrage", false);
+        _config.modules.use_market_making = coord_cfg.use_market_making;
+        _config.modules.use_spread_arbitrage = coord_cfg.use_spread_arbitrage;
         _config.modules.use_async_arb_thread = coordBool("useAsyncArbThread", true);
         _config.modules.use_performance_monitor = coordBool("usePerformanceMonitor", false);
         _config.modules.use_performance_analyzer = coordBool("usePerformanceAnalyzer", false);
@@ -168,6 +190,25 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
                 stp_cfg = StpConfig::fromVariant(stp_v);
             _config.modules.use_self_trade_prevention = stp_cfg.enabled;
             // 批次E: stp_min_price_gap 死链删除 (checkSelfTrade 只读 stp_enabled)
+        }
+    }
+
+    // B4-03: use_signal_aggregator=false / useSignalAggregator=false 是危险假开关 (legacy 信号架构已删除,
+    // false 会暗关 MARKET/TOXICITY 风控相位检查) —— 拒绝加载 fail-closed, 走统一 fail-closed 尾部并回写 _startup_aborted。
+    {
+        bool use_sig_agg = coord_cfg.use_signal_aggregator;
+        wtp::WTSVariant* raw_sw = coord_cfg._raw_variant;
+        if (raw_sw) {
+            if (raw_sw->has("use_signal_aggregator"))
+                use_sig_agg = use_sig_agg && FutuConfig::readBool(raw_sw, "use_signal_aggregator", true);
+            if (raw_sw->has("useSignalAggregator"))
+                use_sig_agg = use_sig_agg && FutuConfig::readBool(raw_sw, "useSignalAggregator", true);
+        }
+        if (!use_sig_agg) {
+            WTSLogger::fatal("FutuModuleAssembler: use_signal_aggregator/useSignalAggregator=false is FORBIDDEN "
+                             "(B4-03 legacy signal path removed; false disables MARKET/TOXICITY phase checks) -> fail-closed");
+            ok = false;
+            fail_reason = "use_signal_aggregator=false";
         }
     }
 
@@ -198,7 +239,8 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
 
     // 添加合约到 Portfolio（包含单合约限制）
     for (const auto& ci : _contract_infos) {
-        double max_pos = (ci.max_position > 0) ? ci.max_position : 0;
+        // §4.5-3: maxPosition 未配置/-1 绝不传 0 (portfolio max_position=0 会使硬顶与 side_pause 查询一并被跳过)
+        double max_pos = (ci.max_position > 0) ? ci.max_position : 50.0;
         double contract_max_del = (ci.max_delta > 0) ? ci.max_delta : 0;
         _portfolio->addContract(
             ci.code, ci.multiplier, ci.tick_size, 1.0, max_pos, contract_max_del, ci.target_position);
@@ -378,6 +420,36 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     //------------------------------------------------------------
     _order_router = std::make_unique<OrderRouter>();
     _order_router->setOrderTracker(_order_tracker.get());
+    // B4-08 CANCEL_MM_FIRST hook (3参: ctx, code, isBidSide; isBidSide=true 撤买方 MM 单):
+    // 只按值捕获成员 map 指针与停机标志指针 (非栈引用), 析构函数体内提前清空 hook, 绝无悬垂捕获。
+    {
+        auto* quoters_ptr = &_quoters;
+        auto* sd_ptr = &s._shutting_down;
+        _order_router->setMmCancelRequestHook(
+            [quoters_ptr, sd_ptr](wtp::IUftStraCtx* c, const std::string& code, bool isBidSide) {
+                if (!c || !quoters_ptr || (sd_ptr && sd_ptr->load(std::memory_order_acquire)))
+                    return;
+                auto it = quoters_ptr->find(code);
+                if (it != quoters_ptr->end() && it->second) {
+                    it->second->cancelSide(c, isBidSide);
+                    return;
+                }
+                for (auto& kv : *quoters_ptr) {
+                    if (kv.second && kv.second->config().code == code) {
+                        kv.second->cancelSide(c, isBidSide);
+                        return;
+                    }
+                }
+                const size_t p1 = code.find('.');
+                const size_t p2 = code.rfind('.');
+                if (p1 != std::string::npos && p2 != p1) {
+                    const std::string two = code.substr(0, p1 + 1) + code.substr(p2 + 1);
+                    auto it2 = quoters_ptr->find(two);
+                    if (it2 != quoters_ptr->end() && it2->second)
+                        it2->second->cancelSide(c, isBidSide);
+                }
+            });
+    }
 
     // 设置限速：套利/对冲 N 单每秒，平仓不限速（§20.9 批 3: 硬编码→配置键 orderRouter.*，
     //   默认 30/30/0/1000 = 批前行为; 历史注释"对冲10单/秒"系笔误，代码自始 30 —— 2026-11-12 裁决以代码为准）
@@ -411,7 +483,15 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         exec_cfg.sweep_threshold_ms = _config.closeout.sweep_threshold_ms;
         exec_cfg.sweep_ticks = _config.closeout.sweep_ticks;
         exec_cfg.use_fak = _config.closeout.use_fak;
-        exec_cfg.close_only = _config.closeout.close_only; // V10-R7e/P1-2e
+        exec_cfg.close_only = _config.closeout.close_only; // V10-R7e/P1-2e (仅 hedge_delta_only 路径使用)
+        // 可选执行参数: hedgeDeltaOnly 默认必须 false (逐合约真平, 不默认只对冲 delta)
+        exec_cfg.hedge_delta_only = _config.closeout.hedge_delta_only;
+        exec_cfg.max_batch_size = _config.closeout.max_batch_size > 0 ? _config.closeout.max_batch_size : 20;
+        exec_cfg.settle_quiesce_ms = _config.closeout.settle_quiesce_ms;
+        exec_cfg.max_slip_ticks = (std::isfinite(_config.closeout.max_slip_ticks) && _config.closeout.max_slip_ticks > 0.0)
+                                      ? _config.closeout.max_slip_ticks : 20.0;
+        exec_cfg.inflight_timeout_ms = _config.closeout.inflight_timeout_ms > 0 ? _config.closeout.inflight_timeout_ms : 5000;
+        exec_cfg.retry_backoff_ms = _config.closeout.retry_backoff_ms;
         _closeout_executor->setConfig(exec_cfg);
     }
     WTSLogger::info("CloseoutExecutor: initialized (drain={}ms, sweep_ticks={}, fak={})",
@@ -433,6 +513,8 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     // 6. FutuRiskMonitor（风险监控）
     //------------------------------------------------------------
     _risk_monitor = std::make_unique<FutuRiskMonitor>();
+    // P0-BT: 回测频控滑窗用回放时钟 (_current_time), 实盘用单调 steadyNowMs (防止 replay 高速跑完导致真实滑窗永不 prune)
+    _risk_monitor->setRateWindowReplayClock(s._is_backtest);
 
     // 频率/速率/仓位/delta 阈值: 单一来源, 直接整体拷贝 (消除逐字段手工搬运)
     RateLimits rate_limits = _config.risk.rate_limits;
@@ -458,6 +540,24 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     // §20.9 批 1: 注入本策略 halt 原因位图 (owner = 策略壳 _trading_state;
     //   替代原进程级 static, 修复双策略共享污染 11-06 根因)
     _risk_monitor->setHaltReasons(&s._trading_state.haltReasons());
+
+    // CORE-09: 告警桥 sink 接线 -> FutuUiBridge 推送 risk_alert (type 固定 "risk_alert", code=alertType, text 带 sid 前缀)
+    {
+        UftFutuMmStrategy* sp = &s;
+        _risk_monitor->setAlertBridgeSink([sp](const std::string& alertType, const std::string& detail) {
+            if (sp->_shutting_down.load(std::memory_order_acquire))
+                return;
+            sp->pushRiskAlertToBridge(alertType, detail);
+        });
+        // CORE-12c/12d: 恢复额外门 —— arb 组合止损告警仍越限 (>0.8*portfolioStopLoss) 时拒绝任何恢复;
+        // 其它 halt 若组合当前正处 arb 止损触发区间也保守不恢复 (触发源消除后才允许恢复)。
+        _risk_monitor->setRecoveryExtraGate([sp](const FutuPortfolio*) -> bool {
+            if (sp->_shutting_down.load(std::memory_order_acquire) ||
+                sp->_startup_aborted.load(std::memory_order_acquire))
+                return false;
+            return !sp->_spread_arb_manager || !sp->_spread_arb_manager->hasActivePortfolioStopLossAlert();
+        });
+    }
 
     WTSLogger::info("FutuRiskMonitor: maxOrdersPerSec={}, maxCancelsPerSec={}, cooldownMs={}, recoveryThreshold={}, "
                     "maxDeltaChangePerSec={}",
@@ -510,35 +610,36 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
                 sig_cfg = SignalAggregatorConfig::fromVariant(sig_v);
         }
 
-        // model.type 校验失败 -> 跳过 SignalAggregator 初始化
+        // C3-06: model.type 校验失败设 ok=false 并走统一 fail-closed 尾部 (不再裸 return 跳过 wireDeps 却继续跑完 on_init)
         if (!sig_cfg.valid) {
-            WTSLogger::error("SignalAggregator: config invalid (unsupported model type), skipping initialization");
-            return;
-        }
+            WTSLogger::fatal("SignalAggregator: config invalid (unsupported model.type) -> ok=false, routing to "
+                             "unified fail-closed tail (_startup_aborted)");
+            ok = false;
+            if (fail_reason.empty())
+                fail_reason = "signalAggregator.model.type unsupported";
+        } else {
+            for (const auto& ci : _contract_infos) {
+                auto aggregator = std::make_unique<SignalAggregator>(sig_cfg);
 
-        for (const auto& ci : _contract_infos) {
-            auto aggregator = std::make_unique<SignalAggregator>(sig_cfg);
-
-            // Configure LeadLag: anchor contract is the lead for all non-anchor contracts
-            if (sig_cfg.use_lead_lag && !_config.anchor_code.empty()) {
-                if (ci.code != _config.anchor_code) {
-                    // Non-anchor contract: anchor is its lead
-                    aggregator->addLeadContract(_config.anchor_code, 1.0);
+                // Configure LeadLag: anchor contract is the lead for all non-anchor contracts
+                if (sig_cfg.use_lead_lag && !_config.anchor_code.empty()) {
+                    if (ci.code != _config.anchor_code) {
+                        aggregator->addLeadContract(_config.anchor_code, 1.0);
+                    }
                 }
-                // Anchor contract itself doesn't need a lead (it IS the lead)
+
+                _signal_aggregators[ci.code] = std::move(aggregator);
             }
 
-            _signal_aggregators[ci.code] = std::move(aggregator);
+            WTSLogger::info("SignalAggregator: {} aggregators initialized "
+                            "(ofi={:.2f}, trade={:.2f}, book={:.2f}, mom={:.2f}, lead_lag={:.2f})",
+                            _signal_aggregators.size(),
+                            sig_cfg.ofi_weight,
+                            sig_cfg.trade_weight,
+                            sig_cfg.book_imbalance_weight,
+                            sig_cfg.momentum_weight,
+                            sig_cfg.lead_lag_weight);
         }
-
-        WTSLogger::info("SignalAggregator: {} aggregators initialized "
-                        "(ofi={:.2f}, trade={:.2f}, book={:.2f}, mom={:.2f}, lead_lag={:.2f})",
-                        _signal_aggregators.size(),
-                        sig_cfg.ofi_weight,
-                        sig_cfg.trade_weight,
-                        sig_cfg.book_imbalance_weight,
-                        sig_cfg.momentum_weight,
-                        sig_cfg.lead_lag_weight);
     } else if (_config.modules.use_market_making) {
         WTSLogger::info("SignalAggregator: skipped (use_signal_aggregator=false, using legacy architecture)");
     }
@@ -566,11 +667,17 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         _self_trade_calibrator = FutuComponentFactory::createSelfTradeCalibrator(coord_cfg);
     }
 
-    // 校准器 tick_size 从合约基础信息统一获取（不再单独在策略层配置）
+    // 校准器 tick_size 按每个合约注册 (T 交接 setContractTickSize per-code), anchor 另设全局默认回退;
+    // ci.code (两段 EXCH.CODE) 与 fullCodeToStdCode(ci.code) (三段 EXCH.pid.CODE) 同时注册同一 tick_size,
+    // 保证 recordFill / getFillRetreat 无论传哪种格式都查到同一 per-code tick_size。
     for (const auto& ci : _contract_infos) {
-        if (ci.code == _config.anchor_code) {
-            _self_trade_calibrator->setTickSize(ci.tick_size);
-            break;
+        if (ci.tick_size > 0 && std::isfinite(ci.tick_size)) {
+            _self_trade_calibrator->setContractTickSize(ci.code, ci.tick_size);
+            const std::string std3 = fullCodeToStdCode(ci.code);
+            if (std3 != ci.code)
+                _self_trade_calibrator->setContractTickSize(std3, ci.tick_size);
+            if (ci.code == _config.anchor_code)
+                _self_trade_calibrator->setTickSize(ci.tick_size);
         }
     }
 
@@ -603,6 +710,9 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     //------------------------------------------------------------
     if (_config.modules.use_performance_monitor) {
         _performance_monitor = FutuComponentFactory::createPerformanceMonitor(coord_cfg);
+        if (_performance_monitor)
+            _performance_monitor->setStrategyTag(s.id()); // [PERF] kpi 行尾带 sid=<tag> 区分 MA/EC
+
         // 接线到 Coordinator — 旧代码漏接, 协调器内 recordTickToQuote 因空指针永不执行
         deps.perf_monitor = _performance_monitor.get();
         TscClock::calibrate(); // P0: rdtsc→ns 系数一次性校准 (10ms)
@@ -617,6 +727,19 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         WTSLogger::info("PerformanceMonitor: disabled");
     }
 
+    // B4-07: Quoter/Router 内部实际发出的撤单请求成功时计入 RM 撤单请求滑窗 (不再依赖撤成回报误计)。
+    // 生命周期: RM 在策略成员声明序中先于 router/quoters 析构 (后声明者先析构), router/quoters 析构不触发 hook, 安全。
+    if (_risk_monitor) {
+        FutuRiskMonitor* rm_raw = _risk_monitor.get();
+        auto cancel_cnt_fn = [rm_raw]() { if (rm_raw) rm_raw->recordCancelRequest(); };
+        if (_order_router)
+            _order_router->setCancelRequestHook(cancel_cnt_fn);
+        for (auto& kv : _quoters) {
+            if (kv.second)
+                kv.second->setCancelRequestHook(cancel_cnt_fn);
+        }
+    }
+
     //------------------------------------------------------------
     // 14. SpreadArbitrageManager（跨期价差套利管理器）
     // 独立配置文件: 从 config 中读取 spread_arbitrage_config
@@ -627,26 +750,29 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         // 加载独立配置文件
         std::string arb_cfg_path =
             _config.spread_arbitrage_config.empty() ? "spread_arbitrage.yaml" : _config.spread_arbitrage_config;
-        if (_spread_arb_manager->loadConfig(arb_cfg_path)) {
-            WTSLogger::info("SpreadArbitrageManager: loaded config from {}", arb_cfg_path);
+
+        // B-1 / D1-02b: 解析前归一腿码 + 唯一 loadConfigVariant 解析主体 (不再 remove+手工重填+add 重建 pair)
+        const bool mgr_loaded = loadNormalizedArbConfig(*_spread_arb_manager, arb_cfg_path);
+
+        if (mgr_loaded) {
+            WTSLogger::info("SpreadArbitrageManager: loaded config from {} (legs normalized pre-parse)", arb_cfg_path);
         } else {
-            // 加载失败，使用默认配置（§20.9 批 3: 兜底仓位改取配置字段, 默认=历史硬编码 20.0）
+            // C3-06①: loadConfig 失败或腿码非法 -> 兜底 enabled=false (绝不文件损坏默认开套利!), 打 FATAL 日志
             SpreadArbitrageConfig arb_cfg;
-            arb_cfg.enabled = true;
-            arb_cfg.enhance_market_making = true;
+            arb_cfg.enabled = false;
+            arb_cfg.enhance_market_making = false;
             arb_cfg.max_total_position = arb_cfg.fallback_max_total_position;
             _spread_arb_manager->setConfig(arb_cfg);
 
-            WTSLogger::warn("SpreadArbitrageManager: using default config (file load failed from {})", arb_cfg_path);
+            WTSLogger::fatal("SpreadArbitrageManager: loadConfig FAILED from {} -> fallback arb_cfg.enabled=false "
+                             "(fail-closed, NEVER default-enable arbitrage on corrupt file)", arb_cfg_path);
         }
 
-        // Scheme B-3: inject Portfolio SSOT for portfolio-derived spread monitoring.
-        // Must be set before any generateSignal call. Portfolio outlives SpreadArbMgr.
         _spread_arb_manager->setPortfolio(_portfolio.get());
-        // §20.9 批 3: 超时值配置化 (默认 120000 = 批前行为)
         const uint32_t in_flight_timeout_ms = _spread_arb_manager->getConfig().in_flight_timeout_ms;
         _spread_arb_manager->setInFlightTimeoutMs(in_flight_timeout_ms);
-        WTSLogger::info("SpreadArbitrageManager: B-3 gate enabled (Portfolio SSOT, in_flight_timeout={}ms)", in_flight_timeout_ms);
+        WTSLogger::info("SpreadArbitrageManager: B-3 gate enabled (Portfolio SSOT, in_flight_timeout={}ms, mgr_enabled={})",
+                        in_flight_timeout_ms, _spread_arb_manager->isEnabled());
     } else {
         WTSLogger::info("SpreadArbitrageManager: disabled");
     }
@@ -700,6 +826,19 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
 
     // B7: trading_state must be set before wireDeps (was setTradingState call)
     // 19.33: 已上移至 deps 核心填充区 (orchestrator 切片提前消费)
+    // CORE-12c: ApplicationDeps::arb_emergency_handler 接线到策略命令队列 (投递到 _cb_mtx 域执行, 不在调用方线程裸写状态)
+    deps.arb_emergency_handler = [sp = &s](wtp::IUftStraCtx* /*c*/, const std::string& reason) {
+        if (sp->_shutting_down.load(std::memory_order_acquire))
+            return;
+        sp->postCommand(UftFutuMmStrategy::PendingCommand::Type::ArbEmergency, 0, 0.0,
+                        reason.empty() ? std::string("ApplicationDeps.arb_emergency_handler") : reason);
+    };
+    if (!deps.validate("FutuModuleAssembler")) {
+        ok = false;
+        if (fail_reason.empty())
+            fail_reason = "ApplicationDeps::validate returned false";
+    }
+
     if (_coordinator) {
         // V10-R8-a: 风暴护栏恢复挂钩 (须先于 wireDeps, RiskCoordinator::Deps 聚合初始化消费)
         _coordinator->setResumeStateHooks(&s._quoting_paused_since, &s._order_error_count);
@@ -745,9 +884,16 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         require(_order_router.get(), "order_router");
         require(_risk_monitor.get(), "risk_monitor");
         require(_closeout_executor.get(), "closeout_executor");
-        if (_config.modules.use_market_making) {
+        // 最终生效 MM 开关: _config.modules 已与 coord_cfg 同源同步, OR coordinator 终值防任何后续漂移
+        const bool mm_effective = _config.modules.use_market_making ||
+                                  (_coordinator && _coordinator->getConfig().use_market_making);
+        if (mm_effective) {
             if (_quoters.empty()) {
                 WTSLogger::error("[ASSEMBLY] REQUIRED: quoters empty (MM enabled)");
+                dep_errors++;
+            }
+            if (_config.modules.use_spread_optimizer && _spread_optimizers.empty()) {
+                WTSLogger::error("[ASSEMBLY] REQUIRED: spread_optimizers empty (MM enabled, spread_optimizer enabled)");
                 dep_errors++;
             }
             require(_correlation_manager.get(), "correlation_manager (MM enabled)");
@@ -757,13 +903,133 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
             require(_async_arb.get(), "async_arb (arb enabled)");
             require(_stp.get(), "stp (arb enabled)");
         }
-        if (dep_errors > 0)
+        if (dep_errors > 0) {
             WTSLogger::error(
                 "[ASSEMBLY] {} required dependencies MISSING - strategy will misbehave, review assembly order!",
                 dep_errors);
-        else
+            ok = false;
+            if (fail_reason.empty())
+                fail_reason = std::to_string(dep_errors) + " required dependencies missing";
+        } else {
             WTSLogger::info("[ASSEMBLY] dependency completeness check passed (0 missing)");
+        }
     }
+
+    // 统一 fail-closed 尾部: ok=false / 关键依赖缺失 -> 回写 _startup_aborted=true 并硬停报价/风控/arb,
+    // on_init 在 initBusinessModules 后立即检查 _startup_aborted 中止后续 timer/arb 启动/订阅/报价。
+    if (!ok) {
+        s._startup_aborted.store(true, std::memory_order_release);
+        _trading_state.setQuotingPhase(QuotingPhase::RISK_HALTED);
+        if (_risk_monitor)
+            _risk_monitor->haltTrading(RiskCategory::IRREVERSIBLE);
+        if (_async_arb)
+            _async_arb->setEnabled(false);
+        if (_spread_arb_manager)
+            _spread_arb_manager->disable();
+        WTSLogger::fatal("FutuModuleAssembler: assembly FAIL-CLOSED, s._startup_aborted=true, reason={}", fail_reason);
+    }
+}
+
+bool FutuModuleAssembler::loadNormalizedArbConfig(SpreadArbitrageManager& mgr, const std::string& arb_cfg_path)
+{
+    // B-1 / D1-02b: 腿码归一必须在解析 pair 参数与 pair_id 之前完成。
+    // pnode->append(key, str) 底层 map->add 替换旧值并 release, 随后 loadConfigVariant 走唯一解析主体。
+    wtp::WTSVariant* arb_yaml_root = WTSCfgLoader::load_from_file(arb_cfg_path.c_str());
+    if (!arb_yaml_root)
+        return false;
+
+    bool arb_load_ok = true;
+    wtp::WTSVariant* arb_sec = arb_yaml_root->get("spread_arbitrage");
+    wtp::WTSVariant* pairs_v = arb_sec ? arb_sec->get("pairs") : nullptr;
+    if (pairs_v && pairs_v->isArray()) {
+        for (uint32_t pi = 0; pi < pairs_v->size(); ++pi) {
+            wtp::WTSVariant* pnode = pairs_v->get(pi);
+            if (!pnode || pnode->type() != wtp::WTSVariant::VT_Object)
+                continue;
+            const std::string pid = FutuConfig::readString(pnode, "id", "");
+            const std::string raw_l1 = FutuConfig::readString(pnode, "leg1", "");
+            const std::string raw_l2 = FutuConfig::readString(pnode, "leg2", "");
+            std::string n1, n2;
+            const bool ok1 = FutuConfigLoader::normalizeTwoSegCode(raw_l1, n1);
+            const bool ok2 = FutuConfigLoader::normalizeTwoSegCode(raw_l2, n2);
+            if (!ok1 || !ok2) {
+                WTSLogger::fatal("FutuModuleAssembler: invalid arb leg code in pair '{}' (leg1='{}', leg2='{}') -> "
+                                 "disable spread arbitrage fail-closed",
+                                 pid, raw_l1, raw_l2);
+                arb_load_ok = false;
+                break;
+            }
+            if (n1 != raw_l1)
+                pnode->append("leg1", n1.c_str());
+            if (n2 != raw_l2)
+                pnode->append("leg2", n2.c_str());
+        }
+    }
+
+    const bool mgr_loaded = arb_load_ok ? mgr.loadConfigVariant(arb_yaml_root, arb_cfg_path) : false;
+    arb_yaml_root->release();
+    return mgr_loaded;
+}
+
+//---------------- P0 装配守卫单测受控通道实现 (仅测试调用, 生产零调用) ----------------
+
+void FutuModuleAssembler::testSetupForAssemble(UftFutuMmStrategy& s, const std::string& coord_path,
+                                               const std::string& arb_path,
+                                               const std::vector<std::string>& codes)
+{
+    s._startup_aborted.store(false, std::memory_order_release);
+    s._is_backtest = true;
+    s._config.is_backtest = true;
+    s._config.coordinator_config = coord_path;
+    s._config.spread_arbitrage_config = arb_path;
+    s._config.anchor_code = codes.empty() ? std::string() : codes.front();
+    s._contract_infos.clear();
+    for (const auto& code : codes) {
+        ContractInfo ci{};
+        ci.code = code;
+        ci.raw_code = code;
+        ci.multiplier = 15.0;
+        ci.tick_size = 1.0;
+        ci.max_position = 50.0;
+        ci.max_delta = 30.0;
+        ci.close_time = 150000;
+        s._contract_infos.push_back(ci);
+    }
+}
+
+bool FutuModuleAssembler::testStartupAborted(const UftFutuMmStrategy& s)
+{
+    return s._startup_aborted.load(std::memory_order_acquire);
+}
+
+bool FutuModuleAssembler::testModuleMarketMaking(const UftFutuMmStrategy& s)
+{
+    return s._config.modules.use_market_making;
+}
+
+bool FutuModuleAssembler::testModuleSpreadArb(const UftFutuMmStrategy& s)
+{
+    return s._config.modules.use_spread_arbitrage;
+}
+
+size_t FutuModuleAssembler::testQuoterCount(const UftFutuMmStrategy& s)
+{
+    return s._quoters.size();
+}
+
+size_t FutuModuleAssembler::testSpreadOptimizerCount(const UftFutuMmStrategy& s)
+{
+    return s._spread_optimizers.size();
+}
+
+StrategyCoordinator* FutuModuleAssembler::testCoordinator(UftFutuMmStrategy& s)
+{
+    return s._coordinator.get();
+}
+
+SpreadArbitrageManager* FutuModuleAssembler::testArbManager(UftFutuMmStrategy& s)
+{
+    return s._spread_arb_manager.get();
 }
 
 void FutuModuleAssembler::loadContractInfos(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
@@ -793,15 +1059,20 @@ void FutuModuleAssembler::loadContractInfos(UftFutuMmStrategy& s, wtp::IUftStraC
             if (commInfo->getSessionInfo()) {
                 const auto& sections = commInfo->getSessionInfo()->getTradingSections();
                 uint32_t dayCloseTime = 150000;
+                uint32_t dayEndMaxHhmm = 0; // 非夜盘 section 的最大 end_raw (HHMM), 保证白盘 closeTime 稳定不取数组末项
                 uint32_t nightCloseTime = 0; // 0 = 无夜盘
 
                 for (const auto& section : sections) {
                     uint32_t startTime = section.first_raw;
                     uint32_t endTime = section.second_raw;
 
-                    // 白盘收盘: endTime > 600 且 <= 2359 (如 1130, 1500, 1515)
-                    if (endTime > 600 && endTime <= 2359) {
-                        dayCloseTime = endTime * 100; // 转为HHMMSS格式
+                    // §4.5-3 白盘收盘: 只统计非夜盘 section (start 落在 [06:00, 18:00) 且 end 在 (06:00, 18:00] 内,
+                    // 排除 start>=2000 的夜盘段、凌晨 <=600 跨日段与不跨日夜盘 21xx-23xx 段), 取最大 end_raw。
+                    if (startTime >= 600 && startTime < 1800 && endTime > 600 && endTime <= 1800) {
+                        if (endTime > dayEndMaxHhmm) {
+                            dayEndMaxHhmm = endTime;
+                            dayCloseTime = endTime * 100; // HHMM -> HHMMSS (如 1500 -> 150000)
+                        }
                     }
 
                     // 夜盘收盘: endTime <= 600 (凌晨，如 100=01:00, 230=02:30)
