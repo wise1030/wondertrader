@@ -224,7 +224,7 @@ public:
 		auto it = _indice.find(key);
 		if (it != _indice.end())
 		{
-			wt_strcpy(_cache._block->_items[it->second]._val, val, len);
+			wt_strncpy_len_s(_cache._block->_items[it->second]._val, sizeof(_cache._block->_items[it->second]._val), val, (len == 0) ? strnlen(val, 64) : len);
 			return;
 		}
 
@@ -239,8 +239,8 @@ public:
 		}
 
 		_indice[key] = _cache._block->_size;
-		wt_strcpy(_cache._block->_items[_cache._block->_size]._key, key);
-		wt_strcpy(_cache._block->_items[_cache._block->_size]._val, val, len);
+		wt_strncpy_s(_cache._block->_items[_cache._block->_size]._key, sizeof(_cache._block->_items[_cache._block->_size]._key), key);
+		wt_strncpy_len_s(_cache._block->_items[_cache._block->_size]._val, sizeof(_cache._block->_items[_cache._block->_size]._val), val, (len == 0) ? strnlen(val, 64) : len);
 		_cache._block->_size += 1;
 	}
 

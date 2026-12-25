@@ -90,4 +90,5 @@ add_custom_command(TARGET WtPorter POST_BUILD
 
 	COMMENT "depends modules copied")
 
-
+# F5: 显式声明 POST_BUILD 拷贝模块目标依赖, 消除首次 -j 全量构建时目标 .so 尚未生成即被拷贝的竞态
+add_dependencies(WtPorter ParserUDP ParserShm TraderCTP TraderXTP TraderMocker TraderCTPMini TraderCTPOpt TraderFemas WtExeFact WtDataStorage WtDataStorageAD WtRiskMonFact WtMsgQue)

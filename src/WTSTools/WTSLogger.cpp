@@ -7,6 +7,7 @@
  * 
  * \brief 
  */
+#include <mutex>
 #include <stdio.h>
 #include <iostream>
 #include <sys/timeb.h>
@@ -36,7 +37,7 @@ const char* DYN_PATTERN = "dyn_pattern";
 
 ILogHandler*		WTSLogger::m_logHandler	= NULL;
 WTSLogLevel			WTSLogger::m_logLevel	= LL_NONE;
-bool				WTSLogger::m_bStopped = false;
+std::atomic<bool>		WTSLogger::m_bStopped(false);
 bool				WTSLogger::m_bInited = false;
 bool				WTSLogger::m_bTpInited = false;
 SpdLoggerPtr		WTSLogger::m_rootLogger = NULL;
@@ -119,7 +120,11 @@ inline void print_timetag(bool bWithSpace = true)
 	uint64_t now = TimeUtils::getLocalTimeNow();
 	time_t t = now / 1000;
 
-	tm * tNow = localtime(&t);
+#ifdef _WIN32
+	struct tm tm_ts; localtime_s(&tm_ts, &t); tm* tNow = &tm_ts;
+#else
+	struct tm tm_ts; localtime_r(&t, &tm_ts); tm* tNow = &tm_ts;
+#endif
 	fmt::print("[{}.{:02d}.{:02d} {:02d}:{:02d}:{:02d}]", tNow->tm_year + 1900, tNow->tm_mon + 1, tNow->tm_mday, tNow->tm_hour, tNow->tm_min, tNow->tm_sec);
 	if (bWithSpace)
 		fmt::print(" ");
@@ -128,7 +133,7 @@ inline void print_timetag(bool bWithSpace = true)
 void WTSLogger::print_message(const char* buffer)
 {
 	print_timetag(true);
-	fmt::print(buffer);
+	fmt::print("{}", buffer ? buffer : "");
 	fmt::print("\r\n");
 }
 
@@ -251,11 +256,20 @@ void WTSLogger::registerHandler(ILogHandler* handler /* = NULL */)
 	m_logHandler = handler;
 }
 
+namespace { std::mutex& dynLoggerMtx() { static std::mutex m; return m; } }
+
 void WTSLogger::stop()
 {
-	m_bStopped = true;
-	if (m_mapPatterns)
-		m_mapPatterns->release();
+	m_bStopped.store(true);
+	{
+		// F1: 加锁释放动态 pattern map 并置空, 防重复 stop double-release 或与 getLogger 并发 UAF
+		std::lock_guard<std::mutex> lk(dynLoggerMtx());
+		if (m_mapPatterns)
+		{
+			m_mapPatterns->release();
+			m_mapPatterns = nullptr;
+		}
+	}
 	spdlog::shutdown();
 }
 
@@ -364,7 +378,7 @@ void WTSLogger::log_raw_by_cat(const char* catName, WTSLogLevel ll, const char* 
 	if (!m_bInited)
 	{
 		print_timetag(true);
-		fmt::print(message);
+		fmt::print("{}", message ? message : "");
 		fmt::print("\n");
 		return;
 	}
@@ -406,7 +420,7 @@ void WTSLogger::log_dyn_raw(const char* patttern, const char* catName, WTSLogLev
 	if (!m_bInited)
 	{
 		print_timetag(true);
-		fmt::print(m_buffer);
+		fmt::print("{}", message ? message : ""); // F1: 原误打印调用方未必传入的 TLS m_buffer 残留, 改打印真实入参 message 且防格式串注入
 		fmt::print("\n");
 		return;
 	}
@@ -436,20 +450,38 @@ void WTSLogger::log_dyn_raw(const char* patttern, const char* catName, WTSLogLev
 
 SpdLoggerPtr WTSLogger::getLogger(const char* logger, const char* pattern /* = "" */)
 {
-	SpdLoggerPtr ret = spdlog::get(logger);
-	if (ret == NULL && strlen(pattern) > 0)
+	if (!logger)
+		return SpdLoggerPtr();
+	auto ret = spdlog::get(logger);
+	if (ret == NULL && pattern != NULL && strlen(pattern) > 0)
 	{
-		//当成动态的日志来处理
-		if (m_mapPatterns == NULL)
+		// F1: 冷路径小锁 + 双重检查保护首次动态 logger 创建 (原无锁并发 register_logger 会抛 spdlog_ex 打崩业务线程),
+		// 同时保护 m_mapPatterns / m_setDynLoggers 并发读写; 已存在的 logger 热路径 spdlog::get 命中不进入此锁
+		std::lock_guard<std::mutex> lk(dynLoggerMtx());
+		if (m_bStopped || m_mapPatterns == NULL)
 			return SpdLoggerPtr();
+
+		ret = spdlog::get(logger);
+		if (ret)
+			return ret;
 
 		WTSVariant* cfg = (WTSVariant*)m_mapPatterns->get(pattern);
 		if (cfg == NULL)
 			return SpdLoggerPtr();
 
-		initLogger(logger, cfg);
-
-		m_setDynLoggers.insert(logger);
+		try
+		{
+			initLogger(logger, cfg);
+			m_setDynLoggers.insert(logger);
+		}
+		catch (const std::exception& e)
+		{
+			// 复核修正: 严禁在此调 WTSLogger::error —— 调用方 log_dyn_raw 的 message 正指向同线程 TLS m_buffer,
+			// 内部格式化会覆盖 m_buffer 把用户原始日志正文替换成错误文本; 且在持非递归 dynLoggerMtx 时经外部 ILogHandler
+			// 重入 getLogger 会自死锁! 改为直接 stderr 输出 (不碰 m_buffer/不调外部 handler), 返回 nullptr 让上层回落 rootLogger 输出原正文
+			fmt::print(stderr, "WTSLogger: dynamic logger init failed for {}: {}\n", logger ? logger : "", e.what());
+			return spdlog::get(logger);
+		}
 
 		return spdlog::get(logger);
 	}
@@ -459,6 +491,7 @@ SpdLoggerPtr WTSLogger::getLogger(const char* logger, const char* pattern /* = "
 
 void WTSLogger::freeAllDynLoggers()
 {
+	std::lock_guard<std::mutex> lk(dynLoggerMtx());
 	for(const std::string& logger : m_setDynLoggers)
 	{
 		auto loggerPtr = spdlog::get(logger);
@@ -467,4 +500,5 @@ void WTSLogger::freeAllDynLoggers()
 
 		spdlog::drop(logger);
 	}
+	m_setDynLoggers.clear();
 }

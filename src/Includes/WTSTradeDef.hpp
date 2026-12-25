@@ -26,15 +26,17 @@ class WTSEntrust : public WTSPoolObject<WTSEntrust>
 {
 public:
 	WTSEntrust()
-		: m_iPrice(0)
+		: m_strExchg()
+		, m_strCode()
 		, m_dVolume(0)
-		, m_businessType(BT_CASH)
+		, m_iPrice(0)
+		, m_bIsNet(false)
+		, m_bIsBuy(true)
 		, m_direction(WDT_LONG)
 		, m_priceType(WPT_ANYPRICE)
 		, m_orderFlag(WOF_NOR)
 		, m_offsetType(WOT_OPEN)
-		, m_bIsNet(false)
-		, m_bIsBuy(true)
+		, m_businessType(BT_CASH)
 		, m_pContract(NULL)
 	{
 	}
@@ -50,13 +52,8 @@ public:
 			//wt_strcpy(pRet->m_strExchg, exchg);
 			//wt_strcpy(pRet->m_strCode, code);
 
-			auto len = strlen(exchg);
-			memcpy(pRet->m_strExchg, exchg, len);
-			pRet->m_strExchg[len] = 0;
-
-			len = strlen(code);
-			memcpy(pRet->m_strCode, code, len);
-			pRet->m_strCode[len] = 0;
+			wt_strncpy_s(pRet->m_strExchg, sizeof(pRet->m_strExchg), exchg);
+			wt_strncpy_s(pRet->m_strCode, sizeof(pRet->m_strCode), code);
 
 			pRet->m_dVolume = vol;
 			pRet->m_iPrice = price;
@@ -70,11 +67,19 @@ public:
 public:
 	inline void setExchange(const char* exchg, std::size_t len = 0) noexcept
 	{
-		wt_strcpy(m_strExchg, exchg, len);
+		if (!exchg) { m_strExchg[0] = '\0'; return; }
+		if (len == 0 || len == (std::size_t)-1)
+			wt_strncpy_s(m_strExchg, sizeof(m_strExchg), exchg);
+		else
+			wt_strncpy_len_s(m_strExchg, sizeof(m_strExchg), exchg, len);
     }
 	inline void setCode(const char* code, std::size_t len = 0) noexcept
 	{
-		wt_strcpy(m_strCode, code, len);
+		if (!code) { m_strCode[0] = '\0'; return; }
+		if (len == 0 || len == (std::size_t)-1)
+			wt_strncpy_s(m_strCode, sizeof(m_strCode), code);
+		else
+			wt_strncpy_len_s(m_strCode, sizeof(m_strCode), code, len);
     }
 
 	inline void setDirection(WTSDirectionType dType)noexcept {m_direction = dType;}
@@ -99,11 +104,11 @@ public:
 	inline const char* getCode() const noexcept { return m_strCode; }
 	inline const char* getExchg() const  noexcept { return m_strExchg; }
 
-	inline void setEntrustID(const char* eid) noexcept { wt_strcpy(m_strEntrustID, eid); }
+	inline void setEntrustID(const char* eid) noexcept { wt_strncpy_s(m_strEntrustID, sizeof(m_strEntrustID), eid); }
 	inline const char* getEntrustID() const  noexcept { return m_strEntrustID; }
 	inline char* getEntrustID() noexcept { return m_strEntrustID; }
 
-	inline void setUserTag(const char* tag)  noexcept { wt_strcpy(m_strUserTag, tag); }
+	inline void setUserTag(const char* tag)  noexcept { wt_strncpy_s(m_strUserTag, sizeof(m_strUserTag), tag); }
 	inline const char* getUserTag() const  noexcept { return m_strUserTag; }
 	inline char* getUserTag()  noexcept { return m_strUserTag; }
 
@@ -143,8 +148,11 @@ class WTSEntrustAction : public WTSPoolObject<WTSEntrustAction>
 {
 public:
 	WTSEntrustAction()
-		: m_actionFlag(WAF_CANCEL)
+		: m_strExchg()
+		, m_strCode()
+		, m_actionFlag(WAF_CANCEL)
 		, m_businessType(BT_CASH)
+		, m_pContract(NULL)
 	{
 
 	}
@@ -157,8 +165,8 @@ public:
 		WTSEntrustAction* pRet = WTSEntrustAction::allocate();
 		if(pRet)
 		{
-			wt_strcpy(pRet->m_strExchg, exchg);
-			wt_strcpy(pRet->m_strCode, code);
+			wt_strncpy_s(pRet->m_strExchg, sizeof(pRet->m_strExchg), exchg);
+			wt_strncpy_s(pRet->m_strCode, sizeof(pRet->m_strCode), code);
 			pRet->m_businessType = bType;
 			return pRet;
 		}
@@ -171,8 +179,8 @@ public:
 		WTSEntrustAction* pRet = new WTSEntrustAction;
 		if(pRet)
 		{
-			wt_strcpy(pRet->m_strEnturstID, eid);
-			wt_strcpy(pRet->m_strOrderID, oid);
+			wt_strncpy_s(pRet->m_strEnturstID, sizeof(pRet->m_strEnturstID), eid);
+			wt_strncpy_s(pRet->m_strOrderID, sizeof(pRet->m_strOrderID), oid);
 			return pRet;
 		}
 
@@ -183,33 +191,37 @@ public:
 	inline const char* getExchg() const  noexcept { return m_strExchg; }
 	inline const char* getCode() const noexcept {return m_strCode;}
 
-	inline void setExchange(const char* exchg, std::size_t len = 0) noexcept {
-		if (len == 0)
-			wt_strcpy(m_strExchg, exchg);
+	inline void setExchange(const char* exchg, std::size_t len = 0) noexcept
+	{
+		if (!exchg) { m_strExchg[0] = '\0'; return; }
+		if (len == 0 || len == (std::size_t)-1)
+			wt_strncpy_s(m_strExchg, sizeof(m_strExchg), exchg);
 		else
-			strncpy(m_strExchg, exchg, len);
+			wt_strncpy_len_s(m_strExchg, sizeof(m_strExchg), exchg, len);
 	}
-	inline void setCode(const char* code, std::size_t len = 0) noexcept {
-		if (len == 0)
-			wt_strcpy(m_strCode, code);
-		else
-			strncpy(m_strCode, code, len);
+	inline void setCode(const char* code, std::size_t len = 0) noexcept
+	{
+		if (!code) { m_strCode[0] = '\0'; return; }
+			if (len == 0 || len == (std::size_t)-1)
+				wt_strncpy_s(m_strCode, sizeof(m_strCode), code);
+			else
+				wt_strncpy_len_s(m_strCode, sizeof(m_strCode), code, len);
 	}
 
 	inline void setActionFlag(WTSActionFlag af) noexcept {m_actionFlag = af;}
 	inline WTSActionFlag getActionFlag() const noexcept {return m_actionFlag;}
 
-	inline void setEntrustID(const char* eid) noexcept { wt_strcpy(m_strEnturstID, eid); }
+	inline void setEntrustID(const char* eid) noexcept { wt_strncpy_s(m_strEnturstID, sizeof(m_strEnturstID), eid); }
 	inline const char* getEntrustID() const noexcept {return m_strEnturstID;}
 	inline char* getEntrustID() noexcept { return m_strEnturstID; }
 
-	inline void setOrderID(const char* oid) noexcept { wt_strcpy(m_strOrderID, oid); }
+	inline void setOrderID(const char* oid) noexcept { wt_strncpy_s(m_strOrderID, sizeof(m_strOrderID), oid); }
 	inline const char* getOrderID() const noexcept {return m_strOrderID;}
 
 	inline void setBusinessType(WTSBusinessType bType) noexcept { m_businessType = bType; }
 	inline WTSBusinessType	getBusinessType() const  noexcept { return m_businessType; }
 
-	inline void setUserTag(const char* tag)  noexcept { wt_strcpy(m_strUserTag, tag); }
+	inline void setUserTag(const char* tag)  noexcept { wt_strncpy_s(m_strUserTag, sizeof(m_strUserTag), tag); }
 	inline const char* getUserTag() const  noexcept { return m_strUserTag; }
 	inline char* getUserTag()  noexcept { return m_strUserTag; }
 
@@ -236,13 +248,25 @@ class WTSOrderInfo : public WTSPoolObject<WTSOrderInfo>
 {
 public:
 	WTSOrderInfo()
-		:m_orderState(WOS_Submitting)
-		,m_orderType(WORT_Normal)
-		,m_uInsertDate(0)
-		,m_uInsertTime(0)
-		,m_dVolTraded(0)
-		,m_dVolLeft(0)
-		,m_bIsError(false)
+		: m_strExchg()
+		, m_strCode()
+		, m_dVolume(0)
+		, m_iPrice(0)
+		, m_bIsNet(false)
+		, m_bIsBuy(true)
+		, m_direction(WDT_LONG)
+		, m_priceType(WPT_ANYPRICE)
+		, m_orderFlag(WOF_NOR)
+		, m_offsetType(WOT_OPEN)
+		, m_businessType(BT_CASH)
+		, m_pContract(NULL)
+		, m_uInsertDate(0)
+		, m_uInsertTime(0)
+		, m_dVolTraded(0)
+		, m_dVolLeft(0)
+		, m_bIsError(false)
+		, m_orderState(WOS_Submitting)
+		, m_orderType(WORT_Normal)
 	{
 
 	}
@@ -253,11 +277,13 @@ public:
 	static inline WTSOrderInfo* create(WTSEntrust* entrust = NULL) noexcept
 	{
 		WTSOrderInfo *pRet = WTSOrderInfo::allocate();
+		if (pRet == NULL)
+			return NULL;
 
 		if(entrust != NULL)
 		{
-			wt_strcpy(pRet->m_strCode, entrust->getCode());
-			wt_strcpy(pRet->m_strExchg,entrust->getExchg());
+			wt_strncpy_s(pRet->m_strCode, sizeof(pRet->m_strCode), entrust->getCode());
+			wt_strncpy_s(pRet->m_strExchg, sizeof(pRet->m_strExchg), entrust->getExchg());
 			pRet->m_iPrice = entrust->getPrice();
 			pRet->m_dVolume = entrust->getVolume();
 
@@ -265,8 +291,8 @@ public:
 			pRet->m_offsetType = entrust->getOffsetType();
 			pRet->m_orderFlag = entrust->getOrderFlag();
 			pRet->m_priceType = entrust->getPriceType();
-			wt_strcpy(pRet->m_strEntrustID, entrust->getEntrustID());
-			wt_strcpy(pRet->m_strUserTag, entrust->getUserTag());
+			wt_strncpy_s(pRet->m_strEntrustID, sizeof(pRet->m_strEntrustID), entrust->getEntrustID());
+			wt_strncpy_s(pRet->m_strUserTag, sizeof(pRet->m_strUserTag), entrust->getUserTag());
 
 			pRet->m_dVolLeft = entrust->getVolume();
 			pRet->m_businessType = entrust->getBusinessType();
@@ -277,17 +303,21 @@ public:
 
 public:
 	//这部分是和WTSEntrust同步的
-	inline void setExchange(const char* exchg, std::size_t len = 0)  noexcept {
-		if (len == 0)
-			wt_strcpy(m_strExchg, exchg);
+	inline void setExchange(const char* exchg, std::size_t len = 0) noexcept
+	{
+		if (!exchg) { m_strExchg[0] = '\0'; return; }
+		if (len == 0 || len == (std::size_t)-1)
+			wt_strncpy_s(m_strExchg, sizeof(m_strExchg), exchg);
 		else
-			strncpy(m_strExchg, exchg, len);
+			wt_strncpy_len_s(m_strExchg, sizeof(m_strExchg), exchg, len);
 	}
-	inline void setCode(const char* code, std::size_t len = 0) noexcept {
-		if (len == 0)
-			wt_strcpy(m_strCode, code);
-		else
-			strncpy(m_strCode, code, len);
+	inline void setCode(const char* code, std::size_t len = 0) noexcept
+	{
+		if (!code) { m_strCode[0] = '\0'; return; }
+			if (len == 0 || len == (std::size_t)-1)
+				wt_strncpy_s(m_strCode, sizeof(m_strCode), code);
+			else
+				wt_strncpy_len_s(m_strCode, sizeof(m_strCode), code, len);
 	}
 
 	inline void setDirection(WTSDirectionType dType)  noexcept { m_direction = dType; }
@@ -312,11 +342,11 @@ public:
 	inline const char* getCode() const noexcept { return m_strCode; }
 	inline const char* getExchg() const  noexcept { return m_strExchg; }
 
-	inline void setEntrustID(const char* eid)  noexcept { wt_strcpy(m_strEntrustID, eid); }
+	inline void setEntrustID(const char* eid)  noexcept { wt_strncpy_s(m_strEntrustID, sizeof(m_strEntrustID), eid); }
 	inline const char* getEntrustID() const  noexcept { return m_strEntrustID; }
 	inline char* getEntrustID()  noexcept { return m_strEntrustID; }
 
-	inline void setUserTag(const char* tag)  noexcept { wt_strcpy(m_strUserTag, tag); }
+	inline void setUserTag(const char* tag)  noexcept { wt_strncpy_s(m_strUserTag, sizeof(m_strUserTag), tag); }
 	inline const char* getUserTag() const  noexcept { return m_strUserTag; }
 	inline char* getUserTag() noexcept { return m_strUserTag; }
 
@@ -333,7 +363,7 @@ public:
 	inline void	setVolTraded(double vol) noexcept { m_dVolTraded = vol; }
 	inline void	setVolLeft(double vol) noexcept { m_dVolLeft = vol; }
 	
-	inline void	setOrderID(const char* oid) noexcept { wt_strcpy(m_strOrderID, oid); }
+	inline void	setOrderID(const char* oid) noexcept { wt_strncpy_s(m_strOrderID, sizeof(m_strOrderID), oid); }
 	inline void	setOrderState(WTSOrderState os) noexcept {m_orderState = os;}
 	inline void	setOrderType(WTSOrderType ot) noexcept {m_orderType = ot;}
 
@@ -407,10 +437,19 @@ class WTSTradeInfo : public WTSPoolObject<WTSTradeInfo>
 {
 public:
 	WTSTradeInfo()
-		: m_orderType(WORT_Normal)
+		: m_strExchg()
+		, m_strCode()
+		, m_uTradeDate(0)
+		, m_uTradeTime(0)
+		, m_dVolume(0)
+		, m_dPrice(0)
+		, m_bIsNet(false)
+		, m_bIsBuy(true)
+		, m_direction(WDT_LONG)
+		, m_offsetType(WOT_OPEN)
+		, m_orderType(WORT_Normal)
 		, m_tradeType(WTT_Common)
 		, m_uAmount(0)
-		, m_dPrice(0)
 		, m_businessType(BT_CASH)
 		, m_pContract(NULL)
 	{}
@@ -420,15 +459,17 @@ public:
 	static inline WTSTradeInfo* create(const char* code, const char* exchg = "", WTSBusinessType bType = BT_CASH)
 	{
 		WTSTradeInfo *pRet = WTSTradeInfo::allocate();
-		wt_strcpy(pRet->m_strExchg, exchg);
-		wt_strcpy(pRet->m_strCode, code);
+		if (pRet == NULL)
+			return NULL;
+		wt_strncpy_s(pRet->m_strExchg, sizeof(pRet->m_strExchg), exchg);
+		wt_strncpy_s(pRet->m_strCode, sizeof(pRet->m_strCode), code);
 		pRet->m_businessType = bType;
 
 		return pRet;
 	}
 
-	inline void setTradeID(const char* tradeid) noexcept { wt_strcpy(m_strTradeID, tradeid); }
-	inline void setRefOrder(const char* oid) noexcept { wt_strcpy(m_strRefOrder, oid); }
+	inline void setTradeID(const char* tradeid) noexcept { wt_strncpy_s(m_strTradeID, sizeof(m_strTradeID), tradeid); }
+	inline void setRefOrder(const char* oid) noexcept { wt_strncpy_s(m_strRefOrder, sizeof(m_strRefOrder), oid); }
 	
 	inline void setDirection(WTSDirectionType dType)noexcept {m_direction = dType;}
 	inline void setOffsetType(WTSOffsetType oType)noexcept {m_offsetType = oType;}
@@ -464,7 +505,7 @@ public:
 
 	inline double getAmount() const noexcept { return m_uAmount; }
 
-	inline void setUserTag(const char* tag) noexcept { wt_strcpy(m_strUserTag, tag); }
+	inline void setUserTag(const char* tag) noexcept { wt_strncpy_s(m_strUserTag, sizeof(m_strUserTag), tag); }
 	inline const char* getUserTag() const noexcept { return m_strUserTag; }
 
 	inline void setBusinessType(WTSBusinessType bType) noexcept  { m_businessType = bType; }
@@ -511,9 +552,11 @@ public:
 	static inline WTSPositionItem* create(const char* code, const char* currency = "CNY", const char* exchg = "", WTSBusinessType bType = BT_CASH)
 	{
 		WTSPositionItem *pRet = WTSPositionItem::allocate();
-		wt_strcpy(pRet->m_strExchg, exchg);
-		wt_strcpy(pRet->m_strCode, code);
-		wt_strcpy(pRet->m_strCurrency, currency);
+		if (pRet == NULL)
+			return NULL;
+		wt_strncpy_s(pRet->m_strExchg, sizeof(pRet->m_strExchg), exchg);
+		wt_strncpy_s(pRet->m_strCode, sizeof(pRet->m_strCode), code);
+		wt_strncpy_s(pRet->m_strCurrency, sizeof(pRet->m_strCurrency), currency);
 		pRet->m_businessType = bType;
 
 		return pRet;
@@ -559,15 +602,17 @@ public:
 
 public:
 	WTSPositionItem()
-		: m_direction(WDT_LONG)
+		: m_strExchg()
+		, m_strCode()
+		, m_direction(WDT_LONG)
 		, m_dPrePosition(0)
 		, m_dNewPosition(0)
 		, m_dAvailPrePos(0)
 		, m_dAvailNewPos(0)
+		, m_dTotalPosCost(0)
 		, m_dMargin(0)
 		, m_dAvgPrice(0)
 		, m_dDynProfit(0)
-		, m_dTotalPosCost(0)
 		, m_businessType(BT_CASH)
 		, m_pContract(NULL)
 	{}

@@ -21,7 +21,7 @@
 #define PRICE_DOUBLE_TO_INT_N(x) ((int32_t)((x)*10000.0 - 0.5))
 #define PRICE_DOUBLE_TO_INT(x) (((x)==DBL_MAX)?0:((x)>0?PRICE_DOUBLE_TO_INT_P(x):PRICE_DOUBLE_TO_INT_N(x)))
 
-extern uint32_t makeLocalOrderID();
+extern uint32_t makeBtLocalOrderID();
 
 ExecMocker::ExecMocker(HisDataReplayer* replayer)
 	: _replayer(replayer)

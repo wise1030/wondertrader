@@ -9,6 +9,7 @@
  */
 #pragma once
 #include <memory>
+#include "../Share/DLLHelper.hpp"
 #include <boost/core/noncopyable.hpp>
 
 #include "../Includes/FasterDefs.h"
@@ -91,6 +92,9 @@ private:
 	IParserStub*		_stub;
 	WTSVariant*			_cfg;
 	std::string			_id;
+	DllHandle			_hInst;			// F5: 记录已加载模块句柄, release 在 delete 实例后统一卸载
+	bool				_owns_api;		// F5: init 工厂创建=true, initExt 外部注入=false (外部对象绝不 delete)
+	bool				_released;		// F5: release 幂等标志 (析构也调 release, 防二次 disconnect/delete)
 };
 
 typedef std::shared_ptr<ParserAdapter>	ParserAdapterPtr;

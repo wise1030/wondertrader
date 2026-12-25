@@ -35,9 +35,9 @@ inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	const char* buffer = fmtutil::format(format, args...);
+	std::string buffer = fmtutil::format(format, args...);
 
-	sink->handleTraderLog(ll, buffer);
+	sink->handleTraderLog(ll, buffer.c_str());
 }
 
 namespace {
@@ -120,6 +120,7 @@ TraderCTP::TraderCTP()
 
 TraderCTP::~TraderCTP()
 {
+	disconnect(); // 确保 worker/posQry 线程 join 后再析构成员 (防 joinable std::thread 析构 terminate)
 	if (m_mdRfqSession)
 	{
 		m_mdRfqSession->stop();
@@ -207,37 +208,19 @@ bool TraderCTP::init(WTSVariant* params)
 
 void TraderCTP::release()
 {
-	m_bStopped = true;
-
-	// 先停独立 MD 询价会话（join 订阅线程并 Release MD API），再释放 TD API
-	if (m_mdRfqSession)
-	{
-		m_mdRfqSession->stop();
-		m_mdRfqSession.reset();
-	}
-
-	if (m_pUserAPI)
-	{
-		//m_pUserAPI->RegisterSpi(NULL);
-		m_pUserAPI->Release();
-		m_pUserAPI = NULL;
-	}
-
-	if (m_ayOrders)
-		m_ayOrders->clear();
-
-	if (m_ayPosDetail)
-		m_ayPosDetail->clear();
-
-	if (m_mapPosition)
-		m_mapPosition->clear();
-
-	if (m_ayTrades)
-		m_ayTrades->clear();
+	// 复核修正: release 与 disconnect 统一走同一幂等清理 (先停并 join 全部回调/查询线程, 再 Release API), 避免重复 Release 或漏 join m_thrdPosQry
+	disconnect();
 }
 
 void TraderCTP::connect()
 {
+	// 重连复位停止标志并清旧查询队列, 防 m_bStopped=true 残留导致新 worker 立即退出/旧 lambda 复活
+	m_bStopped.store(false, std::memory_order_release);
+	m_bInQuery.store(false, std::memory_order_release);
+	{
+		StdUniqueLock lock(m_mtxQuery);
+		m_queQuery = QueryQue();
+	}
 	std::stringstream ss;
 	ss << m_strFlowDir << "flows/" << m_strBroker << "/" << m_strUser << "/";
 	boost::filesystem::create_directories(ss.str().c_str());
@@ -257,7 +240,8 @@ void TraderCTP::connect()
 	for (std::string front : m_strFront)
 	{
 		m_pUserAPI->RegisterFront((char*)front.c_str());
-		m_sink->handleTraderLog(LL_INFO, fmtutil::format("registerFront: {}", front));
+		if (m_sink)
+			m_sink->handleTraderLog(LL_INFO, fmtutil::format("registerFront: {}", front).c_str());
 	}
 
 	if (m_pUserAPI)
@@ -265,53 +249,53 @@ void TraderCTP::connect()
 		m_pUserAPI->Init();
 	}
 
-	if (m_thrdWorker == NULL)
+	if (m_thrdWorker == NULL || !m_thrdWorker->joinable())
 	{
+		// 复核修正 (P0-1): worker 循环所有 m_queQuery 操作统一在 m_mtxQuery 内, 按值取出任务后锁外执行;
+		// m_bInQuery 用原子, 执行完即复位并保留 m_lastQryTime 1s 节流, 防「查询悬挂无回调」导致 m_bInQuery 永真卡死整个队列与停机 join
 		m_thrdWorker.reset(new StdThread([this](){
-			while (!m_bStopped)
+			while (!m_bStopped.load(std::memory_order_acquire))
 			{
-				if(m_queQuery.empty() || m_bInQuery)
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					continue;
-				}
-
-				uint64_t curTime = TimeUtils::getLocalTimeNow();
-				if (curTime - m_lastQryTime < 1000)
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(50));
-					continue;
-				}
-
-
-				m_bInQuery = true;
-				CommonExecuter& handler = m_queQuery.front();
-				handler();
-
+				CommonExecuter task;
+				bool hasTask = false;
 				{
 					StdUniqueLock lock(m_mtxQuery);
-					m_queQuery.pop();
+					if (!m_queQuery.empty() && !m_bInQuery.load(std::memory_order_acquire))
+					{
+						uint64_t curTime = TimeUtils::getLocalTimeNow();
+						if (curTime - m_lastQryTime >= 1000)
+						{
+							task = m_queQuery.front();
+							m_queQuery.pop();
+							m_bInQuery.store(true, std::memory_order_release);
+							hasTask = true;
+						}
+					}
 				}
-
-				m_lastQryTime = TimeUtils::getLocalTimeNow();
+				if (hasTask)
+				{
+					if (!m_bStopped.load(std::memory_order_acquire))
+						task();
+					m_bInQuery.store(false, std::memory_order_release);
+					m_lastQryTime = TimeUtils::getLocalTimeNow();
+				}
+				else
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
 			}
 		}));
 	}
 
-	if (m_thrdPosQry == NULL)
+	if (m_thrdPosQry == NULL || !m_thrdPosQry->joinable())
 	{
-		// P1 (2026-11-18): periodic broker-position refresh. The framework
-		// queries positions only once at login (TraderAdapter::onLoginResult),
-		// leaving PositionGuard's broker snapshot to age out. Refresh every
-		// 30s so the breach gate's auto-re-enable (:138-142) has a snapshot
-		// source; the stale gate itself is disabled (staleFreezeSec=0), as
-		// td-disconnect is already covered by channel_lost -> Disabled.
-		// The 1/s query throttle (m_lastQryTime) absorbs this comfortably.
 		m_thrdPosQry.reset(new StdThread([this](){
-			while (!m_bStopped)
+			while (!m_bStopped.load(std::memory_order_acquire))
 			{
-				std::this_thread::sleep_for(std::chrono::seconds(30));
-				if (m_bStopped) break;
+				// 复核修正: 30s 死睡拆成 30 次 1s 可检查停止标志的短睡, 停机 join 延迟 <1s (原死睡 30s 且从不 join 导致 terminate/长卡)
+				for (int i = 0; i < 30 && !m_bStopped.load(std::memory_order_acquire); ++i)
+					std::this_thread::sleep_for(std::chrono::seconds(1));
+				if (m_bStopped.load(std::memory_order_acquire)) break;
 				if (m_wrapperState == WS_ALLREADY && m_pUserAPI != NULL)
 					queryPositions();
 			}
@@ -393,15 +377,77 @@ void TraderCTP::startMdRfqSession()
 
 void TraderCTP::disconnect()
 {
-	m_queQuery.push([this]() {
-		release();
-	});
+	StdUniqueLock lifeLock(m_lifecycleMtx);
+	// 复核修正 (P0-1):
+	// 1) 第一时间原子置 m_bStopped=true, 不再靠 push release lambda 进限流查询队列来置停止标志 (查询悬挂时 lambda 永不执行导致 join 永久挂死);
+	// 2) m_queQuery 清空与 pop 全部在 m_mtxQuery 保护下;
+	// 3) 先 join 完 m_thrdWorker 与 m_thrdPosQry 再 Release m_pUserAPI, 杜绝 worker 在 m_pUserAPI->ReqQry 途中 API 被释放的 UAF;
+	// 4) 重复 disconnect/release 幂等安全 (m_pUserAPI 已置 NULL、线程已 reset)。
+	m_bStopped.store(true, std::memory_order_release);
+	m_bInQuery.store(false, std::memory_order_release);
 
+	if (m_mdRfqSession)
+	{
+		m_mdRfqSession->stop();
+		m_mdRfqSession.reset();
+	}
+
+	{
+		StdUniqueLock lock(m_mtxQuery);
+		m_queQuery = QueryQue();
+	}
+
+	bool onSelfWorker = false;
+	const std::thread::id curId = std::this_thread::get_id();
 	if (m_thrdWorker)
 	{
-		m_thrdWorker->join();
-		m_thrdWorker = NULL;
+		if (m_thrdWorker->joinable() && m_thrdWorker->get_id() == curId)
+			onSelfWorker = true;
+		else
+		{
+			if (m_thrdWorker->joinable())
+				m_thrdWorker->join();
+			m_thrdWorker.reset();
+		}
 	}
+	if (m_thrdPosQry)
+	{
+		if (m_thrdPosQry->joinable() && m_thrdPosQry->get_id() == curId)
+			onSelfWorker = true;
+		else
+		{
+			if (m_thrdPosQry->joinable())
+				m_thrdPosQry->join();
+			m_thrdPosQry.reset();
+		}
+	}
+
+	if (onSelfWorker)
+	{
+		// 极端防御: 在 worker 自身线程内调 disconnect 时不销毁 API 本体, 让 worker 栈返回后自行退出, 留待外部线程再次 disconnect 收尾
+		fprintf(stderr, "[TraderCTP] disconnect called on internal worker thread; defer API Release to external thread\n");
+		return;
+	}
+
+	if (m_pUserAPI)
+	{
+		m_pUserAPI->RegisterSpi(NULL);
+		m_pUserAPI->Release();
+		m_pUserAPI = NULL;
+	}
+	m_wrapperState = WS_NOTLOGIN;
+
+	if (m_ayOrders)
+		m_ayOrders->clear();
+
+	if (m_ayPosDetail)
+		m_ayPosDetail->clear();
+
+	if (m_mapPosition)
+		m_mapPosition->clear();
+
+	if (m_ayTrades)
+		m_ayTrades->clear();
 }
 
 bool TraderCTP::makeEntrustID(char* buffer, int length)
@@ -459,10 +505,10 @@ int TraderCTP::doLogin()
 {
 	CThostFtdcReqUserLoginField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.UserID, m_strUser.c_str(), m_strUser.size());
-	wt_strcpy(req.Password, m_strPass.c_str(), m_strPass.size());
-	wt_strcpy(req.UserProductInfo, m_strProdInfo.c_str(), m_strProdInfo.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.UserID, sizeof(req.UserID), m_strUser.c_str());
+	wt_strncpy_s(req.Password, sizeof(req.Password), m_strPass.c_str());
+	wt_strncpy_s(req.UserProductInfo, sizeof(req.UserProductInfo), m_strProdInfo.c_str());
 	int iResult = m_pUserAPI->ReqUserLogin(&req, genRequestID());
 	if (iResult != 0)
 	{
@@ -481,8 +527,8 @@ int TraderCTP::logout()
 
 	CThostFtdcUserLogoutField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.UserID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.UserID, sizeof(req.UserID), m_strUser.c_str());
 	int iResult = m_pUserAPI->ReqUserLogout(&req, genRequestID());
 	if (iResult != 0)
 	{
@@ -502,8 +548,8 @@ int TraderCTP::orderInsert(WTSEntrust* entrust)
 
 	CThostFtdcInputOrderField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 	wt_strcpy(req.InstrumentID, entrust->getCode());
 	wt_strcpy(req.ExchangeID, entrust->getExchg());
@@ -570,7 +616,9 @@ int TraderCTP::orderInsert(WTSEntrust* entrust)
 	int iResult = m_pUserAPI->ReqOrderInsert(&req, genRequestID());
 	if (iResult != 0)
 	{
+		// F2: ReqOrderInsert 非 0 (如 -2 流控未发出) 必须如实返回负值, 否则 TraderAdapter 误判已发出产生永不回报的幽灵单与永不回滚账
 		write_log(m_sink, LL_ERROR, "[TraderCTP] Order inserting failed: {}", iResult);
+		return (iResult < 0) ? iResult : -1;
 	}
 
 	return 0;
@@ -587,8 +635,8 @@ int TraderCTP::orderAction(WTSEntrustAction* action)
 
 	CThostFtdcInputOrderActionField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 	///报单引用
 	fmt::format_to(req.OrderRef, "{}", orderref);
@@ -653,8 +701,8 @@ int TraderCTP::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, c
 
 	CThostFtdcInputQuoteField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 	// The paired-quote caller passes a WT stdCode. Normalize through base data,
 	// falling back to CodeHelper extraction on a miss.
@@ -728,7 +776,7 @@ int TraderCTP::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, c
 	req.AskOffsetFlag = wrapOffsetType(askEntrust->getOffsetType());
 	req.AskHedgeFlag = THOST_FTDC_HF_Speculation;
 	if (fillForQuoteSysId)
-		wt_strcpy(req.ForQuoteSysID, wireSysId.c_str(), sizeof(req.ForQuoteSysID) - 1);	// P3/v6.3: 询价回应标识（按交易所规则填写）
+		wt_strncpy_s(req.ForQuoteSysID, sizeof(req.ForQuoteSysID), wireSysId.c_str());	// P3/v6.3: 询价回应标识（按交易所规则填写）
 
 	QuoteState state;
 	state.quoteRef = quoteRef;
@@ -799,8 +847,8 @@ int TraderCTP::quoteAction(WTSEntrustAction* action)
 
 	CThostFtdcInputQuoteActionField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 	fmt::format_to(req.QuoteRef, "{}", orderref);
 	req.FrontID = frontid;
@@ -850,8 +898,8 @@ int TraderCTP::queryAccount()
 		m_queQuery.push([this]() {
 			CThostFtdcQryTradingAccountField req;
 			memset(&req, 0, sizeof(req));
-			wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-			wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+			wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+			wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 			m_pUserAPI->ReqQryTradingAccount(&req, genRequestID());
 		});
 	}
@@ -873,8 +921,8 @@ int TraderCTP::queryPositions()
 		m_queQuery.push([this]() {
 			CThostFtdcQryInvestorPositionField req;
 			memset(&req, 0, sizeof(req));
-			wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-			wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+			wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+			wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 			m_pUserAPI->ReqQryInvestorPosition(&req, genRequestID());
 		});
 	}
@@ -896,8 +944,8 @@ int TraderCTP::queryOrders()
 		m_queQuery.push([this]() {
 			CThostFtdcQryOrderField req;
 			memset(&req, 0, sizeof(req));
-			wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-			wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+			wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+			wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 			m_pUserAPI->ReqQryOrder(&req, genRequestID());
 		});
@@ -920,8 +968,8 @@ int TraderCTP::queryTrades()
 		m_queQuery.push([this]() {
 			CThostFtdcQryTradeField req;
 			memset(&req, 0, sizeof(req));
-			wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-			wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+			wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+			wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 			m_pUserAPI->ReqQryTrade(&req, genRequestID());
 		});
@@ -944,8 +992,8 @@ int TraderCTP::querySettlement(uint32_t uDate)
 	m_queQuery.push([this, uDate]() {
 		CThostFtdcQrySettlementInfoField req;
 		memset(&req, 0, sizeof(req));
-		wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-		wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+		wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+		wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 		fmt::format_to(req.TradingDay, "{}", uDate);
 
 		m_pUserAPI->ReqQrySettlementInfo(&req, genRequestID());
@@ -1134,10 +1182,45 @@ void TraderCTP::OnRspOrderInsert(CThostFtdcInputOrderField *pInputOrder, CThostF
 	}
 	else if(IsErrorRspInfo(pRspInfo))
 	{
+		// F2: makeEntrust 失败 (如回显 ExchangeID 空导致精确查合约失败) 时也要经 onRspEntrust 下发 on_entrust(false),
+		// 不再丢进 onTraderError(WEC_ORDERINSERT) 被适配器忽略产生幽灵在途单
+		WTSEntrust* fallback = NULL;
+		if (pInputOrder)
+		{
+			const char* exchg_use = pInputOrder->ExchangeID;
+			WTSContractInfo* ct = (m_bdMgr && exchg_use && *exchg_use) ? m_bdMgr->getContract(pInputOrder->InstrumentID, exchg_use) : nullptr;
+			if (!ct && m_bdMgr)
+				ct = m_bdMgr->getContract(pInputOrder->InstrumentID, "");
+			if (ct) exchg_use = ct->getExchg();
+
+			char eid[64] = { 0 };
+			generateEntrustID(eid, m_frontID, m_sessionID, atoi(pInputOrder->OrderRef));
+			const char* usertag = m_eidCache.get(eid);
+			if (usertag && strlen(usertag) > 0)
+			{
+				fallback = WTSEntrust::create(pInputOrder->InstrumentID, pInputOrder->VolumeTotalOriginal, pInputOrder->LimitPrice, exchg_use);
+				if (fallback)
+				{
+					fallback->setContractInfo(ct);
+					// 复核修正 (P1-6a): fallback 必须设置真实方向/开平/价格类型, 否则默认 WDT_LONG+WOT_OPEN 让平仓拒单不走 releaseCloseAvail 导致平仓预冻结永久泄漏
+					fallback->setDirection(wrapDirectionType(pInputOrder->Direction, pInputOrder->CombOffsetFlag[0]));
+					fallback->setOffsetType(wrapOffsetType(pInputOrder->CombOffsetFlag[0]));
+					fallback->setPriceType(wrapPriceType(pInputOrder->OrderPriceType));
+					fallback->setEntrustID(eid);
+					fallback->setUserTag(usertag);
+				}
+			}
+			// usertag 为空 (如跨 session cache miss) 时 fallback 保持 NULL -> 走下方 onTraderError 保底, 不再静默丢弃原基线路径 (P1-6b)
+		}
 		WTSError *err = makeError(pRspInfo, WEC_ORDERINSERT);
-		if (m_sink)
+		if (m_sink && fallback)
+			m_sink->onRspEntrust(fallback, err);
+		else if (m_sink)
 			m_sink->onTraderError(err);
-		err->release();
+		if (fallback)
+			fallback->release();
+		if (err)
+			err->release();
 	}
 }
 
@@ -1325,15 +1408,16 @@ void TraderCTP::emitRfqInfo(const char* exchgRaw, const char* instRaw, const cha
 	}
 
 	wtp::WTSRfqInfo rfq{};
-	wt_strcpy(rfq.rfqId, sysId.c_str(), sizeof(rfq.rfqId) - 1);
-	wt_strcpy(rfq.stdCode, stdCode.c_str(), sizeof(rfq.stdCode) - 1);
+	wt_strncpy_s(rfq.rfqId, sizeof(rfq.rfqId), sysId.c_str());
+	wt_strncpy_s(rfq.stdCode, sizeof(rfq.stdCode), stdCode.c_str());
 	rfq.direct = 0;	// CTP 询价无方向字段，双边回应
 	rfq.exchTimeMs = 0;
 	rfq.recvMs = static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
 
 	write_log(m_sink, LL_INFO, "[TraderCTP] {} OnRtnForQuoteRsp id={} code={} day={}",
 		source ? source : "CTP", rfq.rfqId, rfq.stdCode, tradingDay ? tradingDay : "");
-	m_sink->onRtnRfq(&rfq);
+	if (m_sink)
+		m_sink->onRtnRfq(&rfq);
 }
 
 void TraderCTP::OnErrRtnQuoteInsert(CThostFtdcInputQuoteField *pInputQuote, CThostFtdcRspInfoField *pRspInfo)
@@ -1550,7 +1634,7 @@ void TraderCTP::OnRspQrySettlementInfo(CThostFtdcSettlementInfoField *pSettlemen
 		m_strSettleInfo += pSettlementInfo->Content;
 	}
 
-	if (bIsLast && !m_strSettleInfo.empty())
+	if (bIsLast && !m_strSettleInfo.empty() && m_sink)
 	{
 		m_sink->onRspSettlementInfo(atoi(pSettlementInfo->TradingDay), m_strSettleInfo.c_str());
 	}
@@ -1618,7 +1702,8 @@ void TraderCTP::OnRspQryOrder(CThostFtdcOrderField *pOrder, CThostFtdcRspInfoFie
 
 void TraderCTP::OnRspError(CThostFtdcRspInfoField *pRspInfo, int nRequestID, bool bIsLast)
 {
-	m_sink->handleTraderLog(LL_ERROR, fmtutil::format("{} rsp error: {} : {}", nRequestID, pRspInfo->ErrorID, pRspInfo->ErrorMsg));
+	if (m_sink && pRspInfo)
+		m_sink->handleTraderLog(LL_ERROR, fmtutil::format("{} rsp error: {} : {}", nRequestID, pRspInfo->ErrorID, pRspInfo->ErrorMsg).c_str());
 }
 
 void TraderCTP::OnRtnOrder(CThostFtdcOrderField *pOrder)
@@ -2075,15 +2160,22 @@ WTSOrderInfo* TraderCTP::makeOrderInfo(CThostFtdcOrderField* orderField)
 
 WTSEntrust* TraderCTP::makeEntrust(CThostFtdcInputOrderField *entrustField)
 {
+	if (entrustField == NULL || m_bdMgr == NULL)
+		return NULL;
+	// 复核修正 (P1-6 治本): 精确交易所查不到时按裸码兜底查合约 (CTP OnRsp/OnErrRtn 回显 ExchangeID 可能为空), 优先走正常 makeEntrust 完整字段
 	WTSContractInfo* ct = m_bdMgr->getContract(entrustField->InstrumentID, entrustField->ExchangeID);
+	if (ct == NULL)
+		ct = m_bdMgr->getContract(entrustField->InstrumentID, "");
 	if (ct == NULL)
 		return NULL;
 
 	WTSEntrust* pRet = WTSEntrust::create(
-		entrustField->InstrumentID,
+		ct->getCode(),
 		entrustField->VolumeTotalOriginal,
 		entrustField->LimitPrice,
 		ct->getExchg());
+	if (pRet == NULL)
+		return NULL;
 
 	pRet->setContractInfo(ct);
 
@@ -2180,6 +2272,8 @@ void TraderCTP::reportCancelReject(WTSEntrustAction* action, int errorID, const 
 	write_log(m_sink, LL_ERROR, "[TraderCTP] Cancel rejected reported: channel={}, ErrorID={}, msg={}, instrument={}, ordersysid={}, usertag={}",
 		channel, errorID, errMsg ? errMsg : "", action->getCode(), action->getOrderID(), usertag);
 
+	if (!m_sink)
+		return;
 	WTSError* error = WTSError::create(WEC_ORDERCANCEL, errMsg != NULL ? errMsg : "");
 	m_sink->onTraderError(error, action);
 	error->release();
@@ -2187,7 +2281,7 @@ void TraderCTP::reportCancelReject(WTSEntrustAction* action, int errorID, const 
 
 WTSError* TraderCTP::makeError(CThostFtdcRspInfoField* rspInfo, WTSErroCode ec /* = WEC_NONE */)
 {
-	WTSError* pRet = WTSError::create(ec, fmtutil::format("{}({})", rspInfo->ErrorMsg, rspInfo->ErrorID));
+	WTSError* pRet = WTSError::create(ec, fmtutil::format("{}({})", rspInfo->ErrorMsg, rspInfo->ErrorID).c_str());
 	return pRet;
 }
 
@@ -2322,11 +2416,25 @@ void TraderCTP::OnErrRtnOrderInsert(CThostFtdcInputOrderField *pInputOrder, CTho
 			const char* usertag = m_eidCache.get(eid);
 			if (usertag && strlen(usertag) > 0)
 			{
+				// F2: 原直接传可能为空的 pInputOrder->ExchangeID 导致适配器查不到合约丢拒单; 先按代码兜底查合约补全交易所
+				const char* exchg_use = pInputOrder->ExchangeID;
+				WTSContractInfo* ct = (m_bdMgr && exchg_use && *exchg_use) ? m_bdMgr->getContract(pInputOrder->InstrumentID, exchg_use) : nullptr;
+				if (!ct && m_bdMgr)
+					ct = m_bdMgr->getContract(pInputOrder->InstrumentID, "");
+				if (ct) exchg_use = ct->getExchg();
 				fallback = WTSEntrust::create(pInputOrder->InstrumentID,
 					pInputOrder->VolumeTotalOriginal, pInputOrder->LimitPrice,
-					pInputOrder->ExchangeID);
+					exchg_use);
 				if (fallback)
+				{
+					fallback->setContractInfo(ct);
+					// 复核修正 (P1-6a): 同样补齐方向/开平/价格类型与 entrustID, 防平仓拒单冻结泄漏
+					fallback->setDirection(wrapDirectionType(pInputOrder->Direction, pInputOrder->CombOffsetFlag[0]));
+					fallback->setOffsetType(wrapOffsetType(pInputOrder->CombOffsetFlag[0]));
+					fallback->setPriceType(wrapPriceType(pInputOrder->OrderPriceType));
+					fallback->setEntrustID(eid);
 					fallback->setUserTag(usertag);
+				}
 			}
 		}
 		WTSError *err = makeError(pRspInfo, WEC_ORDERINSERT);
@@ -2369,8 +2477,8 @@ int TraderCTP::queryConfirm()
 		m_queQuery.push([this]() {
 			CThostFtdcQrySettlementInfoConfirmField req;
 			memset(&req, 0, sizeof(req));
-			wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-			wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+			wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+			wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 			int iResult = m_pUserAPI->ReqQrySettlementInfoConfirm(&req, genRequestID());
 			if (iResult != 0)
@@ -2395,8 +2503,8 @@ int TraderCTP::confirm()
 	//std::this_thread::sleep_for(std::chrono::milliseconds(1000));
 	CThostFtdcSettlementInfoConfirmField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 	fmt::format_to(req.ConfirmDate, "{}", TimeUtils::getCurDate());
 	memcpy(req.ConfirmTime, TimeUtils::getLocalTime().c_str(), 8);
@@ -2415,11 +2523,11 @@ int TraderCTP::authenticate()
 {
 	CThostFtdcReqAuthenticateField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.UserID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.UserID, sizeof(req.UserID), m_strUser.c_str());
 	//strcpy(req.UserProductInfo, m_strProdInfo.c_str());
-	wt_strcpy(req.AuthCode, m_strAuthCode.c_str(), m_strAuthCode.size());
-	wt_strcpy(req.AppID, m_strAppID.c_str(), m_strAppID.size());
+	wt_strncpy_s(req.AuthCode, sizeof(req.AuthCode), m_strAuthCode.c_str());
+	wt_strncpy_s(req.AppID, sizeof(req.AppID), m_strAppID.c_str());
 	m_pUserAPI->ReqAuthenticate(&req, genRequestID());
 
 	return 0;

@@ -7,6 +7,9 @@
  * 
  * \brief 
  */
+#include "../Share/CodeHelper.hpp"
+#include <charconv>
+#include <thread>
 #include "TraderAdapter.h"
 #include "WtHelper.h"
 #include "ITrdNotifySink.h"
@@ -37,6 +40,7 @@ using namespace std;
 
 // 撤单被拒契约（2026-12-20）：已见终态 localid 的有界记忆容量
 static const size_t TERMINAL_MEMO_CAPACITY = 8192;
+static const size_t REJECT_MEMO_CAPACITY = 65536;	//拒单去重窗口扩大至 65536, 降低长会话高单量下墓碑过早淘汰重发概率
 
 inline uint32_t makeLocalOrderID()
 {
@@ -86,17 +90,42 @@ TraderAdapter::TraderAdapter()
 
 TraderAdapter::~TraderAdapter()
 {
+	// F2 + 复核加固: 析构调幂等 release() (借用 api 调用方契约: 须保证 api 存活至 adapter.release()/析构前, 或先显式 release 再销毁 api)
+	release();
 	if (_stat_map)
+	{
 		_stat_map->release();
+		_stat_map = NULL;
+	}
+	if (_orders)
+	{
+		_orders->release(); // 复核 LSan 归因修正: 释放 onPushOrder/onRspOrders 懒创建的 _orders 容器 (原析构漏释放 _orders, 每触发懒创建实例泄漏 1 个 OrderMap 及其持有订单引用)
+		_orders = NULL;
+	}
 }
 
 bool TraderAdapter::initExt(const char* id, ITraderApi* api, IBaseDataMgr* bdMgr, ActionPolicyMgr* policyMgr)
 {
+	if (api == NULL || id == NULL)
+		return false;
+	_relState.store(0, std::memory_order_release);
+	_owns_api = false; // 外部借用实例: release 不替所有者调 api->release()
+	{
+		std::lock_guard<std::mutex> statLk(_stat_map_mtx);
+		if (_stat_map == NULL)
+			_stat_map = TradeStatMap::create();
+	}
 	_policy_mgr = policyMgr;
 	_bd_mgr = bdMgr;
 	_id = id;
 
 	_order_pattern = StrUtil::printf("wtp.%s", id);
+	if (_order_pattern.size() > 52)
+	{
+		// usertag 共 64B: 52(前缀) + 1('.') + 10(最大 uint32 localid) + 1(NUL) = 64, 超限截断成员前缀本身保证生成与解析严格闭环一致
+		_order_pattern.resize(52);
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] channel id too long, _order_pattern truncated to 52 chars for usertag round-trip", _id.c_str());
+	}
 
 	api->init(NULL);
 	_trader_api = api;
@@ -108,11 +137,20 @@ bool TraderAdapter::init(const char* id, WTSVariant* params, IBaseDataMgr* bdMgr
 	if (params == NULL)
 		return false;
 
+	_relState.store(0, std::memory_order_release);
+	_owns_api = false;
+	{
+		std::lock_guard<std::mutex> statLk(_stat_map_mtx);
+		if (_stat_map == NULL)
+			_stat_map = TradeStatMap::create();
+	}
 	_policy_mgr = policyMgr;
 	_bd_mgr = bdMgr;
-	_id = id;
+	_id = id ? id : "";
 
-	_order_pattern = StrUtil::printf("wtp.%s", id);
+	_order_pattern = StrUtil::printf("wtp.%s", _id.c_str());
+	if (_order_pattern.size() > 52)
+		_order_pattern.resize(52);
 
 	if (_cfg != NULL)
 		return false;
@@ -191,6 +229,7 @@ bool TraderAdapter::init(const char* id, WTSVariant* params, IBaseDataMgr* bdMgr
 	}
 
 	_trader_api = pFunCreateTrader();
+	_owns_api = (_trader_api != NULL);
 	if (NULL == _trader_api)
 	{
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_FATAL, "[{}] Creating trading api failed", _id.c_str());
@@ -201,7 +240,8 @@ bool TraderAdapter::init(const char* id, WTSVariant* params, IBaseDataMgr* bdMgr
 
 	if (!_trader_api->init(params))
 	{
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] Entrance function deleteTrader not found", id);
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] Trader api init failed", _id.c_str());
+		release(); // 初始化失败立即回收已创建实例与 _cfg retain
 		return false;
 	}
 
@@ -212,24 +252,50 @@ bool TraderAdapter::run()
 {
 	if (_trader_api == NULL)
 		return false;
+	if (_relState.load(std::memory_order_acquire) != 2)
+		_relState.store(0, std::memory_order_release);
 
-	if (_stat_map == NULL)
-		_stat_map = TradeStatMap::create();
+	{
+		std::lock_guard<std::mutex> statLk(_stat_map_mtx);
+		if (_stat_map == NULL)
+			_stat_map = TradeStatMap::create();
+	}
 
 	_trader_api->registerSpi(this);
-
+	_state = AS_LOGINING; // F2: 先置状态再 connect (防 connect 同步触发回调时读到旧状态)
 	_trader_api->connect();
-	_state = AS_LOGINING;
 	return true;
 }
 
 void TraderAdapter::release()
 {
-	if (_trader_api)
+	// 复核修正 (P1-8b / P1-12): 三态原子状态机 (0 存活 / 1 释放中 / 2 释放完成), 保证任何线程的 release() 返回都意味着 teardown 与网关线程 join 已完成!
+	int expected = 0;
+	if (!_relState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
 	{
-		_trader_api->registerSpi(NULL);
-		_trader_api->release();
+		while (_relState.load(std::memory_order_acquire) != 2)
+			std::this_thread::yield(); // 另一线程正在释放: 不持任何锁自旋让出等待到状态 2, 杜绝并发双释放与提前返回击穿 Runner 停机屏障
+		return;
 	}
+
+	// 本线程唯一获得 teardown 执行权, 全程不持 adapter 内部锁调用外部网关方法
+	_state.store(AS_NOTLOGIN, std::memory_order_release);
+	ITraderApi* api = _trader_api;
+	if (api)
+	{
+		// 先 disconnect() (内部 join 完网关全部回调/worker 线程 -> 回调静默屏障成立), 再 registerSpi(NULL) (线程已停, 无 m_sink=NULL 窗口 TOCTOU)
+		api->disconnect();
+		api->registerSpi(NULL);
+		if (_owns_api)
+			api->release(); // 自有实例释放底层资源; 借用实例 (_owns_api=false) 不替外部所有者释放其 API 资源本体
+	}
+	_trader_api = nullptr;
+	if (_cfg)
+	{
+		_cfg->release(); // 配对 init 中的 _cfg->retain()
+		_cfg = nullptr;
+	}
+	_relState.store(2, std::memory_order_release);
 }
 
 double TraderAdapter::enumPosition(const char* stdCode /* = "" */)
@@ -249,13 +315,14 @@ double TraderAdapter::enumPosition(const char* stdCode /* = "" */)
 		for (auto it = _positions.begin(); it != _positions.end(); it++)
 			snapshot.emplace_back(it->first, it->second);
 	}
+	const std::vector<ITrdNotifySink*> sinksSnap = snapshotSinks(); // 复核修正: 循环外只取一次快照, 消除 O(合约数) 次堆分配加锁
 	for (auto it = snapshot.begin(); it != snapshot.end(); it++)
 	{
 		if (!bAll && strcmp(it->first.c_str(), stdCode) != 0)
 			continue;
 
 		const PosItem& pItem = it->second;
-		for (auto sink : _sinks)
+		for (auto sink : sinksSnap)
 		{
 			sink->on_position(stdCode, true, pItem.l_prevol, pItem.l_preavail, pItem.l_newvol, pItem.l_newavail, _trading_day);
 			sink->on_position(stdCode, false, pItem.s_prevol, pItem.s_preavail, pItem.s_newvol, pItem.s_newavail, _trading_day);
@@ -325,6 +392,215 @@ void TraderAdapter::updateUndone(const char* stdCode, double qty)
 void TraderAdapter::updateUndoneLocked(const char* stdCode, double qty)
 {
 	_undone_qty[stdCode] += qty;
+	if (_undone_qty[stdCode] < 0.0)
+		_undone_qty[stdCode] = 0.0;
+}
+
+// F2: 按 localid 精确未完成台账 (须已持 _mtx_pos)
+void TraderAdapter::reserveUndoneLocked(uint32_t localid, const char* stdCode, double qty)
+{
+	if (localid == 0 || localid == UINT32_MAX || !(qty > 0.0))
+		return;
+	const std::string key = (stdCode && *stdCode) ? stdCode : "";
+	auto it = _undone_by_lid.find(localid);
+	if (it != _undone_by_lid.end())
+	{
+		// 已存在同 localid 预留 (重放合并): 增量更新并同步 _undone_qty
+		double delta = qty - it->second.second;
+		it->second.second = qty;
+		_undone_qty[it->second.first] += delta;
+		if (_undone_qty[it->second.first] < 0.0) _undone_qty[it->second.first] = 0.0;
+		return;
+	}
+	_undone_by_lid[localid] = std::make_pair(key, qty);
+	_undone_qty[key] += qty;
+}
+
+double TraderAdapter::deductUndoneForOrderLocked(uint32_t localid, double max_qty)
+{
+	if (localid == 0 || localid == UINT32_MAX || !(max_qty > 0.0))
+		return 0.0;
+	auto it = _undone_by_lid.find(localid);
+	if (it == _undone_by_lid.end())
+		return 0.0; // 该单已无未结预留 (已终态/已回滚/非本进程账) -> 扣 0, 绝不双扣
+	double ded = std::min(max_qty, it->second.second);
+	if (ded <= 0.0)
+		return 0.0;
+	it->second.second -= ded;
+	_undone_qty[it->second.first] -= ded;
+	if (_undone_qty[it->second.first] < 1e-9)
+		_undone_qty[it->second.first] = 0.0;
+	if (it->second.second <= 1e-9)
+		_undone_by_lid.erase(it); // 清零即删条目 -> 迟到撤单/重复终态/Z1 重推不会二次扣减
+	return ded;
+}
+
+void TraderAdapter::reserveUndoneForOrder(uint32_t localid, const char* stdCode, double qty)
+{
+	SpinLock lk(_mtx_pos);
+	reserveUndoneLocked(localid, stdCode, qty);
+}
+
+std::vector<ITrdNotifySink*> TraderAdapter::snapshotSinks() const
+{
+	std::vector<ITrdNotifySink*> out;
+	snapshotOrCopySinks(out);
+	return out;
+}
+
+void TraderAdapter::snapshotOrCopySinks(std::vector<ITrdNotifySink*>& out) const
+{
+	out.clear();
+	std::lock_guard<std::mutex> lk(_sinks_mtx);
+	out.reserve(_sinks.size());
+	for (auto it = _sinks.begin(); it != _sinks.end(); ++it)
+		out.push_back(*it);
+}
+
+uint32_t TraderAdapter::parseLocalIdFromTag(const char* usertag) const
+{
+	if (!usertag || _order_pattern.empty())
+		return 0;
+	const size_t plen = _order_pattern.size();
+	// 复核修正 (P1-2): 大小写敏感精确前缀匹配 (原 StrUtil::startsWith(..., true) 忽略大小写会让 id="ch"/"CH" 互抢对方订单/台账)
+	if (strncmp(usertag, _order_pattern.c_str(), plen) != 0)
+		return 0;
+	const size_t slen = strlen(usertag);
+	if (slen <= plen + 1 || usertag[plen] != '.')
+		return 0; // 必须有 '.' 分隔符且后至少 1 位字符, 不读 NUL 之后内存
+
+	const char* begin = usertag + plen + 1;
+	const char* end = usertag + slen;
+	uint32_t v = 0;
+	// std::from_chars 拒绝前导空白、'+'、'-' 号与溢出, 且 ptr==end 强制无尾随垃圾 (拒绝 "123abc", "-18446744073709551615" 回绕成 1 等)
+	auto res = std::from_chars(begin, end, v, 10);
+	if (res.ec != std::errc() || res.ptr != end || res.ptr == begin || v == 0 || v == UINT32_MAX)
+		return 0;
+	return v;
+}
+
+bool TraderAdapter::markRejectNotifiedOnce(uint32_t localid)
+{
+	SpinLock lk(_mtx_reject);
+	if (_reject_notified_ids.find(localid) != _reject_notified_ids.end())
+		return false;
+	_reject_notified_ids.insert(localid);
+	_reject_notified_fifo.push_back(localid);
+	while (_reject_notified_fifo.size() > REJECT_MEMO_CAPACITY)
+	{
+		uint32_t oldest = _reject_notified_fifo.front();
+		_reject_notified_fifo.pop_front();
+		_reject_notified_ids.erase(oldest);
+	}
+	return true;
+}
+
+bool TraderAdapter::isRejectNotified(uint32_t localid) const
+{
+	SpinLock lk(_mtx_reject);
+	return _reject_notified_ids.find(localid) != _reject_notified_ids.end();
+}
+
+void TraderAdapter::notifyRejectEntrustOnce(uint32_t localid, const std::string& stdCode, double qty, bool isCloseOrder, const char* msg)
+{
+	// 复核修正 (P1-5a / P2-1): 幂等台账扣减与平仓冻结归还不放在一次性通知闸门之后!
+	// 即使先到的骨架 Volume=0 只扣了 0, 后续携带真实成交量的 onRspEntrust 仍能补足扣清 (deductUndoneForOrderLocked 按 lid 封顶扣减天然幂等);
+	// 平仓冻结归还用 silentMiss=true, 若 onPushOrder 已归还过则不重复累加 unmatched 监控计数也不触发多余 ledger miss 重查。
+	double deducted = 0.0;
+	{
+		SpinLock lk(_mtx_pos);
+		deducted = deductUndoneForOrderLocked(localid, qty);
+	}
+	bool releasedClose = false;
+	if (isCloseOrder)
+		releasedClose = releaseCloseAvail(localid, true);
+	if (isCloseOrder && (deducted > 0.0 || releasedClose))
+		requestPosRefresh("close reject");
+
+	// on_entrust(false) 入 highQ 由统一发射器保证按 localid 恰好一次入队且先于伴生 on_order 执行完
+	emitRejectEvents(localid, true, false, stdCode, msg, stdCode.c_str(), true, 0, 0.0, 0.0, 0.0, true);
+}
+
+void TraderAdapter::emitRejectEvents(uint32_t localid, bool withEntrust, bool withOrder,
+	const std::string& stdCode, const char* entrustMsg, const char* orderCode,
+	bool orderIsLong, uint32_t orderOffset, double orderTotalQty, double orderLeftQty, double orderPrice, bool orderCanceled)
+{
+	if (localid == 0 || localid == UINT32_MAX)
+		return;
+
+	{
+		std::lock_guard<std::mutex> qLk(_rejectQmtx);
+		// 锁序 _rejectQmtx -> SpinMutex _mtx_reject; 反向路径 isRejectNotified 只短暂拿 _mtx_reject 绝不拿 _rejectQmtx, 不构成 AB-BA。
+		// 在同一把 _rejectQmtx 内原子完成「去重标记 + highQ 入队 + normalQ 入队」, 并发线程无法在 E:0 与 O:1 之间插入 drain 造成倒挂。
+		const bool enqueueEntrust = withEntrust && markRejectNotifiedOnce(localid);
+		if (enqueueEntrust)
+		{
+			const std::string codeCopy = stdCode;
+			const std::string msgCopy = entrustMsg ? entrustMsg : "";
+			_rejectHighQ.push_back([this, localid, codeCopy, msgCopy]() {
+				for (auto sink : snapshotSinks())
+				{
+					if (sink)
+						sink->on_entrust(localid, codeCopy.c_str(), false, msgCopy.c_str());
+				}
+			});
+		}
+		if (withOrder)
+		{
+			const std::string codeCopy = orderCode ? orderCode : "";
+			_rejectNormalQ.push_back([this, localid, codeCopy, orderIsLong, orderOffset, orderTotalQty, orderLeftQty, orderPrice, orderCanceled]() {
+				// 真正执行时才 snapshotSinks, 期间 removeSink 的 sink 不再收到残余推送
+				for (auto sink : snapshotSinks())
+				{
+					if (sink)
+						sink->on_order(localid, codeCopy.c_str(), orderIsLong, orderOffset, orderTotalQty, orderLeftQty, orderPrice, orderCanceled);
+				}
+			});
+		}
+	}
+	drainRejectQueue();
+}
+
+void TraderAdapter::drainRejectQueue()
+{
+	{
+		std::lock_guard<std::mutex> qLk(_rejectQmtx);
+		if (_rejectDraining)
+			return; // 已有 drainer 在跑 (或本线程正处于 sink 回调栈内重入): 任务已入队, 立即返回由 drainer 串行消费, 绝不自旋死等或递归调 sink
+		_rejectDraining = true;
+	}
+
+	while (true)
+	{
+		std::function<void()> job;
+		{
+			std::lock_guard<std::mutex> qLk(_rejectQmtx);
+			if (!_rejectHighQ.empty())
+			{
+				job = std::move(_rejectHighQ.front());
+				_rejectHighQ.pop_front();
+			}
+			else if (!_rejectNormalQ.empty())
+			{
+				job = std::move(_rejectNormalQ.front());
+				_rejectNormalQ.pop_front();
+			}
+			else
+			{
+				_rejectDraining = false;
+				return;
+			}
+		}
+		// 不持任何锁执行 sink 回调; 若 sink 抛异常捕获隔离, 保证后续已入队任务不被丢弃且 _rejectDraining 最终复位
+		try
+		{
+			if (job)
+				job();
+		}
+		catch (...)
+		{
+		}
+	}
 }
 
 // F-core v3.1 D: 持仓快照(锁内拷贝) —— 下单拆分借它决策, 不持锁跨越发单
@@ -366,92 +642,259 @@ void TraderAdapter::onTickPiggyback()
 	requestPosRefresh("periodic(tick)");
 }
 
-uint32_t TraderAdapter::doEntrust(WTSEntrust* entrust)
+namespace
 {
-	_trader_api->makeEntrustID(entrust->getEntrustID(), 64);
+	// 跟踪「正在本线程 orderInsert/quoteInsert 调用栈内」的 localid 及是否已产生过该单同步回调事件 (复核 P1-4 交叉象限)
+	thread_local uint32_t tl_inserting_lid = 0;
+	thread_local bool tl_insert_saw_event = false;
 
-	const char* stdCode = entrust->getCode();
-	std::size_t pos = StrUtil::findFirst(entrust->getCode(), '.');
-	entrust->setExchange(stdCode, pos);
-	entrust->setCode(stdCode + pos + 1);
-	//if(entrust->getContractInfo() == NULL)
-	//{
-	//	WTSContractInfo* cInfo = _bd_mgr->getContract(entrust->getCode(), entrust->getExchg());
-	//	entrust->setContractInfo(cInfo);
-	//}
+	// 统一合约解析: 支持 EXCH.CODE / EXCH.pid.CODE (含纯月份第三段修正与 CZCE) / 裸码, 产出权威 native code/exchg/ContractInfo 与规范 normKey
+	bool resolveInstrumentInfo(IBaseDataMgr* bdMgr, const char* stdCode, WTSContractInfo*& cInfo, std::string& exchg, std::string& code, std::string& normKey)
+	{
+		cInfo = nullptr; exchg.clear(); code.clear(); normKey.clear();
+		if (!stdCode || !*stdCode) return false;
+		const std::string raw(stdCode);
+		if (raw.front() == '.' || raw.back() == '.' || raw.find("..") != std::string::npos)
+			return false;
+
+		CodeHelper::CodeInfo ci = CodeHelper::extractStdCode(stdCode, nullptr);
+		exchg = ci._exchg;
+		code = ci._code;
+		if (code.empty())
+			code = raw;
+
+		if (bdMgr)
+		{
+			std::vector<std::string> candCodes;
+			auto addCand = [&candCodes](const std::string& c) { if (!c.empty() && std::find(candCodes.begin(), candCodes.end(), c) == candCodes.end()) candCodes.push_back(c); };
+			addCand(code);
+			auto allDigits = [](const std::string& s) { return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos; };
+			const std::string prod = ci._product;
+			if (allDigits(code) && !prod.empty())
+			{
+				addCand(prod + code);
+				if (code.size() >= 3)
+					addCand(prod + code.substr(code.size() - 3));
+			}
+			const size_t ld = raw.rfind('.');
+			if (ld != std::string::npos && ld + 1 < raw.size())
+				addCand(raw.substr(ld + 1));
+
+			for (const auto& cand : candCodes)
+			{
+				cInfo = bdMgr->getContract(cand.c_str(), exchg.c_str());
+				if (cInfo == nullptr && !exchg.empty())
+					cInfo = bdMgr->getContract(cand.c_str(), "");
+				if (cInfo != nullptr)
+					break;
+			}
+		}
+
+		if (cInfo != nullptr)
+		{
+			const char* ce = cInfo->getExchg();
+			const char* cc = cInfo->getCode();
+			if (ce && *ce) exchg = ce;
+			if (cc && *cc) code = cc;
+			const char* fc = cInfo->getFullCode();
+			normKey = (fc && *fc) ? std::string(fc) : (exchg.empty() ? code : exchg + "." + code);
+		}
+		else
+		{
+			if (code.empty()) return false;
+			normKey = exchg.empty() ? code : (exchg + "." + code);
+		}
+		return true;
+	}
+}
+
+std::string TraderAdapter::normalizeOrderKey(const char* stdCode)
+{
+	WTSContractInfo* cInfo = nullptr;
+	std::string exchg, code, normKey;
+	if (resolveInstrumentInfo(_bd_mgr, stdCode, cInfo, exchg, code, normKey))
+		return normKey;
+	return (stdCode && *stdCode) ? std::string(stdCode) : std::string();
+}
+
+uint32_t TraderAdapter::doEntrust(WTSEntrust* entrust, const char* stdCodeKey)
+{
+	ITraderApi* api = _trader_api;
+	if (!entrust || !api)
+		return UINT_MAX;
+
+	const double qty = entrust->getVolume();
+	const char* rawCodePtr = entrust->getCode();
+	const std::string inputStd = (stdCodeKey && *stdCodeKey) ? std::string(stdCodeKey) : std::string(rawCodePtr ? rawCodePtr : "");
+
+	WTSContractInfo* cInfo = nullptr;
+	std::string exchgPart, codePart, normKey;
+	if (!resolveInstrumentInfo(_bd_mgr, inputStd.c_str(), cInfo, exchgPart, codePart, normKey) || exchgPart.empty() || codePart.empty())
+	{
+		// 拒绝畸形串 (如 ".rb2505"/"SHFE.") 以及查不到交易所的裸码, 杜绝 ExchangeID="" 发往柜台或错误合约代码
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Entrust rejected: unresolved or malformed instrument {}", _id.c_str(), inputStd.c_str());
+		return UINT_MAX;
+	}
+
+	// 统一写回权威 native code/exchg/ContractInfo (解决裸码 ExchangeID 空、三段纯月份 code 错、CTPOpt ContractInfo 为空恒 -1)
+	entrust->setExchange(exchgPart.c_str());
+	entrust->setCode(codePart.c_str());
+	if (cInfo)
+		entrust->setContractInfo(cInfo);
+
+	api->makeEntrustID(entrust->getEntrustID(), 64);
 
 	uint32_t localid = makeLocalOrderID();
 	char* usertag = entrust->getUserTag();
-	wt_strcpy(usertag, _order_pattern.c_str(), _order_pattern.size());
-	usertag[_order_pattern.size()] = '.';
-	fmtutil::format_to(usertag + _order_pattern.size() + 1, "{}", localid);
-	
-	int32_t ret = _trader_api->orderInsert(entrust);
-	if(ret < 0)
-	{
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] Order placing failed: {}", _id, ret);
-		return UINT_MAX;
-	}
-	// R15-c/v3.2-P1: 本进程所下订单在此(唯一下单点)登记在册集合 —— ORPHAN FILL 判据.
-	//   不再于登录回放/任意推送处写入: 幽灵单(非本进程所下)的成交必须触发告警,
-	//   适配器侧账本已由 C6 台账覆盖, 告警专司策略侧不可归因的暴露.
+	// 复核修正: 不再用 {:.50} 截断前缀 (id>=47 字符时截断点与 _order_pattern.size() 不一致导致永远解析失败), 成员前缀已在 init 限定 <=52B
+	fmtutil::format_to_n(usertag, 64, "{}.{}", _order_pattern, localid);
+
+	// 同步回报重入安全: orderInsert 前完成在册登记 + 未完成台账预留 (键统一为 normKey, 与 onRspOrders/onRspPosition 的 fullCode 对齐) + 平仓预冻结
 	markKnownLocalId(localid);
-	//else if(_risk_mon_enabled)
-	//{
-	//	int64_t now = TimeUtils::getLocalTimeNow();
-	//	_order_time_cache[entrust->getCode()].emplace_back(now);
-	//}
+	reserveUndoneForOrder(localid, normKey.c_str(), qty);
+
+	const bool isClose = (entrust->getOffsetType() != WOT_OPEN);
+	const bool isPosLong = (entrust->getDirection() == WDT_LONG);
+	const bool isToday = (entrust->getOffsetType() == WOT_CLOSETODAY);
+	if (isClose)
+		freezeCloseAvail(normKey.c_str(), isPosLong, isToday, qty, localid);
+
+	const uint32_t prevInsertLid = tl_inserting_lid;
+	const bool prevSawEvent = tl_insert_saw_event;
+	tl_inserting_lid = localid;
+	tl_insert_saw_event = false;
+	int32_t ret = 0;
+	try
+	{
+		ret = api->orderInsert(entrust);
+	}
+	catch (...)
+	{
+		tl_inserting_lid = prevInsertLid;
+		tl_insert_saw_event = prevSawEvent;
+		throw;
+	}
+	const bool sawEvent = tl_insert_saw_event;
+	tl_inserting_lid = prevInsertLid;
+	tl_insert_saw_event = prevSawEvent;
+
+	if (ret < 0)
+	{
+		if (!sawEvent)
+		{
+			// 纯本地拒发无任何同步回报: 按台账回滚预留 undone 与未成交平仓冻结, 同步返回 UINT_MAX 哨兵 (调用方按返回值判失败, 不发异步 on_entrust)
+			{
+				SpinLock lk(_mtx_pos);
+				deductUndoneForOrderLocked(localid, qty);
+			}
+			if (isClose)
+				releaseCloseAvail(localid);
+			WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] Order placing failed: {}", _id, ret);
+			return UINT_MAX;
+		}
+		// 复核修正 (P1-4): orderInsert 期间已同步产生过该 localid 的成交/拒单/订单事件, 说明柜台已受理过该单!
+		// 绝不能把 localid 藏成 UINT_MAX (否则 ctx registerOrder 不执行, 孤儿门内暂存的 false/成交 1s 后蒸发), 也绝不能回滚释放仍在场订单的冻结!
+		// 台账已由同步回报按 lid 精确扣减, 此处返回真实 localid 让上层 registerOrder(localid) 立即回放孤儿门事件, 并触发一次持仓对账。
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
+			"[{}] orderInsert returned {} AFTER synchronous callbacks for localid={}; returning real localid to close event attribution", _id, ret, localid);
+		requestPosRefresh("insert ret<0 after callbacks");
+		return localid;
+	}
 	return localid;
 }
 
 // 统一的双边 quote 入口, 与 doEntrust 对称
 // 集中处理: 共享 entrustID 生成 / 共享 usertag 编码 / 调用 _trader_api->quoteInsert
 // 完全不感知具体 broker 类型 (走 ITraderApi 抽象)
-uint32_t TraderAdapter::doQuoteEntrust(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
+uint32_t TraderAdapter::doQuoteEntrust(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* stdCodeKey)
 {
-	// 1. 共享 entrustID (broker 适配层从中提取 orderref 复用为 QuoteRef 等)
-	_trader_api->makeEntrustID(bidEntrust->getEntrustID(), 64);
-	wt_strcpy(askEntrust->getEntrustID(), bidEntrust->getEntrustID());
+	ITraderApi* api = _trader_api;
+	if (!bidEntrust || !askEntrust || !api)
+		return UINT_MAX;
 
-	// 2. 拆 stdCode 为 (exchg, code) -- 与 doEntrust L315-318 对称
-	const char* bidStdCode = bidEntrust->getCode();
-	std::size_t bpos = StrUtil::findFirst(bidStdCode, '.');
-	bidEntrust->setExchange(bidStdCode, bpos);
-	bidEntrust->setCode(bidStdCode + bpos + 1);
+	// 1. 共享 entrustID
+	api->makeEntrustID(bidEntrust->getEntrustID(), 64);
+	wt_strncpy_s(askEntrust->getEntrustID(), 64, bidEntrust->getEntrustID());
 
-	const char* askStdCode = askEntrust->getCode();
-	std::size_t apos = StrUtil::findFirst(askStdCode, '.');
-	askEntrust->setExchange(askStdCode, apos);
-	askEntrust->setCode(askStdCode + apos + 1);
+	// 2. 统一解析两腿合约 (支持 stdCodeKey 传入 2 段/3 段, 或腿内自带裸码/exchg)
+	const char* rawBid = bidEntrust->getCode();
+	const char* rawAsk = askEntrust->getCode();
+	const std::string bidInput = (stdCodeKey && *stdCodeKey) ? std::string(stdCodeKey) : std::string(rawBid ? rawBid : "");
+	const std::string askInput = (rawAsk && rawAsk[0] && strchr(rawAsk, '.') != NULL) ? std::string(rawAsk) : bidInput;
+
+	WTSContractInfo* bCInfo = nullptr;
+	std::string bExchg, bCode, bNormKey, aExchg, aCode, aNormKey;
+	WTSContractInfo* aCInfo = nullptr;
+	if (!resolveInstrumentInfo(_bd_mgr, bidInput.c_str(), bCInfo, bExchg, bCode, bNormKey) || bExchg.empty() || bCode.empty() ||
+		!resolveInstrumentInfo(_bd_mgr, askInput.c_str(), aCInfo, aExchg, aCode, aNormKey) || aExchg.empty() || aCode.empty())
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Quote rejected: unresolved instrument {}/{}", _id.c_str(), bidInput.c_str(), askInput.c_str());
+		return UINT_MAX;
+	}
+	bidEntrust->setExchange(bExchg.c_str());
+	bidEntrust->setCode(bCode.c_str());
+	if (bCInfo) bidEntrust->setContractInfo(bCInfo);
+	askEntrust->setExchange(aExchg.c_str());
+	askEntrust->setCode(aCode.c_str());
+	if (aCInfo) askEntrust->setContractInfo(aCInfo);
 
 	// 3. 生成 localid + usertag (两腿共享)
 	uint32_t localid = makeLocalOrderID();
 	char* usertag = bidEntrust->getUserTag();
-	wt_strcpy(usertag, _order_pattern.c_str(), _order_pattern.size());
-	usertag[_order_pattern.size()] = '.';
-	fmtutil::format_to(usertag + _order_pattern.size() + 1, "{}", localid);
-	wt_strcpy(askEntrust->getUserTag(), bidEntrust->getUserTag());
+	fmtutil::format_to_n(usertag, 64, "{}.{}", _order_pattern, localid);
+	wt_strncpy_s(askEntrust->getUserTag(), 64, bidEntrust->getUserTag());
 
-	// 4. 走 ITraderApi 虚函数, 由 broker 适配层映射到 quoteInsert
-	int32_t ret = _trader_api->quoteInsert(bidEntrust, askEntrust);
+	// 4. quoteInsert 前原子预留 (键用规范化 bidNormKey, 双腿合约一致)
+	const double totalQty = bidEntrust->getVolume() + askEntrust->getVolume();
+	markKnownLocalId(localid);
+	reserveUndoneForOrder(localid, bNormKey.c_str(), totalQty);
+
+	const uint32_t prevInsertLid = tl_inserting_lid;
+	const bool prevSawEvent = tl_insert_saw_event;
+	tl_inserting_lid = localid;
+	tl_insert_saw_event = false;
+	int32_t ret = 0;
+	try
+	{
+		ret = api->quoteInsert(bidEntrust, askEntrust);
+	}
+	catch (...)
+	{
+		tl_inserting_lid = prevInsertLid;
+		tl_insert_saw_event = prevSawEvent;
+		throw;
+	}
+	const bool sawEvent = tl_insert_saw_event;
+	tl_inserting_lid = prevInsertLid;
+	tl_insert_saw_event = prevSawEvent;
+
 	if (ret < 0)
 	{
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
-			"[{}] Quote placing failed: {}", _id, ret);
-		return UINT_MAX;
+		if (!sawEvent)
+		{
+			{
+				SpinLock lk(_mtx_pos);
+				deductUndoneForOrderLocked(localid, totalQty);
+			}
+			WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+				"[{}] Quote placing failed: {}", _id, ret);
+			return UINT_MAX;
+		}
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
+			"[{}] quoteInsert returned {} AFTER synchronous callbacks for localid={}; returning real localid", _id, ret, localid);
+		return localid;
 	}
-	// R15-c/v3.2-P1: quote 下单点对称登记在册集合(与 doEntrust 同语义)
-	_known_localids.insert(localid);
 	return localid;
 }
 
 WTSContractInfo* TraderAdapter::getContract(const char* stdCode)
 {
-	char buf[64] = { 0 };
-	wt_strcpy(buf, stdCode);
-	auto idx = StrUtil::findFirst(buf, '.');
-	buf[idx] = '\0';
-	return _bd_mgr->getContract(buf + idx + 1, buf);
+	if (!stdCode || !*stdCode || !_bd_mgr)
+		return nullptr;
+	WTSContractInfo* cInfo = nullptr;
+	std::string exchg, code, normKey;
+	resolveInstrumentInfo(_bd_mgr, stdCode, cInfo, exchg, code, normKey);
+	return cInfo; // 内部已含权威合约匹配、裸码唯一兜底与三段码品种补全, 查不到返回 nullptr
 }
 
 bool TraderAdapter::doCancel(WTSOrderInfo* ordInfo)
@@ -470,7 +913,7 @@ bool TraderAdapter::doCancel(WTSOrderInfo* ordInfo)
 	WTSEntrustAction* action = WTSEntrustAction::create(ordInfo->getCode(), cInfo->getExchg());
 	action->setEntrustID(ordInfo->getEntrustID());
 	action->setOrderID(ordInfo->getOrderID());
-	int ret = _trader_api->orderAction(action);
+	int ret = _trader_api ? _trader_api->orderAction(action) : -1;
 	bool isSent = (ret >= 0);
 	action->release();
 	return isSent;
@@ -631,20 +1074,20 @@ void TraderAdapter::deductCloseAvailByCode(const char* stdCode, bool isLong, boo
 
 // F-core v3.1 C3: 拒单/撤单按台账 exactly-once 归还.
 //   未命中台账 = 重复推送/乱序回报/他源镜像单 -> 一律不归还(只计数), 幻影注入在结构上不可能
-bool TraderAdapter::releaseCloseAvail(uint32_t localid)
+bool TraderAdapter::releaseCloseAvail(uint32_t localid, bool silentMiss)
 {
 	CloseFreezeLedger::Entry entry;
 	double relQty = 0.0;
-	if (!_close_freeze.release(localid, entry, relQty))
+	if (!_close_freeze.release(localid, entry, relQty, !silentMiss))
 	{
-		// F-core v3.1 E: 终态事件未命中台账(重复推送/乱序/他源) -> 触发节流重查兜底
-		requestPosRefresh("ledger miss");
+		// F-core v3.1 E: 终态事件未命中台账(重复推送/乱序/他源) -> 触发节流重查兜底; silentMiss 用于内部补偿释放已知已销账场景防监控噪声
+		if (!silentMiss)
+			requestPosRefresh("ledger miss");
 		return false;
 	}
 
 	bool clamped = false;
 	{
-	// F-core v3.1 D: 归还与 md 线程预扣互斥(短临界区, 不跨回调/API)
 	SpinLock lock(_mtx_pos);
 	if (relQty > 0.0)
 	{
@@ -657,7 +1100,6 @@ bool TraderAdapter::releaseCloseAvail(uint32_t localid)
 	}
 	if (clamped)
 	{
-		// F-core v3.1 E: 归还被钳制 = 账本与柜台发散 -> 触发节流重查(锁外发起)
 		requestPosRefresh("restore clamp");
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
 			"[{}] close avail restore CLAMPED (ledger/broker divergence): {} localid={} isLong={} isToday={} restore_qty={}",
@@ -673,22 +1115,28 @@ bool TraderAdapter::releaseCloseAvail(uint32_t localid)
 //   不做: 降级重报(平今被拒改开仓重发)、错误码解析
 void TraderAdapter::requestPosRefresh(const char* reason)
 {
-	if (_trader_api == NULL || _state != AS_ALLREADY)
+	ITraderApi* api = _trader_api;
+	if (api == NULL || _state.load(std::memory_order_acquire) != AS_ALLREADY)
 		return;
 
 	uint64_t now = TimeUtils::getLocalTimeNow();
-	if (_pos_refresh_last_ms != 0 && now - _pos_refresh_last_ms < 10000ULL)
+	uint32_t curCount = 0, curSkipped = 0;
 	{
-		_pos_refresh_skipped++;
-		return;
+		std::lock_guard<std::mutex> prLk(_posRefreshMtx);
+		if (_pos_refresh_last_ms.load(std::memory_order_relaxed) != 0 && now - _pos_refresh_last_ms.load(std::memory_order_relaxed) < 10000ULL)
+		{
+			curSkipped = _pos_refresh_skipped.fetch_add(1, std::memory_order_relaxed) + 1;
+			return;
+		}
+		_pos_refresh_last_ms.store(now, std::memory_order_relaxed);
+		curCount = _pos_refresh_count.fetch_add(1, std::memory_order_relaxed) + 1;
+		curSkipped = _pos_refresh_skipped.load(std::memory_order_relaxed);
 	}
-
-	_pos_refresh_last_ms = now;
-	_pos_refresh_count++;
 	WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
 		"[{}] position re-query triggered by {} (count={}, skipped={})",
-		_id.c_str(), reason ? reason : "unknown", _pos_refresh_count, _pos_refresh_skipped);
-	_trader_api->queryPositions();
+		_id.c_str(), reason ? reason : "unknown", curCount, curSkipped);
+	if (_trader_api == api)
+		api->queryPositions();
 }
 
 OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int flag, bool bForceClose, WTSContractInfo* cInfo /* = NULL */)
@@ -696,6 +1144,11 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 	OrderIDs ret;
 	if (qty == 0)
 		return ret;
+	{
+		std::lock_guard<std::mutex> statLk(_stat_map_mtx);
+		if (_stat_map == NULL)
+			_stat_map = TradeStatMap::create();
+	}
 
 	//if(_risk_mon_enabled && !checkOrderLimits(stdCode))
 	//{
@@ -704,6 +1157,11 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 	//}
 
 	if (cInfo == NULL) cInfo = getContract(stdCode);
+	if (cInfo == NULL || cInfo->getCommInfo() == NULL)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] buy/sell invalid contract code: {}", _id.c_str(), stdCode ? stdCode : "");
+		return ret;
+	}
 	WTSCommodityInfo* commInfo = cInfo->getCommInfo();
 
 	// WTSLogger::log_dyn("trader", _id.c_str(), LL_DEBUG, "[{}] Buying {} of quantity {}", _id.c_str(), stdCode, qty);
@@ -717,7 +1175,8 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 		_stat_map->add(stdCode, statInfo, false);
 	}
 	TradeStatInfo& statItem = statInfo->statInfo();
-	const ActionRuleGroup& ruleGP = _policy_mgr->getActionRules(commInfo->getFullPid());
+	static const ActionRuleGroup s_empty_policy_rules;
+	const ActionRuleGroup& ruleGP = _policy_mgr ? _policy_mgr->getActionRules(commInfo->getFullPid()) : s_empty_policy_rules;
 
 	double left = qty;
 
@@ -767,7 +1226,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 			{
 				double curQty = min(leftQty, unitQty);
 				uint32_t localid = openLong(stdCode, price, curQty, flag);
-				ret.emplace_back(localid);
+				if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 				leftQty -= curQty;
 
@@ -808,7 +1267,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 				{
 					double curQty = min(leftQty, unitQty);
 					uint32_t localid = closeShort(stdCode, price, curQty, (commInfo->getCoverMode() == CM_CoverToday), flag);//如果不支持平今, 则直接下平仓标记即可
-					ret.emplace_back(localid);
+					if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 					leftQty -= curQty;
@@ -854,7 +1313,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 				{
 					double curQty = min(leftQty, unitQty);
 					uint32_t localid = closeShort(stdCode, price, curQty, false, flag);//如果不支持平今, 则直接下平仓标记即可
-					ret.emplace_back(localid);
+					if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 					leftQty -= curQty;
@@ -895,7 +1354,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 					{
 						double curQty = min(leftQty, unitQty);
 						uint32_t localid = closeShort(stdCode, price, curQty, false, flag);
-						ret.emplace_back(localid);
+						if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 						leftQty -= curQty;
@@ -922,7 +1381,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 					{
 						double curQty = min(leftQty, unitQty);
 						uint32_t localid = closeShort(stdCode, price, curQty, false, flag);
-						ret.emplace_back(localid);
+						if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 						leftQty -= curQty;
@@ -948,7 +1407,7 @@ OrderIDs TraderAdapter::buy(const char* stdCode, double price, double qty, int f
 					{
 						double curQty = min(leftQty, unitQty);
 						uint32_t localid = closeShort(stdCode, price, curQty, true, flag);
-						ret.emplace_back(localid);
+						if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 						leftQty -= curQty;
@@ -983,6 +1442,11 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 	OrderIDs ret;
 	if (qty == 0)
 		return ret;
+	{
+		std::lock_guard<std::mutex> statLk(_stat_map_mtx);
+		if (_stat_map == NULL)
+			_stat_map = TradeStatMap::create();
+	}
 
 	//if (_risk_mon_enabled && !checkOrderLimits(stdCode))
 	//{
@@ -991,6 +1455,11 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 	//}
 
 	if (cInfo == NULL) cInfo = getContract(stdCode);
+	if (cInfo == NULL || cInfo->getCommInfo() == NULL)
+	{
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "[{}] buy/sell invalid contract code: {}", _id.c_str(), stdCode ? stdCode : "");
+		return ret;
+	}
 	WTSCommodityInfo* commInfo = cInfo->getCommInfo();
 
 	// F-core v3.1 D(方案2): 拆分只读快照, 不持锁跨越发单
@@ -1003,7 +1472,8 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 	}
 	TradeStatInfo& statItem = statInfo->statInfo();
 
-	const ActionRuleGroup& ruleGP = _policy_mgr->getActionRules(commInfo->getFullPid());
+	static const ActionRuleGroup s_empty_policy_rules;
+	const ActionRuleGroup& ruleGP = _policy_mgr ? _policy_mgr->getActionRules(commInfo->getFullPid()) : s_empty_policy_rules;
 
 	double left = qty;
 
@@ -1053,7 +1523,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 			{
 				double curQty = min(leftQty, unitQty);
 				uint32_t localid = openShort(stdCode, price, curQty, flag);
-				ret.emplace_back(localid);
+				if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 				leftQty -= curQty;
 
@@ -1092,7 +1562,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 				{
 					double curQty = min(leftQty, unitQty);
 					uint32_t localid = closeLong(stdCode, price, curQty, (commInfo->getCoverMode() == CM_CoverToday), flag);//如果不支持平今, 则直接下平仓标记即可
-					ret.emplace_back(localid);
+					if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 					leftQty -= curQty;
@@ -1136,7 +1606,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 				{
 					double curQty = min(leftQty, unitQty);
 					uint32_t localid = closeLong(stdCode, price, curQty, false, flag);//如果不支持平今, 则直接下平仓标记即可
-					ret.emplace_back(localid);
+					if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 					leftQty -= curQty;
@@ -1173,7 +1643,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 					{
 						double curQty = min(leftQty, unitQty);
 						uint32_t localid = closeLong(stdCode, price, curQty, false, flag);
-						ret.emplace_back(localid);
+						if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 						leftQty -= curQty;
@@ -1201,7 +1671,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 						{
 							double curQty = min(leftQty, unitQty);
 							uint32_t localid = closeLong(stdCode, price, curQty, false, flag);
-							ret.emplace_back(localid);
+							if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 							leftQty -= curQty;
@@ -1229,7 +1699,7 @@ OrderIDs TraderAdapter::sell(const char* stdCode, double price, double qty, int 
 						{
 							double curQty = min(leftQty, unitQty);
 							uint32_t localid = closeLong(stdCode, price, curQty, true, flag);
-							ret.emplace_back(localid);
+							if (localid != 0 && localid != UINT_MAX) ret.emplace_back(localid);
 
 
 							leftQty -= curQty;
@@ -1283,9 +1753,9 @@ uint32_t TraderAdapter::openLong(const char* stdCode, double price, double qty, 
 	entrust->setDirection(WDT_LONG);
 	entrust->setOffsetType(WOT_OPEN);
 
-	updateUndone(stdCode, qty);
+	// F2: 未完成量预留在 doEntrust 内拿到 localid 后原子登记 (此处不再重复 +qty)
 
-	uint32_t ret = doEntrust(entrust);
+	uint32_t ret = doEntrust(entrust, stdCode);
 	entrust->release();
 	return ret;
 }
@@ -1320,15 +1790,8 @@ uint32_t TraderAdapter::quote(const char* stdCode, double bidPrice, double bidQt
 	askEntrust->setOffsetType(WOT_OPEN);
 	askEntrust->setContractInfo(cInfo);
 
-	// 双腿总量计入 undone (与 openLong+openShort 等价)
-	updateUndone(stdCode, bidQty + askQty);
-
-	uint32_t localid = doQuoteEntrust(bidEntrust, askEntrust);
-	if (localid == UINT_MAX)
-	{
-		// 失败回滚 undone
-		updateUndone(stdCode, -(bidQty + askQty));
-	}
+	// F2: 双腿未完成量按 localid 在 doQuoteEntrust 内原子预留/回滚 (此处不再重复 updateUndone)
+	uint32_t localid = doQuoteEntrust(bidEntrust, askEntrust, stdCode);
 
 	bidEntrust->release();
 	askEntrust->release();
@@ -1365,7 +1828,7 @@ bool TraderAdapter::cancelQuote(uint32_t localid)
 	action->setOrderID(ordInfo->getOrderID());
 
 	// 走 ITraderApi::quoteAction 抽象, broker 适配层据 OrderFlag/上下文路由到 ReqQuoteAction
-	int ret = _trader_api->quoteAction(action);
+	int ret = _trader_api ? _trader_api->quoteAction(action) : -1;
 	action->release();
 	ordInfo->release();
 	return (ret >= 0);
@@ -1407,9 +1870,9 @@ uint32_t TraderAdapter::openShort(const char* stdCode, double price, double qty,
 	entrust->setDirection(WDT_SHORT);
 	entrust->setOffsetType(WOT_OPEN);
 
-	updateUndone(stdCode, qty);
+	// F2: 未完成量预留在 doEntrust 内拿到 localid 后原子登记 (此处不再重复 +qty)
 
-	uint32_t ret = doEntrust(entrust);
+	uint32_t ret = doEntrust(entrust, stdCode);
 	entrust->release();
 	return ret;
 }
@@ -1436,12 +1899,10 @@ uint32_t TraderAdapter::closeLong(const char* stdCode, double price, double qty,
 	entrust->setDirection(WDT_LONG);
 	entrust->setOffsetType(isToday ? WOT_CLOSETODAY : WOT_CLOSE);
 
-	updateUndone(stdCode, qty);
+	// F2: 未完成量预留在 doEntrust 内拿到 localid 后原子登记 (此处不再重复 +qty)
 
-	uint32_t ret = doEntrust(entrust);
-	// F-core v3.1 C2: 下单成功即预冻结平仓可用量(所有平仓入口唯一冻结点)
-	if (ret != UINT_MAX)
-		freezeCloseAvail(stdCode, true, isToday, qty, ret);
+	uint32_t ret = doEntrust(entrust, stdCode);
+	// F2: 平仓预冻结已前移至 doEntrust 内 orderInsert 之前完成 (防同步拒单先释放后冻结竞态)
 	entrust->release();
 	return ret;
 }
@@ -1468,12 +1929,10 @@ uint32_t TraderAdapter::closeShort(const char* stdCode, double price, double qty
 	entrust->setDirection(WDT_SHORT);
 	entrust->setOffsetType(isToday ? WOT_CLOSETODAY : WOT_CLOSE);
 
-	updateUndone(stdCode, qty);
+	// F2: 未完成量预留在 doEntrust 内拿到 localid 后原子登记 (此处不再重复 +qty)
 
-	uint32_t ret = doEntrust(entrust);
-	// F-core v3.1 C2: 下单成功即预冻结平仓可用量(所有平仓入口唯一冻结点)
-	if (ret != UINT_MAX)
-		freezeCloseAvail(stdCode, false, isToday, qty, ret);
+	uint32_t ret = doEntrust(entrust, stdCode);
+	// F2: 平仓预冻结已前移至 doEntrust 内 orderInsert 之前完成
 	entrust->release();
 	return ret;
 }
@@ -1486,7 +1945,11 @@ void TraderAdapter::handleEvent(WTSTraderEvent e, int32_t ec)
 	{
 		if(ec == 0)
 		{
-			_trader_api->login(_cfg->getCString("user"), _cfg->getCString("pass"), _cfg->getCString("product"));
+			_state = AS_LOGINING; // F2: 重连进入登录态, 避免重连期间 _state 停留 AS_ALLREADY
+			if (_cfg != NULL && _trader_api != NULL)
+				_trader_api->login(_cfg->getCString("user"), _cfg->getCString("pass"), _cfg->getCString("product"));
+			else
+				WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Skip login on WTE_Connect: channel config (_cfg) is null (initExt mode)", _id.c_str());
 		}
 		else
 		{
@@ -1495,9 +1958,10 @@ void TraderAdapter::handleEvent(WTSTraderEvent e, int32_t ec)
 	}
 	else if(e == WTE_Close)
 	{
+		_state = AS_NOTLOGIN; // F2: 断连即更新状态, 防 _state 残留 AS_ALLREADY 让依赖就绪态的查询/Z1 误跑
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,"[{}] Trading channel disconnected: {}", _id.c_str(), ec);
-		for (auto sink : _sinks)
-			sink->on_channel_lost();
+		for (auto sink : snapshotSinks())
+			if (sink) sink->on_channel_lost();
 	}
 }
 
@@ -1513,89 +1977,57 @@ void TraderAdapter::onLoginResult(bool bSucc, const char* msg, uint32_t tradingd
 		_state = AS_LOGINED;
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,"[{}] Trader login succeed, trading date: {}", _id.c_str(), tradingdate);
 		_trading_day = tradingdate;
-		_trader_api->queryPositions();	//查持仓
+		if (_trader_api)
+			_trader_api->queryPositions();	//查持仓
 	}
 }
 
 void TraderAdapter::onLogout()
 {
-	
+	_state = AS_NOTLOGIN;
 }
 
 void TraderAdapter::onRspEntrust(WTSEntrust* entrust, WTSError *err)
 {
-	if (err && err->getErrorCode() != WEC_NONE)
+	if (!entrust || !err || err->getErrorCode() == WEC_NONE)
+		return;
+
+	WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, "{}", err->getMessage() ? err->getMessage() : "");
+
+	// F2: 合约解析兜底 (CTP OnErrRtn 回显可能 ExchangeID 为空导致精确 exchg 查不到 -> 再按纯代码查一次)
+	WTSContractInfo* cInfo = _bd_mgr ? _bd_mgr->getContract(entrust->getCode(), entrust->getExchg()) : nullptr;
+	if (cInfo == NULL && _bd_mgr)
+		cInfo = _bd_mgr->getContract(entrust->getCode(), "");
+
+	// F2: usertag 严格解析本通道 localid (非本通道单既不扣账也不通知)
+	uint32_t localid = parseLocalIdFromTag(entrust->getUserTag());
+	if (localid == 0)
+		return;
+	if (tl_inserting_lid != 0 && localid == tl_inserting_lid)
+		tl_insert_saw_event = true;
+
+	std::string stdCode = cInfo ? std::string(cInfo->getFullCode()) : std::string(entrust->getCode());
+	// 台账里若已有该 localid 记录, 优先用台账记录的原下单 key 对齐
 	{
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,err->getMessage());
-		WTSContractInfo* cInfo = _bd_mgr->getContract(entrust->getCode(), entrust->getExchg());
-		if (cInfo == NULL)
-			return;
-
-		std::string stdCode = cInfo->getFullCode();
-
-		bool isLong = (entrust->getDirection() == WDT_LONG);
-		bool isToday = (entrust->getOffsetType() == WOT_CLOSETODAY);
-		bool isOpen = (entrust->getOffsetType() == WOT_OPEN);
-		double qty = entrust->getVolume();
-
-		std::string action;
-		if (isOpen)
-			action = "open ";
-		else if (isToday)
-			action = "closetoday ";
-		else
-			action = "close ";
-		action += isLong ? "long" : "short";
-
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR, 
-			"[{}] Order placing failed: {}, instrument: {}, action: {}, qty: {}", _id.c_str(), err->getMessage(), entrust->getCode(), action.c_str(), qty);
-
-		//如果下单失败, 要更新未完成数量
-		//实盘中发现错误单有时候会推送两次
-		//所以这里加一个检查未完成单的逻辑
-		//如果有错单，正常情况下未完成单一定不为0
-		//如果未完成订单为0，则说明这一次是重复通知，则不再通知策略
-		// F-core v3.1 D: 短锁读取未完成量(md 线程可能并发更新)
-		double oldQty = getUndoneQty(stdCode.c_str());
-		bool dupNotify = decimal::eq(oldQty, 0);
-		if (!dupNotify)
-			updateUndone(stdCode.c_str(), -qty);
-
-		// 本通道 userTag -> localid (仅本通道订单参与本通道账本)
-		uint32_t localid = 0;
-		bool ownOrder = strlen(entrust->getUserTag()) > 0
-			&& StrUtil::startsWith(entrust->getUserTag(), _order_pattern.c_str(), true);
-		if (ownOrder)
-		{
-			const char* userTag = entrust->getUserTag() + _order_pattern.size() + 1;
-			localid = strtoul(userTag, NULL, 10);
-		}
-
-		// F-core v3.1 C3: 报单被拒(柜台从未冻结) -> 按台账 exactly-once 归还预冻结可用量.
-		//   与上面的重复推送去重解耦: 台账自身保证"同一拒单最多归还一次";
-		//   未命中台账(重复推送/乱序回报/他源镜像单) 一律不归还, 只计数告警
-		if (!isOpen && localid != 0)
-		{
-			if (!releaseCloseAvail(localid))
-			{
-				WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
-					"[{}] close freeze release MISS (unmatched reject: duplicate/out-of-order/foreign): {} localid={} qty={}",
-					_id.c_str(), stdCode.c_str(), localid, qty);
-			}
-			// F-core v3.1 E: 任何平仓被拒 -> 触发节流重查(自愈兜底)
-			requestPosRefresh("close reject");
-		}
-
-		// 重复推送不再通知策略(保持既有去重语义)
-		if (dupNotify)
-			return;
-
-		if (ownOrder)
-		{
-			for(auto sink : _sinks)
-				sink->on_entrust(localid, stdCode.c_str(), false, err->getMessage());
-		}
+		SpinLock lk(_mtx_pos);
+		auto it = _undone_by_lid.find(localid);
+		if (it != _undone_by_lid.end() && !it->second.first.empty())
+			stdCode = it->second.first;
 	}
+
+	bool isOpen = (entrust->getOffsetType() == WOT_OPEN);
+	bool isToday = (entrust->getOffsetType() == WOT_CLOSETODAY);
+	bool isLong = (entrust->getDirection() == WDT_LONG);
+	double qty = entrust->getVolume();
+	std::string action = isOpen ? "open " : (isToday ? "closetoday " : "close ");
+	action += isLong ? "long" : "short";
+
+	WTSLogger::log_dyn("trader", _id.c_str(), LL_ERROR,
+		"[{}] Order placing failed: {}, instrument: {}, action: {}, qty: {}",
+		_id.c_str(), err->getMessage() ? err->getMessage() : "", entrust->getCode(), action.c_str(), qty);
+
+	// F2: 按 localid 恰好一次发 on_entrust(false), 不再用「全合约 undone==0」伪去重吞掉真实拒单或重复上报
+	notifyRejectEntrustOnce(localid, stdCode, qty, !isOpen, err->getMessage());
 }
 
 void TraderAdapter::onRspAccount(WTSArray* ayAccounts)
@@ -1605,8 +2037,8 @@ void TraderAdapter::onRspAccount(WTSArray* ayAccounts)
 		_state = AS_ALLREADY;
 
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, "[{}] Trading channel ready", _id.c_str());
-		for (auto sink : _sinks)
-			sink->on_channel_ready(_trading_day);
+		for (auto sink : snapshotSinks())
+			if (sink) sink->on_channel_ready(_trading_day);
 	}
 }
 
@@ -1658,12 +2090,13 @@ void TraderAdapter::onRspPosition(const WTSArray* ayPositions)
 			for (auto it = _positions.begin(); it != _positions.end(); it++)
 				posSnapshot.emplace_back(it->first, it->second);
 		}
+		const std::vector<ITrdNotifySink*> posSinksSnap = snapshotSinks();
 		for (auto it = posSnapshot.begin(); it != posSnapshot.end(); it++)
 		{
 			const char* stdCode = it->first.c_str();
 			const PosItem& pItem = it->second;
 			printPosition(stdCode, pItem);
-			for (auto sink : _sinks)
+			for (auto sink : posSinksSnap)
 			{
 				sink->on_position(stdCode, true, pItem.l_prevol, pItem.l_preavail, pItem.l_newvol, pItem.l_newavail, _trading_day);
 				sink->on_position(stdCode, false, pItem.s_prevol, pItem.s_preavail, pItem.s_newvol, pItem.s_newavail, _trading_day);
@@ -1679,14 +2112,15 @@ void TraderAdapter::onRspPosition(const WTSArray* ayPositions)
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO,
 			"[{}] close-freeze ledger: live={} reserved={} released={} filled_out={} unmatched={} clamped={} released_qty={} rebaseline={} rebaseline_skipped={}",
 			_id.c_str(), _close_freeze.size(), st.reserved, st.released, st.filled_out,
-			st.unmatched, st.clamped, st.released_qty, _pos_refresh_count, _pos_refresh_skipped);
+			st.unmatched, st.clamped, st.released_qty, _pos_refresh_count.load(), _pos_refresh_skipped.load());
 	}
 
 	if (_state == AS_LOGINED)
 	{
 		_state = AS_POSITION_QRYED;
 
-		_trader_api->queryOrders();
+		if (_trader_api)
+			_trader_api->queryOrders();
 	}
 }
 
@@ -1697,14 +2131,25 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 		if (_orders == NULL)
 			_orders = OrderMap::create();
 
-		{
-			// F-core v3.1 D: 短锁清空未完成量
-			SpinLock lockPos(_mtx_pos);
-			_undone_qty.clear();
-		}
-		// F-core v3.1 C6: 登录/重连的订单回放是"本通道存活单"的权威口径 —— 台账在此
-		//   整体重置后按回放播种, 使重启/重连语义闭合(避免旧条目与新快照重复计算)
-		_close_freeze.clear();
+		// 复核修正 (P1-11): 先在锁外把回放存活单预构建到本地临时台账, 循环结束后在一个短临界区内一次性原子替换成员台账,
+		// 彻底消除原「先 clear 再逐笔跨锁 reserve/seed」过程中 _undone 半空窗口内实时成交/撤单查不到 lid 扣 0 的问题。
+		wt_hashmap<uint32_t, std::pair<std::string, double>> tmpUndoneByLid;
+		wt_hashmap<std::string, double> tmpUndoneQty;
+		std::vector<std::pair<uint32_t, CloseFreezeLedger::Entry>> tmpFreezeEntries;
+		auto addLocalUndone = [](wt_hashmap<uint32_t, std::pair<std::string, double>>& mByLid, wt_hashmap<std::string, double>& mQty, uint32_t lid, const std::string& k, double q) {
+			if (lid == 0 || lid == UINT32_MAX || !(q > 0.0)) return;
+			auto it = mByLid.find(lid);
+			if (it != mByLid.end())
+			{
+				double delta = q - it->second.second;
+				it->second.second = q;
+				mQty[it->second.first] += delta;
+				if (mQty[it->second.first] < 0.0) mQty[it->second.first] = 0.0;
+				return;
+			}
+			mByLid[lid] = std::make_pair(k, q);
+			mQty[k] += q;
+		};
 
 		for (auto it = ayOrders->begin(); it != ayOrders->end(); it++)
 		{
@@ -1712,7 +2157,7 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 			if (orderInfo == NULL)
 				continue;
 
-			WTSContractInfo* cInfo = _bd_mgr->getContract(orderInfo->getCode(), orderInfo->getExchg());
+			WTSContractInfo* cInfo = _bd_mgr ? _bd_mgr->getContract(orderInfo->getCode(), orderInfo->getExchg()) : NULL;
 			if (cInfo == NULL)
 				continue;
 
@@ -1790,12 +2235,12 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 			if (!orderInfo->isAlive())
 				continue;
 
-			if (!StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), true))
+			if (!StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), false))
 				continue;;
 
-			char* userTag = (char*)orderInfo->getUserTag();
-			userTag += _order_pattern.size() + 1;
-			uint32_t localid = strtoul(userTag, NULL, 10);
+			uint32_t localid = parseLocalIdFromTag(orderInfo->getUserTag());
+			if (localid == 0)
+				continue;
 
 			// F-core v3.1 C5/C6: 存活平仓单台账播种
 			//   (其冻结已含在登录持仓查询的 avail 净值中 -> 视同已预扣)
@@ -1804,10 +2249,13 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 			//   C5 own 判定由台账播种条目覆盖, 不受影响
 			if (orderInfo->getOffsetType() != WOT_OPEN)
 			{
-				_close_freeze.seed(localid, stdCode,
-					orderInfo->getDirection() == WDT_LONG,
-					orderInfo->getOffsetType() == WOT_CLOSETODAY,
-					orderInfo->getVolLeft());
+				CloseFreezeLedger::Entry fe;
+				fe.stdCode = stdCode;
+				fe.qty = orderInfo->getVolLeft();
+				fe.traded = 0.0;
+				fe.isLong = (orderInfo->getDirection() == WDT_LONG);
+				fe.isToday = (orderInfo->getOffsetType() == WOT_CLOSETODAY);
+				tmpFreezeEntries.emplace_back(localid, fe);
 			}
 
 			{
@@ -1815,8 +2263,16 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 				_orders->add(localid, orderInfo);
 			}
 
-			// F-core v3.1 D: 短锁累加未完成量
-			updateUndone(stdCode.c_str(), orderInfo->getVolLeft());
+			// F-core v3.1 D / F2: 按 localid 台账登记回放存活单的未完成量 (后续成交/撤单按同一台账封顶扣减)
+			addLocalUndone(tmpUndoneByLid, tmpUndoneQty, localid, stdCode, orderInfo->getVolLeft());
+		}
+
+		// 复核修正: 单个短临界区一次性原子替换 _undone_by_lid / _undone_qty / _close_freeze 三张表 (锁序 _mtx_pos -> _close_freeze._mtx 与既有 noteClamp 一致)
+		{
+			SpinLock lockPos(_mtx_pos);
+			_undone_by_lid.swap(tmpUndoneByLid);
+			_undone_qty.swap(tmpUndoneQty);
+			_close_freeze.replaceAll(tmpFreezeEntries);
 		}
 
 		// F-core v3.1 D: 锁内快照, 锁外打印
@@ -1841,7 +2297,7 @@ void TraderAdapter::onRspOrders(const WTSArray* ayOrders)
 	{
 		_state = AS_ORDERS_QRYED;
 
-		_trader_api->queryTrades();
+		if (_trader_api) _trader_api->queryTrades();
 	}
 }
 
@@ -1914,7 +2370,7 @@ void TraderAdapter::onRspTrades(const WTSArray* ayTrades)
 	{
 		_state = AS_TRADES_QRYED;
 
-		_trader_api->queryAccount();
+		if (_trader_api) _trader_api->queryAccount();
 	}
 }
 
@@ -2010,15 +2466,12 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 	WTSLogger::log_dyn("trader", _id.c_str(), LL_DEBUG,"[{}] Order notified, instrument: {}, usertag: {}, state: {}", _id.c_str(), stdCode.c_str(), orderInfo->getUserTag(), stateToName(orderInfo->getOrderState()));
 
 	// 本通道 userTag -> localid (一次解析, 供台账归还与"在册集合"共用)
-	uint32_t localid = 0;
-	if (StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), true))
-	{
-		const char* userTag = orderInfo->getUserTag() + _order_pattern.size() + 1;
-		localid = strtoul(userTag, NULL, 10);
-	}
+	uint32_t localid = parseLocalIdFromTag(orderInfo->getUserTag());
+	if (localid != 0 && tl_inserting_lid != 0 && localid == tl_inserting_lid)
+		tl_insert_saw_event = true;
 
 	//如果订单撤销, 并且是wt的订单, 则要先更新未完成数量
-	if (orderInfo->getOrderState() == WOS_Canceled && StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), true))
+	if (orderInfo->getOrderState() == WOS_Canceled && StrUtil::startsWith(orderInfo->getUserTag(), _order_pattern.c_str(), false))
 	{
 		//撤单的时候, 要更新未完成
 		bool isLong = (orderInfo->getDirection() == WDT_LONG);
@@ -2031,7 +2484,10 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 		//double newQty = oldQty - qty*(isBuy ? 1 : -1);
 		//_undone_qty[stdCode] = newQty;
 		//WTSLogger::log_dyn("trader", _id.c_str(), LL_INFO, "[{}] {} qty of undone order updated, {} -> {}", _id.c_str(), stdCode.c_str(), oldQty, newQty);
-		updateUndone(stdCode.c_str(), -qty);
+		{
+			SpinLock lk(_mtx_pos);
+			deductUndoneForOrderLocked(localid, qty); // F2: 按 localid 台账幂等扣减 (拒单已扣过/重复撤单/Z1 重推均扣 0)
+		}
 
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_DEBUG, "[{}] Order {} of {} canceled:{}, action: {}, leftqty: {}",
 			_id.c_str(), orderInfo->getUserTag(), stdCode.c_str(), orderInfo->getStateMsg(),
@@ -2148,10 +2604,36 @@ void TraderAdapter::onPushOrder(WTSOrderInfo* orderInfo)
 		else
 			offset = 2;
 
-		//通知所有监听接口
-		for (auto sink : _sinks)
-			sink->on_order(localid, stdCode.c_str(), orderInfo->getDirection()==WDT_LONG, offset, 
-				orderInfo->getVolume(), orderInfo->getVolLeft(), orderInfo->getPrice(), orderInfo->getOrderState() == WOS_Canceled);
+		// F2: 若该单为拒单终态但尚未发过 on_entrust(false) (如柜台乱序先推 OnRtnOrder FAIL 后推错误应答),
+		// 必须先发 on_entrust(false) 再发伴生 on_order(isCanceled=true) —— 保证策略拒单伴生识别与 closeout 重试链严格按序闭合
+		const bool is_cancel = (orderInfo->getOrderState() == WOS_Canceled);
+		// 复核修正 (P1-5b): isError()==true 但 state 非 WOS_Canceled (如 CTP InsertRejected + OrderStatus='a' 映射 WOS_Submitting) 也属拒单终态
+		// (isAlive() 已判 false 并从 _orders 移除), 必须发 on_entrust(false) 且伴生终态推送带 isCanceled=true, 杜绝「策略收到未撤挂单但内部已删」幽灵单!
+		const bool isRejectLike = orderInfo->isError() || (is_cancel && isRejectNotified(localid));
+		if (isRejectLike)
+		{
+			const bool isOpenOrd = (orderInfo->getOffsetType() == WOT_OPEN);
+			{
+				SpinLock lk(_mtx_pos);
+				deductUndoneForOrderLocked(localid, orderInfo->getVolume() - orderInfo->getVolTraded()); // 幂等封顶补扣, 防先 Volume=0 骨架锁死额度
+			}
+			if (!isOpenOrd)
+				releaseCloseAvail(localid, true);
+
+			// 同锁原子入队 on_entrust(false) (若首次) 与伴生 on_order 到 normalQ, 由单 drainer 严格先 E 后 O 串行发出; 返回前不重复走下方普通 on_order
+			emitRejectEvents(localid, true, true, stdCode, orderInfo->getStateMsg(), stdCode.c_str(),
+				orderInfo->getDirection() == WDT_LONG, offset, orderInfo->getVolume(), orderInfo->getVolLeft(), orderInfo->getPrice(),
+				(is_cancel || orderInfo->isError()));
+			return;
+		}
+
+		//通知所有监听接口 (保持原有 on_order 通知次数/语义不变)
+		for (auto sink : snapshotSinks())
+		{
+			if (sink)
+				sink->on_order(localid, stdCode.c_str(), orderInfo->getDirection()==WDT_LONG, offset,
+					orderInfo->getVolume(), orderInfo->getVolLeft(), orderInfo->getPrice(), is_cancel);
+		}
 	}
 }
 
@@ -2196,12 +2678,11 @@ void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 			_id.c_str(), stdCode.c_str(), tradeRecord->getUserTag(), tradeRecord->getVolume(), tradeRecord->getPrice());
 
 	//如果是自己的订单，则更新未完成单
-	uint32_t localid = 0;
-	if (StrUtil::startsWith(tradeRecord->getUserTag(), _order_pattern.c_str(), true))
+	uint32_t localid = parseLocalIdFromTag(tradeRecord->getUserTag());
+	if (localid != 0)
 	{
-		char* userTag = (char*)tradeRecord->getUserTag();
-		userTag += _order_pattern.size() + 1;
-		localid = strtoul(userTag, NULL, 10);
+		if (tl_inserting_lid != 0 && localid == tl_inserting_lid)
+			tl_insert_saw_event = true;
 
 		// R15-c(2026-09-10): 孤儿成交告警 —— usertag 匹配本通道但 localid 不在本进程
 		// 历史在册集合 = 幽灵/残留单成交 (如节末撤单 ack 丢失后隔夜存续、次日竞价成交)。
@@ -2219,8 +2700,11 @@ void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 
 		// 2026-10-18: 未知 localid 的成交不扣账户 undone（原逻辑无条件扣减，
 		// 会把幽灵成交注入未完成量）；真正本进程订单才扣。
-		if (isKnownLocalId(localid))
-			updateUndone(stdCode.c_str(), -tradeRecord->getVolume());
+		// F2: 按 localid 台账扣减 (非本进程账不在台账内自然扣 0, 防乱序/重推重复扣)
+		{
+			SpinLock lk(_mtx_pos);
+			deductUndoneForOrderLocked(localid, tradeRecord->getVolume());
+		}
 
 		// F-core v3.1 C3: 成交只累计"不可归还量"(撤单归还 qty-traded); 全成交由台账销账
 		_close_freeze.onTrade(localid, tradeRecord->getVolume());
@@ -2293,10 +2777,10 @@ void TraderAdapter::onPushTrade(WTSTradeInfo* tradeRecord)
 		offset = 1;
 	else
 		offset = 2;
-	for (auto sink : _sinks)
+	for (auto sink : snapshotSinks())
 		sink->on_trade(localid, stdCode.c_str(), isLong, offset, vol, tradeRecord->getPrice());
 
-	_trader_api->queryAccount();
+	if (_trader_api) _trader_api->queryAccount();
 }
 
 void TraderAdapter::onTraderError(WTSError* err, void* pData /* = NULL */)
@@ -2326,14 +2810,11 @@ void TraderAdapter::onTraderError(WTSError* err, void* pData /* = NULL */)
 
 	WTSEntrustAction* action = (WTSEntrustAction*)pData;
 	const char* usertag = action->getUserTag();
-	if (usertag == NULL || !StrUtil::startsWith(usertag, _order_pattern.c_str(), true))
-		return;
-
-	uint32_t localid = strtoul(usertag + _order_pattern.size() + 1, NULL, 10);
+	const uint32_t localid = parseLocalIdFromTag(usertag);
 	if (localid == 0)
 		return;
 
-	WTSContractInfo* cInfo = _bd_mgr->getContract(action->getCode(), action->getExchg());
+	WTSContractInfo* cInfo = _bd_mgr ? _bd_mgr->getContract(action->getCode(), action->getExchg()) : NULL;
 	if (cInfo == NULL)
 		return;
 	std::string stdCode = cInfo->getFullCode();
@@ -2434,23 +2915,18 @@ WTSCancelRejectType TraderAdapter::handleCancelReject(WTSEntrustAction* action)
 	// usertag 必须是 pattern + "." + localid：长度与分隔符都要校验，
 	// 否则 usertag 恰好等于 pattern 时会读到 NUL 之后一位（越界读）。
 	// 注：Z1（onTraderError 里的既有分支）按 D6 保持不动，此处只加固新通路。
-	if (strlen(usertag) <= _order_pattern.size() || usertag[_order_pattern.size()] != '.')
-	{
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with malformed usertag {}, ignored", _id.c_str(), usertag);
-		return WCRT_UNKNOWN;
-	}
-
-	uint32_t localid = strtoul(usertag + _order_pattern.size() + 1, NULL, 10);
+	// 复核修正: 复用 from_chars 严格解析器, 拒绝 "-1"/"4294967297"(截 uint32 回绕成 1)/"123abc" 等伪 localid
+	const uint32_t localid = parseLocalIdFromTag(usertag);
 	if (localid == 0)
 	{
-		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with unparsable usertag {}, ignored", _id.c_str(), usertag);
+		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN, "[{}] Cancel rejected with malformed/unparsable usertag {}, ignored", _id.c_str(), usertag ? usertag : "");
 		return WCRT_UNKNOWN;
 	}
 
 	// 网关可能给不出合约（例如 Esunny 的撤单应答结构里没有合约字段）：
 	// 不因此丢事件，stdCode 传空串，下游只依赖 localid + 处置类别。
 	std::string stdCode;
-	WTSContractInfo* cInfo = _bd_mgr->getContract(action->getCode(), action->getExchg());
+	WTSContractInfo* cInfo = _bd_mgr ? _bd_mgr->getContract(action->getCode(), action->getExchg()) : NULL;
 	if (cInfo == NULL)
 		WTSLogger::log_dyn("trader", _id.c_str(), LL_WARN,
 			"[{}] Cancel rejected for localid {} but contract not found, reporting with empty stdCode",
@@ -2495,7 +2971,7 @@ WTSCancelRejectType TraderAdapter::handleCancelReject(WTSEntrustAction* action)
 		"[{}] Cancel rejected for {} ({}): resolved type {}",
 		_id.c_str(), usertag, stdCode.c_str(), (int)resolved);
 
-	for (auto sink : _sinks)
+	for (auto sink : snapshotSinks())
 		sink->on_cancel_reject(localid, stdCode.c_str(), resolved);
 
 	return resolved;
@@ -2535,7 +3011,7 @@ bool TraderAdapter::checkCancelLimits(const char* stdCode)
 	{
 		TimeCacheList& cache = (TimeCacheList&)it->second;
 		uint32_t cnt = cache.size();
-		if (cnt >= riskPara->_cancel_times_boundary)
+		if (riskPara->_cancel_times_boundary != 0 && cnt >= riskPara->_cancel_times_boundary)
 		{
 			uint64_t eTime = cache[cnt - 1];
 			uint64_t sTime = eTime - riskPara->_cancel_stat_timespan * 1000;
@@ -2597,7 +3073,7 @@ bool TraderAdapter::checkOrderLimits(const char* stdCode)
 	{
 		TimeCacheList& cache = (TimeCacheList&)it->second;
 		uint32_t cnt = cache.size();
-		if (cnt >= riskPara->_order_times_boundary)
+		if (riskPara->_order_times_boundary != 0 && cnt >= riskPara->_order_times_boundary)
 		{
 			uint64_t eTime = cache[cnt - 1];
 			uint64_t sTime = eTime - riskPara->_order_stat_timespan * 1000;
@@ -2626,18 +3102,32 @@ bool TraderAdapter::checkOrderLimits(const char* stdCode)
 
 const TraderAdapter::RiskParams* TraderAdapter::getRiskParams(const char* stdCode)
 {
-	auto idx = StrUtil::findFirst(stdCode, '.');
-	auto eIdx = idx + 1;
-	while (isalpha(stdCode[eIdx]))
-		eIdx++;
-
-
-	auto it = _risk_params_map.find(std::string(stdCode + idx + 1, eIdx - idx + 1));
-	if (it != _risk_params_map.end())
-		return &it->second;
-
-	it = _risk_params_map.find("default");
-	return &it->second;
+	auto itDef = _risk_params_map.find("default");
+	if (stdCode && *stdCode)
+	{
+		CodeHelper::CodeInfo ci = CodeHelper::extractStdCode(stdCode, nullptr);
+		std::string exchg = ci._exchg;
+		std::string code = ci._code;
+		// 提取品种字母段 (ec2607->ec, IF2612->IF), 先按文档配置格式 "EXCH.pid" (如 CFFEX.IF) 查, 再兼容纯 pid 键 ("IF")
+		size_t digitPos = std::string::npos;
+		for (size_t i = 0; i < code.size(); ++i) { if (code[i] >= '0' && code[i] <= '9') { digitPos = i; break; } }
+		std::string pid = (digitPos != std::string::npos && digitPos > 0) ? code.substr(0, digitPos) : code;
+		if (!exchg.empty() && !pid.empty())
+		{
+			auto it1 = _risk_params_map.find(exchg + "." + pid);
+			if (it1 != _risk_params_map.end()) return &it1->second;
+		}
+		if (!pid.empty())
+		{
+			auto it2 = _risk_params_map.find(pid);
+			if (it2 != _risk_params_map.end()) return &it2->second;
+		}
+	}
+	// 复核修正 (P2-2): 缺 default 规则时返回 nullptr (checkOrderLimits/checkCancelLimits 原本就有 if (riskPara==NULL) return true 契约),
+	// 不返回全 0 参数 (全 0 times_boundary=0 会在 cnt==0 时读 cache[cnt-1]=cache[SIZE_MAX] 越界!)
+	if (itDef != _risk_params_map.end())
+		return &itDef->second;
+	return nullptr;
 }
 
 #pragma endregion "ITraderSpi接口"

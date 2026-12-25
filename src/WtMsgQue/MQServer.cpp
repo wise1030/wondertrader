@@ -46,16 +46,20 @@ MQServer::MQServer(MQManager* mgr)
 
 MQServer::~MQServer()
 {
-	if (!_ready)
-		return;
+	if (_ready)
+	{
+		m_bTerminated = true;
+		m_condCast.notify_all();
+		if (m_thrdCast)
+			m_thrdCast->join();
+	}
 
-	m_bTerminated = true;
-	m_condCast.notify_all();
-	if (m_thrdCast)
-		m_thrdCast->join();
-
-	//if (_sock >= 0)
-	//	nn_close(_sock);
+	// 复核修正: destroy_server 时真正关闭 nanomsg socket (原 nn_close 被注释永久泄漏 socket; 未 ready 对象析构也安全兜底)
+	if (_sock >= 0)
+	{
+		nn_close(_sock);
+		_sock = -1;
+	}
 }
 
 bool MQServer::init(const char* url, bool confirm /* = false */)
@@ -79,6 +83,8 @@ bool MQServer::init(const char* url, bool confirm /* = false */)
 	if(nn_bind(_sock, url) < 0)
 	{
 		_mgr->log_server(_id, fmt::format("MQServer {} has an error while binding url {}", _id, url).c_str());
+		nn_close(_sock); // 复核修正: bind 失败关闭已创建 socket 防 fd/资源泄漏
+		_sock = -1;
 		return false;
 	}
 	else

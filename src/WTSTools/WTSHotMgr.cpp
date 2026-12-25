@@ -124,7 +124,7 @@ bool WTSHotMgr::loadHots(const char* filename)
 const char* WTSHotMgr::getPrevRawCode(const char* exchg, const char* pid, uint32_t dt)
 {
 	static thread_local char fullPid[64] = { 0 };
-	fmtutil::format_to(fullPid, "{}.{}", exchg, pid);
+	fmtutil::format_to_n(fullPid, sizeof(fullPid), "{}.{}", exchg, pid);
 
 	return getPrevCustomRawCode("HOT", fullPid, dt);
 }
@@ -132,7 +132,7 @@ const char* WTSHotMgr::getPrevRawCode(const char* exchg, const char* pid, uint32
 const char* WTSHotMgr::getRawCode(const char* exchg, const char* pid, uint32_t dt)
 {
 	static thread_local char fullPid[64] = { 0 };
-	fmtutil::format_to(fullPid, "{}.{}", exchg, pid);
+	fmtutil::format_to_n(fullPid, sizeof(fullPid), "{}.{}", exchg, pid);
 
 	return getCustomRawCode("HOT", fullPid, dt);
 }
@@ -140,7 +140,7 @@ const char* WTSHotMgr::getRawCode(const char* exchg, const char* pid, uint32_t d
 bool WTSHotMgr::isHot(const char* exchg, const char* rawCode, uint32_t dt)
 {
 	static thread_local char fullCode[64] = { 0 };
-	fmtutil::format_to(fullCode, "{}.{}", exchg, rawCode);
+	fmtutil::format_to_n(fullCode, sizeof(fullCode), "{}.{}", exchg, rawCode);
 
 	return isCustomHot("HOT", fullCode, dt);
 }
@@ -148,7 +148,7 @@ bool WTSHotMgr::isHot(const char* exchg, const char* rawCode, uint32_t dt)
 bool WTSHotMgr::splitHotSecions(const char* exchg, const char* pid, uint32_t sDt, uint32_t eDt, HotSections& sections)
 {
 	static thread_local char fullPid[64] = { 0 };
-	fmtutil::format_to(fullPid, "{}.{}", exchg, pid);
+	fmtutil::format_to_n(fullPid, sizeof(fullPid), "{}.{}", exchg, pid);
 
 	return splitCustomSections("HOT", fullPid, sDt, eDt, sections);
 }
@@ -163,7 +163,7 @@ bool WTSHotMgr::loadSeconds(const char* filename)
 const char* WTSHotMgr::getPrevSecondRawCode(const char* exchg, const char* pid, uint32_t dt)
 {
 	static thread_local char fullPid[64] = { 0 };
-	fmtutil::format_to(fullPid, "{}.{}", exchg, pid);
+	fmtutil::format_to_n(fullPid, sizeof(fullPid), "{}.{}", exchg, pid);
 
 	return getPrevCustomRawCode("2ND", fullPid, dt);
 }
@@ -171,7 +171,7 @@ const char* WTSHotMgr::getPrevSecondRawCode(const char* exchg, const char* pid, 
 const char* WTSHotMgr::getSecondRawCode(const char* exchg, const char* pid, uint32_t dt)
 {
 	static thread_local char fullPid[64] = { 0 };
-	fmtutil::format_to(fullPid, "{}.{}", exchg, pid);
+	fmtutil::format_to_n(fullPid, sizeof(fullPid), "{}.{}", exchg, pid);
 
 	return getCustomRawCode("2ND", fullPid, dt);
 }
@@ -179,7 +179,7 @@ const char* WTSHotMgr::getSecondRawCode(const char* exchg, const char* pid, uint
 bool WTSHotMgr::isSecond(const char* exchg, const char* rawCode, uint32_t dt)
 {
 	static thread_local char fullCode[64] = { 0 };
-	fmtutil::format_to(fullCode, "{}.{}", exchg, rawCode);
+	fmtutil::format_to_n(fullCode, sizeof(fullCode), "{}.{}", exchg, rawCode);
 
 	return isCustomHot("2NDT", fullCode, dt);
 }
@@ -187,7 +187,7 @@ bool WTSHotMgr::isSecond(const char* exchg, const char* rawCode, uint32_t dt)
 bool WTSHotMgr::splitSecondSecions(const char* exchg, const char* pid, uint32_t sDt, uint32_t eDt, HotSections& sections)
 {
 	static thread_local char fullPid[64] = { 0 };
-	fmtutil::format_to(fullPid, "{}.{}", exchg, pid);
+	fmtutil::format_to_n(fullPid, sizeof(fullPid), "{}.{}", exchg, pid);
 
 	return splitCustomSections("2ND", fullPid, sDt, eDt, sections);
 }

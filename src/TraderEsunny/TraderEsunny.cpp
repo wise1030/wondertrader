@@ -19,6 +19,7 @@
 
 #include <chrono>
 #include <thread>
+#include <charconv>
 template<typename... Args>
 
 inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, const Args&... args)
@@ -26,9 +27,23 @@ inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	const char* buffer = fmtutil::format(format, args...);
+	std::string buffer = fmtutil::format(format, args...);
 
-	sink->handleTraderLog(ll, buffer);
+	sink->handleTraderLog(ll, buffer.c_str());
+}
+
+//无异常解析uint64 OrderId: 拒绝空串/'-'/前导空白/尾部杂字符(如"123abc")及溢出, 成功要求整串消费
+static bool parseOrderIdStrict(const char* s, uint64_t& out)
+{
+	if (s == NULL || s[0] == '\0' || s[0] == '-' || s[0] == '+')
+		return false;
+	const char* end = s + strlen(s);
+	uint64_t v = 0;
+	auto res = std::from_chars(s, end, v, 10);
+	if (res.ec != std::errc() || res.ptr != end)
+		return false;
+	out = v;
+	return true;
 }
 
 uint32_t strToTime(const char* strTime)
@@ -106,6 +121,14 @@ TraderEsunny::TraderEsunny()
 	m_ayFund = NULL;
 	m_ayQryPositions = NULL;
 
+	m_pUserAPI = NULL;
+	m_funcCreator = NULL;
+	m_funcDestroyer = NULL;
+	m_Sink = NULL;
+	m_bdMgr = NULL;
+	m_wrapperState = WS_NOTLOGIN;
+	m_hInstQMX = NULL;
+
 	m_accountIndex = 0;
 	m_udpAuthCode = 0;
 	m_uDate = 0;
@@ -119,21 +142,22 @@ TraderEsunny::TraderEsunny()
 
 TraderEsunny::~TraderEsunny()
 {
+	//先关收集门并释放成员快照数组, 再销毁m_pUserAPI: WTSPoolObject对象池为创建线程thread_local,
+	//须在SDK回调线程退出前把池内对象归还其线程池, 否则SDK线程退出后池析构再release会越界(UAF)。
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		m_collectingInitSnapshot = false;
+		if (m_ayPositions) { m_ayPositions->release(); m_ayPositions = NULL; }
+		if (m_ayTrades) { m_ayTrades->release(); m_ayTrades = NULL; }
+		if (m_ayOrders) { m_ayOrders->release(); m_ayOrders = NULL; }
+		if (m_ayFund) { m_ayFund->release(); m_ayFund = NULL; }
+	}
 	if (m_pUserAPI) {
-		m_funcDestroyer(m_pUserAPI);
+		if (m_funcDestroyer) m_funcDestroyer(m_pUserAPI);
 		m_pUserAPI = nullptr;
 	}
 	if (m_bUdpMode) client_Ptr->Close();
-	if (m_ayPositions) m_ayPositions->clear();
-	if (m_ayTrades) m_ayTrades->clear();
-	if (m_ayOrders) m_ayOrders->clear();
-	if (m_ayFund) m_ayFund->clear();
-	if (m_ayQryPositions) m_ayQryPositions->clear();
-	m_ayPositions = NULL;
-	m_ayTrades = NULL;
-	m_ayOrders = NULL;
-	m_ayFund = NULL;
-	m_ayQryPositions = NULL;
+	if (m_ayQryPositions) { m_ayQryPositions->release(); m_ayQryPositions = NULL; }
 }
 
 bool TraderEsunny::init(WTSVariant* params)
@@ -154,6 +178,27 @@ bool TraderEsunny::init(WTSVariant* params)
 	// 指定席位 1 报 ErrCode 20033(席位异常) 1164 次; 显式配 0 启用轮询。
 	if (params->get("seatindex"))
 		m_seatIndex = params->getUInt32("seatindex");
+
+	//可选API线程绑核与运行模式(缺省-1/-1/-1: 不绑核、不开SDK交易数据fwrite日志线程、非满载)
+	//先判params->get非空再getInt32, 避免缺键默认返回0误绑CPU0/误开日志线程
+	m_cpuId = -1;
+	m_logCpuId = -1;
+	m_runMode = DSTAR_API_RUN_MODE_TYPE_NON_FULL_LOAD;
+	if (params->get("cpuid"))
+		m_cpuId = params->getInt32("cpuid");
+	if (m_cpuId < -1)
+		m_cpuId = -1;
+	if (params->get("log_cpuid"))
+		m_logCpuId = params->getInt32("log_cpuid");
+	if (m_logCpuId < -1)
+		m_logCpuId = -1;
+	if (params->get("run_mode"))
+		m_runMode = params->getInt32("run_mode");
+	if (m_runMode != DSTAR_API_RUN_MODE_TYPE_NON_FULL_LOAD && m_runMode != DSTAR_API_RUN_MODE_TYPE_FULL_LOAD)
+	{
+		write_log(m_Sink, LL_WARN, "[TraderEsunny] Invalid run_mode {}, fallback to non-full-load(-1)", m_runMode);
+		m_runMode = DSTAR_API_RUN_MODE_TYPE_NON_FULL_LOAD;
+	}
 
 	m_strModule = params->getCString("esunnymodule");
 
@@ -179,6 +224,11 @@ bool TraderEsunny::init(WTSVariant* params)
 
 void TraderEsunny::connect()
 {
+	if (m_funcCreator == NULL)
+	{
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Create DstarAPI symbol missing, module not loaded");
+		return;
+	}
 	m_pUserAPI = m_funcCreator();
 	if (!m_pUserAPI) {
 		write_log(m_Sink, LL_ERROR, "[TraderEsunny] Create DstarAPI failed.");
@@ -191,15 +241,26 @@ void TraderEsunny::connect()
 
 void TraderEsunny::disconnect()
 {
+	//与析构同理: 先关收集门并归还残留快照数组到其创建线程池(SDK回调线程仍存活), 再销毁m_pUserAPI。
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		m_collectingInitSnapshot = false;
+		if (m_ayFund) { m_ayFund->release(); m_ayFund = NULL; }
+		if (m_ayPositions) { m_ayPositions->release(); m_ayPositions = NULL; }
+		if (m_ayOrders) { m_ayOrders->release(); m_ayOrders = NULL; }
+		if (m_ayTrades) { m_ayTrades->release(); m_ayTrades = NULL; }
+	}
 	if (m_pUserAPI)
 	{
-		m_funcDestroyer(m_pUserAPI);
+		if (m_funcDestroyer) m_funcDestroyer(m_pUserAPI);
 		m_pUserAPI = nullptr;
 	}
 	if (m_bUdpMode && client_Ptr) client_Ptr->Close();
 	m_isUdpAuth = false;
 	m_bReady = false;
 	m_wrapperState = WS_NOTLOGIN;
+	m_initialFundReady = false;
+	m_lastQryFundMs = 0;
 }
 
 bool TraderEsunny::isConnected()
@@ -220,22 +281,20 @@ std::string fmtUInt64(uint64_t v)
 
 bool TraderEsunny::makeEntrustID(char* buffer, int length)
 {
-	if (buffer == NULL || length == 0)
+	if (buffer == NULL || length <= 0)
 		return false;
 
-	try
+	//有界写, 格式与"{:06d}#{:010d}#{:06d}"一致(uint32最小宽度0填充); 超长截断视为失败并清零
+	memset(buffer, 0, static_cast<size_t>(length));
+	uint32_t orderref = m_orderRef.fetch_add(1) + 1;
+	int n = snprintf(buffer, static_cast<size_t>(length), "%06u#%010u#%06u",
+		(unsigned)m_accountIndex, (unsigned)m_udpAuthCode, (unsigned)orderref);
+	if (n < 0 || n >= length)
 	{
-		memset(buffer, 0, length);
-		uint32_t orderref = m_orderRef.fetch_add(1) + 1;
-		fmt::format_to(buffer, "{:06d}#{:010d}#{:06d}", m_accountIndex, (uint32_t)m_udpAuthCode, orderref);
-		return true;
+		memset(buffer, 0, static_cast<size_t>(length));
+		return false;
 	}
-	catch (...)
-	{
-
-	}
-
-	return false;
+	return true;
 }
 
 
@@ -789,7 +848,48 @@ WTSTradeInfo* TraderEsunny::makeTradeInfo(const DstarApiMatchField* tradeField)
 	pRet->setVolume(tradeField->MatchQty);
 	pRet->setPrice(tradeField->MatchPrice);
 
-	const std::string matchIdStr = fmtUInt64(tradeField->MatchId);
+	std::string matchIdStr;
+	if (tradeField->MatchId != 0)
+	{
+		matchIdStr = fmtUInt64(tradeField->MatchId);
+	}
+	else
+	{
+		// D1-07②: MatchId==0严禁用"0"——下游onPushTrade按(TradingDay,Exchg,TradeID)全天去重,
+		// "0"会让当日后续所有MatchId==0成交被当作重复单全部吞掉。
+		// 选稳定唯一字段组合保证「同一笔原始成交重推ID不变(幂等)、不同笔成交ID不同」:
+		// 优先OrderId+流号SerialId(Esunny流记录唯一序号, 同一记录重推SerialId不变, 同OrderId不同笔部分成交流号不同);
+		// 若SerialId==0退化用OrderId+MatchTime+SystemNo+ExchMatchNo+价格数量等不变字段FNV-1a哈希。
+		// 前缀'Z'避免与真实数字MatchId字符串冲突; 总长<=43字符远小于m_strTradeID[64](setTradeID内部wt_strcpy无限长检查)。
+		if (tradeField->SerialId != 0)
+		{
+			matchIdStr = "Z" + fmtUInt64(tradeField->OrderId) + "#S" + fmtUInt64(tradeField->SerialId);
+		}
+		else
+		{
+			char mtime[sizeof(tradeField->MatchTime) + 1] = { 0 };
+			memcpy(mtime, tradeField->MatchTime, sizeof(tradeField->MatchTime));
+			char sysno[sizeof(tradeField->SystemNo) + 1] = { 0 };
+			memcpy(sysno, tradeField->SystemNo, sizeof(tradeField->SystemNo));
+			char exchno[sizeof(tradeField->ExchMatchNo) + 1] = { 0 };
+			memcpy(exchno, tradeField->ExchMatchNo, sizeof(tradeField->ExchMatchNo));
+			//先拷入对齐局部变量再入模板参数, 避免对packed结构体字段绑定const&触发UBSan alignment告警
+			const double mPrice = tradeField->MatchPrice;
+			const double mQty = tradeField->MatchQty;
+			const int mDir = (int)tradeField->Direct;
+			const int mOff = (int)tradeField->Offset;
+			const std::string rawKey = fmtUInt64(tradeField->OrderId) + "|"
+				+ std::string(mtime, strnlen(mtime, sizeof(tradeField->MatchTime))) + "|"
+				+ std::string(sysno, strnlen(sysno, sizeof(tradeField->SystemNo))) + "|"
+				+ std::string(exchno, strnlen(exchno, sizeof(tradeField->ExchMatchNo))) + "|"
+				+ fmtutil::format("{}|{}|{}|{}", mPrice, mQty, mDir, mOff);
+			uint64_t hash = 1469598103934665603ULL;	//FNV-1a 64
+			for (unsigned char c : rawKey) { hash ^= c; hash *= 1099511628211ULL; }
+			char hbuf[24] = { 0 };
+			snprintf(hbuf, sizeof(hbuf), "#%016llx", (unsigned long long)hash);
+			matchIdStr = "Z0#" + fmtUInt64(tradeField->OrderId) + hbuf;
+		}
+	}
 	pRet->setTradeID(matchIdStr.c_str());
 	pRet->setContractInfo(contract);
 
@@ -934,7 +1034,7 @@ WTSPositionItem* TraderEsunny::makePositionItem(const DstarApiPositionField* pos
 
 WTSError* TraderEsunny::makeError(const DstarApiOrderField* rspInfo, WTSErroCode ec /* = WEC_NONE */)
 {
-	WTSError* pRet = WTSError::create(ec, fmtutil::format("{}({})", "", rspInfo->ErrCode));
+	WTSError* pRet = WTSError::create(ec, fmtutil::format("{}({})", "", rspInfo->ErrCode).c_str());
 	return pRet;
 }
 
@@ -1143,6 +1243,20 @@ void TraderEsunny::DoLogin()
 {
 	if (m_pUserAPI == nullptr) return;
 
+	//新一轮登录/重连: 重置首轮资金同步标志(防上一轮true或5s节流戳卡住ready链),
+	//开启本轮Init快照收集门并清空上一轮残留快照数组。
+	m_initialFundReady = false;
+	m_lastQryFundMs = 0;
+	m_wrapperState = WS_LOGINING;
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		if (m_ayFund) { m_ayFund->release(); m_ayFund = NULL; }
+		if (m_ayPositions) { m_ayPositions->release(); m_ayPositions = NULL; }
+		if (m_ayOrders) { m_ayOrders->release(); m_ayOrders = NULL; }
+		if (m_ayTrades) { m_ayTrades->release(); m_ayTrades = NULL; }
+		m_collectingInitSnapshot = true;
+	}
+
 	/*
 #if defined WIN32 || defined _WIN32
 	char log_path[] = "C:/EsunnyLogPath/";
@@ -1169,7 +1283,11 @@ void TraderEsunny::DoLogin()
 	//m_pUserAPI->SetApiLogPath(log_path);
 	m_pUserAPI->SetApiLogPath((char*)m_strLogPath.c_str());
 	m_pUserAPI->SetLoginInfo(&m_LoginReq);   //设置用户信息
-	m_pUserAPI->SetCpuId(0, 1);               //线程核绑定
+	//线程核绑定: -1不绑核; log_cpuid=-1不记录SDK交易数据fwrite日志也不开启日志线程
+	m_pUserAPI->SetCpuId(m_cpuId, m_logCpuId);
+	//运行模式(必须在Init之前设置): -1非满载(select超时10ms有数据立即唤醒, 消除空转CPU), 0满载
+	m_pUserAPI->SetRunMode(m_runMode);
+	write_log(m_Sink, LL_INFO, "[TraderEsunny] API thread config: cpuid={}, log_cpuid={}, run_mode={} (-1=non-full-load)", m_cpuId, m_logCpuId, m_runMode);
 	m_pUserAPI->SetSubscribeStartId(-1);
 
 	if (m_bUdpMode)  write_log(m_Sink, LL_INFO, "[TraderEsunny] Select UDP Mode,FrontIP:{},Port:{}", m_FrontIP, m_nPort);
@@ -1244,25 +1362,44 @@ void TraderEsunny::OnApiReady(const DstarApiSerialIdType nSerialId)
 	if (!m_pUserAPI) return;
 
 	//Esunny快照模型(文档§5.3): Init自动推送的OnRspFund/OnRspPosition/OnRspOrder/OnRspMatch
-	//已累积于m_ayXxx, OnApiReady标志快照就绪——在此统一投递(恰为框架channel-ready同步时点)
-	if (NULL == m_ayFund) m_ayFund = WTSArray::create();
-	if (NULL == m_ayPositions) m_ayPositions = WTSArray::create();
-	if (NULL == m_ayOrders) m_ayOrders = WTSArray::create();
-	if (NULL == m_ayTrades) m_ayTrades = WTSArray::create();
+	//已累积于m_ayXxx, OnApiReady标志快照就绪——在此统一投递(恰为框架channel-ready同步时点)。
+	//锁内关闭收集门并把成员指针detach到局部变量(成员置NULL), 锁外投递局部数组再release():
+	//1) 回调期间m_Sink重入或SDK其他线程回调不会与成员指针/vector并发(UAF)也不会污染下一轮快照;
+	//2) 局部数组refcount=1, release()内部clear释放全部元素一次并delete数组本体, 无泄漏无double-release。
+	WTSArray* ayFund = NULL;
+	WTSArray* ayPositions = NULL;
+	WTSArray* ayOrders = NULL;
+	WTSArray* ayTrades = NULL;
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		m_collectingInitSnapshot = false;
+		ayFund = m_ayFund ? m_ayFund : WTSArray::create();
+		ayPositions = m_ayPositions ? m_ayPositions : WTSArray::create();
+		ayOrders = m_ayOrders ? m_ayOrders : WTSArray::create();
+		ayTrades = m_ayTrades ? m_ayTrades : WTSArray::create();
+		m_ayFund = NULL;
+		m_ayPositions = NULL;
+		m_ayOrders = NULL;
+		m_ayTrades = NULL;
+	}
 
 	write_log(m_Sink, LL_INFO, "[TraderEsunny] Snapshot ready, deliver: fund:{}, positions:{}, orders:{}, trades:{}",
-		m_ayFund->size(), m_ayPositions->size(), m_ayOrders->size(), m_ayTrades->size());
+		ayFund->size(), ayPositions->size(), ayOrders->size(), ayTrades->size());
 	if (m_Sink)
 	{
-		m_Sink->onRspAccount(m_ayFund);
-		m_Sink->onRspPosition(m_ayPositions);
-		m_Sink->onRspOrders(m_ayOrders);
-		m_Sink->onRspTrades(m_ayTrades);
+		m_Sink->onRspAccount(ayFund);
+		m_Sink->onRspPosition(ayPositions);
+		m_Sink->onRspOrders(ayOrders);
+		//确保ready链末次onRspTrades内部调queryAccount时处于「首轮未就绪+节流戳清零」状态:
+		//即便WS_ALLREADY置位后~onRspTrades前有并发queryAccount/提前资金应答, 此处也会强制真正发出ReqQryFund。
+		m_initialFundReady = false;
+		m_lastQryFundMs = 0;
+		m_Sink->onRspTrades(ayTrades);
 	}
-	m_ayFund->clear();
-	m_ayPositions->clear();
-	m_ayOrders->clear();
-	m_ayTrades->clear();
+	ayFund->release();
+	ayPositions->release();
+	ayOrders->release();
+	ayTrades->release();
 }
 
 
@@ -1500,14 +1637,12 @@ int TraderEsunny::orderAction(WTSEntrustAction* action)
 {
 	if (m_wrapperState != WS_ALLREADY || m_pUserAPI == nullptr || !m_bReady)
 		return -1;
+	if (action == NULL) return -1;
 	if (m_bUdpMode && !m_isUdpAuth) return -1;
 
-	//OrderId为unsigned long long, stoull解析+异常保护(空/非数字直接拒绝)
-	unsigned long long orderId = 0;
-	try {
-		orderId = std::stoull(action->getOrderID());
-	}
-	catch (...) {
+	//OrderId为uint64: from_chars无异常解析; 原stoull会把"123abc"截断成123误撤别的单、且接受前导空白/'-'
+	uint64_t orderId = 0;
+	if (!parseOrderIdStrict(action->getOrderID(), orderId)) {
 		write_log(m_Sink, LL_ERROR, "[TraderEsunny] cancel order failed, invalid OrderID:{}", action->getOrderID());
 		return -1;
 	}
@@ -1552,7 +1687,7 @@ int TraderEsunny::orderAction(WTSEntrustAction* action)
 		req.Reference = orderref;
 
 		req.OrderId = orderId;
-		write_log(m_Sink, LL_INFO, "[TraderEsunny] cancel order,orderid:{},reference:{}", action->getOrderID(), orderref);
+		write_log(m_Sink, LL_DEBUG, "[TraderEsunny] cancel order,orderid:{},reference:{}", action->getOrderID(), orderref);
 		req.UdpAuthCode = GetUdpAuthCode();
 		req.SeatIndex = m_seatIndex;
 		iRet = m_pUserAPI->ReqOrderDelete(&req);
@@ -1569,6 +1704,21 @@ int TraderEsunny::orderAction(WTSEntrustAction* action)
 
 
 
+int TraderEsunny::doReqFundDirect()
+{
+	if (m_pUserAPI == NULL)
+		return -1;
+
+	//无网关5s节流直接发起ReqQryFund; 仅发送成功时刷新节流戳(发送失败不阻塞下次立即重试)
+	uint64_t nowMs = (uint64_t)TimeUtils::getLocalTimeNow();
+	int bRet = m_pUserAPI->ReqQryFund();
+	if (bRet == 0)
+		m_lastQryFundMs = nowMs;
+	else
+		write_log(m_Sink, LL_ERROR, "[TraderEsunny] ReqQryFund failed: {}", bRet);
+	return bRet;
+}
+
 int TraderEsunny::queryAccount()
 {
 	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY)
@@ -1576,16 +1726,20 @@ int TraderEsunny::queryAccount()
 		return -1;
 	}
 
-	//Esunny为快照+按需查询模型: 运行时资金查询直连ReqQryFund, 应答走OnRspQryFund
-	//节流>=5s(参照文档对ReqLastClientReqId的限频约定)
+	//首轮初始化/ready同步未完成时不走5s节流:
+	//TraderAdapter(_state状态机, 与本类m_wrapperState是两套状态)仅在onRspTrades末尾先把_state置为
+	//AS_TRADES_QRYED再调一次queryAccount, 之后必须等下一次onRspAccount(来自OnRspQryFund)才能推到AS_ALLREADY。
+	//若本次queryAccount被5s节流吞掉(例如刚置WS_ALLREADY后onRspTrades前的窗口内有queryAccount已发过ReqQryFund
+	//且其应答在_state进入AS_TRADES_QRYED前到达被忽略, 或重连后残留上一轮m_lastQryFundMs), ready链将永远卡住。
+	//注: OnApiReady在投递快照前已把m_wrapperState置为WS_ALLREADY, 故ready链内的queryAccount能通过上面的状态门。
+	if (!m_initialFundReady.load() || m_wrapperState != WS_ALLREADY)
+		return doReqFundDirect();
+
+	//稳态节流>=5s(参照文档对ReqLastClientReqId的限频约定)
 	uint64_t nowMs = (uint64_t)TimeUtils::getLocalTimeNow();
 	if (nowMs - m_lastQryFundMs < 5000)
 		return 0;
-	m_lastQryFundMs = nowMs;
-	int bRet = m_pUserAPI->ReqQryFund();
-	if (bRet != 0)
-		write_log(m_Sink, LL_ERROR, "[TraderEsunny] ReqQryFund failed: {}", bRet);
-	return bRet;
+	return doReqFundDirect();
 }
 
 int TraderEsunny::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
@@ -1692,7 +1846,7 @@ int TraderEsunny::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust
 	req.Reference = pair.reference;
 	req.ReplaceId = DSTAR_API_REPLACE_NORMAL;   // v1 never assumes native replace
 	if (rfqId != NULL && rfqId[0] != '\0')
-		wt_strcpy(req.EnquiryNo, rfqId, sizeof(req.EnquiryNo) - 1);	// P3: 询价回应标识
+		wt_strncpy_s(req.EnquiryNo, sizeof(req.EnquiryNo), rfqId); // F1: 防短rfqId源越界读	// P3: 询价回应标识
 
 	const int iResult = m_pUserAPI->ReqOfferInsertNew(&req);
 	if (iResult != 0)
@@ -1702,7 +1856,7 @@ int TraderEsunny::quoteInsertImpl(WTSEntrust* bidEntrust, WTSEntrust* askEntrust
 		return -1;
 	}
 
-	write_log(m_Sink, LL_INFO,
+	write_log(m_Sink, LL_DEBUG,
 		"[TraderEsunny] Quote inserted: contract={} ref={} bid={}x{} ask={}x{}",
 		contractCode, pair.reference, req.BuyPrice, req.BuyOrderQty,
 		req.SellPrice, req.SellOrderQty);
@@ -1795,12 +1949,24 @@ int TraderEsunny::querySettlement(uint32_t uDate)
 
 void TraderEsunny::OnRspOrder(const DstarApiOrderField* pOrder)
 {
-	if (NULL == m_ayOrders) m_ayOrders = WTSArray::create();
+	if (NULL == pOrder) return;
 	WTSOrderInfo* orderInfo = makeOrderInfo(pOrder);
-	if (orderInfo)
+	if (orderInfo == NULL) return;
+
+	bool appended = false;
 	{
-		m_ayOrders->append(orderInfo, true);
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		if (m_collectingInitSnapshot.load())
+		{
+			if (NULL == m_ayOrders) m_ayOrders = WTSArray::create();
+			//append(..., false)接管create()的1引用(原true多retain一次, clear后仍残留1引用泄漏)
+			m_ayOrders->append(orderInfo, false);
+			appended = true;
+		}
 	}
+	//运行期/投递完成后到达的非收集期快照回调不混入m_ayOrders, 直接释放防跨轮累积污染
+	if (!appended)
+		orderInfo->release();
 }
 
 void TraderEsunny::OnRspQryPosition(const DstarApiPositionField* pPosition, bool bLast)
@@ -1846,6 +2012,18 @@ void TraderEsunny::OnRspCmbContract(const DstarApiCmbContractField* pCmbContract
 void TraderEsunny::OnFrontDisconnected()
 {
 	m_wrapperState = WS_NOTLOGIN;
+	m_bReady = false;
+	m_initialFundReady = false;
+	m_lastQryFundMs = 0;
+	//断线后准备重连快照: 丢弃旧轮残留快照数组并重新开启收集门, 兼容SDK内部自动重连(不再经DoLogin)路径
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		if (m_ayFund) { m_ayFund->release(); m_ayFund = NULL; }
+		if (m_ayPositions) { m_ayPositions->release(); m_ayPositions = NULL; }
+		if (m_ayOrders) { m_ayOrders->release(); m_ayOrders = NULL; }
+		if (m_ayTrades) { m_ayTrades->release(); m_ayTrades = NULL; }
+		m_collectingInitSnapshot = true;
+	}
 	if (m_Sink)
 		m_Sink->handleEvent(WTE_Close, 0);
 }
@@ -1896,6 +2074,7 @@ void TraderEsunny::OnRspTrdExchangeState(const DstarApiTrdExchangeStateField* pT
 ///资金快照响应
 void TraderEsunny::OnRspFund(const DstarApiFundField* pFund)
 {
+	if (NULL == pFund) return;
 	WTSAccountInfo* fundInfo = WTSAccountInfo::create();
 	fundInfo->setPreBalance(pFund->PreEquity);
 	fundInfo->setCloseProfit(pFund->CloseProfit);
@@ -1910,8 +2089,18 @@ void TraderEsunny::OnRspFund(const DstarApiFundField* pFund)
 	fundInfo->setBalance(fundInfo->getPreBalance() + fundInfo->getCloseProfit() - fundInfo->getCommission() + fundInfo->getDeposit() - fundInfo->getWithdraw());
 	fundInfo->setCurrency("CNY");
 	//write_log(m_Sink, LL_INFO, "[TraderEsunny] QryFund Response Info1,AccountNo:{}", pFund->AccountNo);
-	if (NULL == m_ayFund) m_ayFund = WTSArray::create();
-	m_ayFund->append(fundInfo, false);
+	bool appended = false;
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		if (m_collectingInitSnapshot.load())
+		{
+			if (NULL == m_ayFund) m_ayFund = WTSArray::create();
+			m_ayFund->append(fundInfo, false);
+			appended = true;
+		}
+	}
+	if (!appended)
+		fundInfo->release();
 }
 
 ///昨持仓快照响应(当日不变的BOD权威源, 缓存供日亏锚定/对账使用)
@@ -1929,16 +2118,26 @@ void TraderEsunny::OnRspPosition(const DstarApiPositionField* pPosition)
 {
 	//write_log(m_Sink, LL_INFO, "[TraderEsunny] Run Function OnRspPosition Sequence:{}.", client_sequenceid);
 	//write_log(m_Sink, LL_INFO, "[TraderEsunny] OnRspPosition,AccountNo:{},ContractNo:{},PreBuyQty:{},TodayBuyQty:{},PreSellQty:{},TodaySellQty:{},BuyAvgPrice:{},SellAvgPrice:{}", pPosition->AccountNo, pPosition->ContractNo, pPosition->PreBuyQty, pPosition->TodayBuyQty, pPosition->PreSellQty, pPosition->TodaySellQty, pPosition->BuyAvgPrice, pPosition->SellAvgPrice);
+	if (NULL == pPosition) return;
 	client_sequenceid++;
-	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRspPosition,ContractNo:{}", pPosition->ContractNo);
-	if (NULL == m_ayPositions)
-		m_ayPositions = WTSArray::create();
 
 	WTSPositionItem* pos_buy = makePositionItem(pPosition, WDT_LONG);
-	if (pos_buy) m_ayPositions->append(pos_buy, false);
 	WTSPositionItem* pos_sell = makePositionItem(pPosition, WDT_SHORT);
-	if (pos_sell) m_ayPositions->append(pos_sell, false);
-	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRspPosition,ContractNo:{},PositionData:{}", pPosition->ContractNo, m_ayPositions->size());
+	uint32_t curSize = 0;
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		if (m_collectingInitSnapshot.load())
+		{
+			if (NULL == m_ayPositions)
+				m_ayPositions = WTSArray::create();
+			if (pos_buy) { m_ayPositions->append(pos_buy, false); pos_buy = NULL; }
+			if (pos_sell) { m_ayPositions->append(pos_sell, false); pos_sell = NULL; }
+			curSize = m_ayPositions->size();
+		}
+	}
+	if (pos_buy) pos_buy->release();
+	if (pos_sell) pos_sell->release();
+	write_log(m_Sink, LL_DEBUG, "[TraderEsunny] OnRspPosition,ContractNo:{},PositionData:{}", pPosition->ContractNo, curSize);
 }
 
 
@@ -1951,9 +2150,23 @@ void TraderEsunny::OnRspOffer(const DstarApiOfferField* pOffer)
 ///成交响应
 void TraderEsunny::OnRspMatch(const DstarApiMatchField* pMatch)
 {
-	if (NULL == m_ayTrades) m_ayTrades = WTSArray::create();
+	if (NULL == pMatch) return;
 	WTSTradeInfo* traderInfo = makeTradeInfo(pMatch);
-	if (traderInfo) m_ayTrades->append(traderInfo, true);
+	if (traderInfo == NULL) return;
+
+	bool appended = false;
+	{
+		std::lock_guard<std::mutex> lock(m_snapMtx);
+		if (m_collectingInitSnapshot.load())
+		{
+			if (NULL == m_ayTrades) m_ayTrades = WTSArray::create();
+			//append(..., false)接管create()的1引用(原true多retain一次导致clear后泄漏)
+			m_ayTrades->append(traderInfo, false);
+			appended = true;
+		}
+	}
+	if (!appended)
+		traderInfo->release();
 }
 
 ///出入金响应
@@ -2302,8 +2515,8 @@ void TraderEsunny::OnRtnEnquiry(const DstarApiEnquiryField* pEnquiry)
 	}
 
 	wtp::WTSRfqInfo rfq{};
-	wt_strcpy(rfq.rfqId, enqId.c_str(), sizeof(rfq.rfqId) - 1);
-	wt_strcpy(rfq.stdCode, stdCode.c_str(), sizeof(rfq.stdCode) - 1);
+	wt_strncpy_s(rfq.rfqId, sizeof(rfq.rfqId), enqId.c_str()); // F1: 防短enqId源越界读63B
+	wt_strncpy_s(rfq.stdCode, sizeof(rfq.stdCode), stdCode.c_str()); // F1: 防短stdCode源越界读63B
 	rfq.direct = esunny_rfq::normalizeRfqDirect(pEnquiry->Direct);
 	rfq.exchTimeMs = 0;	// DstarApiEnquiryField 无时间字段
 	rfq.recvMs = static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
@@ -2359,4 +2572,7 @@ void TraderEsunny::OnRspQryFund(const DstarApiFundField* pFund)
 	ayFund->append(fundInfo, false);
 	if (m_Sink) m_Sink->onRspAccount(ayFund);
 	ayFund->release();
+	//首轮查询资金应答已投递给适配器(onRspAccount内完成AS_TRADES_QRYED->AS_ALLREADY切换),
+	//此后进入稳态, 后续queryAccount恢复5s节流。必须在onRspAccount返回后(锁外)再置true。
+	m_initialFundReady = true;
 }

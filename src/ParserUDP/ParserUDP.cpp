@@ -21,10 +21,8 @@ inline void write_log(IParserSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	static thread_local char buffer[512] = { 0 };
-	fmtutil::format_to(buffer, format, args...);
-
-	sink->handleParserLog(ll, buffer);
+	std::string buffer = fmtutil::format(format, args...); // 复核修正: 消除 512B 固定缓冲 format_to 溢出
+	sink->handleParserLog(ll, buffer.c_str());
 }
 
 #define UDP_MSG_SUBSCRIBE	0x100
@@ -355,7 +353,7 @@ void ParserUDP::extract_buffer(uint32_t length, bool isBroad /* = true */)
 	if (header->_type == UDP_MSG_PUSHTICK || header->_type == UDP_MSG_SUBSCRIBE)
 	{
 		UDPTickPacket* packet = (UDPTickPacket*)header;
-		const char* fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
+		const std::string fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
 		auto it = _set_subs.find(fullCode);
 		if (it != _set_subs.end())
 		{
@@ -374,7 +372,7 @@ void ParserUDP::extract_buffer(uint32_t length, bool isBroad /* = true */)
 	else if (header->_type == UDP_MSG_PUSHORDDTL)
 	{
 		UDPOrdDtlPacket* packet = (UDPOrdDtlPacket*)header;
-		const char* fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
+		const std::string fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
 		auto it = _set_subs.find(fullCode);
 		if (it != _set_subs.end())
 		{
@@ -393,7 +391,7 @@ void ParserUDP::extract_buffer(uint32_t length, bool isBroad /* = true */)
 	else if (header->_type == UDP_MSG_PUSHORDQUE)
 	{
 		UDPOrdQuePacket* packet = (UDPOrdQuePacket*)header;
-		const char* fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
+		const std::string fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
 		auto it = _set_subs.find(fullCode);
 		if (it != _set_subs.end())
 		{
@@ -412,7 +410,7 @@ void ParserUDP::extract_buffer(uint32_t length, bool isBroad /* = true */)
 	else if (header->_type == UDP_MSG_PUSHTRANS)
 	{
 		UDPTransPacket* packet = (UDPTransPacket*)header;
-		const char* fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
+		const std::string fullCode = fmtutil::format("{}.{}", packet->_data.exchg, packet->_data.code);
 		auto it = _set_subs.find(fullCode);
 		if (it != _set_subs.end())
 		{

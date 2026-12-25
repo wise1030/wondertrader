@@ -140,7 +140,7 @@ void WtStockVWapExeUnit::init(ExecuteContext * ctx, const char * stdCode, WTSVar
 	filename += ".txt";
 	if (!StdFile::exists(filename.c_str()))
 	{
-		_ctx->writeLog(fmtutil::format("Vwap file {} not exists ,check and return.", filename.c_str()));
+		_ctx->writeLog(fmtutil::format("Vwap file {} not exists ,check and return.", filename.c_str()).c_str());
 		return;
 	}
 
@@ -168,13 +168,13 @@ void WtStockVWapExeUnit::on_order(uint32_t localid, const char * stdCode, bool i
 		if (_cancel_cnt > 0)
 		{
 			_cancel_cnt--;
-			_ctx->writeLog(fmtutil::format("[{}@{}] Order of {} cancelling done, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt));
+			_ctx->writeLog(fmtutil::format("[{}@{}] Order of {} cancelling done, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt).c_str());
 		}
 	}
 
 	if (leftover == 0 && !isCanceled) {
 		_cancel_times = 0;
-		_ctx->writeLog(fmtutil::format("Order {} has filled", localid));
+		_ctx->writeLog(fmtutil::format("Order {} has filled", localid).c_str());
 	}
 	//如果全部订单已撤销,这个时候一般是遇到要超时撤单（挂单超时） 
 	if (isCanceled && _cancel_cnt == 0)
@@ -182,7 +182,7 @@ void WtStockVWapExeUnit::on_order(uint32_t localid, const char * stdCode, bool i
 		double realPos = _ctx->getPosition(stdCode);
 		if (!decimal::eq(realPos, _this_target))
 		{
-			_ctx->writeLog(fmtutil::format("Order {} of {} canceled, re_fire will be done", localid, stdCode));
+			_ctx->writeLog(fmtutil::format("Order {} of {} canceled, re_fire will be done", localid, stdCode).c_str());
 			_cancel_times++;
 			//撤单以后重发,一般是加点重发;对最小下单量的校验
 			fire_at_once(max(_min_open_lots, _this_target - realPos));
@@ -190,7 +190,7 @@ void WtStockVWapExeUnit::on_order(uint32_t localid, const char * stdCode, bool i
 	}
 
 	if (!isCanceled&&_cancel_cnt != 0) {//一般出现问题，需要返回检查  触发撤单 cnt++,onorder响应处理才会--
-		_ctx->writeLog(fmtutil::format("Order {} of {}  hasn't canceled, error will be return ", localid, stdCode));
+		_ctx->writeLog(fmtutil::format("Order {} of {}  hasn't canceled, error will be return ", localid, stdCode).c_str());
 		return;
 	}
 }
@@ -214,7 +214,7 @@ void WtStockVWapExeUnit::on_channel_ready()
 		_orders_mon.push_order(ids.data(), ids.size(), _ctx->getCurTime());
 		_cancel_cnt += ids.size();
 
-		_ctx->writeLog(fmtutil::format("[{}@{}]cancelcnt -> {}", __FILE__, __LINE__, _cancel_cnt));
+		_ctx->writeLog(fmtutil::format("[{}@{}]cancelcnt -> {}", __FILE__, __LINE__, _cancel_cnt).c_str());
 	}
 	else if (decimal::eq(undone, 0) && _orders_mon.has_order())
 	{	/*
@@ -224,13 +224,13 @@ void WtStockVWapExeUnit::on_channel_ready()
 		 *	这种情况，一般是断线重连以后，之前下出去的订单，并没有真正发送到柜台
 		 *	所以这里需要清理掉本地订单
 		 */
-		_ctx->writeLog(fmtutil::format("Local orders of {} not confirmed in trading channel, clear all", _code.c_str()));
+		_ctx->writeLog(fmtutil::format("Local orders of {} not confirmed in trading channel, clear all", _code.c_str()).c_str());
 		_orders_mon.clear_orders();
 	}
 	else
 	{
 		_ctx->writeLog(fmtutil::format("Unrecognized condition while channle ready, {:.2f} live orders of {} exists, local orders {}exist",
-			undone, _code.c_str(), _orders_mon.has_order() ? "" : "not "));
+			undone, _code.c_str(), _orders_mon.has_order() ? "" : "not ").c_str());
 	}
 	do_calc();
 }
@@ -331,7 +331,7 @@ void WtStockVWapExeUnit::do_calc()
 	double target_pos = max(realPos - vailyPos, _target_pos);
 	if (!decimal::eq(target_pos, _target_pos))
 	{
-		_ctx->writeLog(fmtutil::format("{} can sell hold pos not enough, target adjust {}->{}", code, _target_pos, target_pos));
+		_ctx->writeLog(fmtutil::format("{} can sell hold pos not enough, target adjust {}->{}", code, _target_pos, target_pos).c_str());
 		_target_pos = target_pos;
 	}
 	//有正在撤销的订单,则不能进行下一轮计算
@@ -348,7 +348,7 @@ void WtStockVWapExeUnit::do_calc()
 	// 在判断的时候，要两边四舍五入，防止一些碎股导致一直无法完成执行
 	if (decimal::eq(round_hands(target_pos, _min_hands), round_hands(realPos, _min_hands)) && !(target_pos == 0 && realPos < _min_hands && realPos>target_pos))
 	{
-		_ctx->writeLog(fmtutil::format("{}: target position {} set finish", _code.c_str(), _target_pos));
+		_ctx->writeLog(fmtutil::format("{}: target position {} set finish", _code.c_str(), _target_pos).c_str());
 		_is_finish = true;
 		return;
 	}
@@ -363,7 +363,7 @@ void WtStockVWapExeUnit::do_calc()
 		{
 			_orders_mon.push_order(ids.data(), ids.size(), _ctx->getCurTime());
 			_cancel_cnt += ids.size();
-			_ctx->writeLog(fmtutil::format("[{}@{}] live opposite order of {} canceled, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt));//相反的订单取消
+			_ctx->writeLog(fmtutil::format("[{}@{}] live opposite order of {} canceled, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt).c_str());//相反的订单取消
 		}
 		return;
 	}
@@ -392,13 +392,13 @@ void WtStockVWapExeUnit::do_calc()
 			return;
 		//如果还有多头仓位，则将目标仓位设置为非0，强制触发    
 		newVol = -min(lPos, _order_lots);
-		_ctx->writeLog(fmtutil::format("Clearing process triggered, target position of {} has been set to {}", _code.c_str(), newVol));
+		_ctx->writeLog(fmtutil::format("Clearing process triggered, target position of {} has been set to {}", _code.c_str(), newVol).c_str());
 	}
 	//如果相比上次没有更新的tick进来，则先不下单，防止开盘前集中下单导致通道被封
 	uint64_t curTickTime = (uint64_t)_last_tick->actiondate() * 1000000000 + _last_tick->actiontime();
 	if (curTickTime <= _last_tick_time)
 	{
-		_ctx->writeLog(fmtutil::format("No tick of {} updated, {} <= {}, execute later", _code, curTickTime, _last_tick_time));
+		_ctx->writeLog(fmtutil::format("No tick of {} updated, {} <= {}, execute later", _code, curTickTime, _last_tick_time).c_str());
 		return;
 	}
 	_last_tick_time = curTickTime;

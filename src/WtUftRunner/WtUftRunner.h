@@ -10,6 +10,8 @@
 #pragma once
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <atomic>
 
 #include "../Includes/ILogHandler.h"
 
@@ -43,6 +45,7 @@ public:
 	bool config(const std::string& filename);
 
 	void run(bool bAsync = false);
+	void cleanup();	// F5: 幂等安全停机链 (可由 main/析构/异常路径重复调用, 仅首次生效)
 
 private:
 	bool initTraders(WTSVariant* cfgTrader);
@@ -73,6 +76,7 @@ private:
 
 	ActionPolicyMgr		_act_policy;
 
-	bool				_to_exit;
+	bool				_cleaned = false;
+	std::atomic<bool>	_to_exit{false};
 };
 

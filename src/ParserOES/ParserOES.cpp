@@ -32,10 +32,8 @@ inline void write_log(IParserSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	static thread_local char buffer[512] = { 0 };
-	fmtutil::format_to(buffer, format, args...);
-
-	sink->handleParserLog(ll, buffer);
+	std::string buffer = fmtutil::format(format, args...); // 复核修正: 消除 512B 固定缓冲 format_to 溢出
+	sink->handleParserLog(ll, buffer.c_str());
 }
 
 extern "C"

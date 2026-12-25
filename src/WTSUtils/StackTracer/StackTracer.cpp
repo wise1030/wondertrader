@@ -39,6 +39,10 @@ void print_stack_trace(TracerLogCallback cb) {
 	// Actually it will be ## program address function + offset
 	// this array must be free()-ed
 	char **symbollist = backtrace_symbols(addrlist, addrlen);
+	if (!symbollist) {
+		cb("backtrace_symbols failed (out of memory)");
+		return;
+	}
 
 	// iterate over the returned symbol lines. skip the first, it is the
 	// address of this function.
@@ -68,12 +72,13 @@ void print_stack_trace(TracerLogCallback cb) {
 			// __cxa_demangle():
 
 			int status = 0;
-			size_t funcnamesize = 8192;
-			char funcname[8192];
-			char *ret = abi::__cxa_demangle(begin_name, funcname, &funcnamesize, &status);
-			cb(ret);
-			char buf[256] = { 0 };
-			sprintf(buf, "%30s ( %40s  + %6s) %s", symbollist[i], status == 0 ? ret : begin_name, begin_offset ? begin_offset : "", end_offset);
+			// F1 修复: __cxa_demangle 对非空 buf 会执行 realloc/free, 原传栈上数组 funcname[8192] 一旦需要扩容即 realloc 栈指针致堆破坏;
+			// 正确用法传 nullptr 由库内 malloc 分配并释放, 且失败时绝不把 NULL 传给 cb
+			char *ret = abi::__cxa_demangle(begin_name, nullptr, nullptr, &status);
+			char buf[512] = { 0 };
+			snprintf(buf, sizeof(buf), "%30s ( %40s  + %6s) %s", symbollist[i], (status == 0 && ret) ? ret : begin_name, begin_offset ? begin_offset : "", end_offset);
+			if (ret)
+				free(ret);
 			cb(buf);
 		} else {
 			// couldn't parse the line? print the whole line.

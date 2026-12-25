@@ -118,6 +118,9 @@ public:
 	void on_minute_end(uint32_t curDate, uint32_t curTime);
 
 	void addContext(UftContextPtr ctx);
+	void stop();			// F5: 停并 join 分钟 ticker (幂等), 非虚方法不改变 vtable
+	void clearContexts();	// F5: 先 detach 各 ctx 再清 _ctx_map, 供 Runner 安全停机调用
+	void detachContextsOnly();	// 复核加固: 仅 detach 各 ctx 裸引用但保留 _ctx_map 内 ctx 对象存活 (停机先 detach 再销毁策略用)
 
 	UftContextPtr	getContext(uint32_t id);
 

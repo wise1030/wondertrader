@@ -21,7 +21,8 @@ USING_NS_WTP;
 
 
 WtUftRtTicker::WtUftRtTicker(WtUftEngine* engine)
-	: _engine(engine)
+	: _s_info(NULL)
+	, _engine(engine)
 	, _stopped(false)
 	, _date(0)
 	, _time(UINT_MAX)
@@ -34,11 +35,19 @@ WtUftRtTicker::WtUftRtTicker(WtUftEngine* engine)
 
 WtUftRtTicker::~WtUftRtTicker()
 {
+	stop();
 }
 
 void WtUftRtTicker::init(const char* sessionID)
 {
+	if (!_engine)
+	{
+		_s_info = NULL;
+		return;
+	}
 	_s_info = _engine->get_session_info(sessionID);
+	if (!_s_info)
+		WTSLogger::error("WtUftRtTicker init failed: session [{}] not found in basedata", sessionID ? sessionID : "");
 
 	TimeUtils::getDateTime(_date, _time);
 }
@@ -131,6 +140,15 @@ void WtUftRtTicker::run()
 	if (_thrd)
 		return;
 
+	// F5: 会话 ID 配错导致 _s_info 为空时拒绝启动线程 (原直接 _s_info->id() 解引用空指针 SIGSEGV), 打错误日志并允许 Runner 正常响应停机
+	if (_engine == NULL || _s_info == NULL)
+	{
+		WTSLogger::error("WtUftRtTicker cannot start: session info (_s_info) is null, check env.product.session in basefiles sessions");
+		return;
+	}
+
+	_stopped.store(false, std::memory_order_release);
+
 	_engine->on_init();
 
 	uint32_t curTDate = _engine->get_basedata_mgr()->calcTradingDate(_s_info->id(), _engine->get_date(), _engine->get_min_time(), true);
@@ -138,31 +156,33 @@ void WtUftRtTicker::run()
 
 	_engine->on_session_begin();
 
-	//先检查当前时间, 如果大于
 	uint32_t offTime = _s_info->offsetTime(_engine->get_min_time(), true);
+	(void)offTime;
 
-	_thrd.reset(new StdThread([this, offTime](){
-		while (!_stopped)
+	_thrd.reset(new StdThread([this](){
+		// F5: 可唤醒睡眠 —— stop() 通过 _sleep_cv.notify_all() 立即唤醒本线程, 不再死等 10s/10ms 到期
+		auto interruptibleSleep = [this](std::chrono::milliseconds dur) {
+			std::unique_lock<std::mutex> lk(_sleep_mtx);
+			_sleep_cv.wait_for(lk, dur, [this] { return _stopped.load(std::memory_order_acquire); });
+		};
+
+		while (!_stopped.load(std::memory_order_acquire))
 		{
 			if (_time != UINT_MAX && _s_info->isInTradingTime(_time / 100000, true))
 			{
-				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				interruptibleSleep(std::chrono::milliseconds(10));
+				if (_stopped.load(std::memory_order_acquire))
+					break;
 				uint64_t now = TimeUtils::getLocalTimeNow();
 
 				if (now >= _next_check_time && _last_emit_pos < _cur_pos)
 				{
-					//触发数据回放模块
 					StdUniqueLock lock(_mtx);
-
-					//优先修改时间标记
 					_last_emit_pos = _cur_pos;
 
 					uint32_t thisMin = _s_info->minuteToTime(_cur_pos);
 					_time = thisMin;
 
-					//如果thisMin是0, 说明换日了
-					//这里是本地计时导致的换日, 说明日期其实还是老日期, 要自动+1
-					//同时因为时间是235959xxx, 所以也要手动置为0
 					if (thisMin == 0)
 					{
 						uint32_t lastDate = _date;
@@ -172,9 +192,6 @@ void WtUftRtTicker::run()
 					}
 
 					WTSLogger::info("Minute bar {}.{:04d} closed automatically", _date, thisMin);
-					//if (_store)
-					//	_store->onMinuteEnd(_date, thisMin);
-
 					_engine->on_minute_end(_date, thisMin);
 
 					uint32_t offMin = _s_info->offsetTime(thisMin, true);
@@ -183,25 +200,27 @@ void WtUftRtTicker::run()
 						_engine->on_session_end();
 					}
 
-					//145959000
 					if (_engine)
 						_engine->set_date_time(_date, thisMin, 0);
 				}
 			}
-			else //if (offTime >= _s_info->getOpenTime(true) && offTime <= _s_info->getCloseTime(true))
+			else
 			{
-				//不在交易时间，则休息10s再进行检查
-				//因为这个逻辑是处理分钟线的，所以休盘时间休息10s，不会引起数据踏空的问题
-				std::this_thread::sleep_for(std::chrono::seconds(10));
+				// 不在交易时间: 原 sleep_for(10s) 在 stop 时最长阻塞停机 10s, 改条件变量可即时唤醒
+				interruptibleSleep(std::chrono::milliseconds(10000));
 			}
-			
 		}
 	}));
 }
 
 void WtUftRtTicker::stop()
 {
-	_stopped = true;
+	_stopped.store(true, std::memory_order_release);
+	_sleep_cv.notify_all();
 	if (_thrd)
-		_thrd->join();
+	{
+		if (_thrd->joinable())
+			_thrd->join();
+		_thrd.reset();
+	}
 }

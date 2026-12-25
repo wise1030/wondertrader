@@ -556,7 +556,7 @@ void WtDataWriterAD::updateBarCache(WTSContractInfo* ct, WTSTickData* curTick)
 	//当秒数为0,要专门处理,比如091500000,这笔tick要算作0915的
 	//如果是小节结束,要算作小节结束那一分钟,因为经常会有超过结束时间的价格进来,如113000500
 	//不能同时处理,所以用or	
-	if (sInfo->isLastOfSection(curTime))
+	if (sInfo->isLastOfSection(curTime) && minutes > 0)
 	{
 		minutes--;
 	}

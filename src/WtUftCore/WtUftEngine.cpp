@@ -10,6 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include "WtUftEngine.h"
+#include "UftStraContext.h"
 #include "WtUftTicker.h"
 #include "WtUftDtMgr.h"
 #include "TraderAdapter.h"
@@ -45,15 +46,43 @@ WtUftEngine::WtUftEngine()
 
 WtUftEngine::~WtUftEngine()
 {
+	stop();
+	if (_cfg)
+	{
+		_cfg->release();
+		_cfg = NULL;
+	}
+}
+
+void WtUftEngine::stop()
+{
 	if (_tm_ticker)
 	{
-		_tm_ticker->stop();
+		_tm_ticker->stop(); // 内部幂等 join 线程
 		delete _tm_ticker;
 		_tm_ticker = NULL;
 	}
+}
 
-	if (_cfg)
-		_cfg->release();
+void WtUftEngine::detachContextsOnly()
+{
+	// 仅解除 ctx 上的 sink/_trader/_strategy/_event_notifier 裸引用, 不销毁 ctx 对象:
+	// 供停机链在销毁策略 (其析构内 join 后台 timer/arb 线程) 之前先调用, 保证策略持有的 _timer_ctx 指向的 ctx 内存仍存活
+	for (auto it = _ctx_map.begin(); it != _ctx_map.end(); ++it)
+	{
+		if (it->second)
+		{
+			std::shared_ptr<UftStraContext> concrete = std::dynamic_pointer_cast<UftStraContext>(it->second);
+			if (concrete)
+				concrete->detachForShutdown();
+		}
+	}
+}
+
+void WtUftEngine::clearContexts()
+{
+	detachContextsOnly();
+	_ctx_map.clear();
 }
 
 void WtUftEngine::set_date_time(uint32_t curDate, uint32_t curTime, uint32_t curSecs /* = 0 */, uint32_t rawTime /* = 0 */)
@@ -193,6 +222,12 @@ void WtUftEngine::run()
 		ctx->on_init();
 	}
 
+	if (_tm_ticker)
+	{
+		_tm_ticker->stop();
+		delete _tm_ticker;
+		_tm_ticker = NULL;
+	}
 	_tm_ticker = new WtUftRtTicker(this);
 	if(_cfg && _cfg->has("product"))
 	{
@@ -383,7 +418,14 @@ void WtUftEngine::on_minute_end(uint32_t curDate, uint32_t curTime)
 
 void WtUftEngine::addContext(UftContextPtr ctx)
 {
+	if (!ctx)
+		return;
 	uint32_t sid = ctx->id();
+	if (_ctx_map.find(sid) != _ctx_map.end())
+	{
+		WTSLogger::error("WtUftEngine::addContext duplicate context id {} refused", sid);
+		return;
+	}
 	_ctx_map[sid] = ctx;
 }
 

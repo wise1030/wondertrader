@@ -10,7 +10,7 @@
 #define PRICE_DOUBLE_TO_INT_N(x) ((int32_t)((x)*10000.0 - 0.5))
 #define PRICE_DOUBLE_TO_INT(x) (((x)==DBL_MAX)?0:((x)>0?PRICE_DOUBLE_TO_INT_P(x):PRICE_DOUBLE_TO_INT_N(x)))
 
-extern uint32_t makeLocalOrderID();
+extern uint32_t makeBtLocalOrderID();
 
 void MatchEngine::init(WTSVariant* cfg)
 {
@@ -238,7 +238,7 @@ OrderIDs MatchEngine::buy(const char* stdCode, double price, double qty, uint64_
 	if (lastTick == NULL)
 		return OrderIDs();
 
-	uint32_t localid = makeLocalOrderID();
+	uint32_t localid = makeBtLocalOrderID();
 	OrderInfo& ordInfo = _orders[localid];
 	strcpy(ordInfo._code, stdCode);
 	ordInfo._buy = true;
@@ -274,7 +274,7 @@ OrderIDs MatchEngine::sell(const char* stdCode, double price, double qty, uint64
 	if (lastTick == NULL)
 		return OrderIDs();
 
-	uint32_t localid = makeLocalOrderID();
+	uint32_t localid = makeBtLocalOrderID();
 	OrderInfo& ordInfo = _orders[localid];
 	strcpy(ordInfo._code, stdCode);
 	ordInfo._buy = false;

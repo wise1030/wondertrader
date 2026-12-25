@@ -16,6 +16,7 @@
 #include <sstream>
 #include <thread>
 #include <set>
+#include <atomic>
 
 //By Wesley @ 2022.01.05
 //spdlog升级到1.9.2
@@ -74,7 +75,7 @@ public:
 		if (m_logLevel > LL_DEBUG || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		if (!m_bInited)
 		{
@@ -91,7 +92,7 @@ public:
 		if (m_logLevel > LL_INFO || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		if (!m_bInited)
 		{
@@ -108,7 +109,7 @@ public:
 		if (m_logLevel > LL_WARN || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		if (!m_bInited)
 		{
@@ -125,7 +126,7 @@ public:
 		if (m_logLevel > LL_ERROR || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		if (!m_bInited)
 		{
@@ -142,7 +143,7 @@ public:
 		if (m_logLevel > LL_FATAL || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		if (!m_bInited)
 		{
@@ -159,7 +160,7 @@ public:
 		if (m_logLevel > ll || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		log_raw(ll, m_buffer);
 	}
@@ -170,7 +171,7 @@ public:
 		if (m_logLevel > ll || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		log_raw_by_cat(catName, ll, m_buffer);
 	}
@@ -181,11 +182,15 @@ public:
 		if (m_logLevel > ll || m_bStopped)
 			return;
 
+		if (!catName) catName = "";
 		m_buffer[0] = '[';
-		strcpy(m_buffer + 1, catName);
-		auto offset = strlen(catName);
-		m_buffer[offset + 1] = ']';
-		char* s = m_buffer + offset + 2;
+		const size_t cat_len = strnlen(catName, sizeof(m_buffer) - 5);
+		memcpy(m_buffer + 1, catName, cat_len);
+		m_buffer[cat_len + 1] = ']';
+		m_buffer[cat_len + 2] = ' ';
+		char* s = m_buffer + cat_len + 3;
+		// F1 修复: 原函数漏掉格式化调用只输出前缀; 现补齐正文并限长防溢出
+		fmtutil::format_to_n(s, (size_t)(m_buffer + sizeof(m_buffer) - s), format, args...);
 		log_raw_by_cat(catName, ll, m_buffer);
 	}
 
@@ -195,7 +200,7 @@ public:
 		if (m_logLevel > ll || m_bStopped)
 			return;
 
-		fmtutil::format_to(m_buffer, format, args...);
+		fmtutil::format_to_n(m_buffer, sizeof(m_buffer), format, args...);
 
 		log_dyn_raw(patttern, catName, ll, m_buffer);
 	}
@@ -206,12 +211,14 @@ public:
 		if (m_logLevel > ll || m_bStopped)
 			return;
 
+		if (!catName) catName = "";
 		m_buffer[0] = '[';
-		strcpy(m_buffer+1, catName);
-		auto offset = strlen(catName);
-		m_buffer[offset + 1] = ']';
-		char* s = m_buffer + offset + 2;
-		fmtutil::format_to(s, format, args...);
+		const size_t cat_len = strnlen(catName, sizeof(m_buffer) - 5);
+		memcpy(m_buffer + 1, catName, cat_len);
+		m_buffer[cat_len + 1] = ']';
+		m_buffer[cat_len + 2] = ' ';
+		char* s = m_buffer + cat_len + 3;
+		fmtutil::format_to_n(s, (size_t)(m_buffer + sizeof(m_buffer) - s), format, args...);
 		log_dyn_raw(patttern, catName, ll, m_buffer);
 	}
 
@@ -227,7 +234,7 @@ public:
 private:
 	static bool					m_bInited;
 	static bool					m_bTpInited;
-	static bool					m_bStopped;
+	static std::atomic<bool>		m_bStopped;
 	static ILogHandler*			m_logHandler;
 	static WTSLogLevel			m_logLevel;
 

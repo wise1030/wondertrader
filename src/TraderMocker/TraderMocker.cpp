@@ -26,9 +26,9 @@ inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	const char* buffer = fmtutil::format(format, args...);
+	std::string buffer = fmtutil::format(format, args...);
 
-	sink->handleTraderLog(ll, buffer);
+	sink->handleTraderLog(ll, buffer.c_str());
 }
 
 extern "C"
@@ -81,6 +81,7 @@ std::vector<uint32_t> splitVolume(uint32_t vol, uint32_t minQty = 1, uint32_t ma
 TraderMocker::TraderMocker()
 	: _terminated(false)
 	, _listener(NULL)
+	, _generation(0)
 	, _ticks(NULL)
 	, _orders(NULL)
 	, _awaits(NULL)
@@ -97,6 +98,17 @@ TraderMocker::TraderMocker()
 
 TraderMocker::~TraderMocker()
 {
+	disconnect();
+	{
+		StdUniqueLock slock(_socketMtx);
+		if (_b_socket != NULL)
+		{
+			boost::system::error_code ec;
+			_b_socket->close(ec);
+			delete _b_socket;
+			_b_socket = NULL;
+		}
+	}
 	if (_orders)
 		_orders->release();
 
@@ -124,7 +136,7 @@ bool TraderMocker::makeEntrustID(char* buffer, int length)
 
 	try
 	{
-		fmtutil::format_to(buffer, "me.{}.{}.{}", TimeUtils::getCurDate(), _mocker_id, _auto_entrust_id++);
+		fmtutil::format_to_n(buffer, (size_t)length, "me.{}.{}.{}", TimeUtils::getCurDate(), _mocker_id, _auto_entrust_id++);
 		return true;
 	}
 	catch (...)
@@ -136,30 +148,33 @@ bool TraderMocker::makeEntrustID(char* buffer, int length)
 }
 
 int TraderMocker::orderInsert(WTSEntrust* entrust)
-{	
+{
 	if (entrust == NULL)
 	{
 		return 0;
 	}
+	if (_terminated.load(std::memory_order_acquire))
+		return -1;
 
+	// 复核修正 (P1-10b): 用带自定义 deleter 的 shared_ptr 管理 retain/release —— 若 post 抛异常、lambda 提前 return、
+	// 或停机后 io_service 析构未执行 handler, 都会恰好 release 一次, 不泄漏也不重复释放。
 	entrust->retain();
-	_io_service.post([this, entrust](){
+	std::shared_ptr<WTSEntrust> entKeep(entrust, [](WTSEntrust* p) { if (p) p->release(); });
+	const uint64_t gen = _generation.load(std::memory_order_acquire);
+
+	_io_service.post([this, entKeep, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
+		WTSEntrust* entrust = entKeep.get();
 		StdUniqueLock lock(_mutex_api);
 
 		WTSContractInfo* ct = entrust->getContractInfo();
-		if(ct == NULL) 
+		if (ct == NULL && _bd_mgr != NULL)
 			ct = _bd_mgr->getContract(entrust->getCode(), entrust->getExchg());
-
-		/*
-		 *	1、开仓无需检查
-		 *	2、平仓要先检查可平
-		 *	3、检查通过了,平仓还要冻结持仓
-		 *	4、还要考虑国际期货的问题
-		 */
 
 		bool bPass = false;
 		std::string msg;
-		do 
+		do
 		{
 			if (ct == NULL)
 			{
@@ -168,8 +183,13 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 				break;
 			}
 			WTSCommodityInfo* commInfo = ct->getCommInfo();
+			if (commInfo == NULL)
+			{
+				bPass = false;
+				msg = "品种信息不存在";
+				break;
+			}
 
-			//检查价格类型的合法性
 			if (entrust->getPriceType() == WPT_ANYPRICE && commInfo->getPriceMode() == PM_Limit)
 			{
 				bPass = false;
@@ -177,7 +197,6 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 				break;
 			}
 
-			//检查数量的合法性
 			if ((commInfo->getCategoty() == CC_Stock) && (entrust->getOffsetType() == WOT_OPEN) && !decimal::eq(decimal::mod(entrust->getVolume(), 100), 0))
 			{
 				bPass = false;
@@ -185,7 +204,6 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 				break;
 			}
 
-			//检查方向的合法性
 			if(!commInfo->canShort() && entrust->getDirection() == WDT_SHORT)
 			{
 				bPass = false;
@@ -193,13 +211,12 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 				break;
 			}
 
-			//检查价格的合法性
 			if(!decimal::eq(entrust->getPrice(), 0))
 			{
 				double pricetick = commInfo->getPriceTick();
 				double v = entrust->getPrice() / pricetick;
-
-				if (!decimal::eq(decimal::mod(entrust->getPrice(), pricetick), 0))	//整除的检查方式,先小数相除得到商,然后商取整以后,再跟原来的商相减,如果等于0,则是整除,否则是
+				(void)v;
+				if (!decimal::eq(decimal::mod(entrust->getPrice(), pricetick), 0))
 				{
 					bPass = false;
 					msg = "委托价格不合法";
@@ -207,22 +224,18 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 				}
 			}
 
-
-			//开仓直接通过,不检查资金
 			if (entrust->getOffsetType() == WOT_OPEN)
 			{
 				bPass = true;
 				break;
 			}
 
-			//如果不需要开平,则直接通过,主要针对国际期货
 			if (commInfo->getCoverMode() == CM_None)
 			{
 				bPass = true;
 				break;
 			}
-			
-			//如果区分平昨平今,而委托的是平昨,则直接拒绝,因为mocker为了简化处理,不考虑昨仓
+
 			if (commInfo->getCoverMode() == CM_CoverToday && (entrust->getOffsetType() == WOT_CLOSE || entrust->getOffsetType() == WOT_CLOSEYESTERDAY))
 			{
 				bPass = false;
@@ -230,7 +243,6 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 				break;
 			}
 
-			//如果没有持仓或者持仓不够,也要
 			auto it = _positions.find(ct->getFullCode());
 			if(it == _positions.end())
 			{
@@ -250,7 +262,6 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 				break;
 			}
 
-			//冻结持仓
 			if(isLong)
 			{
 				pItem._long._frozen += entrust->getVolume();
@@ -264,10 +275,12 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 			msg = "下单成功";
 
 		} while (false);
-		
+
 		if(bPass)
 		{
 			WTSOrderInfo* ordInfo = WTSOrderInfo::create();
+			if (ordInfo == NULL)
+				return;
 			ordInfo->setContractInfo(ct);
 			ordInfo->setCode(entrust->getCode());
 			ordInfo->setExchange(entrust->getExchg());
@@ -276,7 +289,7 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 			ordInfo->setUserTag(entrust->getUserTag());
 			ordInfo->setPrice(entrust->getPrice());
 			thread_local static char str[64];
-			fmtutil::format_to(str, "mo.{}.{}", _mocker_id, makeOrderID());
+			fmtutil::format_to_n(str, sizeof(str), "mo.{}.{}", _mocker_id, makeOrderID());
 			ordInfo->setOrderID(str);
 			ordInfo->setStateMsg(msg.c_str());
 			ordInfo->setOrderState(WOS_NotTraded_Queuing);
@@ -286,18 +299,17 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 			ordInfo->setPriceType(entrust->getPriceType());
 			ordInfo->setOrderFlag(entrust->getOrderFlag());
 
-			if (_listener != NULL)
+			// 复核修正: _listener 改原子并取局部快照, 消除「if 判非空后被 registerSpi(NULL) 置空再解引用」TOCTOU 空指针崩
+			if (ITraderSpi* spi = _listener.load())
 			{
-				_listener->onRspEntrust(entrust, NULL);
-				_listener->onPushOrder(ordInfo);
+				spi->onRspEntrust(entrust, NULL);
+				spi->onPushOrder(ordInfo);
 			}
 
 			_codes.insert(ct->getFullCode());
 
-			if(_listener)
-			{
-				write_log(_listener,LL_INFO, "共有{}个品种有待撮合订单", _codes.size());
-			}
+			if (ITraderSpi* spi = _listener.load())
+				write_log(spi, LL_INFO, "共有{}个品种有待撮合订单", _codes.size());
 
 			if (_orders == NULL)
 				_orders = WTSArray::create();
@@ -313,13 +325,10 @@ int TraderMocker::orderInsert(WTSEntrust* entrust)
 		else
 		{
 			WTSError* err = WTSError::create(WEC_ORDERINSERT, msg.c_str());
-			if (_listener != NULL)
-			{
-				_listener->onRspEntrust(entrust, err);
-			}
-			err->release();
+			if (ITraderSpi* spi = _listener.load())
+				spi->onRspEntrust(entrust, err);
+			if (err) err->release();
 		}
-		entrust->release();
 	});
 
 	return 0;
@@ -341,6 +350,8 @@ int32_t TraderMocker::match_once()
 		exchg = fullcode.substr(0, pos);
 		code = fullcode.substr(pos + 1);
 
+		if (_bd_mgr == NULL)
+			break;
 		WTSContractInfo* ct = _bd_mgr->getContract(code.c_str(), exchg.c_str());
 		if (ct == NULL)
 			continue;
@@ -412,7 +423,7 @@ int32_t TraderMocker::match_once()
 						trade->setRefOrder(ordInfo->getOrderID());
 
 						char str[64];
-						fmtutil::format_to(str, "mt.{}.{}", _mocker_id, makeTradeID());
+						fmtutil::format_to_n(str, sizeof(str), "mt.{}.{}", _mocker_id, makeTradeID());
 						trade->setTradeID(str);
 
 						trade->setTradeTime(TimeUtils::getLocalTimeNow());
@@ -437,8 +448,8 @@ int32_t TraderMocker::match_once()
 						//第一次的话要给代码和交易所赋值
 						if(strlen(pItem._code) == 0)
 						{
-							strcpy(pItem._code, ct->getCode());
-							strcpy(pItem._exchg, ct->getExchg());
+							wt_strncpy_s(pItem._code, sizeof(pItem._code), ct->getCode());
+							wt_strncpy_s(pItem._exchg, sizeof(pItem._exchg), ct->getExchg());
 						}
 
 						if(commInfo->getCoverMode() == CM_None)
@@ -474,11 +485,11 @@ int32_t TraderMocker::match_once()
 						}
 						
 
-						if (_listener)
+						if (ITraderSpi* spi = _listener.load())
 						{
 							StdUniqueLock lock(_mutex_api);
-							_listener->onPushOrder(ordInfo);
-							_listener->onPushTrade(trade);
+							spi->onPushOrder(ordInfo);
+							spi->onPushTrade(trade);
 						}
 
 						if (_trades == NULL)
@@ -570,6 +581,7 @@ void TraderMocker::load_positions()
 			{
 				const char* exchg = pItem["exchg"].GetString();
 				const char* code = pItem["code"].GetString();
+				if (_bd_mgr == NULL) continue;
 				WTSContractInfo* ct = _bd_mgr->getContract(code, exchg);
 				if (ct == NULL)
 					continue;
@@ -639,79 +651,146 @@ void TraderMocker::save_positions()
 
 void TraderMocker::release()
 {
-	if (_terminated)
-		return;
-
-	_terminated = true;
-
-	if (_thrd_match)
-	{
-		_thrd_match->join();
-	}
-
-	if (_thrd_worker)
-	{
-		_io_service.stop();
-		_thrd_worker->join();
-	}
+	// F5: release 与 disconnect 统一走幂等停机清理 (重复调用安全)
+	disconnect();
 }
 
 void TraderMocker::registerSpi(ITraderSpi *listener)
 {
 	_listener = listener;
-
-	_bd_mgr = listener->getBaseDataMgr();
+	// F5: 注销 SPI 时 listener 传 NULL 必须判空 (原实现无条件 listener->getBaseDataMgr() 解引用空指针 SIGSEGV; 其余 Trader* 网关均有 if 判空)
+	if (listener)
+		_bd_mgr = listener->getBaseDataMgr();
 }
 
 void TraderMocker::reconn_udp()
 {
-	if (_b_socket != NULL)
+	StdUniqueLock slock(_socketMtx);
+	if (_terminated.load(std::memory_order_acquire))
+		return;
+	try
 	{
-		_b_socket->close();
-		delete _b_socket;
-		_b_socket = NULL;
+		if (_b_socket != NULL)
+		{
+			boost::system::error_code ec;
+			_b_socket->close(ec);
+			delete _b_socket;
+			_b_socket = NULL;
+		}
+
+		_b_socket = new boost::asio::ip::udp::socket(_io_service);
+
+		_b_socket->open(_broad_ep.protocol());
+		_b_socket->set_option(boost::asio::ip::udp::socket::reuse_address(true));
+		_b_socket->set_option(boost::asio::ip::udp::socket::broadcast(true));
+		_b_socket->bind(_broad_ep);
+
+		_b_socket->async_receive_from(boost::asio::buffer(_b_buffer), _broad_ep,
+			boost::bind(&TraderMocker::handle_read, this,
+			boost::asio::placeholders::error,
+			boost::asio::placeholders::bytes_transferred, true));
 	}
-
-	_b_socket = new boost::asio::ip::udp::socket(_io_service);
-
-	_b_socket->open(_broad_ep.protocol());
-	_b_socket->set_option(boost::asio::ip::udp::socket::reuse_address(true));
-	_b_socket->set_option(boost::asio::ip::udp::socket::broadcast(true));
-	_b_socket->bind(_broad_ep);
-
-
-	_b_socket->async_receive_from(boost::asio::buffer(_b_buffer), _broad_ep,
-		boost::bind(&TraderMocker::handle_read, this,
-		boost::asio::placeholders::error,
-		boost::asio::placeholders::bytes_transferred, true));
+	catch (const std::exception& e)
+	{
+		if (_b_socket != NULL)
+		{
+			boost::system::error_code ec;
+			_b_socket->close(ec);
+			delete _b_socket;
+			_b_socket = NULL;
+		}
+		if (ITraderSpi* spi = _listener.load())
+			write_log(spi, LL_ERROR, "[TraderMocker] reconn_udp failed: {}", e.what());
+	}
 }
 
 void TraderMocker::connect()
 {
+	StdUniqueLock lifeLock(_lifeMtx);
+	// 若存在旧连接线程先完整停机 join, 再递增代际号使旧 lambda 作废, 最后复位 _terminated 与 _io_service
+	_terminated.store(true, std::memory_order_release);
+	_io_service.stop();
+	for (StdThreadPtr* pth : { &_thrd_worker, &_thrd_match })
+	{
+		if (*pth && (*pth)->joinable())
+		{
+			if ((*pth)->get_id() != std::this_thread::get_id())
+			{
+				(*pth)->join();
+				pth->reset();
+			}
+		}
+		else if (*pth)
+		{
+			pth->reset();
+		}
+	}
+
+	// 复核修正 (P1-10b/c): 每次新连接递增代际号, 队列里残留的旧代际下单/撤单/查询任务在重连后执行时会被直接丢弃, 不会在新连接上复活补单
+	const uint64_t gen = _generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+	_terminated.store(false, std::memory_order_release);
+	_io_service.reset();
 	reconn_udp();
 
 	_thrd_worker.reset(new StdThread(boost::bind(&boost::asio::io_service::run, &_io_service)));
 
-	_io_service.post([this](){
+	_io_service.post([this, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
 		StdUniqueLock lock(_mutex_api);
 
 		load_positions();
 
-		if (_listener)
-			_listener->handleEvent(WTE_Connect, 0);
+		if (ITraderSpi* spi = _listener.load())
+			spi->handleEvent(WTE_Connect, 0);
 	});
 }
 
 void TraderMocker::disconnect()
 {
-	if (_terminated)
-		return;
+	StdUniqueLock lifeLock(_lifeMtx);
+	// 复核修正 (P1-10a/c):
+	// 1) self-thread 调用 (策略在 mock 回调内触发 release/disconnect) 时绝不 reset 仍 joinable 的 std::thread shared_ptr (会 std::terminate!),
+	//    保留该 shared_ptr 由后续外部控制线程再次 disconnect 时 join+reset; 非 self 的线程正常 join+reset;
+	// 2) _b_socket 的 close/delete 与 worker reconn_udp 全部在同一把 _socketMtx 下互斥, 且 delete 只在确认 worker 已 join 后执行, 杜绝跨线程 delete UAF。
+	_terminated.store(true, std::memory_order_release);
+	_generation.fetch_add(1, std::memory_order_acq_rel);
+	_io_service.stop();
 
-	_terminated = true;
-
-	if (_thrd_match)
 	{
-		_thrd_match->join();
+		StdUniqueLock slock(_socketMtx);
+		if (_b_socket)
+		{
+			boost::system::error_code ec;
+			_b_socket->close(ec);
+		}
+	}
+
+	bool sawSelf = false;
+	for (StdThreadPtr* pth : { &_thrd_match, &_thrd_worker })
+	{
+		if (!*pth)
+			continue;
+		if ((*pth)->joinable() && (*pth)->get_id() == std::this_thread::get_id())
+		{
+			sawSelf = true;
+			continue; // 保留 shared_ptr 不 reset, 防 self joinable thread 析构 terminate
+		}
+		if ((*pth)->joinable())
+			(*pth)->join();
+		pth->reset();
+	}
+
+	if (!sawSelf)
+	{
+		StdUniqueLock slock(_socketMtx);
+		if (_b_socket != NULL)
+		{
+			boost::system::error_code ec;
+			_b_socket->close(ec);
+			delete _b_socket;
+			_b_socket = NULL;
+		}
 	}
 }
 
@@ -722,21 +801,32 @@ bool TraderMocker::isConnected()
 
 int TraderMocker::login(const char* user, const char* pass, const char* productInfo)
 {
+	// 复核修正 (P1-10a): 防止重复 login 在未停旧撮合线程时直接 reset 覆盖 joinable std::thread 导致 std::terminate
+	if (_thrd_match && _thrd_match->joinable())
+	{
+		if (_thrd_match->get_id() == std::this_thread::get_id())
+			return 0;
+		if (!_terminated.load(std::memory_order_acquire))
+			return 0; // 撮合线程已在运行, 幂等跳过重复创建
+		_thrd_match->join();
+		_thrd_match.reset();
+	}
 	_thrd_match.reset(new StdThread([this]() {
-		while (!_terminated)
+		while (!_terminated.load(std::memory_order_acquire))
 		{
 			match_once();
-
-			//等待5毫秒
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 	}));
 
-	_io_service.post([this](){
+	const uint64_t gen = _generation.load(std::memory_order_acquire);
+	_io_service.post([this, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
 		StdUniqueLock lock(_mutex_api);
 
-		if (_listener)
-			_listener->onLoginResult(true, "", TimeUtils::getCurDate());
+		if (ITraderSpi* spi = _listener.load())
+			spi->onLoginResult(true, "", TimeUtils::getCurDate());
 	});
 
 	return 0;
@@ -749,58 +839,58 @@ int TraderMocker::logout()
 
 int TraderMocker::orderAction(WTSEntrustAction* action)
 {
+	if (action == NULL)
+		return 0;
 	action->retain();
-	
-	_io_service.post([this, action](){
+	std::shared_ptr<WTSEntrustAction> actKeep(action, [](WTSEntrustAction* p) { if (p) p->release(); });
+	const uint64_t gen = _generation.load(std::memory_order_acquire);
+
+	_io_service.post([this, actKeep, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
+		WTSEntrustAction* action = actKeep.get();
 		StdUniqueLock lck(_mtx_awaits);	//一定要把awaits锁起来,不然可能会导致一边撮合一边撤单
+		if (_awaits == NULL)
+			return;
 		WTSOrderInfo* ordInfo = (WTSOrderInfo*)_awaits->grab(action->getOrderID());
 
-		/*
-		 *	撤单也要考虑几个问题
-		 *	1、是否处于可以撤销的状态
-		 *	2、如果是开仓,则直接撤销
-		 *	3、如果是平仓,要释放冻结
-		 */
 		if(ordInfo == NULL)
 		{
-			write_log(_listener,LL_ERROR, "订单{}不存在或者已完成", action->getOrderID());
+			if (ITraderSpi* spi = _listener.load())
+				write_log(spi, LL_ERROR, "订单{}不存在或者已完成", action->getOrderID());
 			WTSError* err = WTSError::create(WEC_ORDERCANCEL, "订单不存在或者处于不可撤销状态");
-			if (_listener)
-				_listener->onTraderError(err);
-			err->release();
-			return;
+			if (ITraderSpi* spi = _listener.load())
+				spi->onTraderError(err);
+			if (err) err->release();
+			return; // actKeep 析构自动 release action (原此早退漏 action->release 每次泄漏 1 引用)
 		}
 
 		WTSContractInfo* ct = ordInfo->getContractInfo();
-		WTSCommodityInfo* commInfo = ct->getCommInfo();
+		WTSCommodityInfo* commInfo = ct ? ct->getCommInfo() : NULL;
 
 		bool bPass = false;
-		do 
+		do
 		{
-			//开仓委托直接撤单
 			if (ordInfo->getOffsetType() == WOT_OPEN)
 			{
 				bPass = true;
 				break;
 			}
-			
-			//不区分开平的,也直接撤销
-			if (commInfo->getCoverMode() == CM_None)
+
+			if (commInfo == NULL || commInfo->getCoverMode() == CM_None)
 			{
 				bPass = true;
 				break;
 			}
 
-			//释放冻结持仓
-			PosItem& pItem = _positions[ct->getFullCode()];
-			bool isLong = ordInfo->getDirection() == WDT_LONG;
-			if(isLong)
+			if (ct != NULL)
 			{
-				pItem._long._frozen -= ordInfo->getVolLeft();
-			}
-			else
-			{
-				pItem._short._frozen -= ordInfo->getVolLeft();
+				PosItem& pItem = _positions[ct->getFullCode()];
+				bool isLong = ordInfo->getDirection() == WDT_LONG;
+				if(isLong)
+					pItem._long._frozen -= ordInfo->getVolLeft();
+				else
+					pItem._short._frozen -= ordInfo->getVolLeft();
 			}
 			bPass = true;
 
@@ -808,16 +898,14 @@ int TraderMocker::orderAction(WTSEntrustAction* action)
 
 		ordInfo->setStateMsg("撤单成功");
 		ordInfo->setOrderState(WOS_Canceled);
-		//ordInfo->setVolLeft(0);	
 
-		if (_listener)
+		if (ITraderSpi* spi = _listener.load())
 		{
 			StdUniqueLock lock(_mutex_api);
-			_listener->onPushOrder(ordInfo);
+			spi->onPushOrder(ordInfo);
 		}
 
 		ordInfo->release();
-		action->release();
 
 		_awaits->remove(action->getOrderID());
 
@@ -829,7 +917,10 @@ int TraderMocker::orderAction(WTSEntrustAction* action)
 
 int TraderMocker::queryAccount()
 {
-	_io_service.post([this](){
+	const uint64_t gen = _generation.load(std::memory_order_acquire);
+	_io_service.post([this, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
 		WTSArray* ay = WTSArray::create();
 		WTSAccountInfo* accountInfo = WTSAccountInfo::create();
 		accountInfo->setCurrency("CNY");
@@ -842,15 +933,14 @@ int TraderMocker::queryAccount()
 		accountInfo->setFrozenMargin(0);
 		accountInfo->setFrozenCommission(0);
 		accountInfo->setDeposit(0);
-		accountInfo->setWithdraw(0);
 		accountInfo->setDynProfit(0);
 
 		ay->append(accountInfo, false);
 
-		if (_listener)
+		if (ITraderSpi* spi = _listener.load())
 		{
 			StdUniqueLock lock(_mutex_api);
-			_listener->onRspAccount(ay);
+			spi->onRspAccount(ay);
 		}
 
 		ay->release();
@@ -861,18 +951,25 @@ int TraderMocker::queryAccount()
 
 int TraderMocker::queryPositions()
 {
-	_io_service.post([this](){
+	const uint64_t gen = _generation.load(std::memory_order_acquire);
+	_io_service.post([this, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
 		WTSArray* ayPos = WTSArray::create();
 
 		for(auto& v : _positions)
 		{
 			const PosItem& pItem = v.second;
+			if (_bd_mgr == NULL)
+				continue;
 
 			WTSContractInfo* ct = _bd_mgr->getContract(pItem._code, pItem._exchg);
 			if(ct == NULL)
 				continue;
 
 			WTSCommodityInfo* commInfo = ct->getCommInfo();
+			if (commInfo == NULL)
+				continue;
 
 			if(pItem._long._volume > 0)
 			{
@@ -897,10 +994,10 @@ int TraderMocker::queryPositions()
 			}
 		}
 
-		if (_listener)
+		if (ITraderSpi* spi = _listener.load())
 		{
 			StdUniqueLock lock(_mutex_api);
-			_listener->onRspPosition(ayPos);
+			spi->onRspPosition(ayPos);
 		}
 		ayPos->release();
 	});
@@ -910,11 +1007,14 @@ int TraderMocker::queryPositions()
 
 int TraderMocker::queryOrders()
 {
-	_io_service.post([this](){
+	const uint64_t gen = _generation.load(std::memory_order_acquire);
+	_io_service.post([this, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
 		StdUniqueLock lock(_mutex_api);
 
-		if (_listener)
-			_listener->onRspOrders(_orders);
+		if (ITraderSpi* spi = _listener.load())
+			spi->onRspOrders(_orders);
 	});
 
 	return 0;
@@ -922,11 +1022,14 @@ int TraderMocker::queryOrders()
 
 int TraderMocker::queryTrades()
 {
-	_io_service.post([this](){
+	const uint64_t gen = _generation.load(std::memory_order_acquire);
+	_io_service.post([this, gen](){
+		if (gen != _generation.load(std::memory_order_acquire) || _terminated.load(std::memory_order_acquire))
+			return;
 		StdUniqueLock lock(_mutex_api);
 
-		if (_listener)
-			_listener->onRspTrades(_trades);
+		if (ITraderSpi* spi = _listener.load())
+			spi->onRspTrades(_trades);
 	});
 
 	return 0;
@@ -936,23 +1039,29 @@ void TraderMocker::handle_read(const boost::system::error_code& e, std::size_t b
 {
 	if (e)
 	{
-		if (_listener)
-			write_log(_listener,LL_ERROR, "[TraderMocker]UDP行情接收出错:{}({})", e.message().c_str(), e.value());
+		if (ITraderSpi* spi = _listener.load())
+			write_log(spi, LL_ERROR, "[TraderMocker]UDP行情接收出错:{}({})", e.message().c_str(), e.value());
 
-		if (!_terminated)
+		if (!_terminated.load(std::memory_order_acquire))
 		{
-			std::this_thread::sleep_for(std::chrono::seconds(2));
+			// 复核修正 (P1-10c): 2s 睡眠拆成 20 次 100ms 且每次检查 _terminated, 睡醒后重连前再次确认未停机,
+			// 防「disconnect 已 close socket 后, 旧 handler 睡完 2s 醒来调 reconn_udp delete socket」跨线程 UAF
+			for (int i = 0; i < 20 && !_terminated.load(std::memory_order_acquire); ++i)
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			if (_terminated.load(std::memory_order_acquire))
+				return;
 			reconn_udp();
 			return;
 		}
 	}
 
-	if (_terminated || bytes_transferred <= 0)
+	if (_terminated.load(std::memory_order_acquire) || bytes_transferred <= 0)
 		return;
 
 	extract_buffer(bytes_transferred, isBroad);
 
-	if (isBroad && _b_socket)
+	StdUniqueLock slock(_socketMtx);
+	if (isBroad && _b_socket && !_terminated.load(std::memory_order_acquire))
 	{
 		_b_socket->async_receive_from(boost::asio::buffer(_b_buffer), _broad_ep,
 			boost::bind(&TraderMocker::handle_read, this,
@@ -990,7 +1099,7 @@ void TraderMocker::extract_buffer(uint32_t length, bool isBroad /* = true */)
 	{
 		UDPTickPacket* packet = (UDPTickPacket*)header;
 		thread_local static char fullcode[64] = { 0 };
-		fmtutil::format_to(fullcode, "{}.{}", packet->_data.exchg, packet->_data.code);
+		fmtutil::format_to_n(fullcode, sizeof(fullcode), "{}.{}", packet->_data.exchg, packet->_data.code);
 		auto it = _codes.find(fullcode);
 		if (it == _codes.end())
 			return;

@@ -47,6 +47,7 @@ protected:
 	 */
 	TradingTimes	m_auctionTimes;
 	int32_t			m_uOffsetMins;
+	mutable std::vector<uint32_t> m_sec_min_cache; // F1: 实例级缓存, 替代原函数级 static 跨实例污染
 
 	std::string		m_strID;
 	std::string		m_strName;
@@ -75,6 +76,7 @@ public:
 
 	void addTradingSection(uint32_t sTime, uint32_t eTime)
 	{
+		m_sec_min_cache.clear();
 		m_tradingTimes.emplace_back(TradingSection(offsetTime(sTime, true), offsetTime(eTime, false), sTime, eTime));
 	}
 
@@ -148,6 +150,22 @@ public:
 			return 0;
 
 		uint32_t offTime = offsetTime(uTime, true);
+		// F1: 午夜 0 与 24 点对称归一 —— 当 0 点未落入任何时段内部, 但存在以 2400 收盘的时段时,
+		// 把 0 点视为前段 24:00 收盘点参与匹配 (如 21:00-00:00 / 09:00-24:00 段, 避免 timeToMinutes(0) 返回 INVALID_UINT32);
+		// 对 (0, 2400) 全天段 0 本就在段内故保持原行为不变。
+		if (m_uOffsetMins == 0 && offTime == 0)
+		{
+			// 复核修正: 限定 m_uOffsetMins==0, 防偏移 session 偏移轴回绕出的 0 被误当午夜 24:00 收盘
+			bool inAnySection = false;
+			bool has24Close = false;
+			for (auto& sec : m_tradingTimes)
+			{
+				if (sec.first == 0) inAnySection = true;
+				if (sec.second == 2400) has24Close = true;
+			}
+			if (!inAnySection && has24Close)
+				offTime = 2400;
+		}
 
 		uint32_t offset = 0;
 		bool bFound = false;
@@ -256,6 +274,20 @@ public:
 		h = offMin/100;
 		m = offMin%100;
 		uint32_t seconds = h*60*60 + m*60 + sec;
+		// 复核修正: 无偏移且午夜 00:00:00 不属于任何以 0 起开时段、但存在 24:00 收盘段时,
+		// 与 timeToMinutes(0) 对称归一到 24:00:00 收盘边界, 避免 timeToSeconds(0) 返回 INVALID_UINT32 不一致
+		if (m_uOffsetMins == 0 && sec == 0 && offMin == 0)
+		{
+			bool inZeroOpen = false;
+			bool has24CloseSec = false;
+			for (auto& secItem : m_tradingTimes)
+			{
+				if (secItem.first == 0) inZeroOpen = true;
+				if (secItem.second == 2400) has24CloseSec = true;
+			}
+			if (!inZeroOpen && has24CloseSec)
+				seconds = 24 * 3600;
+		}
 
 		uint32_t offset = 0;
 		bool bFound = false;
@@ -407,7 +439,7 @@ public:
 	 */
 	inline const std::vector<uint32_t>& getSecMinList()
 	{
-		static std::vector<uint32_t> minutes;
+		auto& minutes = m_sec_min_cache;
 		if(minutes.empty())
 		{
 			uint32_t total = 0;
@@ -445,7 +477,12 @@ public:
 			return false;
 
 		if (bStrict && isLastOfSection(uTime))
-			return false;
+		{
+			// 复核修正: 午夜 0 若同时是某段真实开盘起点 (如全天段 (0,2400) 或含 (0,230) 段的会话),
+			// 则 0 属于新开市分钟而非纯粹收盘边界, 严格交易时间判断不得误判拒绝
+			if (!(uTime == 0 && isFirstOfSection(0)))
+				return false;
+		}
 
 		return true;
 	}
@@ -457,7 +494,7 @@ public:
 		for(; it != m_tradingTimes.end(); it++)
 		{
 			TradingSection &section = *it;
-			if(section.second_raw == uTime)
+			if(section.second_raw == uTime || (section.second_raw == 2400 && uTime == 0) || (section.second_raw == 0 && uTime == 2400)) // F1: 午夜 0/2400 等价
 				return true;
 		}
 
@@ -505,7 +542,11 @@ public:
 	inline uint32_t	offsetTime(uint32_t uTime, bool bAlignLeft) const
 	{
 		if (m_uOffsetMins == 0)
+		{
+			if (!bAlignLeft && uTime == 0)
+				return 2400; // F1: 右对齐时 0 点收盘视作 24 点; bAlignLeft=true 的 0/2400 原样返回不影响 timeToSeconds
 			return uTime;
+		}
 
 		int32_t curMinute = (uTime/100)*60 + uTime%100;
 		curMinute += m_uOffsetMins;
@@ -530,7 +571,7 @@ public:
 	inline uint32_t	originalTime(uint32_t uTime) const
 	{
 		if (m_uOffsetMins == 0)
-			return uTime;
+			return (uTime == 2400) ? 0 : uTime; // F1: 偏移为 0 时 24 点收盘还原成午夜墙钟 0
 
 		int32_t curMinute = (uTime/100)*60 + uTime%100;
 		curMinute -= m_uOffsetMins;

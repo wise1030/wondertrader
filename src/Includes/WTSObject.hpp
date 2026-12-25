@@ -62,7 +62,7 @@ private:
 	SpinMutex*	_mutex;
 
 public:
-	WTSPoolObject():_pool(NULL){}
+	WTSPoolObject():_pool(NULL),_mutex(NULL){}
 	virtual ~WTSPoolObject() {}
 
 public:
@@ -94,14 +94,25 @@ public:
 		if (m_uRefs == 0)
 			return;
 
+		// F1 修复1: 非池分配 (如 WTSEntrustAction::createCancelAction 直接 new) 回落基类 delete this 释放, 防野池指针
+		if (_pool == NULL || _mutex == NULL)
+		{
+			WTSObject::release();
+			return;
+		}
+
 		try
 		{
 			uint32_t cnt = m_uRefs.fetch_sub(1);
 			if (cnt == 1)
 			{
-				_mutex->lock();
-				_pool->destroy((T*)this);
-				_mutex->unlock();
+				// F1 修复2 (ASan/UBSan 实测生命周期 UB): destroy 会析构 this 并还池, 先把池与锁存局部变量,
+				// 此后绝不再通过已析构的 this 访问成员 (原 destroy 后 _mutex->unlock() 触发 UBSan invalid vptr / UAF)。
+				SpinMutex* mtx = _mutex;
+				MyPool* pool = _pool;
+				mtx->lock();
+				pool->destroy(static_cast<T*>(this));
+				mtx->unlock();
 			}
 		}
 		catch (...)

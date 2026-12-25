@@ -387,7 +387,11 @@ void ParserXeleSkt::extract_buffer(uint32_t length)
 			{
 				uint64_t SnapTime = ((p->SnapDateTime) >> FOUR_BIT) + XELE_MD_EPOCH;
 				struct tm *tNow;
-				tNow = localtime((time_t*)&SnapTime);
+#ifdef _WIN32
+				struct tm tm_xe_buf; localtime_s(&tm_xe_buf, (time_t*)&SnapTime); tNow = &tm_xe_buf;
+#else
+				struct tm tm_xe_buf; localtime_r((time_t*)&SnapTime, &tm_xe_buf); tNow = &tm_xe_buf;
+#endif
 				uint32_t SnapMillisec = (p->SnapDateTime & XELE_MD_MS_MASK) ? FIVE_HUNDRED_MS : ZERO_MS;
 				uint32_t actDate = (tNow->tm_year + 1900) * 10000 + (tNow->tm_mon + 1) * 100 + tNow->tm_mday;
 				uint32_t actTime = tNow->tm_hour * 10000 + tNow->tm_min * 100 + tNow->tm_sec;
@@ -447,7 +451,11 @@ void ParserXeleSkt::extract_buffer(uint32_t length)
 			{
 				uint64_t SnapTime = ((p->SnapDateTime) >> FOUR_BIT) + XELE_MD_EPOCH;
 				struct tm *tNow;
-				tNow = localtime((time_t*)&SnapTime);
+#ifdef _WIN32
+				struct tm tm_xe_buf; localtime_s(&tm_xe_buf, (time_t*)&SnapTime); tNow = &tm_xe_buf;
+#else
+				struct tm tm_xe_buf; localtime_r((time_t*)&SnapTime, &tm_xe_buf); tNow = &tm_xe_buf;
+#endif
 				uint32_t SnapMillisec = (p->SnapDateTime & XELE_MD_MS_MASK) ? FIVE_HUNDRED_MS : ZERO_MS;
 				uint32_t actDate = (tNow->tm_year + 1900) * 10000 + (tNow->tm_mon + 1) * 100 + tNow->tm_mday;
 				uint32_t actTime = tNow->tm_hour * 10000 + tNow->tm_min * 100 + tNow->tm_sec;

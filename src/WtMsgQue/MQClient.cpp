@@ -68,7 +68,7 @@ bool MQClient::init(const char* url, FuncMQCallback cb)
 	_sock = nn_socket(AF_SP, NN_SUB);
 	if (_sock < 0)
 	{
-		_mgr->log_client(_id, fmtutil::format("MQClient {} has an error {} while initializing", _id, _sock));
+		_mgr->log_client(_id, fmtutil::format("MQClient {} has an error {} while initializing", _id, _sock).c_str());
 		return false;
 	}
 
@@ -80,17 +80,17 @@ bool MQClient::init(const char* url, FuncMQCallback cb)
 	m_strURL = url;
 	if (nn_connect(_sock, url) < 0)
 	{
-		_mgr->log_client(_id, fmtutil::format("MQClient {} has an error while connecting url {}", _id, url));
+		_mgr->log_client(_id, fmtutil::format("MQClient {} has an error while connecting url {}", _id, url).c_str());
 		return false;
 	}
 	else
 	{
-		_mgr->log_client(_id, fmtutil::format("MQClient {} has connected to {} ", _id, url));
+		_mgr->log_client(_id, fmtutil::format("MQClient {} has connected to {} ", _id, url).c_str());
 	}
 
 	m_bReady = true;
 
-	_mgr->log_client(_id, fmtutil::format("MQClient {} inited", _id));
+	_mgr->log_client(_id, fmtutil::format("MQClient {} inited", _id).c_str());
 	return true;
 }
 
@@ -101,7 +101,7 @@ void MQClient::start()
 
 	if(_sock < 0)
 	{
-		_mgr->log_client(_id, fmtutil::format("MQClient {} has not been initialized yet", _id));
+		_mgr->log_client(_id, fmtutil::format("MQClient {} has not been initialized yet", _id).c_str());
 		return;
 	}
 
@@ -150,11 +150,11 @@ void MQClient::start()
 			}
 		}));
 
-		_mgr->log_client(_id, fmtutil::format("MQClient {} has started successfully", _id));
+		_mgr->log_client(_id, fmtutil::format("MQClient {} has started successfully", _id).c_str());
 	}
 	else
 	{
-		_mgr->log_client(_id, fmtutil::format("MQClient {} has already started", _id));
+		_mgr->log_client(_id, fmtutil::format("MQClient {} has already started", _id).c_str());
 	}
 	
 }

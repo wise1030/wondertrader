@@ -359,7 +359,7 @@ void TraderYD::notifyOrder(const YDOrder *pOrder, const YDInstrument *pInstrumen
 			//如果是平仓委托，需要调整冻结手数
 			if (orderInfo->getOffsetType() != WOT_OPEN)
 			{
-				const char* key = fmtutil::format("{}-{}", orderInfo->getCode(), orderInfo->getDirection());
+				std::string key = fmtutil::format("{}-{}", orderInfo->getCode(), orderInfo->getDirection());
 				WTSPositionItem* pos = (WTSPositionItem*)m_mapPosition->get(key);
 				double preQty = pos->getPrePosition();
 				double newQty = pos->getNewPosition();

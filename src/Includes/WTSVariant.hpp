@@ -16,6 +16,7 @@
 #include <string>
 #include <string.h>
 #include <vector>
+#include <stdio.h>
 #include <map>
 
 #ifdef _MSC_VER
@@ -57,7 +58,7 @@ public:
 
 
 protected:
-	WTSVariant() :_type(VT_Null){}
+	WTSVariant() :_value(), _type(VT_Null){}
 
 private:
 	static inline WTSVariant* create(int32_t i32)
@@ -104,9 +105,19 @@ private:
 	{
 		WTSVariant* ret = new WTSVariant();
 		ret->_type = VT_Real;
-		char s[32] = { 0 };
-		sprintf(s, "%.10f", _real);
-		ret->_value._string = new std::string(s);
+		char s[64] = { 0 };
+		// 复核修正: DBL_MAX 用 %.10f 展开约 321 字节, 原 sprintf 写 32B 栈数组确定性栈溢出! 改为先测长再按实际长度容纳
+		int need = snprintf(s, sizeof(s), "%.10f", _real);
+		if (need < 0)
+			ret->_value._string = new std::string("0");
+		else if ((size_t)need < sizeof(s))
+			ret->_value._string = new std::string(s, (size_t)need);
+		else
+		{
+			std::vector<char> big((size_t)need + 1, '\0');
+			snprintf(big.data(), big.size(), "%.10f", _real);
+			ret->_value._string = new std::string(big.data(), (size_t)need);
+		}
 		return ret;
 	}
 
@@ -114,7 +125,7 @@ private:
 	{
 		WTSVariant* ret = new WTSVariant();
 		ret->_type = VT_String;
-		ret->_value._string = new std::string(_string);
+		ret->_value._string = new std::string(_string ? _string : "");
 		return ret;
 	}
 
@@ -274,12 +285,57 @@ public:
 
 	inline bool asBoolean() const
 	{
-		if (_value._string)
+		// F5: 按 _type 分支读取, 杜绝 VT_Object/VT_Array 把 union 内的容器指针误当 std::string* 解引用;
+		// 统一口径: true/yes/on/1 (忽略大小写) 或非零数值为 true, false/no/off/0/空串/非数值字符串为 false。
+		// 注意 yaml_to_variant 将 YAML 全部标量存为 VT_String, 因此字符串分支必须识别 "1"/"on" 与数值串,
+		// 否则 yaml 里写 active: 1 在 C++ 里会被误判为未激活。
+		switch (_type)
 		{
-			return wt_stricmp(_value._string->c_str(), "true") == 0 || wt_stricmp(_value._string->c_str(), "yes") == 0;
-		}
+		case VT_Boolean:
+		case VT_String:
+		{
+			if (_value._string == NULL)
+				return false;
+			const std::string& raw = *_value._string;
+			size_t b = raw.find_first_not_of(" \t\r\n");
+			if (b == std::string::npos)
+				return false;
+			size_t e = raw.find_last_not_of(" \t\r\n");
+			std::string s = raw.substr(b, e - b + 1);
 
-		return false;
+			if (wt_stricmp(s.c_str(), "true") == 0 || wt_stricmp(s.c_str(), "yes") == 0 ||
+				wt_stricmp(s.c_str(), "on") == 0 || s == "1")
+				return true;
+			if (wt_stricmp(s.c_str(), "false") == 0 || wt_stricmp(s.c_str(), "no") == 0 ||
+				wt_stricmp(s.c_str(), "off") == 0 || s == "0")
+				return false;
+
+			if (_type == VT_String)
+			{
+				char* endp = NULL;
+				const double val = strtod(s.c_str(), &endp);
+				if (endp != s.c_str() && endp != NULL && *endp == '\0')
+					return (val != 0.0 && (val - val) == 0.0); // 复核修正: (val-val)==0 仅有限数成立, 排除 NaN/Inf (NaN!=0 原会误判 true)
+			}
+			return false;
+		}
+		case VT_Int32:
+		case VT_Uint32:
+		case VT_Int64:
+		case VT_Uint64:
+		case VT_Real:
+		{
+			if (_value._string == NULL)
+				return false;
+			char* endp = NULL;
+			const double val = strtod(_value._string->c_str(), &endp);
+			if (endp == _value._string->c_str() || endp == NULL || *endp != '\0')
+				return false;
+			return (val != 0.0 && (val - val) == 0.0); // 排除 NaN/Inf
+		}
+		default:
+			return false; // VT_Null / VT_Object / VT_Array 恒 false, 不触碰 union 指针
+		}
 	}
 
 	inline int32_t getInt32(const char* name) const

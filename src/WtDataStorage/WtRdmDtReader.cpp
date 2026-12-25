@@ -2155,7 +2155,7 @@ WtRdmDtReader::RTKlineBlockPair* WtRdmDtReader::getRTKilneBlock(const char* exch
 		return NULL;
 
 	char key[64] = { 0 }; 
-	fmtutil::format_to(key, "{}.{}", exchg, code);
+	fmtutil::format_to_n(key, sizeof(key), "{}.{}", exchg, code);
 
 	std::string subdir = "";
 	switch (period)

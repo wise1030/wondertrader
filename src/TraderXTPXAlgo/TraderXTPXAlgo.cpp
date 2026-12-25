@@ -31,9 +31,9 @@ inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	const char* buffer = fmtutil::format(format, args...);
+	std::string buffer = fmtutil::format(format, args...);
 
-	sink->handleTraderLog(ll, buffer);
+	sink->handleTraderLog(ll, buffer.c_str());
 }
 
 extern "C"

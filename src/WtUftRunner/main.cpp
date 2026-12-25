@@ -70,9 +70,18 @@ int main(int argc, char* argv[])
 		filename = cParam->get<std::string>();
 	else
 		filename = "./config.yaml";
-	runner.config(filename);
+	// F5: config 校验/初始化失败 (含 active 重复 id、缺 trader、init 返回 false、通道 init 失败) 必须非零退出, 不进入运行循环
+	if (!runner.config(filename))
+	{
+		runner.cleanup();
+		WTSLogger::stop();
+		return 1;
+	}
 
 	runner.run(false);
+	// F5: 正常收到停机信号退出运行循环后显式走安全停机链, 再停日志器, 保证停机日志完整且不析构悬垂对象
+	runner.cleanup();
+	WTSLogger::stop();
 	return 0;
 }
 

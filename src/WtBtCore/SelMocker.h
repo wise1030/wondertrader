@@ -34,22 +34,22 @@ private:
 	template<typename... Args>
 	void log_debug(const char* format, const Args& ...args)
 	{
-		const char* buffer = fmtutil::format(format, args...);
-		stra_log_debug(buffer);
+		std::string buffer = fmtutil::format(format, args...);
+		stra_log_debug(buffer.c_str());
 	}
 
 	template<typename... Args>
 	void log_info(const char* format, const Args& ...args)
 	{
-		const char* buffer = fmtutil::format(format, args...);
-		stra_log_info(buffer);
+		std::string buffer = fmtutil::format(format, args...);
+		stra_log_info(buffer.c_str());
 	}
 
 	template<typename... Args>
 	void log_error(const char* format, const Args& ...args)
 	{
-		const char* buffer = fmtutil::format(format, args...);
-		stra_log_error(buffer);
+		std::string buffer = fmtutil::format(format, args...);
+		stra_log_error(buffer.c_str());
 	}
 
 private:

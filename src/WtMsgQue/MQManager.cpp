@@ -6,10 +6,14 @@ USING_NS_WTP;
 
 WtUInt32 MQManager::create_server(const char* url, bool confirm)
 {
+	if (url == NULL || *url == '\0')
+		return 0;
 	MQServerPtr server(new MQServer(this));
 
 	printf("init server\r\n");
-	server->init(url, confirm);
+	// 复核修正: 原忽略 server->init 返回值, nn_bind 失败也返回自增非 0 id 假成功; 现在 init 失败不插入 _servers 如实返回 0
+	if (!server->init(url, confirm))
+		return 0;
 
 	auto id = server->id();
 

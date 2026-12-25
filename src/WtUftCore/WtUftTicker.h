@@ -11,6 +11,8 @@
 
 #include <stdint.h>
 #include <atomic>
+#include <mutex>
+#include <condition_variable>
 
 #include "../Includes/WTSMarcos.h"
 #include "../Share/StdUtils.hpp"
@@ -47,8 +49,10 @@ private:
 	std::atomic<uint64_t>	_next_check_time;
 	std::atomic<uint32_t>	_last_emit_pos;
 
-	bool			_stopped;
+	std::atomic<bool>	_stopped;
 	StdThreadPtr	_thrd;
+	std::mutex		_sleep_mtx;
+	std::condition_variable _sleep_cv;
 };
 
 NS_WTP_END

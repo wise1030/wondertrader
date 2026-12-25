@@ -15,8 +15,8 @@ inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, cons
 {
 	if (sink == NULL)
 		return;
-	const char* buffer = fmtutil::format(format, args...);
-	sink->handleTraderLog(ll, buffer);
+	std::string buffer = fmtutil::format(format, args...);
+	sink->handleTraderLog(ll, buffer.c_str());
 }
 
 extern "C"
@@ -806,8 +806,8 @@ void TraderHuaX::doLogin()
 	// 终端采集  信息
 	strcpy_s(field.UserProductInfo, _productInfo.c_str());
 	// 按照监管要求填写终端信息
-	const char* terminalInfo = fmtutil::format("{};IIP={};IPORT={};LIP={};MAC={};HD={}", _terminal, _pub_ip, _pub_port, _trade_ip, _mac, _hard_disk);
-	strcpy_s(field.TerminalInfo, terminalInfo);
+	const std::string terminalInfo = fmtutil::format("{};IIP={};IPORT={};LIP={};MAC={};HD={}", _terminal, _pub_ip, _pub_port, _trade_ip, _mac, _hard_disk);
+	wt_strncpy_s(field.TerminalInfo, sizeof(field.TerminalInfo), terminalInfo.c_str());
 
 	int ret = _api->ReqUserLogin(&field, genRequestID());
 	if (ret != 0)

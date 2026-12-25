@@ -1,4 +1,7 @@
 #include "UdpClient.h"
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 TUdpClient::TUdpClient()
 {
@@ -88,17 +91,20 @@ int TUdpClient::Init(const char* toip, const unsigned short toport)
 void TUdpClient::Close()
 {
 #if defined WIN32 || defined _WIN32
+    // 复核修正 (P1-9): Close 必须幂等 —— 原 WSACleanup 写在 if 外, 重复 Close 超额调用使 Winsock 引用计数减穿
     if (INVALID_SOCKET != m_Socket)
     {
         closesocket(m_Socket);
         m_Socket = INVALID_SOCKET;
+        WSACleanup();
     }
-    WSACleanup();
 #else
-    if (-1 == m_Socket)
-        return;
-
-    m_Socket = -1;
+    // 原 Linux 分支只置 m_Socket=-1 从不 close() fd, 每次重连永久泄漏一个 UDP socket 文件描述符!
+    if (m_Socket != -1)
+    {
+        ::close(m_Socket);
+        m_Socket = -1;
+    }
 #endif
 }
 

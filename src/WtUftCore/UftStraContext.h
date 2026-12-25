@@ -9,6 +9,8 @@
  */
 #pragma once
 #include "ITrdNotifySink.h"
+#include <mutex>
+#include <vector>
 #include "UftDataDefs.h"
 #include "../Includes/IUftStraCtx.h"
 #include "../Includes/FasterDefs.h"
@@ -34,6 +36,7 @@ public:
 	UftStrategy* get_stragety() { return _strategy; }
 
 	void setTrader(TraderAdapter* trader);
+	void detachForShutdown();	// F5: 停机链摘除 sink 并置空 _strategy/_trader/notifier (非虚不改 vtable)
 
 	/// R1: EventNotifier 注入 (WtUftRunner 在创建 ctx 后调用)
 	void setEventNotifier(EventNotifier* notifier) { _event_notifier = notifier; }
@@ -231,22 +234,22 @@ private:
 	template<typename... Args>
 	void log_debug(const char* format, const Args& ...args)
 	{
-		const char* buffer = fmtutil::format(format, args...);
-		stra_log_debug(buffer);
+		std::string buffer = fmtutil::format(format, args...);
+		stra_log_debug(buffer.c_str());
 	}
 
 	template<typename... Args>
 	void log_info(const char* format, const Args& ...args)
 	{
-		const char* buffer = fmtutil::format(format, args...);
-		stra_log_info(buffer);
+		std::string buffer = fmtutil::format(format, args...);
+		stra_log_info(buffer.c_str());
 	}
 
 	template<typename... Args>
 	void log_error(const char* format, const Args& ...args)
 	{
-		const char* buffer = fmtutil::format(format, args...);
-		stra_log_error(buffer);
+		std::string buffer = fmtutil::format(format, args...);
+		stra_log_error(buffer.c_str());
 	}
 
 private:
@@ -307,6 +310,30 @@ private:
 	} RndBlkPair;
 
 	void	load_local_data();
+	void rolloverLocalDataInPlace(uint32_t new_tdate);
+	bool _local_data_loaded_once = false;
+	// F2 先发后登孤儿事件暂存与回放 (保护 _order_ids 的同时不丢早到回调, 不破坏 is_my_order 跨策略隔离)
+	enum class OrphanKind : uint8_t { Trade, Order, Entrust, CancelReject };
+	struct OrphanEvt
+	{
+		OrphanKind kind;
+		uint64_t steady_ms;
+		std::string stdCode;
+		bool isLong = false;
+		uint32_t offset = 0;
+		double totalQty = 0.0;
+		double leftQty = 0.0;
+		double price = 0.0;
+		bool flagBool = false;   // Trade/Order 复用 isCanceled; Entrust 复用 bSuccess
+		uint32_t crType = 0;
+		std::string message;
+	};
+	// 返回 true 表示已暂存/丢弃(调用方直接 return); 返回 false 表示 localid 已在册(调用方继续走正常处理)
+	bool handleOrphanGate(uint32_t localid, const OrphanEvt& ev);
+	void pruneOrphansLocked(uint64_t now_steady_ms);
+	mutable std::mutex _order_map_mtx;
+	wt_hashmap<uint32_t, std::vector<OrphanEvt>> _pending_orphans;
+	mutable std::recursive_mutex _pos_mtx; // 保护 _positions map 及 PosInfo::_details vector (叶子锁, 持锁不调策略)
 
 	PosBlkPair		_pos_blk;
 	OrdBlkPair		_ord_blk;
@@ -343,6 +370,8 @@ private:
 
 	inline bool is_my_order(uint32_t localid) const
 	{
+		// F2: _order_ids 加锁读, 防与 registerOrder/回调并发 rehash 数据竞争
+		std::lock_guard<std::mutex> lk(_order_map_mtx);
 		auto it = _order_ids.find(localid);
 		return it != _order_ids.end();
 	}

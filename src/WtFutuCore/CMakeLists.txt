@@ -13,7 +13,7 @@
 #     4. 多进程可共享内存中的动态库代码段
 #
 #   - 针对低延迟的优化:
-#     1. 使用 -flto (Link-Time Optimization) 进行全局优化
+#     1. 不使用 -flto (跨动态库 ABI 一致性优先, LTO 已明确禁用, 与下方 Compiler flags 说明一致)
 #     2. 关键路径函数使用 hot 属性标记
 #     3. 避免动态库边界的热路径虚函数调用
 #     4. 库加载是一次性开销 (~ms 级)，不影响运行时延迟
@@ -25,7 +25,7 @@
 #         - name: FutuMM
 #           params: { ... }
 # =============================================================================
-cmake_minimum_required(VERSION 3.0.0)
+cmake_minimum_required(VERSION 3.12)
 
 project(WtFutuCore LANGUAGES CXX)
 SET(CMAKE_CXX_STANDARD 17)
@@ -37,7 +37,7 @@ SET(CMAKE_CXX_STANDARD_REQUIRED ON)
 #   注意: 全链路插桩要求本目标与 TestUnits 同开关构建 (运行时拦截器取自可执行文件)
 # ============================================================================
 option(WT_FUTU_TSAN "Instrument WtFutuCore/TestUnits with ThreadSanitizer" OFF)
-option(WT_FUTU_WARN "Enable -Wall -Wextra on WtFutuCore/TestUnits (observation)" OFF)
+# WT_FUTU_WARN 已上移至根 CMakeLists.txt 统一定义 (默认 ON, 缓存可 -DWT_FUTU_WARN=OFF 覆盖)
 
 # ============================================================================
 # Compiler flags - 与 WtUftCore 保持一致，避免 ABI 问题
@@ -65,9 +65,9 @@ ENDIF()
 # ============================================================================
 SET(LIBRARY_OUTPUT_PATH ${CMAKE_BINARY_DIR}/build_${PLATFORM}/${CMAKE_BUILD_TYPE}/bin/WtUftRunner/futu)
 
-# Add all source files
-file(GLOB SRCS *.cpp arb/*.cpp signals/*.cpp)
-file(GLOB HDRS *.h arb/*.h signals/*.h)
+# Add all source files (CONFIGURE_DEPENDS: 增删 .cpp/.h 自动触发 cmake 重配, 防删文件后旧缓存漏编)
+file(GLOB SRCS CONFIGURE_DEPENDS *.cpp arb/*.cpp signals/*.cpp)
+file(GLOB HDRS CONFIGURE_DEPENDS *.h arb/*.h signals/*.h)
 
 # ============================================================================
 # Include directories
@@ -124,12 +124,5 @@ ELSE()
     )
 ENDIF()
 
-# ============================================================================
-# Installation
-# ============================================================================
-INSTALL(TARGETS WtFutuCore
-    ARCHIVE DESTINATION lib
-    LIBRARY DESTINATION lib
-)
-
-INSTALL(FILES ${HDRS} DESTINATION include/WtFutuCore)
+# F5: 移除 INSTALL 块 —— 本模块作为 Runner 私有策略插件仅从构建输出目录/dist 整包发布,
+# 不做 make install 到系统 /usr/local/include/WtFutuCore 与 lib (避免旧私有头/旧 ABI 二进制散落后被混用; 已核实部署脚本不依赖它)

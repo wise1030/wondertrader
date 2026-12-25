@@ -69,4 +69,6 @@ add_custom_command(TARGET WtDtPorter POST_BUILD
 		copy ${CMAKE_BINARY_DIR}/build_${PLATFORM}/${CMAKE_BUILD_TYPE}/bin/${PREFIX}WtDataStorageAD${SUFFIX} ${LIBRARY_OUTPUT_PATH}/
 
 		COMMENT "depends modules copied")
-		
+
+# F5: 显式声明 POST_BUILD 拷贝模块目标依赖, 消除首次 -j 全量构建时目标 .so 尚未生成即被拷贝的竞态
+add_dependencies(WtDtPorter ParserCTP ParserXTP ParserFemas ParserCTPMini WtDataStorage WtDataStorageAD)

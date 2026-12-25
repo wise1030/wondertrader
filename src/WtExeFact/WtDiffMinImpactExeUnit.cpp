@@ -75,7 +75,7 @@ void WtDiffMinImpactExeUnit::init(ExecuteContext* ctx, const char* stdCode, WTSV
 	_qty_rate = cfg->getDouble("rate");			//下单手数比例
 
 	ctx->writeLog(fmtutil::format("DiffMiniImpactExecUnit {} inited, order price: {} ± {} ticks, order expired: {} secs, order timespan:{} millisec, order qty: {} @ {:.2f}",
-		stdCode, PriceModeNames[_price_mode + 1], _price_offset, _expire_secs, _entrust_span, _by_rate ? "byrate" : "byvol", _by_rate ? _qty_rate : _order_lots));
+		stdCode, PriceModeNames[_price_mode + 1], _price_offset, _expire_secs, _entrust_span, _by_rate ? "byrate" : "byvol", _by_rate ? _qty_rate : _order_lots).c_str());
 }
 
 void WtDiffMinImpactExeUnit::on_order(uint32_t localid, const char* stdCode, bool isBuy, double leftover, double price, bool isCanceled)
@@ -93,7 +93,7 @@ void WtDiffMinImpactExeUnit::on_order(uint32_t localid, const char* stdCode, boo
 			if (_cancel_cnt > 0)
 			{
 				_cancel_cnt--;
-				_ctx->writeLog(fmtutil::format("[{}@{}] Order of {} cancelling done, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt));
+				_ctx->writeLog(fmtutil::format("[{}@{}] Order of {} cancelling done, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt).c_str());
 			}
 		}
 
@@ -104,7 +104,7 @@ void WtDiffMinImpactExeUnit::on_order(uint32_t localid, const char* stdCode, boo
 	//如果有撤单,也触发重新计算
 	if (isCanceled)
 	{
-		_ctx->writeLog(fmtutil::format("Order {} of {} canceled, recalc will be done", localid, stdCode));
+		_ctx->writeLog(fmtutil::format("Order {} of {} canceled, recalc will be done", localid, stdCode).c_str());
 		_cancel_times++;
 		do_calc();
 	}
@@ -122,14 +122,14 @@ void WtDiffMinImpactExeUnit::on_channel_ready()
 		 *	因为这些订单没有本地订单号，无法直接进行管理
 		 *	这种情况，就是刚启动的时候，上次的未完成单或者外部的挂单
 		 */
-		_ctx->writeLog(fmtutil::format("Unmanaged live orders with qty {} of {} found, cancel all", undone, _code.c_str()));
+		_ctx->writeLog(fmtutil::format("Unmanaged live orders with qty {} of {} found, cancel all", undone, _code.c_str()).c_str());
 
 		bool isBuy = (undone > 0);
 		OrderIDs ids = _ctx->cancel(_code.c_str(), isBuy);
 		_orders_mon.push_order(ids.data(), ids.size(), _ctx->getCurTime());
 		_cancel_cnt += ids.size();
 
-		_ctx->writeLog(fmtutil::format("[{}@{}]cancelcnt -> {}", __FILE__, __LINE__, _cancel_cnt));
+		_ctx->writeLog(fmtutil::format("[{}@{}]cancelcnt -> {}", __FILE__, __LINE__, _cancel_cnt).c_str());
 	}
 	else if (decimal::eq(undone, 0) && _orders_mon.has_order())
 	{
@@ -140,13 +140,13 @@ void WtDiffMinImpactExeUnit::on_channel_ready()
 		 *	这种情况，一般是断线重连以后，之前下出去的订单，并没有真正发送到柜台
 		 *	所以这里需要清理掉本地订单
 		 */
-		_ctx->writeLog(fmtutil::format("Local orders of {} not confirmed in trading channel, clear all", _code.c_str()));
+		_ctx->writeLog(fmtutil::format("Local orders of {} not confirmed in trading channel, clear all", _code.c_str()).c_str());
 		_orders_mon.clear_orders();
 	}
 	else
 	{
 		_ctx->writeLog(fmtutil::format("Unrecognized condition while channle ready, {:.2f} live orders of {} exists, local orders {}exist",
-			undone, _code.c_str(), _orders_mon.has_order() ? "" : "not "));
+			undone, _code.c_str(), _orders_mon.has_order() ? "" : "not ").c_str());
 	}
 
 
@@ -193,7 +193,7 @@ void WtDiffMinImpactExeUnit::on_tick(WTSTickData* newTick)
 			if (_ctx->cancel(localid))
 			{
 				_cancel_cnt++;
-				_ctx->writeLog(fmtutil::format("[{}@{}] Expired order of {} canceled, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt));
+				_ctx->writeLog(fmtutil::format("[{}@{}] Expired order of {} canceled, cancelcnt -> {}", __FILE__, __LINE__, _code.c_str(), _cancel_cnt).c_str());
 			}
 		});
 	}
@@ -209,7 +209,7 @@ void WtDiffMinImpactExeUnit::on_trade(uint32_t localid, const char* stdCode, boo
 
 	_left_diff -= vol * (isBuy ? 1 : -1);
 
-	_ctx->writeLog(fmtutil::format("Left diff of {} updated to {}", _code.c_str(), _left_diff));
+	_ctx->writeLog(fmtutil::format("Left diff of {} updated to {}", _code.c_str(), _left_diff).c_str());
 }
 
 void WtDiffMinImpactExeUnit::on_entrust(uint32_t localid, const char* stdCode, bool bSuccess, const char* message)
@@ -231,13 +231,13 @@ void WtDiffMinImpactExeUnit::do_calc()
 	CalcFlag flag(&_in_calc);
 	if (flag)
 	{
-		_ctx->writeLog(fmtutil::format("Duplicated calculating, DiffMinImpactExeUnit of {}", _code));
+		_ctx->writeLog(fmtutil::format("Duplicated calculating, DiffMinImpactExeUnit of {}", _code).c_str());
 		return;
 	}
 
 	if (_cancel_cnt != 0)
 	{
-		_ctx->writeLog(fmtutil::format("In Cancelling, DiffMinImpactExeUnit of {}", _code));
+		_ctx->writeLog(fmtutil::format("In Cancelling, DiffMinImpactExeUnit of {}", _code).c_str());
 		return;
 	}
 
@@ -256,7 +256,7 @@ void WtDiffMinImpactExeUnit::do_calc()
 	//因为是逐笔发单，所以如果有不需要撤销的未完成单，则暂不发单
 	if (!decimal::eq(undone, 0))
 	{
-		_ctx->writeLog(fmtutil::format("Live orders exist, DiffMinImpactExeUnit of {}", _code));
+		_ctx->writeLog(fmtutil::format("Live orders exist, DiffMinImpactExeUnit of {}", _code).c_str());
 		return;
 	}
 
@@ -265,7 +265,7 @@ void WtDiffMinImpactExeUnit::do_calc()
 
 	if (_last_tick == NULL)
 	{
-		_ctx->writeLog(fmtutil::format("No lastest tick data of {}, execute later", _code.c_str()));
+		_ctx->writeLog(fmtutil::format("No lastest tick data of {}, execute later", _code.c_str()).c_str());
 		return;
 	}
 
@@ -281,7 +281,7 @@ void WtDiffMinImpactExeUnit::do_calc()
 	if (curTickTime <= _last_tick_time)
 	{
 		_ctx->writeLog(fmtutil::format("No tick of {} updated, {} <= {}, execute later",
-			_code, curTickTime, _last_tick_time));
+			_code, curTickTime, _last_tick_time).c_str());
 		return;
 	}
 
@@ -374,14 +374,14 @@ void WtDiffMinImpactExeUnit::do_calc()
 	bool isCanCancel = true;
 	if (!decimal::eq(_last_tick->upperlimit(), 0) && decimal::gt(buyPx, _last_tick->upperlimit()))
 	{
-		_ctx->writeLog(fmtutil::format("Buy price {} of {} modified to upper limit price", buyPx, _code.c_str(), _last_tick->upperlimit()));
+		_ctx->writeLog(fmtutil::format("Buy price {} of {} modified to upper limit price", buyPx, _code.c_str(), _last_tick->upperlimit()).c_str());
 		buyPx = _last_tick->upperlimit();
 		isCanCancel = false;	//如果价格被修正为涨跌停价，订单不可撤销
 	}
 	
 	if (!decimal::eq(_last_tick->lowerlimit(), 0) && decimal::lt(sellPx, _last_tick->lowerlimit()))
 	{
-		_ctx->writeLog(fmtutil::format("Sell price {} of {} modified to lower limit price", sellPx, _code.c_str(), _last_tick->lowerlimit()));
+		_ctx->writeLog(fmtutil::format("Sell price {} of {} modified to lower limit price", sellPx, _code.c_str(), _last_tick->lowerlimit()).c_str());
 		sellPx = _last_tick->lowerlimit();
 		isCanCancel = false;	//如果价格被修正为涨跌停价，订单不可撤销
 	}
@@ -417,7 +417,7 @@ void WtDiffMinImpactExeUnit::set_position(const char* stdCode, double newDiff)
 	{
 		_left_diff = newDiff;
 
-		_ctx->writeLog(fmtutil::format("Diff of {} updated to {}", stdCode, _left_diff));
+		_ctx->writeLog(fmtutil::format("Diff of {} updated to {}", stdCode, _left_diff).c_str());
 
 		do_calc();
 	}

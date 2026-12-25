@@ -10,16 +10,21 @@
 #pragma once
 
 #include <boost/asio/io_service.hpp>
+#include <atomic>
+#include <cstdint>
 
 #include "../Includes/WTSMarcos.h"
 #include "../Includes/WTSObject.hpp"
 #include "../Share/StdUtils.hpp"
 
-typedef unsigned long(*FuncCreateMQServer)(const char*);
-typedef void(*FuncDestroyMQServer)(unsigned long);
-typedef void(*FundPublishMessage)(unsigned long, const char*, const char*, unsigned long);
+// 复核修正 (P2-6 ABI): 与 src/WtMsgQue/WtMsgQue.h 导出函数真实签名严格一致!
+// 原 typedef 给 create_server 只声明 1 个参数而真实导出为 (const char*, bool confirm), x86-64 下 bool confirm 从不确定的寄存器读随机值,
+// 随机 true 时 MQServer 在无订阅者场景抱着消息睡 60s! 且句柄/长度真实为 WtUInt32 (uint32_t) 而非 unsigned long (LP64 64位)。
+typedef uint32_t(*FuncCreateMQServer)(const char* url, bool confirm);
+typedef void(*FuncDestroyMQServer)(uint32_t sid);
+typedef void(*FundPublishMessage)(uint32_t sid, const char* topic, const char* data, uint32_t dataLen);
 
-typedef void(*FuncLogCallback)(unsigned long, const char*, bool);
+typedef void(*FuncLogCallback)(uint32_t id, const char* message, bool bServer);
 typedef void(*FuncRegCallbacks)(FuncLogCallback);
 
 
@@ -57,7 +62,7 @@ private:
 	FundPublishMessage	_publisher;
 	FuncRegCallbacks	_register;
 
-	bool			_stopped;
+	std::atomic<bool>	_stopped{false};
 	boost::asio::io_service		_asyncio;
 	StdThreadPtr				_worker;
 };

@@ -23,90 +23,116 @@
 
 #include "../WTSTools/WTSLogger.h"
 
+#include <random>
+#include <cmath>
+#include <atomic>
+#include <cstdlib>
 #include <rapidjson/document.h>
 #include <rapidjson/prettywriter.h>
 namespace rj = rapidjson;
 
-uint32_t makeLocalOrderID()
+namespace
 {
-	static std::atomic<uint32_t> _auto_order_id{ 0 };
-	if (_auto_order_id == 0)
+	// F4: 回测随机源统一固定种子 (默认 42, 可用环境变量 WT_BT_SEED 显式指定其它固定种子),
+	// 彻底消除 srand(time(NULL)) / srand(getCurMin()) 造成的跨秒/跨小时回测结果漂移, 且不再污染进程全局 C rand() 状态。
+	uint32_t btFixedSeed()
 	{
-		uint32_t curYear = TimeUtils::getCurDate() / 10000 * 10000 + 101;
-		_auto_order_id = (uint32_t)((TimeUtils::getLocalTimeNow() - TimeUtils::makeTime(curYear, 0)) / 1000 * 50);
+		const char* env = std::getenv("WT_BT_SEED");
+		if (env && *env)
+		{
+			unsigned long v = std::strtoul(env, nullptr, 10);
+			if (v > 0) return (uint32_t)v;
+		}
+		return 42u;
 	}
 
-	return _auto_order_id.fetch_add(1);
+	std::mt19937& btRng()
+	{
+		static thread_local std::mt19937 tlsRng(btFixedSeed());
+		return tlsRng;
+	}
+}
+
+uint32_t makeBtLocalOrderID()
+{
+	// F4: 原首调用按墙钟 time 播种 _auto_order_id, 同一进程不同时刻起跑产生不同 localid 序列; 改从固定基数确定性递增
+		static std::atomic<uint32_t> _auto_order_id{ 100000 };
+		uint32_t id = _auto_order_id.fetch_add(1, std::memory_order_relaxed);
+		while (id == 0u || id == UINT32_MAX)
+			id = _auto_order_id.fetch_add(1, std::memory_order_relaxed); // 回绕时跳过 0/UINT32_MAX 无效哨兵
+		return id;
 }
 
 std::vector<uint32_t> splitVolume(uint32_t vol)
 {
-	if (vol == 0) return std::move(std::vector<uint32_t>());
-
-	uint32_t minQty = 1;
-	uint32_t maxQty = 100;
-	uint32_t length = maxQty - minQty + 1;
 	std::vector<uint32_t> ret;
+	if (vol == 0)
+		return ret;
+
+	const uint32_t minQty = 1;
+	const uint32_t maxQty = 100;
 	if (vol <= minQty)
 	{
 		ret.emplace_back(vol);
+		return ret;
 	}
-	else
+
+	std::uniform_int_distribution<uint32_t> dist(minQty, maxQty);
+	uint32_t left = vol;
+	while (left > 0)
 	{
-		uint32_t left = vol;
-		srand((uint32_t)time(NULL));
-		while (left > 0)
-		{
-			uint32_t curVol = minQty + (uint32_t)rand() % length;
-
-			if (curVol >= left)
-				curVol = left;
-
-			if (curVol == 0)
-				continue;
-
-			ret.emplace_back(curVol);
-			left -= curVol;
-		}
+		uint32_t curVol = dist(btRng());
+		if (curVol >= left)
+			curVol = left;
+		ret.emplace_back(curVol);
+		left -= curVol;
 	}
-
-	return std::move(ret);
+	return ret;
 }
 
-std::vector<double> splitVolume(double vol, double minQty = 1.0, double maxQty = 100.0, double qtyTick = 1.0)
+std::vector<double> splitVolume(double vol, double minQty, double maxQty, double qtyTick)
 {
-	auto length = (std::size_t)round((maxQty - minQty)/qtyTick) + 1;
 	std::vector<double> ret;
+	// 复核加固 (P2-6): 参数合法性防御, 防 minQty<=0 时子单为负放大 left 导致 while(left>0) 死循环, 防 qtyTick<=0 除零
+	if (!(vol > 0.0) || !std::isfinite(vol))
+		return ret;
+	if (!(minQty > 0.0) || !(maxQty >= minQty) || !(qtyTick > 0.0) ||
+		!std::isfinite(minQty) || !std::isfinite(maxQty) || !std::isfinite(qtyTick))
+	{
+		ret.emplace_back(vol);
+		return ret;
+	}
 	if (vol <= minQty)
 	{
 		ret.emplace_back(vol);
+		return ret;
 	}
-	else
+
+	const int length = (int)std::lround((maxQty - minQty) / qtyTick);
+	if (length <= 0)
 	{
-		double left = vol;
-		srand((uint32_t)time(NULL));
-		while (left > 0)
-		{
-			double curVol = minQty + (rand() % length)*qtyTick;
-
-			if (curVol >= left)
-				curVol = left;
-
-			if (curVol == 0)
-				continue;
-
-			ret.emplace_back(curVol);
-			left -= curVol;
-		}
+		ret.emplace_back(vol);
+		return ret;
 	}
-
-	return std::move(ret);
+	std::uniform_int_distribution<int> dist(0, length);
+	double left = vol;
+	while (left > 0)
+	{
+		double curVol = minQty + dist(btRng()) * qtyTick;
+		if (curVol >= left)
+			curVol = left;
+		ret.emplace_back(curVol);
+		left -= curVol;
+	}
+	return ret;
 }
 
-uint32_t genRand(uint32_t maxVal = 10000)
+uint32_t genRand(uint32_t maxVal)
 {
-	srand(TimeUtils::getCurMin());
-	return rand() % maxVal;
+	if (maxVal == 0)
+		return 0;
+	std::uniform_int_distribution<uint32_t> dist(0, maxVal - 1);
+	return dist(btRng());
 }
 
 inline uint32_t makeHftCtxId()
@@ -615,7 +641,7 @@ OrderIDs HftMocker::stra_buy(const char* stdCode, double price, double qty, cons
 		return OrderIDs();
 	}
 
-	uint32_t localid = makeLocalOrderID();
+	uint32_t localid = makeBtLocalOrderID();
 
 	OrderInfoPtr order(new OrderInfo);
 	order->_localid = localid;
@@ -838,7 +864,7 @@ OrderIDs HftMocker::stra_sell(const char* stdCode, double price, double qty, con
 		}
 	}
 
-	uint32_t localid = makeLocalOrderID();
+	uint32_t localid = makeBtLocalOrderID();
 
 	OrderInfoPtr order(new OrderInfo);
 	order->_localid = localid;

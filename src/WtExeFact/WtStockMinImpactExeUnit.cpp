@@ -116,11 +116,11 @@ void WtStockMinImpactExeUnit::on_order(uint32_t localid, const char* stdCode, bo
 {
 	{
 		StdUniqueLock lock(_mtx_calc);
-		_ctx->writeLog(fmtutil::format("on_order localid:{} stdCode:{} isBuy:{} leftover:{} price:{} isCanceled:{}", localid, stdCode, isBuy, leftover, price, isCanceled));
+		_ctx->writeLog(fmtutil::format("on_order localid:{} stdCode:{} isBuy:{} leftover:{} price:{} isCanceled:{}", localid, stdCode, isBuy, leftover, price, isCanceled).c_str());
 		if (!_orders_mon.has_order(localid))
 		{
 			// 非管理的合约订单
-			_ctx->writeLog(fmtutil::format("{} {} didnt in mon", stdCode, localid));
+			_ctx->writeLog(fmtutil::format("{} {} didnt in mon", stdCode, localid).c_str());
 			return;
 		}
 
@@ -128,9 +128,9 @@ void WtStockMinImpactExeUnit::on_order(uint32_t localid, const char* stdCode, bo
 		{
 			_orders_mon.erase_order(localid);
 			if (isCanceled)
-				_ctx->writeLog(fmtutil::format("{} {} canceled, earse from mon", stdCode, localid));
+				_ctx->writeLog(fmtutil::format("{} {} canceled, earse from mon", stdCode, localid).c_str());
 			else
-				_ctx->writeLog(fmtutil::format("{} {} done, earse from mon", stdCode, localid));
+				_ctx->writeLog(fmtutil::format("{} {} done, earse from mon", stdCode, localid).c_str());
 		}
 
 		if (leftover == 0 && !isCanceled)
@@ -162,7 +162,7 @@ void WtStockMinImpactExeUnit::on_account(const char* currency, double prebalance
 {
 	if (strcmp(currency, "CNY") == 0)
 	{
-		_ctx->writeLog(fmtutil::format("avaliable update {}->:{}", _avaliable, avaliable));
+		_ctx->writeLog(fmtutil::format("avaliable update {}->:{}", _avaliable, avaliable).c_str());
 		_avaliable = avaliable;
 	}
 }
@@ -222,7 +222,7 @@ void WtStockMinImpactExeUnit::on_tick(WTSTickData* newTick)
 	 */
 
 	_orders_mon.enumOrder([this](uint32_t localid, uint64_t entertime, bool cancancel) {
-		_ctx->writeLog(fmtutil::format("[{}]{} entertime:{} cancancel:{} now:{} last_tick_time:{} live_time:{}", _code, localid, entertime, cancancel, _now, _last_tick_time, _now - entertime));
+		_ctx->writeLog(fmtutil::format("[{}]{} entertime:{} cancancel:{} now:{} last_tick_time:{} live_time:{}", _code, localid, entertime, cancancel, _now, _last_tick_time, _now - entertime).c_str());
 	});
 
 	if (_expire_secs != 0 && _orders_mon.has_order())
@@ -253,7 +253,7 @@ void WtStockMinImpactExeUnit::on_tick(WTSTickData* newTick)
 		{
 			_cancel_map.erase(localid);
 			_orders_mon.erase_order(localid);
-			_ctx->writeLog(fmtutil::format("error order:{} canceled by {} times,erase forcely", localid, _max_cancel_time));
+			_ctx->writeLog(fmtutil::format("error order:{} canceled by {} times,erase forcely", localid, _max_cancel_time).c_str());
 		}
 	}
 
@@ -274,7 +274,7 @@ void WtStockMinImpactExeUnit::on_entrust(uint32_t localid, const char* stdCode, 
 			return;
 
 		_orders_mon.erase_order(localid);
-		_ctx->writeLog(fmtutil::format("{} {} entrust failed erase from mon", _code.c_str(), localid));
+		_ctx->writeLog(fmtutil::format("{} {} entrust failed erase from mon", _code.c_str(), localid).c_str());
 	}
 	// 委托不成功，重新处理
 	do_calc();
@@ -346,7 +346,7 @@ void WtStockMinImpactExeUnit::do_calc()
 		return;
 	if (!_is_ready)
 	{
-		_ctx->writeLog(fmtutil::format("{} wait channel ready", _code));
+		_ctx->writeLog(fmtutil::format("{} wait channel ready", _code).c_str());
 		return;
 	}
 
@@ -370,7 +370,7 @@ void WtStockMinImpactExeUnit::do_calc()
 
 	if (!decimal::eq(target_pos, _target_pos))
 	{
-		_ctx->writeLog(fmtutil::format("{} can sell hold pos not enough, target adjust {}->{}", stdCode, _target_pos, target_pos));
+		_ctx->writeLog(fmtutil::format("{} can sell hold pos not enough, target adjust {}->{}", stdCode, _target_pos, target_pos).c_str());
 		_target_pos = target_pos;
 	}
 
@@ -381,11 +381,11 @@ void WtStockMinImpactExeUnit::do_calc()
 	}
 
 	double diffPos = target_pos - curPos;
-	_ctx->writeLog(fmtutil::format("{}: target: {} hold:{} left {} wait to execute", _code.c_str(), target_pos, curPos, diffPos));
+	_ctx->writeLog(fmtutil::format("{}: target: {} hold:{} left {} wait to execute", _code.c_str(), target_pos, curPos, diffPos).c_str());
 	// 在判断的时候，要两边四舍五入，防止一些碎股导致一直无法完成执行
 	if (decimal::eq(round_hands(target_pos, _min_hands), round_hands(curPos, _min_hands)) && !(target_pos == 0 && curPos < _min_hands && curPos > target_pos))
 	{
-		_ctx->writeLog(fmtutil::format("{}: target position {} set finish", _code.c_str(), _target_pos));
+		_ctx->writeLog(fmtutil::format("{}: target position {} set finish", _code.c_str(), _target_pos).c_str());
 		_is_finish = true;
 		return;
 	}
@@ -413,7 +413,7 @@ void WtStockMinImpactExeUnit::do_calc()
 	//因为是逐笔发单，所以如果有不需要撤销的未完成单，则暂不发单
 	if (!decimal::eq(undone, 0))
 	{
-		_ctx->writeLog(fmtutil::format("{} undone {} wait...", _code, undone));
+		_ctx->writeLog(fmtutil::format("{} undone {} wait...", _code, undone).c_str());
 		return;
 	}
 
@@ -426,7 +426,7 @@ void WtStockMinImpactExeUnit::do_calc()
 	//检查下单时间间隔;
 	if (_now - _last_place_time < _entrust_span)
 	{
-		_ctx->writeLog(fmtutil::format("entrust span {} last_place_time {} _now {}", _entrust_span, _last_place_time, _now));
+		_ctx->writeLog(fmtutil::format("entrust span {} last_place_time {} _now {}", _entrust_span, _last_place_time, _now).c_str());
 		return;
 	}
 

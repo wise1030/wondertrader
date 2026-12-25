@@ -21,10 +21,8 @@ inline void write_log(IParserSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	static thread_local char buffer[512] = { 0 };
-	fmtutil::format_to(buffer, format, args...);
-
-	sink->handleParserLog(ll, buffer);
+	std::string buffer = fmtutil::format(format, args...); // 复核修正: 消除 512B 固定缓冲 format_to 溢出
+	sink->handleParserLog(ll, buffer.c_str());
 }
 
 #define UDP_MSG_SUBSCRIBE	0x100
@@ -155,7 +153,7 @@ bool ParserShm::connect()
 			{
 			case 0:
 			{
-				const char* fullCode = fmtutil::format("{}.{}", item._tick.exchg, item._tick.code);
+				const std::string fullCode = fmtutil::format("{}.{}", item._tick.exchg, item._tick.code);
 				auto it = _set_subs.find(fullCode);
 				if (it != _set_subs.end())
 				{
@@ -173,7 +171,7 @@ bool ParserShm::connect()
 			break;
 			case 1:
 			{
-				const char* fullCode = fmtutil::format("{}.{}", item._queue.exchg, item._queue.code);
+				const std::string fullCode = fmtutil::format("{}.{}", item._queue.exchg, item._queue.code);
 				auto it = _set_subs.find(fullCode);
 				if (it != _set_subs.end())
 				{
@@ -191,7 +189,7 @@ bool ParserShm::connect()
 			break;
 			case 2:
 			{
-				const char* fullCode = fmtutil::format("{}.{}", item._order.exchg, item._order.code);
+				const std::string fullCode = fmtutil::format("{}.{}", item._order.exchg, item._order.code);
 				auto it = _set_subs.find(fullCode);
 				if (it != _set_subs.end())
 				{
@@ -209,7 +207,7 @@ bool ParserShm::connect()
 			break;
 			case 3:
 			{
-				const char* fullCode = fmtutil::format("{}.{}", item._trans.exchg, item._trans.code);
+				const std::string fullCode = fmtutil::format("{}.{}", item._trans.exchg, item._trans.code);
 				auto it = _set_subs.find(fullCode);
 				if (it != _set_subs.end())
 				{

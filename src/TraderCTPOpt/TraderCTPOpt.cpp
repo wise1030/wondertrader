@@ -33,9 +33,9 @@ inline void write_log(ITraderSpi* sink, WTSLogLevel ll, const char* format, cons
 	if (sink == NULL)
 		return;
 
-	const char* buffer = fmtutil::format(format, args...);
+	std::string buffer = fmtutil::format(format, args...);
 
-	sink->handleTraderLog(ll, buffer);
+	sink->handleTraderLog(ll, buffer.c_str());
 }
 
 uint32_t strToTime(const char* strTime)
@@ -228,7 +228,7 @@ TraderCTPOpt::TraderCTPOpt()
 	, m_optSink(NULL)
 	, m_bscSink(NULL)
 	, m_bInQuery(false)
-	, m_bStopped(NULL)
+	, m_bStopped(false)
 	, m_lastQryTime(0)
 {
 }
@@ -236,6 +236,7 @@ TraderCTPOpt::TraderCTPOpt()
 
 TraderCTPOpt::~TraderCTPOpt()
 {
+	disconnect(); // 确保 m_thrdWorker join 且非 joinable 后再析构, 防 terminate
 }
 
 bool TraderCTPOpt::init(WTSVariant* params)
@@ -280,28 +281,17 @@ bool TraderCTPOpt::init(WTSVariant* params)
 
 void TraderCTPOpt::release()
 {
-	if (m_pUserAPI)
-	{
-		//m_pUserAPI->RegisterSpi(NULL);
-		m_pUserAPI->Release();
-		m_pUserAPI = NULL;
-	}
-
-	if (m_ayOrders)
-		m_ayOrders->clear();
-
-	if (m_ayPosDetail)
-		m_ayPosDetail->clear();
-
-	if (m_mapPosition)
-		m_mapPosition->clear();
-
-	if (m_ayTrades)
-		m_ayTrades->clear();
+	disconnect();
 }
 
 void TraderCTPOpt::connect()
 {
+	m_bStopped.store(false, std::memory_order_release);
+	m_bInQuery.store(false, std::memory_order_release);
+	{
+		StdUniqueLock lock(m_mtxQuery);
+		m_queQuery = QueryQue();
+	}
 	std::stringstream ss;
 	ss << m_strFlowDir << "flows/" << m_strBroker << "/" << m_strUser << "/";
 	boost::filesystem::create_directories(ss.str().c_str());
@@ -325,35 +315,40 @@ void TraderCTPOpt::connect()
 		m_pUserAPI->Init();
 	}
 
-	if (m_thrdWorker == NULL)
+	if (m_thrdWorker == NULL || !m_thrdWorker->joinable())
 	{
-		m_thrdWorker.reset(new StdThread([this]() {
-			while (!m_bStopped)
+		// 复核修正 (P0-1): worker 循环所有 m_queQuery 操作统一在 m_mtxQuery 内, 按值取出任务后锁外执行;
+		// m_bInQuery 用原子, 执行完即复位并保留 m_lastQryTime 1s 节流, 防「查询悬挂无回调」导致 m_bInQuery 永真卡死整个队列与停机 join
+		m_thrdWorker.reset(new StdThread([this](){
+			while (!m_bStopped.load(std::memory_order_acquire))
 			{
-				if (m_queQuery.empty() || m_bInQuery)
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(1));
-					continue;
-				}
-
-				uint64_t curTime = TimeUtils::getLocalTimeNow();
-				if (curTime - m_lastQryTime < 1000)
-				{
-					std::this_thread::sleep_for(std::chrono::milliseconds(50));
-					continue;
-				}
-
-
-				m_bInQuery = true;
-				CommonExecuter& handler = m_queQuery.front();
-				handler();
-
+				CommonExecuter task;
+				bool hasTask = false;
 				{
 					StdUniqueLock lock(m_mtxQuery);
-					m_queQuery.pop();
+					if (!m_queQuery.empty() && !m_bInQuery.load(std::memory_order_acquire))
+					{
+						uint64_t curTime = TimeUtils::getLocalTimeNow();
+						if (curTime - m_lastQryTime >= 1000)
+						{
+							task = m_queQuery.front();
+							m_queQuery.pop();
+							m_bInQuery.store(true, std::memory_order_release);
+							hasTask = true;
+						}
+					}
 				}
-
-				m_lastQryTime = TimeUtils::getLocalTimeNow();
+				if (hasTask)
+				{
+					if (!m_bStopped.load(std::memory_order_acquire))
+						task();
+					m_bInQuery.store(false, std::memory_order_release);
+					m_lastQryTime = TimeUtils::getLocalTimeNow();
+				}
+				else
+				{
+					std::this_thread::sleep_for(std::chrono::milliseconds(10));
+				}
 			}
 		}));
 	}
@@ -361,15 +356,47 @@ void TraderCTPOpt::connect()
 
 void TraderCTPOpt::disconnect()
 {
-	m_queQuery.push([this]() {
-		release();
-	});
+	StdUniqueLock lifeLock(m_lifecycleMtx);
+	// 复核修正 (P0-1 致命): 原 CTPOpt 的 m_bStopped 全文件从不置 true, disconnect 靠 push release lambda 进队列后 join 100% 永久死锁!
+	// 现在第一时间原子置 m_bStopped=true 并在 m_mtxQuery 下清空队列, 再 join worker, 最后释放 API。
+	m_bStopped.store(true, std::memory_order_release);
+	m_bInQuery.store(false, std::memory_order_release);
+	{
+		StdUniqueLock lock(m_mtxQuery);
+		m_queQuery = QueryQue();
+	}
 
 	if (m_thrdWorker)
 	{
-		m_thrdWorker->join();
-		m_thrdWorker = NULL;
+		if (m_thrdWorker->joinable() && m_thrdWorker->get_id() == std::this_thread::get_id())
+		{
+			fprintf(stderr, "[TraderCTPOpt] disconnect called on worker thread itself; defer API Release\n");
+			return;
+		}
+		if (m_thrdWorker->joinable())
+			m_thrdWorker->join();
+		m_thrdWorker.reset();
 	}
+
+	if (m_pUserAPI)
+	{
+		m_pUserAPI->RegisterSpi(NULL);
+		m_pUserAPI->Release();
+		m_pUserAPI = NULL;
+	}
+	m_wrapperState = WS_NOTLOGIN;
+
+	if (m_ayOrders)
+		m_ayOrders->clear();
+
+	if (m_ayPosDetail)
+		m_ayPosDetail->clear();
+
+	if (m_mapPosition)
+		m_mapPosition->clear();
+
+	if (m_ayTrades)
+		m_ayTrades->clear();
 }
 
 bool TraderCTPOpt::makeEntrustID(char* buffer, int length)
@@ -396,9 +423,12 @@ void TraderCTPOpt::registerSpi(ITraderSpi *listener)
 	m_bscSink = listener;
 	if (m_bscSink)
 	{
-		m_bdMgr = listener->getBaseDataMgr();
-
-		m_optSink = listener->getOptSpi();
+		m_bdMgr = m_bscSink->getBaseDataMgr();
+		m_optSink = m_bscSink->getOptSpi();
+	}
+	else
+	{
+		m_optSink = NULL; // 复核修正: registerSpi(NULL) 时同步清 m_optSink, 防残留旧指针
 	}
 }
 
@@ -484,9 +514,9 @@ int TraderCTPOpt::orderInsertOpt(WTSEntrust* entrust)
 	///投资者代码
 	strcpy(req.InvestorID, m_strUser.c_str());
 	///合约代码
-	strcpy(req.InstrumentID, entrust->getCode());
+	wt_strncpy_s(req.InstrumentID, sizeof(req.InstrumentID), entrust->getCode());
 
-	strcpy(req.ExchangeID, entrust->getExchg());
+	wt_strncpy_s(req.ExchangeID, sizeof(req.ExchangeID), entrust->getExchg());
 
 	req.ActionType = THOST_FTDC_ACTP_Exec;
 
@@ -600,6 +630,8 @@ int TraderCTPOpt::queryOrdersOpt(WTSBusinessType bType)
 
 int TraderCTPOpt::orderInsert(WTSEntrust* entrust)
 {
+	if (entrust == NULL)
+		return -1;
 	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY)
 	{
 		return -1;
@@ -616,9 +648,9 @@ int TraderCTPOpt::orderInsert(WTSEntrust* entrust)
 	///投资者代码
 	strcpy(req.InvestorID, m_strUser.c_str());
 	///合约代码
-	strcpy(req.InstrumentID, entrust->getCode());
+	wt_strncpy_s(req.InstrumentID, sizeof(req.InstrumentID), entrust->getCode());
 
-	strcpy(req.ExchangeID, entrust->getExchg());
+	wt_strncpy_s(req.ExchangeID, sizeof(req.ExchangeID), entrust->getExchg());
 
 	if (strlen(entrust->getUserTag()) == 0)
 	{
@@ -642,6 +674,8 @@ int TraderCTPOpt::orderInsert(WTSEntrust* entrust)
 	}
 
 	WTSCommodityInfo* commInfo = ct->getCommInfo();
+	if (commInfo == NULL)
+		return -1;
 
 	///用户代码
 	//	TThostFtdcUserIDType	UserID;
@@ -693,6 +727,7 @@ int TraderCTPOpt::orderInsert(WTSEntrust* entrust)
 	if (iResult != 0)
 	{
 		write_log(m_bscSink, LL_ERROR, "[TraderCTPOpt] Order inserting failed: {}", iResult);
+		return (iResult < 0) ? iResult : -1; // F2: 同步拒发如实返回负值防幽灵单
 	}
 
 	return 0;
@@ -710,8 +745,8 @@ int TraderCTPOpt::orderAction(WTSEntrustAction* action)
 	CThostFtdcInputOrderActionField req;
 	memset(&req, 0, sizeof(req));
 	///经纪公司代码
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 	///报单引用
 	fmt::format_to(req.OrderRef, "{}", orderref);
 	///请求编号
@@ -738,6 +773,8 @@ int TraderCTPOpt::orderAction(WTSEntrustAction* action)
 
 int TraderCTPOpt::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 {
+	if (bidEntrust == NULL || askEntrust == NULL)
+		return -1;
 	if (m_pUserAPI == NULL || m_wrapperState != WS_ALLREADY)
 	{
 		write_log(m_bscSink, LL_ERROR, "[TraderCTPOpt] Trading channel not ready");
@@ -746,11 +783,11 @@ int TraderCTPOpt::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 
 	CThostFtdcInputQuoteField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
-	wt_strcpy(req.InstrumentID, bidEntrust->getCode());
-	wt_strcpy(req.ExchangeID, bidEntrust->getExchg());
+	wt_strncpy_s(req.InstrumentID, sizeof(req.InstrumentID), bidEntrust->getCode());
+	wt_strncpy_s(req.ExchangeID, sizeof(req.ExchangeID), bidEntrust->getExchg());
 
 	if (strlen(bidEntrust->getUserTag()) == 0)
 	{
@@ -777,6 +814,7 @@ int TraderCTPOpt::quoteInsert(WTSEntrust* bidEntrust, WTSEntrust* askEntrust)
 	if (iResult != 0)
 	{
 		write_log(m_bscSink, LL_ERROR, "[TraderCTPOpt] Quote inserting failed: {}", iResult);
+		return (iResult < 0) ? iResult : -1; // 复核修正 (P1-7): 报价同步拒发必须返回负值让上层回滚双腿 undone 预占, 原返回 0 造成 undone 永久挂账
 	}
 
 	return 0;
@@ -793,8 +831,8 @@ int TraderCTPOpt::quoteAction(WTSEntrustAction* action)
 
 	CThostFtdcInputQuoteActionField req;
 	memset(&req, 0, sizeof(req));
-	wt_strcpy(req.BrokerID, m_strBroker.c_str(), m_strBroker.size());
-	wt_strcpy(req.InvestorID, m_strUser.c_str(), m_strUser.size());
+	wt_strncpy_s(req.BrokerID, sizeof(req.BrokerID), m_strBroker.c_str());
+	wt_strncpy_s(req.InvestorID, sizeof(req.InvestorID), m_strUser.c_str());
 
 	fmt::format_to(req.QuoteRef, "{}", orderref);
 	req.FrontID = frontid;
@@ -1077,11 +1115,46 @@ void TraderCTPOpt::OnRspOrderInsert(CThostFtdcInputOrderField *pInputOrder, CTho
 	if (entrust)
 	{
 		WTSError *err = makeError(pRspInfo);
-		//g_orderMgr.onRspEntrust(entrust, err);
 		if (m_bscSink)
 			m_bscSink->onRspEntrust(entrust, err);
 		entrust->release();
-		err->release();
+		if (err) err->release();
+	}
+	else if (IsErrorRspInfo(pRspInfo))
+	{
+		// 复核补齐 (P1-7): CTPOpt 拒单 makeEntrust 失败时原先静默丢弃, 现构造带完整方向/开平与 usertag 的 fallback 走 onRspEntrust
+		WTSEntrust* fallback = NULL;
+		WTSError* err = makeError(pRspInfo);
+		if (pInputOrder)
+		{
+			char eid[64] = { 0 };
+			generateEntrustID(eid, m_frontID, m_sessionID, atoi(pInputOrder->OrderRef));
+			std::string usertag = m_iniHelper.readString(ENTRUST_SECTION, eid);
+			const char* exchg_use = pInputOrder->ExchangeID;
+			WTSContractInfo* ct = (m_bdMgr && exchg_use && *exchg_use) ? m_bdMgr->getContract(pInputOrder->InstrumentID, exchg_use) : nullptr;
+			if (!ct && m_bdMgr)
+				ct = m_bdMgr->getContract(pInputOrder->InstrumentID, "");
+			if (ct) exchg_use = ct->getExchg();
+			if (!usertag.empty())
+			{
+				fallback = WTSEntrust::create(pInputOrder->InstrumentID, pInputOrder->VolumeTotalOriginal, pInputOrder->LimitPrice, exchg_use);
+				if (fallback)
+				{
+					fallback->setContractInfo(ct);
+					fallback->setDirection(wrapDirectionType(pInputOrder->Direction, pInputOrder->CombOffsetFlag[0]));
+					fallback->setOffsetType(wrapOffsetType(pInputOrder->CombOffsetFlag[0]));
+					fallback->setPriceType(wrapPriceType(pInputOrder->OrderPriceType));
+					fallback->setEntrustID(eid);
+					fallback->setUserTag(usertag.c_str());
+				}
+			}
+		}
+		if (m_bscSink && fallback)
+			m_bscSink->onRspEntrust(fallback, err);
+		else if (m_bscSink)
+			m_bscSink->onTraderError(err);
+		if (fallback) fallback->release();
+		if (err) err->release();
 	}
 }
 
@@ -1617,12 +1690,16 @@ WTSOrderInfo* TraderCTPOpt::makeOrderInfo(CThostFtdcOrderField* orderField)
 
 WTSEntrust* TraderCTPOpt::makeEntrust(CThostFtdcInputOrderField *entrustField)
 {
+	if (entrustField == NULL || m_bdMgr == NULL)
+		return NULL;
 	WTSContractInfo* ct = m_bdMgr->getContract(entrustField->InstrumentID, entrustField->ExchangeID);
+	if (ct == NULL)
+		ct = m_bdMgr->getContract(entrustField->InstrumentID, ""); // 交易所空回显兜底查合约
 	if (ct == NULL)
 		return NULL;
 
 	WTSEntrust* pRet = WTSEntrust::create(
-		entrustField->InstrumentID,
+		ct->getCode(),
 		entrustField->VolumeTotalOriginal,
 		entrustField->LimitPrice,
 		ct->getExchg());
@@ -1910,11 +1987,45 @@ void TraderCTPOpt::OnErrRtnOrderInsert(CThostFtdcInputOrderField *pInputOrder, C
 	if (entrust)
 	{
 		WTSError *err = makeError(pRspInfo);
-		//g_orderMgr.onRspEntrust(entrust, err);
 		if (m_bscSink)
 			m_bscSink->onRspEntrust(entrust, err);
 		entrust->release();
-		err->release();
+		if (err) err->release();
+	}
+	else if (IsErrorRspInfo(pRspInfo))
+	{
+		WTSEntrust* fallback = NULL;
+		WTSError* err = makeError(pRspInfo);
+		if (pInputOrder)
+		{
+			char eid[64] = { 0 };
+			generateEntrustID(eid, m_frontID, m_sessionID, atoi(pInputOrder->OrderRef));
+			std::string usertag = m_iniHelper.readString(ENTRUST_SECTION, eid);
+			const char* exchg_use = pInputOrder->ExchangeID;
+			WTSContractInfo* ct = (m_bdMgr && exchg_use && *exchg_use) ? m_bdMgr->getContract(pInputOrder->InstrumentID, exchg_use) : nullptr;
+			if (!ct && m_bdMgr)
+				ct = m_bdMgr->getContract(pInputOrder->InstrumentID, "");
+			if (ct) exchg_use = ct->getExchg();
+			if (!usertag.empty())
+			{
+				fallback = WTSEntrust::create(pInputOrder->InstrumentID, pInputOrder->VolumeTotalOriginal, pInputOrder->LimitPrice, exchg_use);
+				if (fallback)
+				{
+					fallback->setContractInfo(ct);
+					fallback->setDirection(wrapDirectionType(pInputOrder->Direction, pInputOrder->CombOffsetFlag[0]));
+					fallback->setOffsetType(wrapOffsetType(pInputOrder->CombOffsetFlag[0]));
+					fallback->setPriceType(wrapPriceType(pInputOrder->OrderPriceType));
+					fallback->setEntrustID(eid);
+					fallback->setUserTag(usertag.c_str());
+				}
+			}
+		}
+		if (m_bscSink && fallback)
+			m_bscSink->onRspEntrust(fallback, err);
+		else if (m_bscSink)
+			m_bscSink->onTraderError(err);
+		if (fallback) fallback->release();
+		if (err) err->release();
 	}
 }
 

@@ -106,16 +106,21 @@ WTSBarStruct* WTSDataFactory::updateMin1Data(WTSSessionInfo* sInfo, WTSKlineData
 	{
 		auto it = std::lower_bound(secMins.begin(), secMins.end(), uMinute);
 		auto secIdx = it - secMins.begin();
-		if (secIdx == 0)
+		if (secMins.empty() || secIdx >= secMins.size())
 		{
-			uMinute -= 1;
+			// 复核加固: secIdx 越界或空小节表时回退非对齐计算, 杜绝 secMins[secIdx] 越界读
+			uBarMin = (uMinute / steplen)*steplen + steplen;
+		}
+		else if (secIdx == 0)
+		{
+			uMinute = (uMinute >= 1) ? (uMinute - 1) : 0;
 			uBarMin = (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
 				uBarMin = secMins[secIdx];
 		}
 		else
 		{
-			uMinute -= secMins[secIdx - 1];
+			uMinute -= (uMinute >= secMins[secIdx - 1] ? secMins[secIdx - 1] : 0);
 			uBarMin = secMins[secIdx - 1] + (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
 				uBarMin = secMins[secIdx];
@@ -123,7 +128,7 @@ WTSBarStruct* WTSDataFactory::updateMin1Data(WTSSessionInfo* sInfo, WTSKlineData
 	}
 	else
 	{
-		uMinute -= 1;
+		uMinute = (uMinute >= 1) ? (uMinute - 1) : 0;
 		uBarMin = (uMinute / steplen)*steplen + steplen;
 	}
 
@@ -212,7 +217,7 @@ WTSBarStruct* WTSDataFactory::updateMin1Data(WTSSessionInfo* sInfo, WTSKlineData
 		return NULL;
 	}
 
-	if (sInfo->isLastOfSection(uTime))
+	if (sInfo->isLastOfSection(uTime) && uMinute > 0)
 	{
 		uMinute--;
 	}
@@ -231,7 +236,12 @@ WTSBarStruct* WTSDataFactory::updateMin1Data(WTSSessionInfo* sInfo, WTSKlineData
 	{
 		auto it = std::lower_bound(secMins.begin(), secMins.end(), uMinute);
 		auto secIdx = it - secMins.begin();
-		if (secIdx == 0)
+		if (secMins.empty() || secIdx >= secMins.size())
+		{
+			// 复核加固: secIdx 越界或空小节表时回退非对齐计算, 杜绝 secMins[secIdx] 越界读
+			uBarMin = (uMinute / steplen)*steplen + steplen;
+		}
+		else if (secIdx == 0)
 		{
 			uBarMin = (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
@@ -239,7 +249,7 @@ WTSBarStruct* WTSDataFactory::updateMin1Data(WTSSessionInfo* sInfo, WTSKlineData
 		}
 		else
 		{
-			uMinute -= secMins[secIdx - 1];
+			uMinute -= (uMinute >= secMins[secIdx - 1] ? secMins[secIdx - 1] : 0);
 			uBarMin = secMins[secIdx - 1] + (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
 				uBarMin = secMins[secIdx];
@@ -336,16 +346,21 @@ WTSBarStruct* WTSDataFactory::updateMin5Data(WTSSessionInfo* sInfo, WTSKlineData
 	{
 		auto it = std::lower_bound(secMins.begin(), secMins.end(), uMinute);
 		auto secIdx = it - secMins.begin();
-		if (secIdx == 0)
+		if (secMins.empty() || secIdx >= secMins.size())
 		{
-			uMinute -= 5;
+			// 复核加固: secIdx 越界或空小节表时回退非对齐计算, 杜绝 secMins[secIdx] 越界读
+			uBarMin = (uMinute / steplen)*steplen + steplen;
+		}
+		else if (secIdx == 0)
+		{
+			uMinute = (uMinute >= 5) ? (uMinute - 5) : 0;
 			uBarMin = (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
 				uBarMin = secMins[secIdx];
 		}
 		else
 		{
-			uMinute -= secMins[secIdx - 1];
+			uMinute -= (uMinute >= secMins[secIdx - 1] ? secMins[secIdx - 1] : 0);
 			uBarMin = secMins[secIdx - 1] + (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
 				uBarMin = secMins[secIdx];
@@ -353,7 +368,7 @@ WTSBarStruct* WTSDataFactory::updateMin5Data(WTSSessionInfo* sInfo, WTSKlineData
 	}
 	else
 	{
-		uMinute -= 5;
+		uMinute = (uMinute >= 5) ? (uMinute - 5) : 0;
 		uBarMin = (uMinute / steplen)*steplen + steplen;
 	}
 
@@ -424,7 +439,7 @@ WTSBarStruct* WTSDataFactory::updateMin5Data(WTSSessionInfo* sInfo, WTSKlineData
 	uint32_t uDate = tick->actiondate();
 	uint32_t uTime = tick->actiontime()/100000;
 	uint32_t uMinute = sInfo->timeToMinutes(uTime);
-	if (sInfo->isLastOfSection(uTime))
+	if (sInfo->isLastOfSection(uTime) && uMinute > 0)
 	{
 		uMinute--;
 	}
@@ -442,7 +457,12 @@ WTSBarStruct* WTSDataFactory::updateMin5Data(WTSSessionInfo* sInfo, WTSKlineData
 	{
 		auto it = std::lower_bound(secMins.begin(), secMins.end(), uMinute);
 		auto secIdx = it - secMins.begin();
-		if (secIdx == 0)
+		if (secMins.empty() || secIdx >= secMins.size())
+		{
+			// 复核加固: secIdx 越界或空小节表时回退非对齐计算, 杜绝 secMins[secIdx] 越界读
+			uBarMin = (uMinute / steplen)*steplen + steplen;
+		}
+		else if (secIdx == 0)
 		{
 			uBarMin = (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
@@ -450,7 +470,7 @@ WTSBarStruct* WTSDataFactory::updateMin5Data(WTSSessionInfo* sInfo, WTSKlineData
 		}
 		else
 		{
-			uMinute -= secMins[secIdx - 1];
+			uMinute -= (uMinute >= secMins[secIdx - 1] ? secMins[secIdx - 1] : 0);
 			uBarMin = secMins[secIdx - 1] + (uMinute / steplen)*steplen + steplen;
 			if (uBarMin > secMins[secIdx])
 				uBarMin = secMins[secIdx];
@@ -545,6 +565,8 @@ WTSBarStruct* WTSDataFactory::updateSecData(WTSSessionInfo* sInfo, WTSKlineData*
 {
 	uint32_t seconds = klineData->times();
 	uint32_t curSeconds = sInfo->timeToSeconds(tick->actiontime()/1000);
+	if (seconds == 0 || curSeconds == INVALID_UINT32)
+		return NULL; // 复核加固: 非交易时段/午夜未对齐时 timeToSeconds 返回 INVALID_UINT32, 防 0xffffffff 回绕生成错位 bar
 	uint32_t barSeconds = (curSeconds/seconds)*seconds + seconds;
 	uint32_t barTime = sInfo->secondsToTime(barSeconds);
 
@@ -676,16 +698,21 @@ WTSKlineData* WTSDataFactory::extractMin1Data(WTSKlineSlice* baseKline, uint32_t
 		{
 			auto it = std::lower_bound(secMins.begin(), secMins.end(), uMinute);
 			auto secIdx = it - secMins.begin();
-			if(secIdx == 0)
+			if (secMins.empty() || secIdx >= secMins.size())
 			{
-				uMinute -= 1;
+				// 复核加固: secIdx 越界或空小节表时回退非对齐计算, 杜绝 secMins[secIdx] 越界读
+				uBarMin = (uMinute / steplen)*steplen + steplen;
+			}
+			else if (secIdx == 0)
+			{
+				uMinute = (uMinute >= 1) ? (uMinute - 1) : 0;
 				uBarMin = (uMinute / steplen)*steplen + steplen;
 				if (uBarMin > secMins[secIdx])
 					uBarMin = secMins[secIdx];
 			}
 			else
 			{
-				uMinute -= secMins[secIdx - 1];
+				uMinute -= (uMinute >= secMins[secIdx - 1] ? secMins[secIdx - 1] : 0);
 				uBarMin = secMins[secIdx - 1] + (uMinute / steplen)*steplen + steplen;
 				if (uBarMin > secMins[secIdx])
 					uBarMin = secMins[secIdx];
@@ -693,7 +720,7 @@ WTSKlineData* WTSDataFactory::extractMin1Data(WTSKlineSlice* baseKline, uint32_t
 		}
 		else
 		{
-			uMinute -= 1;
+			uMinute = (uMinute >= 1) ? (uMinute - 1) : 0;
 			uBarMin = (uMinute / steplen)*steplen + steplen;
 		}
 
@@ -799,16 +826,21 @@ WTSKlineData* WTSDataFactory::extractMin5Data(WTSKlineSlice* baseKline, uint32_t
 		{
 			auto it = std::lower_bound(secMins.begin(), secMins.end(), uMinute);
 			auto secIdx = it - secMins.begin();
-			if (secIdx == 0)
+			if (secMins.empty() || secIdx >= secMins.size())
 			{
-				uMinute -= 5;
+				// 复核加固: secIdx 越界或空小节表时回退非对齐计算, 杜绝 secMins[secIdx] 越界读
+				uBarMin = (uMinute / steplen)*steplen + steplen;
+			}
+			else if (secIdx == 0)
+			{
+				uMinute = (uMinute >= 5) ? (uMinute - 5) : 0;
 				uBarMin = (uMinute / steplen)*steplen + steplen;
 				if (uBarMin > secMins[secIdx])
 					uBarMin = secMins[secIdx];
 			}
 			else
 			{
-				uMinute -= secMins[secIdx - 1];
+				uMinute -= (uMinute >= secMins[secIdx - 1] ? secMins[secIdx - 1] : 0);
 				uBarMin = secMins[secIdx - 1] + (uMinute / steplen)*steplen + steplen;
 				if (uBarMin > secMins[secIdx])
 					uBarMin = secMins[secIdx];
@@ -816,7 +848,7 @@ WTSKlineData* WTSDataFactory::extractMin5Data(WTSKlineSlice* baseKline, uint32_t
 		}
 		else
 		{
-			uMinute -= 5;
+			uMinute = (uMinute >= 5) ? (uMinute - 5) : 0;
 			uBarMin = (uMinute / steplen)*steplen + steplen;
 		}
 
@@ -968,6 +1000,8 @@ WTSKlineData* WTSDataFactory::extractKlineData(WTSTickSlice* ayTicks, uint32_t s
 		const WTSTickStruct* curTick = ayTicks->at(i);
 		uint32_t uDate = curTick->trading_date;
 		uint32_t curSeconds = sInfo->timeToSeconds(curTick->action_time/1000);
+		if (seconds == 0 || curSeconds == INVALID_UINT32)
+			continue; // 复核加固: 跳过 INVALID_UINT32 秒偏移防回绕
 		uint32_t barSeconds = (curSeconds/seconds)*seconds + seconds;
 		uint64_t barTime = sInfo->secondsToTime(barSeconds);
 

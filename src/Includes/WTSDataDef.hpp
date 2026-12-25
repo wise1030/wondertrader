@@ -886,10 +886,15 @@ public:
 
 	inline void setCode(const char* code, std::size_t len = 0)
 	{
-		len = (len == 0) ? strlen(code) : len;
-
-		memcpy(m_tickStruct.code, code, len);
-		m_tickStruct.code[len] = '\0';
+		if (!code)
+		{
+				m_tickStruct.code[0] = '\0';
+				return;
+			}
+		if (len == 0 || len == (std::size_t)-1)
+			wt_strncpy_s(m_tickStruct.code, sizeof(m_tickStruct.code), code);
+		else
+			wt_strncpy_len_s(m_tickStruct.code, sizeof(m_tickStruct.code), code, len);
 	}
 
 	/*

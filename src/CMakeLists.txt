@@ -2,6 +2,12 @@ CMAKE_MINIMUM_REQUIRED(VERSION 3.0.0)
 
 PROJECT(WonderTrader)
 
+# F5: 根目录显式开启 CTest (否则子目录 add_test 存在但顶层 ctest 报 No tests were found 假绿)
+ENABLE_TESTING()
+
+# F5: WT_FUTU_WARN 统一在根目录定义并默认 ON (-Wall -Wextra, 无 -Werror), 供 WtFutuCore 与 TestUnits 共用
+option(WT_FUTU_WARN "Enable -Wall -Wextra on WtFutuCore/TestUnits (observation)" ON)
+
 #3. 环境判断
 IF (WIN32)
 	MESSAGE(STATUS "Operation System is windows")

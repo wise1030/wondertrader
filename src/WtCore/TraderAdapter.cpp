@@ -510,9 +510,7 @@ uint32_t TraderAdapter::doEntrust(WTSEntrust* entrust)
 
 	uint32_t localid = makeLocalOrderID();
 	char* usertag = entrust->getUserTag();
-	wt_strcpy(usertag, _order_pattern.c_str(), _order_pattern.size());
-	usertag[_order_pattern.size()] =  '.';
-	fmtutil::format_to(usertag + _order_pattern.size() + 1, "{}", localid);
+	fmtutil::format_to_n(usertag, 64, "{:.50}.{}", _order_pattern, localid);
 	
 	int32_t ret = _trader_api->orderInsert(entrust);
 	if(ret < 0)
@@ -1577,9 +1575,7 @@ std::pair<uint32_t, uint32_t> TraderAdapter::submitQuotePair(const char* stdCode
 	const uint32_t askLocalId = makeLocalOrderID();
 	auto writeTag = [this](WTSEntrust* entrust, uint32_t localid) {
 		char* usertag = entrust->getUserTag();
-		wt_strcpy(usertag, _order_pattern.c_str(), _order_pattern.size());
-		usertag[_order_pattern.size()] = '.';
-		fmtutil::format_to(usertag + _order_pattern.size() + 1, "{}", localid);
+		fmtutil::format_to_n(usertag, 64, "{:.50}.{}", _order_pattern, localid);
 	};
 	writeTag(bidEntrust, bidLocalId);
 	writeTag(askEntrust, askLocalId);
@@ -1595,7 +1591,7 @@ std::pair<uint32_t, uint32_t> TraderAdapter::submitQuotePair(const char* stdCode
 	record.askRemaining = askQty;
 	record.isRfqResponse = isRfq;
 	if (isRfq)
-		wt_strcpy(record.rfqId, rfqId, sizeof(record.rfqId) - 1);
+		wt_strncpy_s(record.rfqId, sizeof(record.rfqId), rfqId); // F1: 第3参改按源实长限长(原传容量63越读短rfqId)
 
 	// Pair state and net undone reservation precede the API call so a fast
 	// callback can be attributed and a synchronous failure can be rolled back.

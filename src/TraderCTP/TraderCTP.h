@@ -1,4 +1,5 @@
-﻿/*!
+﻿#include <atomic>
+/*!
  * \file TraderCTP.h
  * \project	WonderTrader
  *
@@ -286,12 +287,13 @@ protected:
 
 	typedef std::queue<CommonExecuter>	QueryQue;
 	QueryQue				m_queQuery;
-	bool					m_bInQuery;
+	std::atomic<bool>			m_bInQuery;
 	StdUniqueMutex			m_mtxQuery;
 	uint64_t				m_lastQryTime;
 
-	bool					m_bStopped;
-	StdThreadPtr			m_thrdWorker;
+	std::atomic<bool>			m_bStopped;
+	StdThreadPtr m_thrdWorker;
+	StdUniqueMutex m_lifecycleMtx;	//复核加固: 串行化 connect/disconnect/release, 防并发重复 Release/join
 	StdThreadPtr			m_thrdPosQry;
 
 	std::string		m_strModule;

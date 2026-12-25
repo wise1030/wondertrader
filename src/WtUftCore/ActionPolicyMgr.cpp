@@ -28,15 +28,26 @@ ActionPolicyMgr::~ActionPolicyMgr()
 
 bool ActionPolicyMgr::init(const char* filename)
 {
-	WTSVariant* cfg = WTSCfgLoader::load_from_file(filename);
-	if (cfg == NULL)
+	if (filename == NULL)
 		return false;
+	WTSVariant* cfg = WTSCfgLoader::load_from_file(filename);
+	if (cfg == NULL || !cfg->isObject())
+	{
+		if (cfg) cfg->release();
+		return false;
+	}
+
+	// 复核加固: 重复 init 先清空旧规则与映射, 防重复追加规则叠加
+	_rules.clear();
+	_comm_rule_map.clear();
 
 	auto keys = cfg->memberNames();
 	for (auto it = keys.begin(); it != keys.end(); it++)
 	{
 		const char* gpName = (*it).c_str();
 		WTSVariant*	vGpItem = cfg->get(gpName);
+		if (vGpItem == NULL)
+			continue;
 		ActionRuleGroup& gp = _rules[gpName];
 
 		WTSVariant* vOrds = vGpItem->get("order");
@@ -45,8 +56,12 @@ bool ActionPolicyMgr::init(const char* filename)
 			for (uint32_t i = 0; i < vOrds->size(); i++)
 			{
 				WTSVariant* vObj = vOrds->get(i);
-				ActionRule aRule;
+				if (vObj == NULL || !vObj->isObject())
+					continue;
+				ActionRule aRule; aRule._atype = AT_Open; aRule._limit = 0; aRule._limit_s = 0; aRule._limit_l = 0; aRule._pure = false;
 				const char* action = vObj->getCString("action");
+				if (action == NULL)
+					continue;
 				uint32_t uLimit = vObj->getUInt32("limit");
 				uint32_t uLimitS = vObj->getUInt32("limit_s");
 				uint32_t uLimitL = vObj->getUInt32("limit_l");
@@ -77,7 +92,12 @@ bool ActionPolicyMgr::init(const char* filename)
 		{
 			for (uint32_t i = 0; i < filters->size(); i++)
 			{
-				const char* commid = filters->get(i)->asCString();
+				WTSVariant* fItem = filters->get(i);
+				if (fItem == NULL)
+					continue;
+				const char* commid = fItem->asCString();
+				if (commid == NULL || commid[0] == '\0')
+					continue;
 				_comm_rule_map[commid] = gpName;
 			}
 		}
@@ -92,9 +112,12 @@ const ActionRuleGroup& ActionPolicyMgr::getActionRules(const char* pid)
 	std::string gpName = "default";
 
 	{//先找到品种对应的规则组名称
-		auto it = _comm_rule_map.find(pid);
-		if (it != _comm_rule_map.end())
-			gpName = it->second;
+		if (pid != NULL)
+		{
+			auto it = _comm_rule_map.find(pid);
+			if (it != _comm_rule_map.end())
+				gpName = it->second;
+		}
 	}
 
 	{
@@ -105,7 +128,14 @@ const ActionRuleGroup& ActionPolicyMgr::getActionRules(const char* pid)
 			WTSLogger::error("Action policy group {} not exists, changed to default group", gpName.c_str());
 		}
 
-		assert(it != _rules.end());
+		// F2: 原 assert(it != end()) 在 Release -DNDEBUG 下被抹掉, default 组也缺失时 return it->second 解引用 end() 野迭代器 (实测返回 0x20 崩溃);
+		// 现显式判空并返回进程级只读空规则组兜底 (保守不交易, 绝不返回悬垂引用)
+		if (it == _rules.end())
+		{
+			WTSLogger::error("Action policy default group missing as well, fallback to empty rule group (no trade)");
+			static const ActionRuleGroup s_empty_fallback_group;
+			return s_empty_fallback_group;
+		}
 		return it->second;
 	}
 }

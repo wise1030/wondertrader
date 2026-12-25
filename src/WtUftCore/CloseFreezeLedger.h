@@ -22,6 +22,8 @@
 #include <string>
 #include <unordered_map>
 #include <mutex>
+#include <vector>
+#include <utility>
 
 namespace wtp
 {
@@ -71,7 +73,7 @@ public:
 	}
 
 	/// 拒单/撤单归还：命中则销账并回填明细，返回 true；未命中只计数，返回 false
-	bool release(uint32_t localid, Entry& outEntry, double& outQty)
+	bool release(uint32_t localid, Entry& outEntry, double& outQty, bool countMiss = true)
 	{
 		outEntry = Entry();
 		outQty = 0.0;
@@ -80,7 +82,8 @@ public:
 		auto it = _entries.find(localid);
 		if (it == _entries.end())
 		{
-			_stats.unmatched++;
+			if (countMiss)
+				_stats.unmatched++;
 			return false;
 		}
 
@@ -164,6 +167,20 @@ public:
 	{
 		std::lock_guard<std::mutex> lock(_mtx);
 		_entries.clear();
+	}
+
+	/// 复核加固: 原子整体替换在途冻结条目 (用于 onRspOrders 本地预构建完成后一次 swap, 消除 clear->逐个 seed 半空窗口)
+	void replaceAll(const std::vector<std::pair<uint32_t, Entry>>& items)
+	{
+		std::unordered_map<uint32_t, Entry> next;
+		next.reserve(items.size());
+		for (const auto& kv : items)
+		{
+			if (kv.first != 0 && kv.first != UINT_MAX && kv.second.qty > 0.0)
+				next[kv.first] = kv.second;
+		}
+		std::lock_guard<std::mutex> lock(_mtx);
+		_entries.swap(next);
 	}
 
 	Stats stats() const

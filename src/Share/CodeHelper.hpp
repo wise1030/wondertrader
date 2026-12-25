@@ -72,7 +72,7 @@ public:
 		inline const char* stdCommID()
 		{
 			if (strlen(_fullpid) == 0)
-				fmtutil::format_to(_fullpid, "{}.{}", _exchg, _product);
+				fmtutil::format_to_n(_fullpid, sizeof(_fullpid), "{}.{}", _exchg, _product);
 
 			return _fullpid;
 		}
@@ -316,13 +316,13 @@ public:
 			}
 			else
 			{
-				if (s[0] > '5')
-					buffer[len] = '1';
-				else
-					buffer[len] = '2';
+				// F1: s 长度可能不足 3 字节, 原固定 wt_strcpy(...,3) 越读源串; 按真实长度(上限3)限长复制
+				size_t sn = strnlen(s, 3);
+				buffer[len] = (s[0] > '5') ? '1' : '2';
 				len += 1;
-				wt_strcpy(buffer + len, s, 3);
-				len += 3;
+				if (len < sizeof(buffer))
+					wt_strncpy_len_s(buffer + len, sizeof(buffer) - len, s, sn);
+				len = strnlen(buffer, sizeof(buffer));
 			}
 		}
 
@@ -585,6 +585,12 @@ public:
 	 */
 	static CodeInfo extractStdCode(const char* stdCode, IHotMgr *hotMgr)
 	{
+		// 复核修正: 空指针/空串检查必须在 isStdChnFutOptCode 解引用 stdCode[0] 之前 (原先放在 else 内永远拦不住 nullptr)
+		if (!stdCode || !*stdCode)
+		{
+			CodeInfo empty = {};
+			return empty;
+		}
 		//期权的代码规则和其他都不一样，所以单独判断
 		if(isStdChnFutOptCode(stdCode))
 		{
@@ -602,56 +608,59 @@ public:
 			thread_local static CodeInfo codeInfo;
 			codeInfo.clear();
 			auto idx = StrUtil::findFirst(stdCode, '.');
-			wt_strcpy(codeInfo._exchg, stdCode, idx);
+			// F1 修复: 裸码不含 '.' 时 idx==npos(SIZE_MAX), 原 wt_strcpy(...,idx) 直接 memcpy SIZE_MAX 崩溃;
+			// 按无交易所裸码安全处理 (_exchg 留空, _product/_code 存原串限长)
+			if (idx == std::string::npos)
+			{
+				wt_strncpy_s(codeInfo._product, sizeof(codeInfo._product), stdCode);
+				wt_strncpy_s(codeInfo._code, sizeof(codeInfo._code), stdCode);
+				return codeInfo;
+			}
+			wt_strncpy_len_s(codeInfo._exchg, sizeof(codeInfo._exchg), stdCode, idx);
 
-			auto idx2 = StrUtil::findFirst(stdCode + idx + 1, '.');
+			const char* after_exchg = stdCode + idx + 1;
+			auto idx2 = StrUtil::findFirst(after_exchg, '.');
 			if (idx2 == std::string::npos)
 			{
-				wt_strcpy(codeInfo._product, stdCode + idx + 1);
-
-				//By Wesley @ 2021.12.29
-				//如果是两段的合约代码，如OKEX.BTC-USDT
-				//则品种代码和合约代码一致
-				wt_strcpy(codeInfo._code, stdCode + idx + 1);
+				wt_strncpy_s(codeInfo._product, sizeof(codeInfo._product), after_exchg);
+				wt_strncpy_s(codeInfo._code, sizeof(codeInfo._code), after_exchg);
 			}
 			else
 			{
-				wt_strcpy(codeInfo._product, stdCode + idx + 1, idx2);
-				const char* ext = stdCode + idx + idx2 + 2;
+				wt_strncpy_len_s(codeInfo._product, sizeof(codeInfo._product), after_exchg, idx2);
+				const char* ext = after_exchg + idx2 + 1;
 				std::size_t extlen = strlen(ext);
+				if (extlen == 0)
+					return codeInfo;
 				char lastCh = ext[extlen - 1];
 				if (lastCh == SUFFIX_QFQ || lastCh == SUFFIX_HFQ)
 				{
 					codeInfo._exright = (lastCh == SUFFIX_QFQ) ? 1 : 2;
-
 					extlen--;
-					lastCh = ext[extlen - 1];
+					if (extlen > 0)
+						lastCh = ext[extlen - 1];
 				}
-				
+
 				if (extlen == 4 && '0' <= lastCh && lastCh <= '9')
 				{
-					//如果最后一段是4位数字，说明是分月合约
-					//TODO: 这样的判断存在一个假设，最后一位是数字的一定是期货分月合约，以后可能会有问题，先注释一下
-					//那么code得加上品种id
-					//郑商所得单独处理一下，这个只能hardcode了
-					auto i = wt_strcpy(codeInfo._code, codeInfo._product);
+					auto i = wt_strncpy_s(codeInfo._code, sizeof(codeInfo._code), codeInfo._product);
 					if (memcmp(codeInfo._exchg, "CZCE", 4) == 0)
-						wt_strcpy(codeInfo._code + i, ext + 1, extlen-1);
+						wt_strncpy_len_s(codeInfo._code + i, sizeof(codeInfo._code) - i, ext + 1, extlen - 1);
 					else
-						wt_strcpy(codeInfo._code + i, ext, extlen);
+						wt_strncpy_len_s(codeInfo._code + i, sizeof(codeInfo._code) - i, ext, extlen);
 				}
 				else
 				{
-					const char* ruleTag = (hotMgr != NULL) ? hotMgr->getRuleTag(ext) :"";
-					if (strlen(ruleTag) == 0)
-						wt_strcpy(codeInfo._code, ext, extlen);
+					const char* ruleTag = (hotMgr != NULL) ? hotMgr->getRuleTag(ext) : "";
+					if (ruleTag == NULL || strlen(ruleTag) == 0)
+						wt_strncpy_len_s(codeInfo._code, sizeof(codeInfo._code), ext, extlen);
 					else
 					{
-						wt_strcpy(codeInfo._code, codeInfo._product);
-						wt_strcpy(codeInfo._ruletag, ruleTag);
+						wt_strncpy_s(codeInfo._code, sizeof(codeInfo._code), codeInfo._product);
+						wt_strncpy_s(codeInfo._ruletag, sizeof(codeInfo._ruletag), ruleTag);
 					}
 				}
-			}			
+			}
 
 			return codeInfo;
 		}

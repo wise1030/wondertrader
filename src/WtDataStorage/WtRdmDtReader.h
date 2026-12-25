@@ -287,8 +287,8 @@ private:
 
 	inline const AdjFactorList& getAdjFactors(const char* code, const char* exchg, const char* pid)
 	{
-		thread_local static char key[20] = { 0 };
-		fmtutil::format_to(key, "{}.{}.{}", exchg, pid, code);
+		thread_local static char key[64] = { 0 };
+		fmtutil::format_to_n(key, sizeof(key), "{}.{}.{}", exchg, pid, code);
 		return _adj_factors[key];
 	}
 };

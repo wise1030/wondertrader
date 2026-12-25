@@ -8,6 +8,7 @@
  * \brief 
  */
 #pragma once
+#include <map>
 #include <queue>
 #include <sstream>
 
@@ -22,6 +23,7 @@
 #include "../Share/fmtlib.h"
 
 class HisDataReplayer;
+class UftMockerTestAccess;
 
 class UftMocker : public IDataSink, public IUftStraCtx
 {
@@ -172,6 +174,11 @@ public:
 
 	virtual double stra_get_local_position(const char* stdCode) override;
 
+	// F4: 覆写 IUftStraCtx 已有虚槽 (不新增虚函数槽位), 返回 mocker 本地真实浮动/平仓盈亏, 供策略镜像盈亏同步使用
+	virtual double stra_get_local_posprofit(const char* stdCode) override;
+
+	virtual double stra_get_local_closeprofit(const char* stdCode) override;
+
 	virtual double stra_enum_position(const char* stdCode) override;
 
 	virtual double stra_get_undone(const char* stdCode) override;
@@ -216,7 +223,8 @@ private:
 
 	bool	procOrder(uint32_t localid);
 
-	void	update_position(const char* stdCode, bool isLong, uint32_t offset, double qty, double price = 0.0);
+	void	update_position(const char* stdCode, bool isLong, uint32_t offset, double qty, double price = 0.0, double preUseOverride = -1.0, double newUseOverride = -1.0);
+	void	doTradeInternal(uint32_t localid, const char* stdCode, bool isLong, uint32_t offset, double vol, double price, double preUse, double newUse);	//非虚内部辅助: 传递本单成交冻结桶扣减配比, 不动虚表
 	void	update_dyn_profit(const char* stdCode, WTSTickData* newTick);
 
 	void	dump_outputs();
@@ -251,8 +259,14 @@ private:
 
 		~_StraFactInfo()
 		{
-			if (_fact)
+			if (_fact && _remover)
 				_remover(_fact);
+			_fact = NULL;
+			if (_module_inst)
+			{
+				DLLHelper::free_library(_module_inst);
+				_module_inst = NULL;
+			}
 		}
 	} StraFactInfo;
 	StraFactInfo	_factory;
@@ -276,6 +290,9 @@ private:
 		
 		uint32_t	_offset;
 		uint32_t	_localid;
+		uint32_t	_flag;			// F4: 0=GFD(普通), 1=FAK(立即成交剩余即撤), 2=FOK(不能全额成交即全额撤)
+		double	_frozen_pre;	// F4: 本单精确冻结的昨仓可用量 (成交消耗/撤单归还按此精确结算, 杜绝撤错桶或双解冻)
+		double	_frozen_new;	// F4: 本单精确冻结的今仓可用量
 
 		_OrderInfo()
 		{
@@ -286,6 +303,18 @@ private:
 	typedef wt_hashmap<uint32_t, OrderInfo> Orders;
 	StdRecurMutex	_mtx_ords;
 	Orders			_orders;
+
+	// F4 内部非虚辅助方法 (不影响 vtable)
+	uint32_t placeOrder(const char* stdCode, double price, double qty, bool isPosLong, uint32_t offsetHint, bool isToday, int flag);
+	bool cancelOrderNow(uint32_t localid);
+	uint32_t _last_rolled_tdate = 0;	//上次完成今昨仓位滚动的交易日 (与策略 session 回调配对解耦)
+	bool _has_rolled = false;
+	bool _session_open = false;	//策略 session_begin/session_end 严格配对状态
+	uint32_t _active_session_tdate = 0;	//当前 open 的策略 session 所属交易日
+	std::map<uint32_t, std::vector<uint32_t>> _quote_legs;	//报价返回腿id -> 该报价全部子单id (修复先平后开拆多腿只记 back 漏管其余腿)
+	bool _proc_task_running = false;
+	bool _owns_strategy = false;
+	friend class ::UftMockerTestAccess;
 
 	//用户数据
 	typedef wt_hashmap<std::string, std::string> StringHashMap;

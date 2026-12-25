@@ -91,10 +91,55 @@ typedef const char*			WtString;
  *	重新和strcpy进行了性能测试，发现性能上并没有提升，甚至还有一些下降
  *	可能和早期测试环境有很大关系，用到的地方很多，暂时先保留
  */
+// 注意: 本函数第 3 参 len 语义为「源串实际拷贝字节数」(非 0 时不再算 strlen)，不是「目标缓冲容量」!
+// 调用方切勿把 sizeof(dst) 当作 len 传入 (会从短源串越界读并把 NUL 写到 des[len])；按容量限长请用 wt_strncpy_s。
 inline size_t wt_strcpy(char* des, const char* src, size_t len = 0)
 {
+	if (!des)
+		return 0;
+	if (!src)
+	{
+		des[0] = '\0';
+		return 0;
+	}
 	len = (len == 0) ? strlen(src) : len;
 	memcpy(des, src, len);
 	des[len] = '\0';
 	return len;
+}
+
+// F1 内存安全新增: 按目标容量限长的安全字符串拷贝 (总长度恒 <= des_size-1, NUL 恒落在 des[0..des_size-1] 内)。
+inline size_t wt_strncpy_s(char* des, size_t des_size, const char* src)
+{
+	if (!des || des_size == 0)
+		return 0;
+	if (!src)
+	{
+		des[0] = '\0';
+		return 0;
+	}
+	size_t n = strlen(src);
+	if (n >= des_size)
+		n = des_size - 1;
+	if (n > 0)
+		memcpy(des, src, n);
+	des[n] = '\0';
+	return n;
+}
+
+// F1 内存安全新增: 按目标容量与指定源切片长度限长拷贝 (不要求 src 以 NUL 结尾, n 截断到 des_size-1)。
+inline size_t wt_strncpy_len_s(char* des, size_t des_size, const char* src, size_t src_len)
+{
+	if (!des || des_size == 0)
+		return 0;
+	if (!src)
+	{
+		des[0] = '\0';
+		return 0;
+	}
+	size_t n = (src_len < des_size) ? src_len : (des_size - 1);
+	if (n > 0)
+		memcpy(des, src, n);
+	des[n] = '\0';
+	return n;
 }

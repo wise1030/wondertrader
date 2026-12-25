@@ -8,6 +8,8 @@
  * \brief 
  */
 #pragma once
+#include <atomic>
+#include <functional>
 
 #include "../Includes/FasterDefs.h"
 #include "../Includes/ITraderApi.h"
@@ -112,16 +114,40 @@ public:
 
 	inline const char* id() const{ return _id.c_str(); }
 
-	AdapterState state() const{ return _state; }
+	AdapterState state() const{ return _state.load(); }
 
 	void addSink(ITrdNotifySink* sink)
 	{
+		if (!sink) return;
+		std::lock_guard<std::mutex> lk(_sinks_mtx);
 		_sinks.insert(sink);
 	}
 
+	// F2: 支持 context 析构/停机关闭时摘除 sink, 防 _sinks 残留悬垂指针
+	void removeSink(ITrdNotifySink* sink)
+	{
+		std::lock_guard<std::mutex> lk(_sinks_mtx);
+		_sinks.erase(sink);
+	}
+
 private:
-	uint32_t doEntrust(WTSEntrust* entrust);
-	uint32_t doQuoteEntrust(WTSEntrust* bidEntrust, WTSEntrust* askEntrust);
+	uint32_t doEntrust(WTSEntrust* entrust, const char* stdCodeKey = nullptr);
+	void snapshotOrCopySinks(std::vector<ITrdNotifySink*>& out) const;
+	std::vector<ITrdNotifySink*> snapshotSinks() const;
+	uint32_t parseLocalIdFromTag(const char* usertag) const;
+	void reserveUndoneForOrder(uint32_t localid, const char* stdCode, double qty);
+	// 以下两个为锁内叶子 helper: 调用方须已持 _mtx_pos (非递归锁, 内部绝不加锁/调回调)
+	void reserveUndoneLocked(uint32_t localid, const char* stdCode, double qty);
+	double deductUndoneForOrderLocked(uint32_t localid, double max_qty);
+	bool markRejectNotifiedOnce(uint32_t localid);
+	bool isRejectNotified(uint32_t localid) const;
+	void notifyRejectEntrustOnce(uint32_t localid, const std::string& stdCode, double qty, bool isCloseOrder, const char* msg);
+	// 复核加固: 拒单统一串行发射器 (单 drainer FIFO: highQ=on_entrust(false), normalQ=伴生 on_order; 不持锁跨 sink 回调, 重入只入队不死锁)
+	void emitRejectEvents(uint32_t localid, bool withEntrust, bool withOrder, const std::string& stdCode, const char* entrustMsg,
+		const char* orderCode, bool orderIsLong, uint32_t orderOffset, double orderTotalQty, double orderLeftQty, double orderPrice, bool orderCanceled);
+	void drainRejectQueue();
+	std::string normalizeOrderKey(const char* stdCode);	//统一 normKey (与 doEntrust 预留键一致)
+	uint32_t doQuoteEntrust(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* stdCodeKey = nullptr);
 	bool	doCancel(WTSOrderInfo* ordInfo);
 
 	inline void	printPosition(const char* stdCode, const PosItem& pItem);
@@ -142,7 +168,7 @@ private:
 
 	// F-core v3.1 C2/C3: 平仓预冻结与按台账 exactly-once 归还
 	void freezeCloseAvail(const char* stdCode, bool isLong, bool isToday, double qty, uint32_t localid);
-	bool releaseCloseAvail(uint32_t localid);
+	bool releaseCloseAvail(uint32_t localid, bool silentMiss = false);
 
 	// F-core v3.1 E(D-batch-E): 平仓异常(拒单/台账未命中/归还钳制) -> 节流重查持仓再基线
 	void requestPosRefresh(const char* reason);
@@ -167,9 +193,11 @@ public:
 	OrderMap* getOrders(const char* stdCode);
 	inline double getUndoneQty(const char* stdCode)
 	{
-		// F-core v3.1 D: 未完成量跨线程串行化(短临界区; MdSpi/TdSpi 两侧都会读)
+		if (!stdCode || !*stdCode)
+			return 0;
+		const std::string keyNorm = normalizeOrderKey(stdCode); // 复核修正: 先规范化为与预留/回放一致的键 (锁外解析, 不在 _mtx_pos 内调外部 bd_mgr)
 		SpinLock lock(_mtx_pos);
-		auto it = _undone_qty.find(stdCode);
+		auto it = _undone_qty.find(keyNorm);
 		if (it != _undone_qty.end())
 			return it->second;
 
@@ -300,7 +328,7 @@ private:
 
 	ITraderApi*			_trader_api;
 	FuncDeleteTrader	_remover;
-	AdapterState		_state;
+	std::atomic<AdapterState>	_state;
 
 	wt_hashset<ITrdNotifySink*>	_sinks;
 
@@ -316,9 +344,10 @@ private:
 	mutable SpinMutex _mtx_pos;
 
 	// F-core v3.1 E: 持仓重查(自愈兜底)节流与计数
-	uint64_t	_pos_refresh_last_ms = 0;	///< 上次触发时刻(ms), 0=尚未触发
-	uint32_t	_pos_refresh_count = 0;		///< 累计触发次数
-	uint32_t	_pos_refresh_skipped = 0;	///< 节流窗口内被跳过次数
+	std::atomic<uint64_t>	_pos_refresh_last_ms{ 0 };
+	std::mutex	_posRefreshMtx;	///< 上次触发时刻(ms), 0=尚未触发
+	std::atomic<uint32_t>	_pos_refresh_count{ 0 };		///< 累计触发次数
+	std::atomic<uint32_t>	_pos_refresh_skipped{ 0 };	///< 节流窗口内被跳过次数
 	// F-core v3.2 E④(2026-09-13): 周期再基线节拍(piggyback onPushOrder, 10min)
 	uint64_t	_pos_refresh_periodic_ms = 0;
 
@@ -346,10 +375,27 @@ private:
 	TradeIdDedup _trade_dedup;
 	uint32_t _trade_dedup_date = 0;
 
-	wt_hashmap<std::string, double> _undone_qty;	//未完成数量
+	wt_hashmap<std::string, double> _undone_qty;	//未完成数量 (与 _undone_by_lid 同步增减, 防止双扣/多扣)
+	// F2: 按 localid 精确未完成台账 (在 _mtx_pos 保护下与 _undone_qty 一起原子增减)
+	// value = {stdCodeKey, remaining_qty}; 剩余清零即删条目 -> 后续迟到伪撤/重复终态/Z1 重推扣减恒为 0
+	wt_hashmap<uint32_t, std::pair<std::string, double>> _undone_by_lid;
+
+	// F2: 拒单 on_entrust(false) 按 localid 恰好一次记忆 (替代旧「合约 undone==0」伪去重)
+	mutable SpinMutex _mtx_reject;
+	std::deque<uint32_t> _reject_notified_fifo;
+	wt_hashset<uint32_t> _reject_notified_ids;
+	std::mutex _rejectQmtx;	//保护拒单发射队列与 _rejectDraining (绝不跨 sink 回调持有)
+	std::deque<std::function<void()>> _rejectHighQ;
+	std::deque<std::function<void()>> _rejectNormalQ;
+	bool _rejectDraining = false;
+
+	mutable std::mutex _sinks_mtx;
+	std::atomic<int> _relState{ 0 };	//0=存活, 1=释放中, 2=释放完成 (并发 release 等待完成屏障)
+	bool _owns_api = false;	//init 自加载为 true, initExt 外部借用为 false
 
 	typedef WTSHashMap<std::string>	TradeStatMap;
 	TradeStatMap*	_stat_map;	//统计数据
+	std::mutex	_stat_map_mtx;	//buy/sell 懒创建互斥保护
 
 	//这两个缓存时间内的容器,主要是为了控制瞬间流量而设置的
 	typedef std::vector<uint64_t> TimeCacheList;

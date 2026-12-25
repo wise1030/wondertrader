@@ -946,10 +946,10 @@ void CtaMocker::on_bar(const char* stdCode, const char* period, uint32_t times, 
 		return;
 
 	thread_local static char realPeriod[8] = { 0 };
-	fmtutil::format_to(realPeriod, "{}{}", period, times);
+	fmtutil::format_to_n(realPeriod, sizeof(realPeriod), "{}{}", period, times);
 
 	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}", stdCode, realPeriod);
+	fmtutil::format_to_n(key, sizeof(key), "{}#{}", stdCode, realPeriod);
 
 	KlineTag& tag = _kline_tags[key];
 	tag._closed = true;
@@ -1771,7 +1771,7 @@ void CtaMocker::do_set_position(const char* stdCode, double qty, double price /*
 WTSKlineSlice* CtaMocker::stra_get_bars(const char* stdCode, const char* period, uint32_t count, bool isMain /* = false */)
 {
 	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}", stdCode, period);
+	fmtutil::format_to_n(key, sizeof(key), "{}#{}", stdCode, period);
 
 	thread_local static char basePeriod[2] = { 0 };
 	basePeriod[0] = period[0];
@@ -1849,7 +1849,7 @@ void CtaMocker::stra_sub_ticks(const char* code)
 void CtaMocker::stra_sub_bar_events(const char* stdCode, const char* period)
 {
 	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}", stdCode, period);
+	fmtutil::format_to_n(key, sizeof(key), "{}#{}", stdCode, period);
 
 	KlineTag& tag = _kline_tags[key];
 	tag._notify = true;

@@ -329,6 +329,7 @@ bool WTSBaseDataMgr::loadSessions(const char* filename)
 			sInfo->addTradingSection(jSec->getUInt32("from"), jSec->getUInt32("to"));
 		}
 
+		(void)sInfo->getSecMinList(); // 复核加固: 发布到 m_mapSessions 前单线程预热分钟缓存, 消除多交易线程首次懒填充 vector 数据竞争
 		m_mapSessions->add(id.c_str(), sInfo);
 	}
 
@@ -789,7 +790,13 @@ uint32_t WTSBaseDataMgr::getNextTDate(const char* pid, uint32_t uDate, int days 
 		time_t ts = mktime(&t);
 		ts += 86400;
 
-		tm* newT = localtime(&ts);
+		struct tm tm_lt_buf;
+#ifdef _WIN32
+		localtime_s(&tm_lt_buf, &ts);
+#else
+		localtime_r(&ts, &tm_lt_buf);
+#endif
+		tm* newT = &tm_lt_buf;
 		curDate = (newT->tm_year + 1900) * 10000 + (newT->tm_mon + 1) * 100 + newT->tm_mday;
 		if (newT->tm_wday != 0 && newT->tm_wday != 6 && !isHoliday(pid, curDate, isTpl))
 		{
@@ -816,7 +823,13 @@ uint32_t WTSBaseDataMgr::getPrevTDate(const char* pid, uint32_t uDate, int days 
 		time_t ts = mktime(&t);
 		ts -= 86400;
 
-		tm* newT = localtime(&ts);
+		struct tm tm_lt_buf;
+#ifdef _WIN32
+		localtime_s(&tm_lt_buf, &ts);
+#else
+		localtime_r(&ts, &tm_lt_buf);
+#endif
+		tm* newT = &tm_lt_buf;
 		curDate = (newT->tm_year + 1900) * 10000 + (newT->tm_mon + 1) * 100 + newT->tm_mday;
 		if (newT->tm_wday != 0 && newT->tm_wday != 6 && !isHoliday(pid, curDate, isTpl))
 		{

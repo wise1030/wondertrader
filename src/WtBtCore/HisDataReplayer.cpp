@@ -7,6 +7,7 @@
  * 
  * \brief 
  */
+#include <cmath>
 #include "HisDataReplayer.h"
 #include "EventNotifier.h"
 #include "WtHelper.h"
@@ -166,6 +167,138 @@ HisDataReplayer::~HisDataReplayer()
 }
 
 
+namespace
+{
+	std::string pcUpper(std::string s)
+	{
+		for (char& c : s) c = (char)::toupper((unsigned char)c);
+		return s;
+	}
+
+	std::vector<std::string> preCloseKeyCandidates(const char* stdCode)
+	{
+		// 复核修正 (P2-8): 生成统一候选键 (原串、CodeHelper 归一 EXCH.CODE、大写交易所、CZCE 4位月/3位月互认别名),
+		// 使 yaml 配 "CZCE.AP2610" 能匹配行情 "CZCE.AP.2610"/"CZCE.AP610", 反向亦然
+		std::vector<std::string> out;
+		if (!stdCode || !*stdCode)
+			return out;
+		auto addKey = [&out](const std::string& k) {
+			if (!k.empty() && std::find(out.begin(), out.end(), k) == out.end())
+				out.push_back(k);
+		};
+		addKey(stdCode);
+		CodeHelper::CodeInfo ci = CodeHelper::extractStdCode(stdCode, nullptr);
+		const std::string ex = ci._exchg;
+		const std::string code = ci._code;
+		auto czce3 = [](const std::string& exchg, const std::string& c) -> std::string {
+			if (pcUpper(exchg) != "CZCE")
+				return std::string();
+			size_t i = c.size();
+			size_t n = 0;
+			while (i > 0 && c[i - 1] >= '0' && c[i - 1] <= '9') { --i; ++n; }
+			if (n != 4 || i == 0)
+				return std::string();
+			if (c[i] != '1' && c[i] != '2')
+				return std::string();
+			return c.substr(0, i + 1) + c.substr(i + 1); // 2610 -> 610
+		};
+		if (!ex.empty() && !code.empty())
+		{
+			const std::string exU = pcUpper(ex);
+			addKey(ex + "." + code);
+			addKey(exU + "." + code);
+			const std::string ca = czce3(ex, code);
+			if (!ca.empty())
+			{
+				addKey(ex + "." + ca);
+				addKey(exU + "." + ca);
+			}
+			if (exU == "CZCE")
+			{
+				const std::string cu = pcUpper(code);
+				addKey(exU + "." + cu);
+				const std::string cau = czce3(exU, cu);
+				if (!cau.empty())
+					addKey(exU + "." + cau);
+			}
+		}
+		return out;
+	}
+}
+
+void HisDataReplayer::fillPreCloseIfNeeded(const char* stdCode, WTSTickData* tick)
+{
+	if (!stdCode || !*stdCode || !tick)
+		return;
+
+	WTSTickStruct& ts = tick->getTickStruct();
+	uint32_t tdate = _cur_tdate;
+	if (tdate == 0)
+		tdate = (ts.trading_date != 0) ? ts.trading_date : ts.action_date;
+
+	// 跟踪紧邻的回放交易日序列 (若测试/重放使 tdate 回退到更早日期则重置序列防把未来日期当上一日)
+	if (tdate != 0 && tdate != _last_active_tdate)
+	{
+		if (_last_active_tdate != 0 && tdate > _last_active_tdate)
+			_prev_active_tdate = _last_active_tdate;
+		else
+			_prev_active_tdate = 0;
+		_last_active_tdate = tdate;
+	}
+
+	const std::string key(stdCode);
+	auto it = _cur_day_last_px.find(key);
+	if (it == _cur_day_last_px.end())
+	{
+		_cur_day_last_px[key] = std::make_pair(tdate, ts.price > 0.0 ? ts.price : 0.0);
+	}
+	else
+	{
+		if (it->second.first != tdate)
+		{
+			// 复核修正 (P1-8 问题B): 只有当该合约上一笔行情所属交易日恰为「紧邻上一个回放交易日」时才认作昨收来源;
+			// 若该合约上一交易日整天缺行情, 其缓存最后价属于更早交易日, 绝不拿前天/更旧价冒充昨收 (宁可留 0 或用外部 cfg 兜底)
+			if (it->second.first != 0 && it->second.first == _prev_active_tdate &&
+				it->second.second > 0.0 && std::isfinite(it->second.second) && it->second.second < 1e12)
+				_prev_day_last_px[key] = it->second.second;
+			else
+				_prev_day_last_px.erase(key);
+			it->second.first = tdate;
+		}
+	}
+
+	// 仅在行情源 pre_close 无效时补填; NaN / <=0 / DBL_MAX 类超大哨兵均视为缺失 (P2-8)
+	if (!(ts.pre_close > 0.0) || !std::isfinite(ts.pre_close) || ts.pre_close > 1e12)
+	{
+		double pc = 0.0;
+		// 复核修正 (P1-8 问题A) 优先级: 1) 紧邻上一回放交易日真实推导昨收; 2) 外部 replayer.preClose 兜底 (主要用于首日或无紧邻前日数据时)
+		// 原「外部无日期静态常数永远优先」会把多日回测每一天的昨收钉死成同一个值, 导致第 2 天起日亏锚失真
+		auto pit = _prev_day_last_px.find(key);
+		if (pit != _prev_day_last_px.end() && pit->second > 0.0 && std::isfinite(pit->second) && pit->second < 1e12)
+			pc = pit->second;
+
+		if (!(pc > 0.0))
+		{
+			const std::vector<std::string> cands = preCloseKeyCandidates(stdCode);
+			for (const auto& ck : cands)
+			{
+				auto cit = _pre_close_cfg_map.find(ck);
+				if (cit != _pre_close_cfg_map.end() && cit->second > 0.0 && std::isfinite(cit->second) && cit->second < 1e12)
+				{
+					pc = cit->second;
+					break;
+				}
+			}
+		}
+		if (pc > 0.0 && std::isfinite(pc) && pc < 1e12)
+			ts.pre_close = pc;
+		// 无可靠来源时保持 0 (绝不拿当日开盘价/最新价伪造, 让风控显式走无锚降级)
+	}
+
+	if (ts.price > 0.0 && std::isfinite(ts.price))
+		_cur_day_last_px[key].second = ts.price;
+}
+
 bool HisDataReplayer::init(WTSVariant* cfg, EventNotifier* notifier /* = NULL */, IBtDataLoader* dataLoader /* = NULL */)
 {
 	_notifier = notifier;
@@ -223,6 +356,30 @@ bool HisDataReplayer::init(WTSVariant* cfg, EventNotifier* notifier /* = NULL */
 	WTSLogger::info("Resampled bars will be aligned by section: {}", _align_by_section ? "yes" : " no");
 
 	_nosim_if_notrade = cfg->getBoolean("dont_simtick_if_notrade");
+
+	// F4: 支持 replayer.preClose 外部昨收映射 (yaml: replayer: preClose: { "INE.ec2607": 1234.5 }), 用于无昨收字段的历史数据源补全日亏基准
+	_pre_close_cfg_map.clear();
+	_cur_day_last_px.clear();
+	_prev_day_last_px.clear();
+	_last_active_tdate = 0;
+	_prev_active_tdate = 0;
+	WTSVariant* cfgPreClose = cfg->get("preClose");
+	if (cfgPreClose && cfgPreClose->isObject())
+	{
+		auto pcKeys = cfgPreClose->memberNames();
+		for (const auto& k : pcKeys)
+		{
+			const double px = cfgPreClose->getDouble(k.c_str());
+			if (px > 0.0 && std::isfinite(px) && px < 1e12)
+			{
+				// 同时写入全部候选别名键 (两段/三段/CZCE 3-4位月/大写交易所), 保证行情侧任一规范写法均能命中
+				for (const auto& ak : preCloseKeyCandidates(k.c_str()))
+					_pre_close_cfg_map[ak] = px;
+			}
+		}
+		if (!_pre_close_cfg_map.empty())
+			WTSLogger::warn("Loaded {} external preClose keys from replayer.preClose (fallback when source pre_close and prev-day close missing)", _pre_close_cfg_map.size());
+	}
 	WTSLogger::info("nosim_if_notrade is {}", _nosim_if_notrade);
 
 	//基础数据文件
@@ -511,6 +668,12 @@ void HisDataReplayer::reset()
 	_opened_tdate = 0;
 	_closed_tdate = 0;
 	_tick_simulated = true;
+
+	// 复核修正 (P1-8): reset 同步清空 pre_close 推导缓存与交易日跟踪, 防同一 replayer 二次回放串用上一轮昨收
+	_cur_day_last_px.clear();
+	_prev_day_last_px.clear();
+	_last_active_tdate = 0;
+	_prev_active_tdate = 0;
 }
 
 void HisDataReplayer::dump_btstate(const char* stdCode, WTSKlinePeriod period, uint32_t times, uint64_t stime, uint64_t etime, double progress, int64_t elapse)
@@ -840,10 +1003,10 @@ void HisDataReplayer::run_by_bars(bool bNeedDump /* = false */)
 					_cur_secs = 0;
 
 					WTSLogger::debug("Tradingday {} begins", nextTDate);
+					_cur_tdate = nextTDate; // 复核修正: 回调内 get_trading_date() 应读到新交易日而非上一日
 					_listener->handle_session_begin(nextTDate);
 					check_cache_days();
 					_opened_tdate = nextTDate;
-					_cur_tdate = nextTDate;
 				}
 			}			
 
@@ -1278,6 +1441,7 @@ void HisDataReplayer::simTicks(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 
 							update_price(barsList->_code.c_str(), curTS.price);
 							WTSTickData* curTick = WTSTickData::create(curTS);
+							fillPreCloseIfNeeded(barsList->_code.c_str(), curTick);
 							_listener->handle_tick(barsList->_code.c_str(), curTick, pxType);
 							curTick->release();
 						}
@@ -1342,6 +1506,7 @@ void HisDataReplayer::simTicks(uint32_t uDate, uint32_t uTime, uint32_t endTDate
 							curTS.volume = nextBar.vol;
 							update_price(barsList->_code.c_str(), curTS.price);
 							WTSTickData* curTick = WTSTickData::create(curTS);
+							fillPreCloseIfNeeded(realCode.c_str(), curTick);
 							_listener->handle_tick(realCode.c_str(), curTick, pxType);
 							curTick->release();
 						}
@@ -1420,6 +1585,7 @@ void HisDataReplayer::simTickWithUnsubBars(uint64_t stime, uint64_t nowTime, uin
 
 
 						WTSTickData* curTick = WTSTickData::create(curTS);
+						fillPreCloseIfNeeded(barsList->_code.c_str(), curTick);
 						_listener->handle_tick(barsList->_code.c_str(), curTick, pxType);
 						curTick->release();
 						break;
@@ -1487,6 +1653,7 @@ void HisDataReplayer::simTickWithUnsubBars(uint64_t stime, uint64_t nowTime, uin
 							curTS.low = min(curTS.price, curTS.low);
 
 						WTSTickData* curTick = WTSTickData::create(curTS);
+						fillPreCloseIfNeeded(realCode.c_str(), curTick);
 						_listener->handle_tick(realCode.c_str(), curTick, pxType);
 						curTick->release();
 
@@ -1854,6 +2021,7 @@ uint64_t HisDataReplayer::replayHftDatasByDay(uint32_t curTDate)
 				update_price(stdCode, nextTick.price);
 				WTSTickData* newTick = WTSTickData::create(nextTick);
 				newTick->setCode(stdCode);
+				fillPreCloseIfNeeded(stdCode, newTick);
 				_listener->handle_tick(stdCode, newTick, 0);
 				newTick->release();
 				
@@ -1968,6 +2136,7 @@ bool HisDataReplayer::replayHftDatas(uint64_t stime, uint64_t etime)
 				update_price(stdCode, nextItem.price);
 				WTSTickData* newData = WTSTickData::create(nextItem);
 				newData->setCode(stdCode);
+				fillPreCloseIfNeeded(stdCode, newData);
 				_listener->handle_tick(stdCode, newData, 0);
 				newData->release();
 
@@ -2114,7 +2283,7 @@ void HisDataReplayer::onMinuteEnd(uint32_t uDate, uint32_t uTime, uint32_t endTD
 WTSKlineSlice* HisDataReplayer::get_kline_slice(const char* stdCode, const char* period, uint32_t count, uint32_t times /* = 1 */, bool isMain /* = false */)
 {
 	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}#{}#{}", stdCode, period, times);
+	fmtutil::format_to_n(key, sizeof(key), "{}#{}#{}", stdCode, period, times);
 
 	if (isMain)
 	{
@@ -4139,8 +4308,8 @@ bool HisDataReplayer::cacheIntegratedFutBarsFromBin(void* codeInfo, const std::s
 
 const HisDataReplayer::AdjFactorList& HisDataReplayer::getAdjFactors(const char* code, const char* exchg, const char* pid /* = "" */)
 {
-	static char key[20] = { 0 };
-	fmtutil::format_to(key, "{}.{}.{}", exchg, pid, code);
+	thread_local static char key[64] = { 0 }; // 复核修正: 与 WtDataReader 对称, 扩 64B 防截断失配, 用 thread_local 消跨线程共享竞争, format_to_n 限长
+	fmtutil::format_to_n(key, sizeof(key), "{}.{}.{}", exchg, pid, code);
 
 	auto it = _adj_factors.find(key);
 	if (it == _adj_factors.end())

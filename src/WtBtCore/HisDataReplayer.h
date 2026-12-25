@@ -155,6 +155,8 @@ public:
 	virtual bool isAutoTrans() { return true; }
 };
 
+class UftMockerTestAccess;
+
 class HisDataReplayer
 {
 
@@ -571,8 +573,17 @@ private:
 
 	const AdjFactorList& getAdjFactors(const char* code, const char* exchg, const char* pid);
 
-	EventNotifier*	_notifier;
+	// F4 + 复核修正: pre_close 补全优先级 = 源真实 pre_close > 紧邻上一回放交易日该合约最后有效成交价 > 外部 replayer.preClose 兜底 (绝不拿当日开盘价伪造)
+	std::map<std::string, double> _pre_close_cfg_map;
+	std::map<std::string, std::pair<uint32_t, double>> _cur_day_last_px;
+	std::map<std::string, double> _prev_day_last_px;
+	uint32_t _last_active_tdate = 0;	//最近一个有行情回放的交易日
+	uint32_t _prev_active_tdate = 0;	//上一个紧邻的回放交易日 (用于校验合约是否隔日缺数据, 防拿前天旧价冒充昨收)
+	void fillPreCloseIfNeeded(const char* stdCode, WTSTickData* tick);
 
+	EventNotifier*	_notifier;
 	HisDataMgr		_his_dt_mgr;
+
+	friend class ::UftMockerTestAccess;
 };
 

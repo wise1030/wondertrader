@@ -346,6 +346,7 @@ target_include_directories(WtOptionCore SYSTEM PUBLIC
 # libWtOptionCore.so 的 nm -D -u 中无任何 Wt/wtp 符号, 故不链接 WtCore。
 target_link_libraries(WtOptionCore PUBLIC
     WTSTools
+    WTSUtils	#复核修正: WtOptionCore 代码调用 WTSCfgLoader (定义于 WTSUtils), 原只链 WTSTools 漏声明传递链接依赖 (ASan 下 libasan 保留该 .so 时暴露 undefined reference, Release 仅靠 --as-needed 丢弃未引用 .so 掩盖)
     Share
     boost_filesystem
     boost_system

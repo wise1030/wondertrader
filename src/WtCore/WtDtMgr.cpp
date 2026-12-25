@@ -400,7 +400,7 @@ WTSKlineSlice* WtDtMgr::get_kline_slice(const char* stdCode, WTSKlinePeriod peri
 		return NULL;
 
 	thread_local static char key[64] = { 0 };
-	fmtutil::format_to(key, "{}-{}", stdCode, (uint32_t)period);
+	fmtutil::format_to_n(key, sizeof(key), "{}-{}", stdCode, (uint32_t)period);
 
 	// 如果不强制缓存，并且重采样倍数为1，则直接读取slice返回
 	if (times == 1 && !_force_cache)
@@ -416,7 +416,7 @@ WTSKlineSlice* WtDtMgr::get_kline_slice(const char* stdCode, WTSKlinePeriod peri
 	if (_bars_cache == NULL)
 		_bars_cache = DataCacheMap::create();
 
-	fmtutil::format_to(key, "{}-{}-{}", stdCode, (uint32_t)period, times);
+	fmtutil::format_to_n(key, sizeof(key), "{}-{}-{}", stdCode, (uint32_t)period, times);
 
 	WTSKlineData* kData = (WTSKlineData*)_bars_cache->get(key);
 	//如果缓存里的K线条数大于请求的条数, 则直接返回

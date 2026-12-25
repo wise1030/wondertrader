@@ -41,7 +41,7 @@ private:
 
 private:
 	StdThreadPtr	_thrd_match;
-	bool			_terminated;
+	std::atomic<bool>	_terminated;
 
 	StdUniqueMutex		_mutex_api;
 
@@ -49,7 +49,8 @@ private:
 	std::atomic<uint32_t>	_auto_order_id;
 	std::atomic<uint32_t>	_auto_entrust_id;
 
-	ITraderSpi* _listener;
+	std::atomic<ITraderSpi*> _listener;
+	std::atomic<uint64_t> _generation;	//连接代际号: disconnect/connect 递增, 旧代际 post 任务执行时直接丢弃防重连复活
 	IBaseDataMgr*		_bd_mgr;
 
 	StdThreadPtr		_thrd_worker;
@@ -104,6 +105,8 @@ private:
 	boost::asio::io_service			_io_service;
 
 	boost::asio::ip::udp::socket*	_b_socket;
+	StdUniqueMutex		_socketMtx;	//保护 _b_socket close/delete/new/async_receive_from 与重连互斥
+	StdUniqueMutex		_lifeMtx;	//串行化 connect/disconnect 生命周期
 
 	boost::array<char, 1024> _b_buffer;
 

@@ -17,7 +17,29 @@
 #endif
 #include <string>
 #include <string.h>
-#include<chrono>
+#include <chrono>
+
+namespace wt_time_safe
+{
+	inline struct tm* local_time(const time_t* t, struct tm* out)
+	{
+#ifdef _WIN32
+		if (localtime_s(out, t) != 0) { memset(out, 0, sizeof(*out)); return out; }
+		return out;
+#else
+		return localtime_r(t, out);
+#endif
+	}
+	inline struct tm* gm_time(const time_t* t, struct tm* out)
+	{
+#ifdef _WIN32
+		if (gmtime_s(out, t) != 0) { memset(out, 0, sizeof(*out)); return out; }
+		return out;
+#else
+		return gmtime_r(t, out);
+#endif
+	}
+}
 #include <thread>
 #include <cmath>
 
@@ -95,7 +117,8 @@ public:
 		uint64_t ltime = getLocalTimeNow();
 		time_t now = ltime / 1000;
 		uint32_t millitm = ltime % 1000;
-		tm * tNow = localtime(&now);
+		struct tm tmBuf;
+		tm* tNow = wt_time_safe::local_time(&now, &tmBuf);
 
 		char str[64] = {0};
 		if(bIncludeMilliSec)
@@ -110,7 +133,8 @@ public:
 		uint64_t ltime = getLocalTimeNow();
 		time_t now = ltime / 1000;
 
-		tm * tNow = localtime(&now);
+		struct tm tmBuf;
+		tm* tNow = wt_time_safe::local_time(&now, &tmBuf);
 
 		uint64_t date = (tNow->tm_year + 1900) * 10000 + (tNow->tm_mon + 1) * 100 + tNow->tm_mday;
 
@@ -129,7 +153,8 @@ public:
 		time_t now = ltime / 1000;
 		uint32_t millitm = ltime % 1000;
 
-		tm * tNow = localtime(&now);
+		struct tm tmBuf;
+		tm* tNow = wt_time_safe::local_time(&now, &tmBuf);
 
 		date = (tNow->tm_year+1900)*10000 + (tNow->tm_mon+1)*100 + tNow->tm_mday;
 		
@@ -142,7 +167,8 @@ public:
 	{
 		uint64_t ltime = getLocalTimeNow();
 		time_t now = ltime / 1000;
-		tm * tNow = localtime(&now);
+		struct tm tmBuf;
+		tm* tNow = wt_time_safe::local_time(&now, &tmBuf);
 		uint32_t date = (tNow->tm_year+1900)*10000 + (tNow->tm_mon+1)*100 + tNow->tm_mday;
 
 		return date;
@@ -165,7 +191,8 @@ public:
 			ts = mktime(&t);
 		}
 
-		tm * tNow = localtime(&ts);
+		struct tm tmBuf;
+		tm* tNow = wt_time_safe::local_time(&ts, &tmBuf);
 	
 		return tNow->tm_wday;
 	}
@@ -174,7 +201,8 @@ public:
 	{
 		uint64_t ltime = getLocalTimeNow();
 		time_t now = ltime / 1000;
-		tm * tNow = localtime(&now);
+		struct tm tmBuf;
+		tm* tNow = wt_time_safe::local_time(&now, &tmBuf);
 		uint32_t time = tNow->tm_hour*10000 + tNow->tm_min*100 + tNow->tm_sec;
 
 		return time;
@@ -182,29 +210,25 @@ public:
 
 	static inline int32_t getTZOffset()
 	{
-		static int32_t offset = 99;
-		if(offset == 99)
-		{
+		// F1: 函数局部 static const 初始化由 C++11 保证线程安全(消除原 offset=99 哨兵竞态);
+		// 全部使用独立栈 tm 缓冲的 localtime_r/gmtime_r (原 glibc localtime/gmtime 共享同一静态 tm 互相覆盖且跨线程竞争)
+		static const int32_t offset = []() -> int32_t {
 			time_t now = time(NULL);
-			tm tm_ltm = *localtime(&now);
-			tm tm_gtm = *gmtime(&now);
+			struct tm tm_ltm, tm_gtm, tm_ltm2;
+			wt_time_safe::local_time(&now, &tm_ltm);
+			wt_time_safe::gm_time(&now, &tm_gtm);
 
 			time_t _gt = mktime(&tm_gtm);
-			tm _gtm2 = *localtime(&_gt);
+			wt_time_safe::local_time(&_gt, &tm_ltm2);
 
-			offset = (uint32_t)(((now - _gt) + (_gtm2.tm_isdst ? 3600 : 0)) / 60);
-			offset /= 60;
-		}
-
+			int32_t off = (int32_t)(((now - _gt) + (tm_ltm2.tm_isdst ? 3600 : 0)) / 60);
+			off /= 60;
+			(void)tm_ltm;
+			return off;
+		}();
 		return offset;
 	}
 
-	/*
-	 *	生成带毫秒的timestamp
-	 *	@lDate			日期，yyyymmdd
-	 *	@lTimeWithMs	带毫秒的时间，HHMMSSsss
-	 *	@isToUTC		是否转成UTC时间
-	 */
 	static inline int64_t makeTime(long lDate, long lTimeWithMs, bool isToUTC = false)
 	{
 		tm t;	
@@ -259,7 +283,8 @@ public:
 		time_t ts = mktime(&t);
 		ts += days*86400;
 
-		tm* newT = localtime(&ts);
+		struct tm tmBuf;
+		tm* newT = wt_time_safe::local_time(&ts, &tmBuf);
 		return (newT->tm_year+1900)*10000 + (newT->tm_mon+1)*100 + newT->tm_mday;
 	}
 
@@ -325,7 +350,8 @@ public:
 		t.tm_mday = uDate/1 % 100;
 
 		time_t tt = mktime(&t);
-		tm* tmt = localtime(&tt);
+		struct tm tmBuf;
+		tm* tmt = wt_time_safe::local_time(&tt, &tmBuf);
 		if(tmt == NULL)
 			return true;
 	
