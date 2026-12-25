@@ -175,6 +175,39 @@
     return items;
   }
 
+  // 日亏昨收锚状态三态辅助（纯展示层）：preclose 只能随行情 tick->preclose() 下发。
+  // 合约自进程启动从未收到 tick（md_age_ms < 0）时 preclose 未填属正常「等待首拍」过渡/休市态，而非缺失故障；
+  // 一旦该合约已收到 tick（md_age_ms >= 0）close_basis_ok 仍为 false，才视为需要关注的首拍后锚缺失。
+  function basisAwaitingFirstTick(c) {
+    if (!c || c.close_basis_ok) return false;
+    const age = c.md_age_ms;
+    if (typeof age === "number" && isFinite(age)) return age < 0;
+    return !(Number(c.last_price) > 0);
+  }
+
+  function closeBasisAlertHtml(label, snap, e) {
+    if (e.close_basis_valid) return "";
+    const cs = (snap && snap.contracts) || [];
+    const missing = [];
+    for (const c of cs) {
+      if (!c.close_basis_ok && !basisAwaitingFirstTick(c)) missing.push(c.code || "?");
+    }
+    // 休市/盘前未收首拍：所有未就绪合约均未收到 tick → 正常等待态，不弹全局告警黄条
+    if (missing.length === 0 && cs.length > 0) return "";
+    const scope = missing.length ? ("缺失合约: " + missing.slice(0, 6).join(", ") + (missing.length > 6 ? " 等" + missing.length + "个" : ""))
+                                 : "部分合约或持仓锚未就绪";
+    return '<div class="alert-bar amber">⚠ ' + esc(label) + " 行情后昨收锚仍不可用（" + esc(scope) +
+      "）—— 数值日亏(DAILY_LOSS)强平已按规则自动抑制（不触发日亏停报，避免失真镜像亏损误停）；持仓硬顶/敞口等其他风控正常生效，日亏展示暂用镜像口径。</div>";
+  }
+
+  function closeBasisBadgeHtml(snap, e) {
+    if (e.close_basis_valid) return '<span style="color:var(--green)">锚正常</span>';
+    const cs = (snap && snap.contracts) || [];
+    const anyRealMissing = cs.some(function (c) { return !c.close_basis_ok && !basisAwaitingFirstTick(c); });
+    if (!anyRealMissing && cs.length > 0) return '<span style="color:var(--muted)">待首拍锚</span>';
+    return '<span style="color:var(--amber)">昨收缺失</span>';
+  }
+
   function renderAlerts(st) {
     const out = [];
     const allMerged = collectWatchdogMerged(st, true);
@@ -218,10 +251,8 @@
           " " + esc(name) + " 处于 " + esc(e.halt_category_str) + " 停机（日亏 " + fmtFixed(p.daily_pnl, 0) +
           "，口径 " + (p.daily_pnl_basis === "close" ? "昨收锚" : "镜像") + "）—— 详见事件流与风控状态。</div>");
       }
-      if (!e.close_basis_valid) {
-        out.push('<div class="alert-bar amber">⚠ ' + esc(name) +
-          " 日亏昨收锚缺失/持仓恢复未就绪（close_basis_valid=false）—— 当前日亏用镜像口径仅供展示，日亏/回撤强平已按规则降级 REVERSIBLE 保护。</div>");
-      }
+      const basisAlert = closeBasisAlertHtml(name, s.snapshot || {}, e);
+      if (basisAlert) out.push(basisAlert);
     });
     $("global-alerts").innerHTML = out.join("");
   }
@@ -264,7 +295,7 @@
               : esc(e.closeout_str)) + '</span></div>' +
           '<div class="meta-item"><span class="k">积压等级 backlog</span><span class="v">' + esc(e.backlog_level) + '</span></div>' +
           '<div class="meta-item"><span class="k">锚/成本基标志</span><span class="v">' +
-            (e.close_basis_valid ? '<span style="color:var(--green)">锚正常</span>' : '<span style="color:var(--amber)">锚缺失</span>') + " / " +
+            closeBasisBadgeHtml(snap, e) + " / " +
             (e.cost_basis_stale ? '<span style="color:var(--amber)">stale</span>' : "正常") + '</span></div>' +
           '<div class="meta-item"><span class="k">快照年龄</span><span class="v">' +
             (age === null ? "-" : Math.round(age) + " ms") + '</span></div>' +
@@ -315,10 +346,12 @@
           const col = age < 1500 ? "var(--green)" : (age < 5000 ? "var(--amber)" : "var(--red)");
           ageHtml = '<span style="color:' + col + '">' + (age < 10000 ? age + "ms" : (age / 1000).toFixed(1) + "s") + "</span>";
         }
-        const precloseHtml = c.preclose > 0 ? fmtNum(c.preclose) : '<span style="color:var(--amber)">0(缺失)</span>';
+        const awaitingBasis = basisAwaitingFirstTick(c);
+        const precloseHtml = c.preclose > 0 ? fmtNum(c.preclose)
+          : (awaitingBasis ? '<span style="color:var(--muted)">待首拍</span>' : '<span style="color:var(--amber)">0(缺失)</span>');
         const posDiff = Math.abs(Number(c.position) - Number(c.shadow_net)) > 1e-6;
         const marks = [];
-        if (!c.close_basis_ok) marks.push('<span class="mark mark-warn">preclose缺</span>');
+        if (!c.close_basis_ok) marks.push(awaitingBasis ? '<span class="mark">待首拍昨收</span>' : '<span class="mark mark-warn">preclose缺</span>');
         if (c.shadow_stale) marks.push('<span class="mark mark-warn">shadow_stale</span>');
         if (!c.is_active) marks.push('<span class="mark">非活跃</span>');
         if (c.position !== 0 || c.shadow_net !== 0) {

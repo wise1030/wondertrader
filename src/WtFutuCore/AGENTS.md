@@ -8112,3 +8112,20 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 #### 补充实现细节（错误衰减回放时钟显式开关）
 
 既有单测 `test_fix_runtime_lifecycle.cpp:ErrorLatch1050...` 手工搭夹具（不经 `FutuModuleAssembler`）并直接把 `_last_order_error_steady_ms` 写成 `steadyNowMs()` 域值测试衰减。为不改该既有测试且保持其断言强度：新增 `UftFutuMmStrategy` 私有 `bool _error_decay_replay_clock = false;`（装配层 `if (s._is_backtest)` 内置 true），`maybeDecayErrorQuotingState` 与 `FutuRuntimeOps.cpp` 拒单写入侧均按 `_error_decay_replay_clock` 选择回放 `_exchange_time_ms` / 默认 `steadyNowMs`。生产回测走装配层恒为 true（纯回放域）；手工非装配夹具保持原默认行为，既有测试零修改通过。
+
+
+---
+
+## 计划（2026-12-25 23:20，用户反馈休市/未开盘无行情时 UI 误亮「日亏昨收锚缺失」黄条）：仅改 UI 展示层状态分级
+
+### 根因与边界
+- `FutuPortfolio::hasInvalidCloseBasis()` 在持仓已同步且 `pos_bod` 已重锚（`_pos_sync_done=true`、`close_basis_anchor_valid=true`）后，只要 `cs.preclose<=0` 就返回 true；而 `preclose` 唯一来源是行情 `tick->preclose()`（经 `onTick`/`handleMarketDataUpdate` 填入）。盘前无行情、收盘后重启无 tick 时 `preclose` 必为 0，属正常「等待首拍昨收」状态，并非故障。
+- 前端 `ui/futu-ui/web/app.js` 只看 `engine.close_basis_valid` 单一布尔值即弹 `⚠ ... 日亏昨收锚缺失/持仓恢复未就绪 ... 日亏/回撤强平已按规则降级 REVERSIBLE 保护` 黄条，既把「未收首拍昨收」误说成「持仓恢复未就绪」，「回撤强平降级」文案也与代码不符（实际 `FutuRiskMonitor.cpp:330-338` 在 `close_basis_invalid` 时抑制数值 `DAILY_LOSS` 强平停报，`determineActionWithCategory:511` 仅对 `DAILY_LOSS` 降级 `REVERSIBLE`，其它敞口/持仓硬顶等风控不受影响）。
+- 快照已有精确字段区分：`contracts[].close_basis_ok`（`anchor_valid && preclose>0`）与 `contracts[].md_age_ms`（该合约自进程启动从未收到 tick 时为 `-1`，来过后为 ≥0，`FutuUiBridge.cpp:631`）。
+
+### 修改方案（仅展示层，不改 C++、不改 `hasInvalidCloseBasis()` 风控语义、不重启 Runner）
+1. `app.js` 新增纯函数 `basisAwaitingFirstTick(c)`：当 `!c.close_basis_ok` 且该合约从未收到 tick（`md_age_ms < 0`，无该字段时回退 `last_price<=0`）时返回 true。
+2. `renderAlerts`：仅当存在**已收到 tick 但仍缺 `preclose`/锚的合约**（或非预期的组合锚失效）时才显示 `⚠` 黄条，并列明具体缺失合约码；文案修正为真实风控口径（「数值日亏(DAILY_LOSS)强平已按规则抑制；持仓/敞口等其他风控正常生效；日亏展示暂用镜像口径」）。全部未就绪合约均处于「从未收到 tick」等待首拍态时不弹全局 ⚠ 黄条。
+3. `renderCards`「锚/成本基标志」徽章改三态：绿 `锚正常` / 灰 `待首拍锚`（等待首拍正常态） / 琥珀 `昨收缺失`（有行情后仍缺）。
+4. `renderContracts`：`preclose` 列在等待首拍态显示中性 `待首拍`（不再黄字 `0(缺失)`），健康标记显示中性 `待首拍昨收`（不再黄标 `preclose缺`）；有 tick 后仍缺时保留黄色告警样式。
+5. 线上 `monitor/futu-ui/web/app.js` 当前比仓库旧（无 `refVersion` CAS、无看门狗合并函数），**不整文件覆盖线上**：仅对线上 `app.js` 上述相同代码块打完全相同的 3 处补丁（先 diff 确认目标块在两边逐字节一致），备份后原子 `mv` 替换静态文件（中间件每次请求 `FileResponse` 带 `no-cache` 读盘，无需重启中间件与 Runner）。部署后用 Node `vm` 沙盒对仓库版与线上版 `app.js` 的真实 `renderAlerts/renderCards/renderContracts` 函数分别跑「无 tick 等待态 / 部分合约有 tick 仍缺 preclose / 全部正常」3 组断言，并在远端通过 HTTP 拉取 `/app.js` 校验 sha 已生效。
