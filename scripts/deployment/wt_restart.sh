@@ -663,10 +663,12 @@ handle_login_failure() {
     return 0
 }
 
+# 全局状态目录变量 (不用 local: main 返回后 EXIT trap 在 set -u 下仍须能读取并清理, 避免 unbound variable 与临时目录残留)
+STATE_DIR=""
+
 main() {
-    local state_dir
-    state_dir=$(mktemp -d "${TMPDIR:-/tmp}/wt_restart_state.XXXXXX") || return 1
-    trap 'rm -rf "$state_dir"' EXIT
+    STATE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/wt_restart_state.XXXXXX") || return 1
+    trap 'if [ -n "${STATE_DIR:-}" ]; then rm -rf "$STATE_DIR"; fi' EXIT
 
     echo "$(date): === 重启 WtUftRunner ==="
 
@@ -680,7 +682,7 @@ main() {
     mkdir -p "${WT_CTP_FLOW_DIR:-/dev/shm/ctp_flow}" 2>/dev/null || true
 
     # 启动前记录现有 Runner_*.log 字节大小
-    snapshot_log_sizes "$state_dir/before_sizes"
+    snapshot_log_sizes "$STATE_DIR/before_sizes"
 
     nohup bash start.sh > "$START_LOG" 2>&1 &
     ln -sf "$START_LOG" "$START_LOG_LINK" 2>/dev/null || true
@@ -707,7 +709,7 @@ main() {
         fi
 
         local log_chunk login_ok login_fail
-        log_chunk=$(collect_new_runner_logs "$state_dir/before_sizes")
+        log_chunk=$(collect_new_runner_logs "$STATE_DIR/before_sizes")
         login_ok=$(printf '%s\n' "$log_chunk" | grep -aci "login succeed" || true)
         login_fail=$(printf '%s\n' "$log_chunk" | grep -aciE "$LOGIN_FAIL_RE" || true)
         login_ok="${login_ok//[[:space:]]/}"

@@ -1168,11 +1168,15 @@ exit 0
         env, state_dir, _, _ = self._make_e2e_env(dist, "success")
         env["MOCK_LOGIN_DELAY"] = "1.2"  # slower than first check -> proves polling catches success after delay
         (Path(env["WT_FAIL_COUNT_FILE"])).write_text("2\n")
+        env["TMPDIR"] = str(state_dir / "tmpdir")
+        Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
         with AlertHTTPServer() as srv:
             env["WT_ALERT_URL"] = srv.url
             cp = self.run_cmd(["bash", DEP_DIR / "wt_restart.sh"], env=env, cwd=dist)
         self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
         self.assertIn("登录成功", cp.stdout)
+        self.assertNotIn("unbound variable", cp.stderr)
+        self.assertEqual(list(Path(env["TMPDIR"]).glob("wt_restart_state.*")), [])
         self.assertEqual(Path(env["WT_FAIL_COUNT_FILE"]).read_text().strip(), "0")
         posts = [b for _, b in srv.received]
         self.assertFalse(any("WD-TD-LOGIN-FAIL" in b.get("message", "") for b in posts))
@@ -1192,6 +1196,7 @@ exit 0
                 env["MOCK_START_MODE"] = "fail_init" if expected_count == 1 else "fail_final"
                 cp = self.run_cmd(["bash", DEP_DIR / "wt_restart.sh"], env=env, cwd=dist)
                 self.assertNotEqual(cp.returncode, 0, f"expected non-zero exit on login failure:\n{cp.stdout}")
+                self.assertNotIn("unbound variable", cp.stderr)
                 self.assertEqual(Path(env["WT_FAIL_COUNT_FILE"]).read_text().strip(), str(expected_count))
                 self.assertIn("40 8 * * 1-5 /home/ubuntu/projects/wondertrader/dist/monitor/wt_restart.sh", cron_file.read_text())
 
