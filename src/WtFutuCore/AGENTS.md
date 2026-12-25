@@ -8129,3 +8129,9 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 3. `renderCards`「锚/成本基标志」徽章改三态：绿 `锚正常` / 灰 `待首拍锚`（等待首拍正常态） / 琥珀 `昨收缺失`（有行情后仍缺）。
 4. `renderContracts`：`preclose` 列在等待首拍态显示中性 `待首拍`（不再黄字 `0(缺失)`），健康标记显示中性 `待首拍昨收`（不再黄标 `preclose缺`）；有 tick 后仍缺时保留黄色告警样式。
 5. 线上 `monitor/futu-ui/web/app.js` 当前比仓库旧（无 `refVersion` CAS、无看门狗合并函数），**不整文件覆盖线上**：仅对线上 `app.js` 上述相同代码块打完全相同的 3 处补丁（先 diff 确认目标块在两边逐字节一致），备份后原子 `mv` 替换静态文件（中间件每次请求 `FileResponse` 带 `no-cache` 读盘，无需重启中间件与 Runner）。部署后用 Node `vm` 沙盒对仓库版与线上版 `app.js` 的真实 `renderAlerts/renderCards/renderContracts` 函数分别跑「无 tick 等待态 / 部分合约有 tick 仍缺 preclose / 全部正常」3 组断言，并在远端通过 HTTP 拉取 `/app.js` 校验 sha 已生效。
+
+
+### 补充修正（依据真实线上 `/api/state` 快照实测）：`basisAwaitingFirstTick` 判据改为 `last_price > 0` 有有效价格
+
+实测线上快照发现：启动早期在 `_channel_ready` 之前就触发过一次 `on_tick` 回调，将 `_ui_last_tick_wall_ms[i]` 写成了启动时刻，随后因未 ready 早退，导致 `_tick_count=0`、`last_price=0`、`preclose=0`，但 `md_age_ms` 却为 `~3.68e6`（非 `-1`）。故原 `md_age_ms < 0` 判据在真实数据上不成立。
+修正：`basisAwaitingFirstTick(c)` 改为 `!c.close_basis_ok && !(Number(c.last_price) > 0)`（尚无有效价格 = 未拿到有效行情首拍；一旦有真实成交价 `last_price>0` 仍缺 `preclose` 或 `pos_bod` 锚才告警）。单测补充「`md_age_ms` 非负但 `last_price=0`」的真实线上形态用例，并用真实线上 `/api/state` 快照实测渲染顶部告警为空。

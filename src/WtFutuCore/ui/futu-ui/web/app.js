@@ -176,12 +176,10 @@
   }
 
   // 日亏昨收锚状态三态辅助（纯展示层）：preclose 只能随行情 tick->preclose() 下发。
-  // 合约自进程启动从未收到 tick（md_age_ms < 0）时 preclose 未填属正常「等待首拍」过渡/休市态，而非缺失故障；
-  // 一旦该合约已收到 tick（md_age_ms >= 0）close_basis_ok 仍为 false，才视为需要关注的首拍后锚缺失。
+  // 注意：启动早期 pre-ready 的 tick 回调可能已写 last_tick_wall_ms(md_age_ms>=0) 但因未 ready 未入账，此时 tick_count=0、last_price=0，
+  // 因此用「是否已有有效价格 last_price>0」判有效行情是否到达（比 md_age_ms 可靠）；尚无有效价格即正常等待首拍态，不弹告警。
   function basisAwaitingFirstTick(c) {
     if (!c || c.close_basis_ok) return false;
-    const age = c.md_age_ms;
-    if (typeof age === "number" && isFinite(age)) return age < 0;
     return !(Number(c.last_price) > 0);
   }
 
