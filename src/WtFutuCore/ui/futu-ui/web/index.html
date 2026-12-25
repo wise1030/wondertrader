@@ -31,42 +31,39 @@
 
   <!-- ==================== 实时监控视图（保持原只读监控面板） ==================== -->
   <main id="view-monitor" class="container">
-    <section id="strategy-cards" class="cards-grid"></section>
+      <div id="strategy-cards" class="ops-grid"></div>
 
-    <section class="panel">
-      <div class="panel-head">
-        <h2>合约盘口 · 持仓账本 · 生效报价参数</h2>
-        <div class="filters" id="strategy-filter"></div>
-      </div>
-      <div class="table-wrap">
-        <table id="contracts-table" class="data-table">
-          <thead>
-            <tr>
-              <th>策略</th>
-              <th>合约</th>
-              <th class="num">最新</th>
-              <th class="num">买一</th>
-              <th class="num">卖一</th>
-              <th class="num">盘口宽(t)</th>
-              <th class="num">昨收 preclose</th>
-              <th class="num">行情年龄</th>
-              <th class="num">账本仓</th>
-              <th class="num">影子仓</th>
-              <th class="num">pos_bod 锚</th>
-              <th class="num">日盈亏(合约)</th>
-              <th>生效 baseSpread</th>
-              <th>生效 baseQty</th>
-              <th>健康标记</th>
-            </tr>
-          </thead>
-          <tbody id="contracts-body">
-            <tr><td colspan="15" class="empty">等待上游快照...</td></tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+      <section class="panel">
+        <div class="panel-head">
+          <div><h2>合约盘口 · 持仓锚账 · 生效报价参数</h2><span class="hint">健康状态前置第 2 列；最新价/买卖一合并展示；报价参数下方徽标为参数来源</span></div>
+          <div class="filters" id="strategy-filter"></div>
+        </div>
+        <div class="table-wrap contracts-wrap">
+          <table id="contracts-table" class="data-table contracts-table">
+            <thead>
+              <tr>
+                <th>策略</th>
+                <th>健康状态</th>
+                <th>合约</th>
+                <th>最新价 / 买卖盘口</th>
+                <th class="num">昨收 preclose</th>
+                <th>行情年龄</th>
+                <th class="num">持仓 / 影子</th>
+                <th class="num">pos_bod / 上限</th>
+                <th class="num">日盈亏</th>
+                <th class="num">baseSpread</th>
+                <th class="num">baseQty</th>
+              </tr>
+            </thead>
+            <tbody id="contracts-body">
+              <tr><td colspan="11" class="empty">等待上游快照...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
-    <section class="panel">
+      <div class="duo-panels">
+        <section class="panel">
       <div class="panel-head">
         <h2>实时事件流 <span id="evt-health" class="hint"></span></h2>
         <div class="filters">
@@ -102,8 +99,7 @@
         </table>
       </div>
     </section>
-
-    <section class="panel" id="wd-alerts-panel">
+        <section class="panel" id="wd-alerts-panel">
       <div class="panel-head">
         <h2>巡检 / 风控 / 看门狗告警 <span id="wd-count" class="hint"></span></h2>
         <div class="filters" style="display:flex;align-items:center;gap:12px">
@@ -121,9 +117,10 @@
         </table>
       </div>
     </section>
-  </main>
+      </div>
+    </main>
 
-  <!-- ==================== 热参工作台视图 ==================== -->
+    <!-- ==================== 热参工作台视图 ==================== -->
   <main id="view-hotparam" class="container" style="display:none">
     <section class="panel">
       <div class="panel-head hp-head-wrap">

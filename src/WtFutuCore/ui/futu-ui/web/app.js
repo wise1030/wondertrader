@@ -255,60 +255,203 @@
     $("global-alerts").innerHTML = out.join("");
   }
 
+  function fmtComma(v) {
+    const n = Number(v);
+    if (!isFinite(n)) return "-";
+    const neg = n < 0 ? "-" : "";
+    const s = Math.abs(n).toFixed(0);
+    return neg + s.replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+  }
+
+  function fmtCompactMoney(v) {
+    const n = Number(v);
+    if (!isFinite(n)) return "-";
+    const abs = Math.abs(n);
+    if (abs >= 1e8) return (n / 1e8).toFixed(2) + "亿";
+    if (abs >= 1e4) return (n / 1e4).toFixed(1) + "万";
+    return fmtFixed(n, 0);
+  }
+
+  // 业务化运行状态（纯展示层）：把内部相位枚举翻译为值班可读状态，避免休市时把内部 QUOTING/CLOSEOUT 误读为正在挂单/平仓
+  function opsRunStatus(snap) {
+    const e = (snap && snap.engine) || {};
+    if (snap.closeout_failed_final || e.closeout_failed_final) {
+      return { cls: "pill-red", text: "平仓终态失败", sub: "CLOSEOUT_FAILED_FINAL · 立即人工核查处置" };
+    }
+    if (e.halted) {
+      const irre = e.halt_category_str === "IRREVERSIBLE";
+      return { cls: irre ? "pill-red" : "pill-amber", text: irre ? "风控停机（不可逆）" : "风控停机（可逆）", sub: "halt=" + (e.halt_category_str || "-") + " · qphase=" + (e.qphase_str || "-") };
+    }
+    if (e.phase_str === "CLOSEOUT") {
+      if (e.closeout_sub === 5 || e.closeout_str === "COMPLETED") {
+        return { cls: "pill-blue", text: "平仓已完成", sub: "夜盘/收盘平仓已完成 · 下一有效交易时段自动恢复" };
+      }
+      return { cls: "pill-blue", text: "收盘平仓中", sub: "closeout 子态 " + (e.closeout_str || "-") + " · 完成后暂停做市报价" };
+    }
+    if (e.qphase_str === "NORMAL" && e.phase_str === "QUOTING") {
+      return { cls: "pill-green", text: "报价状态正常", sub: "内部报价相位正常 · 实际挂单取决于交易时段与行情" };
+    }
+    const m = { TOXICITY: "毒性暂停", MARKET: "波动暂停", ERROR: "下单错误退避", RISK_HALTED: "风控暂停" };
+    return { cls: "pill-amber", text: m[e.qphase_str] || (e.qphase_str || "未知状态"), sub: "qphase=" + (e.qphase_str || "-") + " · phase=" + (e.phase_str || "-") };
+  }
+
+  function feedChipHtml(snap) {
+    const cs = (snap && snap.contracts) || [];
+    let minAge = null, withPrice = 0;
+    for (const c of cs) {
+      if (Number(c.last_price) > 0) {
+        withPrice++;
+        const a = Number(c.md_age_ms);
+        if (isFinite(a) && a >= 0 && (minAge === null || a < minAge)) minAge = a;
+      }
+    }
+    let cls = "chip muted", text = "行情流: 无有效价(休市/待拍)";
+    if (withPrice > 0) {
+      if (minAge === null) { cls = "chip info"; text = "行情流: 有价格"; }
+      else if (minAge < 1500) { cls = "chip ok"; text = "行情流: 活跃 " + Math.round(minAge) + "ms"; }
+      else if (minAge < 5000) { cls = "chip warn"; text = "行情流: 偏慢 " + (minAge / 1000).toFixed(1) + "s"; }
+      else { cls = "chip warn"; text = "行情流: 陈旧 " + (minAge / 1000).toFixed(1) + "s"; }
+    }
+    return '<span class="' + cls + '">' + esc(text) + '</span>';
+  }
+
   function renderCards(st) {
     const cards = (st.strategies || []).map(function (s) {
       if (!s.snapshot) {
-        return '<div class="scard"><div class="scard-top"><div class="scard-title">' + esc(s.label) +
+        return '<div class="ops-card"><div class="ops-top"><div class="ops-title">' + esc(s.label) +
           '</div><span class="phase-pill pill-gray">' + esc(s.status) + '</span></div><div class="empty">尚无快照</div></div>';
       }
       const snap = s.snapshot;
       const e = snap.engine || {};
       const p = snap.portfolio || {};
+      const cs = snap.contracts || [];
       const age = s.snapshotAgeMs;
+      const stInfo = opsRunStatus(snap);
+
+      let hasAwaitBasis = false;
+      for (const c of cs) { if (basisAwaitingFirstTick(c)) { hasAwaitBasis = true; break; } }
       const basisBadge = p.daily_pnl_basis === "close"
         ? '<span class="basis-badge basis-close">昨收锚</span>'
-        : '<span class="basis-badge basis-mirror">镜像口径</span>';
+        : (e.close_basis_valid
+          ? '<span class="basis-badge basis-mirror">镜像口径</span>'
+          : (hasAwaitBasis ? '<span class="badge-wait">镜像 · 待首拍</span>' : '<span class="basis-badge basis-mirror">镜像 · 缺锚</span>'));
       const lossUtilPct = Math.min(100, Math.max(0, (p.loss_util || 0) * 100));
       const deltaUtilPct = Math.min(100, Math.max(0, (p.delta_util || 0) * 100));
       const lossBarCls = lossUtilPct >= 80 ? "crit" : (lossUtilPct >= 50 ? "warn" : "");
+      const deltaBarCls = deltaUtilPct >= 90 ? "crit" : (deltaUtilPct >= 70 ? "warn" : "");
 
-      return '<div class="scard">' +
-        '<div class="scard-top">' +
-          '<div class="scard-title">' + esc(s.label) + ' <span class="sid">' + esc(snap.sid) + " · T" + esc(snap.tdate) + '</span></div>' +
-          '<span class="phase-pill ' + phasePillCls(snap) + '">' + esc(phaseText(snap)) + '</span>' +
+      // 组合软限 vs 合约硬顶关系（把 HOTPARAM-CHECK 关键提示直接放到值班眼前）
+      let minMaxPos = null;
+      for (const c of cs) {
+        const mp = Number(c.max_position);
+        if (isFinite(mp) && mp > 0 && (minMaxPos === null || mp < minMaxPos)) minMaxPos = mp;
+      }
+      let deltaSub = "";
+      if (minMaxPos !== null && Number(p.max_delta_soft) > minMaxPos) {
+        deltaSub = '<div class="kpi-sub" style="color:#fbbf24" title="组合软上限高于合约持仓硬顶：触及硬顶时风控会先停报">软限 ' + fmtFixed(p.max_delta_soft, 0) +
+          ' &gt; 单合约硬顶 ' + fmtFixed(minMaxPos, 0) + '（达硬顶先停报）</div>';
+      } else if (minMaxPos !== null) {
+        deltaSub = '<div class="kpi-sub">合约硬顶 maxPosition = ' + fmtFixed(minMaxPos, 0) + '</div>';
+      } else {
+        deltaSub = '<div class="kpi-sub">软限利用率 ' + deltaUtilPct.toFixed(1) + '%</div>';
+      }
+
+      let nonZeroPos = 0;
+      for (const c of cs) { if (Math.abs(Number(c.position) || 0) > 0.001) nonZeroPos++; }
+
+      // 日亏锚胶囊（与顶部告警同一套 basisAwaitingFirstTick 判据）
+      let basisChip = "";
+      if (e.close_basis_valid) {
+        basisChip = '<span class="chip ok" title="preclose 与 pos_bod 锚均有效">日亏锚: 正常</span>';
+      } else {
+        let realMiss = 0;
+        for (const c of cs) { if (!c.close_basis_ok && !basisAwaitingFirstTick(c)) realMiss++; }
+        basisChip = realMiss > 0
+          ? '<span class="chip warn" title="有行情后仍缺 preclose 或 pos_bod 锚">日亏锚: 缺失(' + realMiss + ')</span>'
+          : '<span class="chip muted" title="尚未收到有效价格行情，preclose 随首拍下发">日亏锚: 待首拍</span>';
+      }
+
+      const coStr = e.closeout_str || "-";
+      let coChipCls = "chip muted";
+      if (snap.closeout_failed_final || e.closeout_failed_final || coStr === "FAILED" || coStr === "FAILED_FINAL") coChipCls = "chip err";
+      else if (coStr === "COMPLETED") coChipCls = "chip info";
+      else if (coStr !== "IDLE") coChipCls = "chip info";
+
+      const ps = s.param_state || null;
+      let hpChip = '<span class="chip muted">热参状态未接入</span>';
+      let riskLockChip = '<span class="chip muted" title="allowRiskHotUpdate=false：max_delta 等敞口参数禁止热调">敞口热参锁: 关</span>';
+      if (ps) {
+        if (typeof ps.version === "number") {
+          const okPers = (ps.persisted !== false) && (Number(ps.persisted_version) === Number(ps.version));
+          hpChip = '<span class="chip ' + (okPers ? "ok" : "warn") + '" title="内存版本 v' + esc(ps.version) + ' / 落盘版本 ' + esc(ps.persisted_version) + '">热参 v' + esc(ps.version) + (okPers ? " · 已落盘" : " · 待落盘") + '</span>';
+        }
+        riskLockChip = ps.allow_risk
+          ? '<span class="chip warn" title="allowRiskHotUpdate=true：允许热调 max_delta 等敞口敏感参数">敞口热参锁: 开</span>'
+          : '<span class="chip muted" title="allowRiskHotUpdate=false：max_delta / contract_max_delta 禁止运行期热调">敞口热参锁: 关</span>';
+      }
+
+      const feedChip = feedChipHtml(snap);
+      const dropped = (snap.ui_health && snap.ui_health.evt_dropped) || 0;
+
+      return '<div class="scard ops-card">' +
+        '<div class="ops-top">' +
+          '<div class="ops-title">' + esc(s.label) + ' <span class="sid">' + esc(snap.sid) + ' · T' + esc(snap.tdate) + '</span></div>' +
+          '<div class="ops-head-right">' +
+            '<span class="phase-pill ' + stInfo.cls + '">' + esc(stInfo.text) + '</span>' +
+            '<div class="ops-sub-note">' + esc(stInfo.sub) + '</div>' +
+          '</div>' +
         '</div>' +
-        '<div class="kpi-row">' +
-          '<div class="kpi"><div class="lbl">日亏基准 PnL（与风控同源）</div><div class="val ' + pnlCls(p.daily_pnl) + '">' +
-            fmtFixed(p.daily_pnl, 0) + basisBadge + '</div></div>' +
-          '<div class="kpi"><div class="lbl">日亏限 max_loss</div><div class="val">' + fmtFixed(p.max_loss, 0) +
-            '<div class="bar-wrap"><div class="bar-fill ' + lossBarCls + '" style="width:' + lossUtilPct + '%"></div></div></div></div>' +
-          '<div class="kpi"><div class="lbl">总 Delta / 软限</div><div class="val">' + fmtFixed(p.total_delta, 1) + " / " + fmtFixed(p.max_delta_soft, 0) +
-            '<div class="bar-wrap"><div class="bar-fill" style="width:' + deltaUtilPct + '%"></div></div></div></div>' +
+        '<div class="kpi-trio">' +
+          '<div class="kpi-box loss">' +
+            '<div class="lbl">日亏基准 PnL ' + basisBadge + '</div>' +
+            '<div class="kpi-num ' + pnlCls(p.daily_pnl) + '">' + fmtFixed(p.daily_pnl, 0) + '</div>' +
+            '<div class="bar-wrap"><div class="bar-fill ' + lossBarCls + '" style="width:' + lossUtilPct + '%"></div></div>' +
+            '<div class="kpi-sub">限额 ' + fmtComma(p.max_loss) + ' · 占用 ' + lossUtilPct.toFixed(1) + '%</div>' +
+          '</div>' +
+          '<div class="kpi-box delta">' +
+            '<div class="lbl">组合 Delta / 软限 max_delta</div>' +
+            '<div class="kpi-num">' + fmtFixed(p.total_delta, 1) + ' <span class="kpi-unit">/ ' + fmtFixed(p.max_delta_soft, 0) + '</span></div>' +
+            '<div class="bar-wrap"><div class="bar-fill ' + deltaBarCls + '" style="width:' + deltaUtilPct + '%"></div></div>' +
+            deltaSub +
+          '</div>' +
+          '<div class="kpi-box accent">' +
+            '<div class="lbl">名义总敞口 / 持仓合约</div>' +
+            '<div class="kpi-num">' + fmtCompactMoney(p.gross_exposure) + '</div>' +
+            '<div class="kpi-sub">持仓 ' + nonZeroPos + '/' + cs.length + ' 个 · 净Δ ' + fmtFixed(p.net_delta, 1) + '</div>' +
+            '<div class="kpi-sub">浮盈 ' + fmtFixed(p.unrealized_pnl, 0) + '</div>' +
+          '</div>' +
         '</div>' +
-        '<div class="meta-grid">' +
-          '<div class="meta-item"><span class="k">qphase / phase</span><span class="v">' + esc(e.qphase_str) + " / " + esc(e.phase_str) + '</span></div>' +
-          '<div class="meta-item"><span class="k">closeout 子态</span><span class="v">' +
-            ((snap.closeout_failed_final || e.closeout_failed_final)
-              ? '<span style="color:var(--red);font-weight:700">' + esc(e.closeout_str || "FAILED") + " / CLOSEOUT_FAILED_FINAL</span>"
-              : esc(e.closeout_str)) + '</span></div>' +
-          '<div class="meta-item"><span class="k">积压等级 backlog</span><span class="v">' + esc(e.backlog_level) + '</span></div>' +
-          '<div class="meta-item"><span class="k">锚/成本基标志</span><span class="v">' +
-            closeBasisBadgeHtml(snap, e) + " / " +
-            (e.cost_basis_stale ? '<span style="color:var(--amber)">stale</span>' : "正常") + '</span></div>' +
-          '<div class="meta-item"><span class="k">快照年龄</span><span class="v">' +
-            (age === null ? "-" : Math.round(age) + " ms") + '</span></div>' +
-          '<div class="meta-item"><span class="k">锚定合约 anchor</span><span class="v">' + esc(e.anchor_code || "-") + '</span></div>' +
-          '<div class="meta-item"><span class="k">累计 tick / 浮盈镜像</span><span class="v">' + esc(e.tick_count) + " / " + fmtFixed(p.unrealized_pnl, 0) + '</span></div>' +
-          '<div class="meta-item"><span class="k">UI 事件丢弃计数</span><span class="v">' + esc((snap.ui_health && snap.ui_health.evt_dropped) || 0) + '</span></div>' +
+        '<div class="status-chips">' +
+          feedChip +
+          basisChip +
+          '<span class="' + coChipCls + '">closeout: ' + esc(coStr) + '</span>' +
+          hpChip +
+          riskLockChip +
         '</div>' +
+        '<details class="diag-details"><summary>诊断详情（引擎枚举 · 延迟 · 事件健康）</summary>' +
+          '<div class="diag-body">' +
+            '<span><span class="dk">phase/qphase</span>' + esc(e.phase_str) + ' / ' + esc(e.qphase_str) + '</span>' +
+            '<span><span class="dk">backlog</span>L' + esc(e.backlog_level) + '</span>' +
+            '<span><span class="dk">tick</span>' + esc(e.tick_count) + '</span>' +
+            '<span><span class="dk">快照年龄</span>' + (age === null || age === undefined ? "-" : Math.round(age) + "ms") + '</span>' +
+            '<span><span class="dk">锚定合约</span>' + esc(e.anchor_code || "-") + '</span>' +
+            '<span><span class="dk">事件丢弃</span>' + esc(dropped) + '</span>' +
+          '</div>' +
+        '</details>' +
       '</div>';
-    });
-    const inactiveHtml = (st.inactiveStrategies || []).map(function (x) {
-      return '<div class="scard scard-inactive"><div class="scard-top"><div class="scard-title">' + esc(x.label) +
-        ' <span class="sid">' + esc(x.sid) + '</span></div><span class="phase-pill pill-gray">' + esc(x.reason || "未启用") + '</span></div>' +
-        '<div class="hint" style="font-size:12px;padding:10px 0">该策略在 config.yaml 中存在，但当前未运行或未接入桥（仅作配置态展示，不参与实时告警与热参写入）。</div></div>';
-    });
-    $("strategy-cards").innerHTML = cards.join("") + inactiveHtml.join("");
+    }).join("");
+
+    const inact = (st.inactiveStrategies || []);
+    const inactHtml = inact.length
+      ? '<div class="inactive-strip" style="grid-column: 1 / -1">' +
+        '<span>未启用策略（config 中存在但 active=false，不参与监控告警）：</span>' +
+        inact.map(function (x) {
+          return '<span class="pill"><span style="color:#94a3b8;font-weight:600">' + esc(x.label) + '</span>&nbsp;<span style="color:var(--muted);font-family:var(--mono)">' + esc(x.sid) + '</span></span>';
+        }).join("") +
+      '</div>'
+      : "";
+
+    $("strategy-cards").innerHTML = cards + inactHtml;
   }
 
   function renderStrategyFilter(st) {
@@ -338,11 +481,15 @@
       s.snapshot.contracts.forEach(function (c) {
         const ts = Number(c.tick_size) || 1;
         const widthT = (c.bid1 > 0 && c.ask1 > 0) ? ((c.ask1 - c.bid1) / ts).toFixed(1) : "-";
-        const age = c.md_age_ms;
-        let ageHtml = '<span style="color:var(--muted)">无tick</span>';
-        if (typeof age === "number" && age >= 0) {
+        const age = Number(c.md_age_ms);
+        const hasPrice = Number(c.last_price) > 0;
+        const lastHtml = hasPrice ? fmtNum(c.last_price) : '<span style="color:var(--muted)">—</span>';
+        const bookSub = '<div class="c-sub">B ' + (Number(c.bid1) > 0 ? fmtNum(c.bid1) : "—") +
+          ' · A ' + (Number(c.ask1) > 0 ? fmtNum(c.ask1) : "—") + (widthT !== "-" ? ' · ' + widthT + 't' : '') + '</div>';
+        let ageHtml = '<span style="color:var(--muted)">休市/待拍</span>';
+        if (hasPrice && isFinite(age) && age >= 0) {
           const col = age < 1500 ? "var(--green)" : (age < 5000 ? "var(--amber)" : "var(--red)");
-          ageHtml = '<span style="color:' + col + '">' + (age < 10000 ? age + "ms" : (age / 1000).toFixed(1) + "s") + "</span>";
+          ageHtml = '<span style="color:' + col + '">' + (age < 10000 ? Math.round(age) + "ms" : (age / 1000).toFixed(1) + "s") + '</span>';
         }
         const awaitingBasis = basisAwaitingFirstTick(c);
         const precloseHtml = c.preclose > 0 ? fmtNum(c.preclose)
@@ -352,31 +499,25 @@
         if (!c.close_basis_ok) marks.push(awaitingBasis ? '<span class="mark">待首拍昨收</span>' : '<span class="mark mark-warn">preclose缺</span>');
         if (c.shadow_stale) marks.push('<span class="mark mark-warn">shadow_stale</span>');
         if (!c.is_active) marks.push('<span class="mark">非活跃</span>');
-        if (c.position !== 0 || c.shadow_net !== 0) {
-          if (posDiff) marks.push('<span class="mark mark-warn">双账差</span>');
-        }
+        if (posDiff) marks.push('<span class="mark mark-warn">双账差</span>');
         if (marks.length === 0) marks.push('<span class="mark mark-ok">正常</span>');
 
         rows.push("<tr>" +
-          "<td>" + esc(s.label) + "</td>" +
-          "<td style='color:var(--accent)'>" + esc(c.code) + "</td>" +
-          "<td class='num'>" + fmtNum(c.last_price) + "</td>" +
-          "<td class='num'>" + fmtNum(c.bid1) + "</td>" +
-          "<td class='num'>" + fmtNum(c.ask1) + "</td>" +
-          "<td class='num'>" + widthT + "</td>" +
-          "<td class='num'>" + precloseHtml + "</td>" +
-          "<td class='num'>" + ageHtml + "</td>" +
-          "<td class='num'>" + fmtFixed(c.position, 0) + "</td>" +
-          "<td class='num' style='" + (posDiff ? "color:var(--amber)" : "") + "'>" + fmtFixed(c.shadow_net, 0) + "</td>" +
-          "<td class='num'>" + fmtFixed(c.pos_bod, 0) + "</td>" +
-          "<td class='num " + pnlCls(c.daily_pnl) + "'>" + fmtFixed(c.daily_pnl, 0) + "</td>" +
-          "<td class='num'>" + fmtNum(c.base_spread) + srcBadge(c.base_spread_src) + "</td>" +
-          "<td class='num'>" + fmtNum(c.base_qty) + srcBadge(c.base_qty_src) + "</td>" +
+          "<td style='font-weight:600'>" + esc(s.label) + "</td>" +
           "<td>" + marks.join("") + "</td>" +
+          "<td class='c-code'>" + esc(c.code) + "</td>" +
+          "<td><div class='book-main'>" + lastHtml + "</div>" + bookSub + "</td>" +
+          "<td class='num'>" + precloseHtml + "</td>" +
+          "<td>" + ageHtml + "</td>" +
+          "<td class='num'><div style='font-weight:600'>" + fmtFixed(c.position, 0) + "</div><div class='c-sub'>影子 " + fmtFixed(c.shadow_net, 0) + "</div></td>" +
+          "<td class='num'>" + fmtFixed(c.pos_bod, 0) + "<span class='c-sub' style='margin-left:4px'>/ 上限" + fmtFixed(c.max_position, 0) + "</span></td>" +
+          "<td class='num " + pnlCls(c.daily_pnl) + "'>" + fmtFixed(c.daily_pnl, 0) + "</td>" +
+          "<td class='num'>" + fmtNum(c.base_spread) + "<div class='src-line'>" + srcBadge(c.base_spread_src) + "</div></td>" +
+          "<td class='num'>" + fmtNum(c.base_qty) + "<div class='src-line'>" + srcBadge(c.base_qty_src) + "</div></td>" +
         "</tr>");
       });
     });
-    $("contracts-body").innerHTML = rows.length ? rows.join("") : '<tr><td colspan="15" class="empty">无匹配合约快照</td></tr>';
+    $("contracts-body").innerHTML = rows.length ? rows.join("") : '<tr><td colspan="11" class="empty">无匹配合约快照</td></tr>';
   }
 
   function renderWatchdogAlerts(st) {

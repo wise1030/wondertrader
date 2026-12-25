@@ -8135,3 +8135,23 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 
 实测线上快照发现：启动早期在 `_channel_ready` 之前就触发过一次 `on_tick` 回调，将 `_ui_last_tick_wall_ms[i]` 写成了启动时刻，随后因未 ready 早退，导致 `_tick_count=0`、`last_price=0`、`preclose=0`，但 `md_age_ms` 却为 `~3.68e6`（非 `-1`）。故原 `md_age_ms < 0` 判据在真实数据上不成立。
 修正：`basisAwaitingFirstTick(c)` 改为 `!c.close_basis_ok && !(Number(c.last_price) > 0)`（尚无有效价格 = 未拿到有效行情首拍；一旦有真实成交价 `last_price>0` 仍缺 `preclose` 或 `pos_bod` 锚才告警）。单测补充「`md_age_ms` 非负但 `last_price=0`」的真实线上形态用例，并用真实线上 `/api/state` 快照实测渲染顶部告警为空。
+
+
+---
+
+## 计划（2026-12-26 00:20，用户要求对 FutuConsole 布局与组件做结合策略实际的优化设计）：监控布局重构 + 视觉升级（热参写逻辑零改动）
+
+### 结合策略实际的痛点与对应设计
+1. **状态误读**（休市时 EC 显示「正常报价」像正在挂单、MA 显示「收盘平仓」像还在平仓）：
+   - 卡头新增业务化运行状态徽章 `opsRunStatus`（平仓终态失败=红 `平仓终态失败`；风控停机=红/琥珀 `风控停机(可逆/不可逆)`；`phase=CLOSEOUT && closeout=COMPLETED`=蓝 `平仓已完成` 副标「待下一有效交易时段自动恢复」；平仓中=蓝 `收盘平仓中`；`qphase=NORMAL && phase=QUOTING`=绿 `报价状态正常` 副标「实际挂单取决于交易时段与行情」；其余 qphase 映射为业务中文）。另设独立「行情流」状态胶囊（无有效价=灰「休市/无有效价」；有价格按 `md_age_ms` 分活跃/偏慢/陈旧）。
+2. **信息平铺、15 列宽表健康标记在第 15 列最右端被滚动遮挡**：
+   - 策略卡重排为：卡头（品种+sid+运行状态徽章）→ 三核心 KPI（日亏 PnL 与口径徽标/限额条；组合 Delta 与软限进度条并内嵌 `软限 > 合约 maxPosition 硬顶` 关系小提示；名义总敞口紧凑显示 + 持仓合约数/净 Delta）→ 五枚状态胶囊（行情流、日亏锚三态、closeout 子态、热参版本与落盘一致性 `version/persisted_version`、敞口热参锁 `allow_risk`）→ `<details>` 折叠诊断详情（backlog/tick_count/快照年龄/事件健康/sid 全名）。未启用策略 `inactiveStrategies` 收成一行不占大卡。
+   - 合约表从 15 列精简为 11 列并把健康标记提到第 2 列：`策略 | 健康状态 | 合约 | 最新/买卖盘口(含宽度) | 昨收 preclose | 行情年龄 | 持仓/影子 | pos_bod/上限 | 日盈亏 | baseSpread(值+来源徽标换行) | baseQty(值+来源徽标换行)`。无有效价最新价显示 `—` 而非误导性 `0`。
+3. **事件流与看门狗告警上下排列过长**：改为 `.duo-panels` 双栏并排（<1250px 自动单列），各自内部滚动；看门狗表头列数与 `<thead>` 严格保留各端原样（线上 2 列无 `wd-show-option`、仓库 3 列带 `wd-show-option`）。
+4. **视觉与可读性**：保留原暗色系，升级卡片圆角边框层级；数字列统一 `font-variant-numeric: tabular-nums` 防刷新跳动；KPI 大数字千分位格式化；表格斑马纹与行 hover；顶栏标签页改分段控件样式（兼容 `setView` 覆写 `className="fbtn..."`）；热参工作台只通过 CSS 增强分组行/输入框聚焦/已修改行视觉，HTML `<main id="view-hotparam">` 内部结构与所有 `hp-*` ID、`<option>`、`input` 属性、事件绑定与 API 参数（含线上旧版无 `refVersion`、仓库版带 `refVersion` 差异）**100% 保持各自原样**。
+
+### 双基线实施与安全边界
+- 线上版严格基于当前线上 `index.html`/`styles.css`/`app.js`（与线上 `main.py` 配套）改 `view-monitor` 内 `strategy-cards`/合约表 + `app.js` 的 `renderCards`/`renderContracts`（新增纯展示辅助函数 `opsRunStatus` 等），不触碰 `renderEvents`/`renderWatchdogAlerts`/`renderHp*`/`renderAlerts`/`applyState`/`setView`。
+- 仓库版同步应用相同展示函数与 CSS 到仓库 `index.html`/`styles.css`/`app.js`（保留仓库看门狗 3 列与 `wd-show-option`/`risk_alert`）。
+- 验证：① Python `html.parser` 断言 `app.js` 所有 `$("...")` ID 在各自 `index.html` 中存在且无重复 ID；② Node `vm` 中 `getElementById` 严格只返回 HTML 中真实存在的 ID（缺失即报错）跑真实 `/api/state` 快照与多种模拟行情态下的 `renderAll`、页签切换 `setView` 与热参渲染无异常、合约表每行 11 列、业务状态文案正确；③ 本地 Chromium headless 在 1600px 与 1366px 宽度对监控页与热参页截图并人工读图检查布局美观度。
+- 上线：仅原子替换远端 `web/` 下三个静态文件（先备份三件套到带时间戳备份目录），不重启 UI 中间件与 `WtUftRunner`，通过 8080 带 cookie HTTP 拉取校验三个文件 sha256 与本地一致。提供一键回滚备份路径。
