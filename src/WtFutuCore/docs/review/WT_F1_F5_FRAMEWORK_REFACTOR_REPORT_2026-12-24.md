@@ -984,3 +984,14 @@
 - `TraderCTP`/`TraderCTPOpt` 仿真柜台「在途查询未回包时停机 <3s」联网专项演练（R-03 建议）；线上 CTA `WtRunner`/`WtRunnerOption` 与未启用的 `libParserCTP.so`/`libTraderCTP.so` 仍未替换为本次构建版本（各自自洽运行；若升级须按各自完整依赖整包同批替换，严禁新旧 `.so` 混跑）。
 - §9.5 其余保留披露项（`WTSPoolObject` TLS 池生命周期契约、`allocate` OOM 判空小修、`SignalHook` `sigaltstack`/手写帧扫描与部分 Runner `ExitHandler` 含日志、`initLogger` 畸形 `logcfg.yaml` fail-safe 校验、LSan 缓存驻留治理、`quote` 双腿 localid、`onRspOrders` T0–T1 窗口、`removeSink` 热拔保护、`initExt` 边界、`HftMocker` 多线程/多次 RNG、`UftMocker`/`ParserEsunny` 细项等）。
 - 线上 `portfolio_max_delta(30) > contract maxPosition(24)` 静态数值关系确认（二-4，未动配置数值）；远端 `remote_cutover_f1f5.sh` 包装脚本 `ls | head` SIGPIPE 打印小尾巴与首轮 staging 目录清理（仅运维目录整理，不影响生产）；远端回滚备份 `$D/bak_f1f5_20261225_154503/` 与 `$D/bak_bt_clock_20261225_230600/` 均保留，回滚须 5 件套整套进行（并配套对应 `config.yaml` 备份）。
+
+
+### 10.6 补充记录（2026-12-25 23:30）：`stra_get_undone` 口径评估结论与 UI 首拍前日亏锚黄条误报修正
+
+1. **`stra_get_undone` 口径裁定与评估（用户拍板，代码数值未改）**：
+   - 实盘 UFT（`UftStraContext::stra_get_undone` → `TraderAdapter::getUndoneQty`）返回**通道账户级在该合约的未完成挂单总手数**，买卖均按绝对值（正手数）累加、非负（`Σ|leftQty|`）；用户确认该实盘口径正确，回测 `UftMocker` 为单策略沙盒视角（带「买正卖负」符号求和），实盘为账户级视角，注意区分即可。
+   - 评估结论：账户级绝对值加总本身正确合理（避免账户双向活单正负相抵出现「挂 20 手净额却为 0」的假象）；但接口头文件 `Includes/IUftStraCtx.h` 旧注释「买入为正，卖出为负」字面描述的是单策略方向净额口径，与实盘账户级非负总量在数值上不一致，后续应仅补注释澄清两种宿主口径（属 `Includes` 框架头文件，本次未擅改，待用户确认后执行）。当前 `WtUftCore` 风控与 `WtFutuCore` 业务均无 `stra_get_undone` 返回值消费点（Futu 已在 `ArbExecutionBridge.cpp:119` 改用 localid 台账），线上无在用误伤点。
+2. **UI 休市/盘前未收首拍误亮「日亏昨收锚缺失/持仓恢复未就绪」黄条（已修复并上线，纯前端展示层）**：
+   - 根因：`preclose` 只能随行情 `tick->preclose()` 下发；持仓同步与 `pos_bod` 重锚早已完成时，休市或盘前无 tick 阶段 `preclose` 仍为 0 → `hasInvalidCloseBasis()` 为 true（风控抑制本身正确），而 `app.js` 对 `close_basis_valid=false` 一刀切弹黄条且文案误称「持仓恢复未就绪」「回撤强平降级」。
+   - 修复（仅改展示层，C++ 风控判定与 `hasInvalidCloseBasis()` 零改动）：在 `app.js` 增加三态判定（`contracts[].md_age_ms < 0` 即该合约自启动从未收到 tick → 正常「待首拍」态）：等待首拍态顶部不弹 ⚠ 黄条，卡片/合约表显示中性「待首拍锚 / 待首拍」；一旦该合约已收到 tick 仍缺 `preclose`/锚，才弹 ⚠ 黄条并精确点名缺失合约码，文案修正为真实风控行为（数值日亏 `DAILY_LOSS` 强平按规则抑制；持仓硬顶/敞口等其他风控正常生效）。
+   - 验证与上线：Node `vm` 沙盒驱动真实 `renderAlerts/renderCards/renderContracts` 跑 5 组场景（无 tick 等待、部分合约有 tick 仍缺且点名精确不含未到拍兄弟合约、全正常、有 tick 锚未就绪、无 `md_age_ms` 字段回退），仓库版与线上补丁版两份 `app.js` 全过；UI Python 测试 **16/16** 通过。因线上 `app.js` 比仓库旧（无 `refVersion` CAS 等），线上仅在原线上文件上打相同 4 块补丁（diff 确认恰好 4 个目标 hunk、零无关改动），备份 `web/app.js.bak_basis_20261225_232735` 后原子替换；经 `http://127.0.0.1:8080/app.js` 带 cookie 实测 HTTP 200、`Cache-Control: no-cache`、sha256 `0c59ab78a4bb7d1ac9f898c93f158e163141c8c61659a1a02324893a2eb9b7f3` 与新文件一致。**Runner 与 UI 中间件进程 PID 均未变、零重启**，浏览器刷新即生效。
