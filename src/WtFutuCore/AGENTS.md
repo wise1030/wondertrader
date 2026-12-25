@@ -8155,3 +8155,10 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 - 仓库版同步应用相同展示函数与 CSS 到仓库 `index.html`/`styles.css`/`app.js`（保留仓库看门狗 3 列与 `wd-show-option`/`risk_alert`）。
 - 验证：① Python `html.parser` 断言 `app.js` 所有 `$("...")` ID 在各自 `index.html` 中存在且无重复 ID；② Node `vm` 中 `getElementById` 严格只返回 HTML 中真实存在的 ID（缺失即报错）跑真实 `/api/state` 快照与多种模拟行情态下的 `renderAll`、页签切换 `setView` 与热参渲染无异常、合约表每行 11 列、业务状态文案正确；③ 本地 Chromium headless 在 1600px 与 1366px 宽度对监控页与热参页截图并人工读图检查布局美观度。
 - 上线：仅原子替换远端 `web/` 下三个静态文件（先备份三件套到带时间戳备份目录），不重启 UI 中间件与 `WtUftRunner`，通过 8080 带 cookie HTTP 拉取校验三个文件 sha256 与本地一致。提供一键回滚备份路径。
+
+
+---
+
+## 计划（2026-12-26，用户明确授权）：仅补全 Includes/IUftStraCtx.h 的 stra_get_undone 双视角口径注释
+
+用户授权「Includes/IUftStraCtx.h 里 stra_get_undone 可以按建议补全注释」。仅替换 `stra_get_undone` 上方 `/* ... */` 注释块（声明该实盘账户级非负绝对值加总口径与 `UftMocker` 单策略买正卖负口径、调用约束勿跨环境依赖正负号），函数声明行与注释外所有字节逐字节不变（脚本断言注释外前缀/后缀逐字节相等），零 ABI 变化、不重新部署二进制；随附本 AGENTS.md 纯追加说明，提交 `docs(api)` 推送。
