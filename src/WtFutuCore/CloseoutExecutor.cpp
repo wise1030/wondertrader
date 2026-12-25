@@ -25,11 +25,27 @@ CloseoutExecutor::CloseoutExecutor() = default;
 uint64_t CloseoutExecutor::monotonicNowMs() const
 {
     std::function<uint64_t()> fn;
+    std::function<uint64_t()> rfn;
     {
         std::lock_guard<std::mutex> lk(_clock_mtx);
         fn = _clock_fn;
+        rfn = _replay_clock_fn;
     }
-    return fn ? fn() : steadyNowMs();
+    if (fn)
+        return fn(); // 单测显式注入恒最高优先
+    if (rfn) {
+        // 报告遗留一-4: 回测装配回放时钟 — 内部 drain/settle/timeout/backoff 均经 monotonicNowMs 读取, 域内自洽;
+        // 下限钳制 >=1ms 避免与 _settle_quiet_since/_prev_round_ts/_drain_force_deadline 的 0 哨兵混淆
+        const uint64_t v = rfn();
+        return v > 0 ? v : 1;
+    }
+    return steadyNowMs();
+}
+
+void CloseoutExecutor::setReplayClockSource(std::function<uint64_t()> clock_fn)
+{
+    std::lock_guard<std::mutex> lk(_clock_mtx);
+    _replay_clock_fn = std::move(clock_fn);
 }
 
 void CloseoutExecutor::setMonotonicClockForTest(std::function<uint64_t()> clock_fn)

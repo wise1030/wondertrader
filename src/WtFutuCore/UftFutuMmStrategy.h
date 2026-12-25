@@ -382,6 +382,10 @@ private:
     /// 更新行情数据（markToMarket + correlation + hedge_ratio）
     void handleMarketDataUpdate(const char* stdCode, WTSTickData* tick, double mid);
 
+    /// 行情积压阶梯更新 (从 on_tick 抽取以便受控单测): 实盘按真实墙钟-replay offset 最小滤波;
+    /// 回测为同步回放无队列积压, 恒保持 backlog=0 (不读真实时钟触发降级)。
+    void updateBacklogGauge();
+
     /// LeadLag 跨合约数据推送
     void handleLeadLagPush(const char* stdCode, WTSTickData* tick, double mid);
 
@@ -408,6 +412,8 @@ private:
     friend class FutuRuntimeOps;
     /// 单元测试受控观测/装配通道 (仅测试二进制定义, 生产零调用)
     friend struct FutuMmLifecycleTestAccess;
+    /// 回测时钟与首拍 preclose 单测受控观测通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuBtClockTestAccess;
 
     //==========================================================================
     // 成员声明顺序契约 (§4.4 C++ 逆序析构: 先声明者后析构, 后声明者先析构!)
@@ -481,7 +487,8 @@ private:
     std::atomic<uint32_t> _order_error_count{0};
     std::atomic<uint64_t> _quoting_paused_since{0};
     std::atomic<uint32_t> _error_pause_streak{0};         ///< 连续进入 ERROR 的熔断轮数 (退避指数基准)
-    std::atomic<uint64_t> _last_order_error_steady_ms{0}; ///< 最近一次拒单的 steady ms (30s 无错衰减判据)
+    std::atomic<uint64_t> _last_order_error_steady_ms{0}; ///< 最近一次拒单的时钟戳 (默认 steady ms; _error_decay_replay_clock 下为回放 ms)
+    bool _error_decay_replay_clock = false; ///< 装配层回测模式置 true: 30s 无错衰减写读统一用 _exchange_time_ms 回放域 (实盘恒 false)
     std::atomic<bool> _arb_disabled_by_emergency{false};  ///< arb manager/executor 是否被 EMERGENCY 禁用
 
     std::vector<RiskViolation> _violations_buf;

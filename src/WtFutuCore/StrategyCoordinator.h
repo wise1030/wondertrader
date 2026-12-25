@@ -306,6 +306,14 @@ public:
     /// 注入 requote 节流墙钟 epoch ms (默认 TimeUtils::getLocalTimeNow)。
     void setRequoteClockForTest(std::function<uint64_t()> fn) { _test_requote_wall_ms = std::move(fn); }
 
+    /// 回测统一回放时钟模式 (报告遗留一-4, 非虚): 开启后维护节流/非报价节拍/requote 节流均用纯回放业务时钟,
+    /// 单测显式 setSteadyClockForTest / setRequoteClockForTest 注入仍恒最高优先; 实盘默认 false 保持原行为。
+    void setReplayClockMode(bool enable) { _replay_clock_mode = enable; }
+    bool replayClockMode() const { return _replay_clock_mode; }
+
+    /// 回测统一回放时钟转发到内部 RiskCoordinator (非虚, 仅装配层回测模式调用)
+    void setRiskCoordReplayClockSource(std::function<uint64_t()> fn) { _risk_coord.setReplayClockSource(std::move(fn)); }
+
     bool getLastColdStartForTest(const std::string& code) const
     {
         RecursiveSpinGuard _g(_last_quote_lock);
@@ -684,6 +692,10 @@ private:
     std::function<uint64_t()> _test_steady_ms;
     std::function<uint64_t()> _test_requote_wall_ms;
     int _bt_mode_override = -1; ///< -1=自动 (_wallclock_hhmm 非空视为实盘), 0=实盘墙钟, 1=回测 tick 时间
+    bool _replay_clock_mode = false; ///< 回测统一回放时钟模式 (仅装配层初始化期设置, 生产实盘恒 false)
+
+    /// 单元测试受控观测通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuBtClockTestAccess;
 };
 
 } // namespace futu

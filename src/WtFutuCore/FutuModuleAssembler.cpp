@@ -850,6 +850,29 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         _closeout_orch.setDeps(_coordinator->wiredDeps());
     }
 
+    // 报告遗留一-4 (2026-12-25 用户授权): 回测模式统一只读注入回放时钟源, 消除撤单维护/槽位收敛/补挂节流/
+    // closeout 执行与重试退避对真实 steady/wall 时钟推进的依赖; 单测显式 set*ClockForTest 钩子仍最高优先。
+    // 实盘 _is_backtest=false 不进入本块, 保持原 steady/wall 时钟路径零变化。
+    if (s._is_backtest) {
+        auto replayNowFn = [sp = &s]() -> uint64_t {
+            return sp->_exchange_time_ms.load(std::memory_order_acquire);
+        };
+        if (_coordinator) {
+            _coordinator->setReplayClockMode(true);
+            _coordinator->setRiskCoordReplayClockSource(replayNowFn); // IRREVERSIBLE 持续强平 500ms 节流改走回放时钟
+        }
+        for (auto& kv : _quoters) {
+            if (kv.second)
+                kv.second->setReplayClockMode(true, replayNowFn);
+        }
+        if (_closeout_executor)
+            _closeout_executor->setReplayClockSource(replayNowFn);
+        if (_risk_monitor)
+            _risk_monitor->setCloseoutReplayClock(true);
+        _closeout_orch.setReplayClockMode(true);
+        s._error_decay_replay_clock = true; // 30s 无错衰减写读统一回放时钟域
+    }
+
     // R1: 如果 WtUftRunner 在 init 之前已注入 _event_notifier,
     // 此时所有下游(_risk_monitor / _spread_arb_manager)均已创建, 完成注入
     if (_event_notifier) {

@@ -54,6 +54,12 @@ void FutuQuoter::init(const QuoterConfig& cfg)
 
 uint64_t FutuQuoter::effectiveNowLocked() const
 {
+    // 报告遗留一-4: 回测统一回放时钟模式下不叠加真实 steady 推进差、不回退真实墙钟, 与 req.now 严格同域可复现
+    if (_replay_clock_mode) {
+        if (_last_quote_now_ms > 0)
+            return _last_quote_now_ms;
+        return _replay_clock_fn ? _replay_clock_fn() : 0;
+    }
     // 与 processAutoCancel / refreshQuotes req.now 同域: 最近业务 now 加单调时钟推进量
     if (_last_quote_now_ms > 0) {
         const uint64_t steadyNow = futu::steadyNowMs();
@@ -61,6 +67,13 @@ uint64_t FutuQuoter::effectiveNowLocked() const
         return _last_quote_now_ms + elapsed;
     }
     return futu::wallNowMs();
+}
+
+void FutuQuoter::setReplayClockMode(bool enable, std::function<uint64_t()> replay_now_fn)
+{
+    RecursiveSpinGuard _g(_lock);
+    _replay_clock_mode = enable;
+    _replay_clock_fn = std::move(replay_now_fn);
 }
 
 FutuQuoter::QuoteResult FutuQuoter::computeObligationPricesUnlocked(uint32_t level,
@@ -537,7 +550,8 @@ uint32_t FutuQuoter::refreshQuotes(wtp::IUftStraCtx* ctx, const QuoteRequest& re
     // 记录本 tick 业务时钟基准, 供后续无参 cancelAll/cancelSide/reconcile 取同域非零 now
     if (req.now > 0) {
         _last_quote_now_ms = req.now;
-        _last_quote_steady_ms = futu::steadyNowMs();
+        if (!_replay_clock_mode)
+            _last_quote_steady_ms = futu::steadyNowMs();
     }
 
     // 风控闸门: 净头寸超过 maxPosition → 暂停该合约全部报单 (cancelAll + 不再挂新单)
@@ -727,7 +741,8 @@ void FutuQuoter::reconcileSlotsWithTracker(wtp::IUftStraCtx* ctx)
             trackedIds.emplace(id, true);
     }
 
-    const uint64_t nowSteadyMs = futu::steadyNowMs();
+    // 槽位 miss 宽限期时钟: 实盘用真实 steadyNowMs; 回测回放模式用 effectiveNowLocked() 纯回放时钟 (存取与比较同域)
+    const uint64_t nowSteadyMs = _replay_clock_mode ? effectiveNowLocked() : futu::steadyNowMs();
     auto processLevel = [&](QuoteLevel& level) {
         bool changed = false;
         for (auto it = level.order_ids.begin(); it != level.order_ids.end();) {

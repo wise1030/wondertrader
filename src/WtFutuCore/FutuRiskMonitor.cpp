@@ -48,7 +48,11 @@ uint64_t FutuRiskMonitor::monotonicNowMs() const
         std::lock_guard<std::mutex> lk(_clock_fn_mtx);
         fn = _clock_fn;
     }
-    return fn ? fn() : steadyNowMs();
+    if (fn)
+        return fn(); // 单测显式注入恒最高优先
+    if (_closeout_replay_clock.load(std::memory_order_acquire))
+        return _current_time.load(std::memory_order_relaxed); // 回测 closeout 计时用 _current_time 回放时钟 (与 rateWindowNowMs 同源)
+    return steadyNowMs();
 }
 
 uint64_t FutuRiskMonitor::rateWindowNowMs() const

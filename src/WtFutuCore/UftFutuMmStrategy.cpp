@@ -1052,8 +1052,8 @@ void UftFutuMmStrategy::handleQuotingAutoResume()
     if (_trading_state.errorOrigin() == TradingState::ERR_ORIGIN_ORDER_RATE)
         return;
 
-    // 读侧时钟与写入侧一致 (_exchange_time_ms>0 ? _exchange_time_ms : wallNowMs()), 同域非负差值
-    const uint64_t now_clock = _exchange_time_ms.load(std::memory_order_acquire) > 0
+    // 读侧时钟与写入侧一致: 回测恒用 _exchange_time_ms 纯回放域; 实盘 _exchange_time_ms>0 ? _exchange_time_ms : wallNowMs(), 同域非负差值
+    const uint64_t now_clock = (_is_backtest || _exchange_time_ms.load(std::memory_order_acquire) > 0)
                                    ? _exchange_time_ms.load(std::memory_order_acquire)
                                    : futu::wallNowMs();
     const uint64_t since_clock = _quoting_paused_since.load(std::memory_order_acquire);
@@ -1095,7 +1095,8 @@ void UftFutuMmStrategy::maybeDecayErrorQuotingState()
         return;
 
     const uint64_t last_err = _last_order_error_steady_ms.load(std::memory_order_acquire);
-    const uint64_t now_s = futu::steadyNowMs();
+    // 回测装配回放衰减模式: 30s 无错衰减与写入侧 (FutuRuntimeOps onEntrust 拒单) 统一使用 _exchange_time_ms 纯回放域
+    const uint64_t now_s = _error_decay_replay_clock ? _exchange_time_ms.load(std::memory_order_acquire) : futu::steadyNowMs();
     if (last_err == 0) {
         _last_order_error_steady_ms.store(now_s, std::memory_order_release);
         return;
@@ -1115,6 +1116,12 @@ void UftFutuMmStrategy::handleMarketDataUpdate(const char* stdCode, WTSTickData*
     if (!stdCode || !tick || !_portfolio)
         return;
     if (mid > 0) {
+        // 报告遗留一-5: 首拍 markToMarket 触发 daily_pnl 重算前先播种 tick 自带 preclose 日锚,
+        // 消除 _portfolio->onTick 尚未执行导致 cs->preclose=0 而提前永久锁存「日锚缺失」一次性告警的顺序问题。
+        // seedDayAnchor 仅在 cs->preclose<=0 且值>0 时写入 (不覆盖外部 replayer.preClose/已缓存值, 绝不拿 pre_settle 顶替);
+        // 数据源真无 preclose 时原一次性告警与 hasInvalidCloseBasis 抑制链保持不变。
+        if (tick->preclose() > 0)
+            _portfolio->seedDayAnchor(stdCode, tick->preclose());
         _portfolio->markToMarket(stdCode, mid);
         // V8-R4: _last_mid 写入删除 -- Coordinator 在 processTick 组合更新段
         // 以 tc.mid 写同一时点的 mid (单一属主, 时序等价)
@@ -1140,6 +1147,34 @@ void UftFutuMmStrategy::handleMarketDataUpdate(const char* stdCode, WTSTickData*
         }
     }
     // 12-06 U3.5: 积压降级 L1 跳过相关性/对冲平滑更新 (非必要 stage)
+}
+
+void UftFutuMmStrategy::updateBacklogGauge()
+{
+    // 报告遗留一-4: 回测为同步回放, 无实时行情队列积压概念; 原「真实墙钟 - 回放时间」差随 CPU 速度漂移,
+    // 会随机触发 backlog L1/L2 降级跳过 STP 校准/相关性/统计, 破坏回测可复现性。回测恒保持 backlog=0 (level 0)。
+    if (_is_backtest) {
+        _backlog_offset_min_ms = std::numeric_limits<int64_t>::max();
+        if (_coordinator && _coordinator->backlogLevel() != 0)
+            _coordinator->setBacklog(0);
+        return;
+    }
+
+    int64_t wall_ms = static_cast<int64_t>(TimeUtils::getLocalTimeNow());
+    int64_t offset = wall_ms - static_cast<int64_t>(_exchange_time_ms.load(std::memory_order_relaxed));
+    if (offset < _backlog_offset_min_ms)
+        _backlog_offset_min_ms = offset;
+    uint64_t backlog = static_cast<uint64_t>(std::max<int64_t>(0, offset - _backlog_offset_min_ms));
+    if (_coordinator) {
+        int prev_level = _coordinator->backlogLevel();
+        int level = _coordinator->setBacklog(backlog);
+        if (level != prev_level)
+            WTSLogger::warn("UftFutuMmStrategy[{}] backlog degradation level {} -> {} (backlog={}ms)",
+                            id(),
+                            prev_level,
+                            level,
+                            backlog);
+    }
 }
 
 void UftFutuMmStrategy::handleLeadLagPush(const char* stdCode, WTSTickData* tick, double mid)
@@ -1197,7 +1232,8 @@ void UftFutuMmStrategy::handleCoordinatorTick(IUftStraCtx* ctx, const char* stdC
     // CORE-07: onChannelReady 中同步返回 false 的 zombie 撤单重试 —— tracker/quoter 槽位均保留,
     // 直到真实撤成终态回报清账 (或在 tracker/槽位中消失) 才移出重撤表, 绝不制造孤儿活单。
     if (!_channel_cancel_resweep_ids.empty() && _order_tracker && ctx) {
-        const uint64_t now_s = futu::steadyNowMs();
+        // 回测: zombie 撤单重扫 1s 节流与 onChannelReady 写入侧统一使用 _exchange_time_ms 纯回放域
+        const uint64_t now_s = _is_backtest ? _exchange_time_ms.load(std::memory_order_acquire) : futu::steadyNowMs();
         if (now_s < _last_cancel_resweep_steady_ms || now_s - _last_cancel_resweep_steady_ms >= 1000ULL) {
             _last_cancel_resweep_steady_ms = now_s;
             size_t keep_n = 0;
@@ -1376,24 +1412,8 @@ void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickDa
     }
     uint64_t now_ms = _exchange_time_ms;
 
-    // 12-06 U3.5: 积压检测 offset 最小滤波
-    {
-        int64_t wall_ms = static_cast<int64_t>(TimeUtils::getLocalTimeNow());
-        int64_t offset = wall_ms - static_cast<int64_t>(_exchange_time_ms.load(std::memory_order_relaxed));
-        if (offset < _backlog_offset_min_ms)
-            _backlog_offset_min_ms = offset;
-        uint64_t backlog = static_cast<uint64_t>(std::max<int64_t>(0, offset - _backlog_offset_min_ms));
-        if (_coordinator) {
-            int prev_level = _coordinator->backlogLevel();
-            int level = _coordinator->setBacklog(backlog);
-            if (level != prev_level)
-                WTSLogger::warn("UftFutuMmStrategy[{}] backlog degradation level {} -> {} (backlog={}ms)",
-                                id(),
-                                prev_level,
-                                level,
-                                backlog);
-        }
-    }
+    // 12-06 U3.5: 积压检测 offset 最小滤波 (回测同步回放恒不触发降级, 抽取至 updateBacklogGauge)
+    updateBacklogGauge();
     if (_risk_monitor)
         _risk_monitor->setCurrentTime(now_ms);
 

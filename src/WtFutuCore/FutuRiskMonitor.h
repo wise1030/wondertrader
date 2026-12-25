@@ -324,6 +324,12 @@ public:
     void setRateWindowReplayClock(bool enable) { _rate_replay_clock.store(enable, std::memory_order_release); }
     bool rateWindowReplayClock() const { return _rate_replay_clock.load(std::memory_order_acquire); }
 
+    /// 回测 closeout 时钟模式 (报告遗留一-4): true 时 monotonicNowMs() 在 _clock_fn 为空时返回业务回放时钟 _current_time,
+    /// 使 closeout fail_time/重试退避 (checkCloseoutRetry) 等内部单调计时与回放推进一致, 不受真实 CPU 速度影响;
+    /// 测试注入 setMonotonicClockForTest (_clock_fn) 仍恒最高优先。实盘默认 false 完全不变。
+    void setCloseoutReplayClock(bool enable) { _closeout_replay_clock.store(enable, std::memory_order_release); }
+    bool closeoutReplayClock() const { return _closeout_replay_clock.load(std::memory_order_acquire); }
+
     /// 业务/回放当前时间 (供 delta 速率/恢复冷却/业务时间戳与告警节流); 频控滑窗时钟用单调 monotonicNowMs()
     void setCurrentTime(uint64_t time) { _current_time.store(time, std::memory_order_relaxed); }
 
@@ -810,6 +816,11 @@ private:
     std::unordered_map<std::string, uint64_t> _alert_sink_last_ms;
     std::unordered_map<std::string, uint64_t> _alert_sink_suppressed;
     std::atomic<bool> _rate_replay_clock{false}; // 回测频控滑窗用 _current_time 回放时钟 (生产实盘恒 false)
+    std::atomic<bool> _closeout_replay_clock{false}; // 回测 closeout 计时用 _current_time 回放时钟 (生产实盘恒 false)
+
+    /// 单元测试受控观测通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuBtClockTestAccess;
+
     mutable std::mutex _clock_fn_mtx;
     std::function<uint64_t()> _clock_fn; // 测试注入单调时钟, 默认空
     std::function<bool(const FutuPortfolio*)> _recovery_extra_gate; // 受 _halt_domain_lock 保护

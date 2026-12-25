@@ -8019,3 +8019,96 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 - ASan+UBSan 6 套件无排除全跑：**ASan 硬错误合计 0、UBSan `runtime error` 合计 0，全部 `rc=0` 且测试通过**；LSan 单独如实统计与归因（TestUnits 80,127B/1388次、TestUnitsCore 42,608B/151次、TestUnitsUft 15,360B/40次、parser_esunny 0B/0次、uft_mocker 2,185B/39次、event_notifier 0B/0次，为既有全局缓存/测试夹具驻留而非越界/UAF）。
 - 回测最终验证 `ok_all=true`（原生 2 次 4 CSV 全同；固定时钟不同 `time()` 4 CSV 全同；D1 无外部 `preClose` 抑制数值强平 `D1_supp=True`，D2 有外部 `preClose` 真实触发日亏强平 `D2_trig=True`）。
 - 正式报告本地路径：`src/WtFutuCore/docs/review/WT_F1_F5_FRAMEWORK_REFACTOR_REPORT_2026-12-24.md`（另存副本 `/root/WT_F1_F5_FRAMEWORK_REFACTOR_REPORT_2026-12-24.md`）。
+
+
+---
+
+## 计划（2026-12-25 晚，用户已明确授权执行）：报告遗留一-4、一-5 与运维项二-2、二-3
+
+> 本节为纯追加。授权范围：用户 2026-12-25 指令「授权完成一报告原文列出的遗留中的 4,5，二、报告落盘后的2、3」。
+> 其余策略红线继续保持不动（`HaltGate=legacy`、`useBilateralQuote=false`、`maxConsecutiveSameSide` 不擅改、不拆 `_cb_mtx`、`pre_settle` 不顶替 `pre_close`、不解析柜台错误码文本、不伪造 `on_entrust(true)`、保留 `is_my_order`）。一-3（`getUndoneQty` 口径）与二-5（热参快照 `risk_tier` 门禁）只解释不改代码。
+
+### 1. 已查明的根因证据链（只读核查实测）
+
+**一-4（回测混读真实时钟导致原生回测抖动）**：
+- 代码证据：
+  - `FutuQuoter::effectiveNowLocked`（`FutuQuoter.cpp:55-64`）在 `_last_quote_now_ms` 上叠加真实 `futu::steadyNowMs()` 推进差，无基准时回退真实 `wallNowMs()`；`reconcileSlotsWithTracker`（`:730`）槽位 miss 宽限期用真实 `steadyNowMs()`。
+  - `StrategyCoordinator::maintSteadyNowMs`（`:540`）在非单测注入下用真实 `steadyNowMs()`，驱动非报价 1s 维护节流、节间 break 500ms 补撤节流、暂停补撤节流、撤拒 200ms 节流及 `onCloseoutTimer` 的 `biz_now` 外推；`requoteWallNowMs`（`:545`）回退真实 `TimeUtils::getLocalTimeNow()`；`processTick` `tc.timestamp` 在 `now_ms==0` 时回退真实墙钟。
+  - `UftFutuMmStrategy::on_tick`（`:1380-1398`）用真实 `TimeUtils::getLocalTimeNow()` 减回放 `_exchange_time_ms` 算 `backlog` 驱动 `_coordinator->setBacklog`：而 `_backlog_ladder.level` 在 `StrategyCoordinator.cpp:1280/1292/795` 决定是否跳过 STP 自成交校准与统计，回测 CPU 快慢直接改变交易链路。
+  - Closeout 链：`CloseoutExecutor` 全部 drain/settle/重试退避走 `monotonicNowMs()`（默认真实 `steadyNowMs()`）；`FutuRiskMonitor::checkCloseoutRetry` 的 `fail_time`/`elapsed` 走 `monotonicNowMs()`（默认真实 `steadyNowMs()`），而 `FutuRiskMonitor` 频控滑窗早已有 `rateWindowNowMs()` 在回测走 `_current_time` 回放时钟的先例；`CloseoutOrchestrator` 的跨节 `steady_grace_ok` 与 `onTimer`/`checkTimerTrigger` 混用 `steadyNowMs()`/`wallNowMs()`/`wallHhmmNow()`。
+  - 报价恢复退避域：`_quoting_paused_since` 在 `_exchange_time_ms==0` 时写 `TimeUtils::getLocalTimeNow()`（`FutuRuntimeOps.cpp:1010/1204`）而 `handleQuotingAutoResume` 无 tick 基准时读 `wallNowMs()`，回测前首拍可能混域。
+- 实测证据（基线 `/root/fw_release_final/build`，源码 sha256 与 `b2ead813` 逐字节一致）：
+  - 单符号拦截分解：只改 `time`/`ftime`/`gettimeofday`/`system_clock::now` 成交恒为 `1224` 不变；只改 `steady_clock::now`（每次 +17ms）成交立刻变 `951`；只改 `clock_gettime(CLOCK_MONOTONIC)` 成交也变 `951`（sha 又不同）——证实 `steady_clock` 真实推进量直接进入回测成交结果。
+  - **零 LD_PRELOAD 真实 CPU 争抢实验**（`taskset -c 0` 绑单核，分别叠加 0/1/3/5 个同核 Python 空转负载）：D2 配置 `trades/closes` 分别为 `1224/698`（sha `2466fc04…`）、`1232/706`（`90dc169d…`）、`1231/705`（`418247fd…`）、`1231/705`（`f71d2f31…`）——纯真实调度抖动下回测 4 CSV 不可复现。
+
+**一-5（首拍 `markToMarket` 先于 `_portfolio->onTick` 填 `preclose`）**：
+- `UftFutuMmStrategy::on_tick` 第 3 步 `handleMarketDataUpdate` 先调 `_portfolio->markToMarket(stdCode, mid)`（`:1118`），第 5 步 `processTick → updateMarketData` 才调 `_portfolio->onTick`（`StrategyCoordinator.cpp:1195` 内 `FutuPortfolio.cpp:155` 才把 `tick->preclose()` 写入 `cs->preclose`）。
+- 当 `pos_bod` 锚已就绪（`close_basis_anchor_valid=true`）而 `cs->preclose` 仍为 0 时，`markToMarket` 触发的 `updateDailyPnLForStateLocked`（`FutuPortfolio.cpp:206-213`）误判 `preclose_missing` 并把「每日每合约一次」的 `close_basis_missing_warned` 永久锁存。
+- 实测：D2 配置（已配外部 `replayer.preClose` 且后续同拍真实触发日亏强平）基线日志出现 **6 条** `Portfolio[INE.ec.ec2607/ec2608/ec2609] close-basis day anchor unavailable (preclose=0 pos_bod_valid=true)` 假告警。
+
+**二-2（`wt_restart.sh` 登录检测漏检）**：
+- 仓库 `scripts/deployment/wt_restart.sh`（md5 `ed22ec…`）已包含 `snapshot_log_sizes` + `collect_new_runner_logs` 只读本次启动后 `Logs/Runner_*.log` 增量字节并大小写不敏感匹配 `login succeed` / `login failed|initialization failed|failed_final` 的实现，`scripts/deployment/tests/test_ops_scripts.py` 49/49 通过（含 `test_e2e_slow_login_success_clears_fail_count_and_reads_only_new_bytes` 等端到端用例）。
+- 线上实际被 crontab 调用的 `/home/ubuntu/projects/wondertrader/dist/monitor/wt_restart.sh` 仍是 12-06 旧版（md5 `4b8560…`），只 grep `$START_LOG`（stdout）的 `Login succeed`，12-23 起连续 5 个值守窗打印「登录结果未知, 不计数」，防封禁自动停值守形同虚设。上次部署只替换 5 个二进制未同步运维脚本。
+
+**二-3（线上 `config.yaml` 7 个 `read_missing` 键）**：
+- 代码读取点：`FutuConfigLoader.cpp:380-413` 从策略 `params.closeout` 读 6 个可选键（`hedgeDeltaOnly=false`、`maxBatchSize=20`、`settleQuiesceMs=200`、`maxSlipTicks=20.0`、`inflightTimeoutMs=5000`、`retryBackoffMs=200`）；`RiskLimitsConfig.h:78` 经 `RiskRateLimits::fromVariant(cfgFrequency)` 从策略 `params.risk.frequency` 读 `sideBreakerMaxWindowQty=0.0`。
+- `FutuConfigAudit.cpp`：`present` 为文件叶子键集合，`read` 为代码读取键集合，`unknown` 为文件有而未读且非白名单，`read_missing` 为代码读了但文件无且非白名单。线上两个启用策略 `futu_mm_ec_live`、`futu_mm_ma_live` 当前均 `present=99 read=96 unknown=0 read_missing=7`；两策略 `params` 下均已有 `closeout:` 与 `risk.frequency:` 块。补齐 7 键后预期 `present=106 read=96 unknown=0 read_missing=0`，默认值与线上现有生效值完全一致（零行为变化）。
+
+### 2. 设计方案与取舍
+
+- **总原则**：实盘（`_is_backtest=false`）时钟路径与业务行为**逐字保持原样**；单测显式时钟钩子（`_clock_fn`/`setMonotonicClockForTest`、`_test_steady_ms`、`setSteadyClockForTest`、`_test_requote_wall_ms`/`setRequoteClockForTest`）优先级**恒最高**；仅在回测模式启用统一回放时钟源，消除真实 `steady_clock`/墙钟差值进入业务判定。时钟域内所有「写基准—算差值」两侧同域，杜绝混域相减。
+- **备选取舍**：① 继续靠外部 `LD_PRELOAD` 时钟 shim → 否决（治标、线上/测试易漏配、不能消除 CPU 争抢下原生抖动）；② 全局改 `FutuTime.h` 的 `steadyNowMs/wallNowMs` → 否决（波及 perf 监控、心跳、异步线程真实节流，且触碰面过大）；③ **按组件注入回放时钟模式/源（沿用 `FutuRiskMonitor::setRateWindowReplayClock` 既有先例）** → 采用（边界清晰、实盘零影响、可单测）。
+
+### 3. 分文件修改清单（源码仅限 `src/WtFutuCore/` + 测试文件 `src/TestUnits/` + 运维脚本）
+
+1. `src/WtFutuCore/FutuQuoter.h/.cpp`：新增非虚 `setReplayClockMode(bool, std::function<uint64_t()>)` 与私有成员 `_replay_clock_mode`/`_replay_clock_fn`；`_replay_clock_mode` 下 `effectiveNowLocked()` 直接返回 `_last_quote_now_ms`（>0）或 `_replay_clock_fn()`（不叠加 steady 推进、不回退 wall），`refreshQuotes` 不再记录 `_last_quote_steady_ms`，`reconcileSlotsWithTracker` 的 `nowSteadyMs` 改用 `effectiveNowLocked()`（miss 存取与比较同域）。添加 `friend struct FutuBtClockTestAccess;`（不增虚函数、不改虚表）。
+2. `src/WtFutuCore/StrategyCoordinator.h/.cpp`：新增非虚 `setReplayClockMode(bool)` 与私有 `_replay_clock_mode`（默认 false）；`_replay_clock_mode` 下：`maintSteadyNowMs()` 在 `_test_steady_ms` 之后返回 `_last_tick_biz_ms`（>0 优先）或 `_last_exchange_time_ms`（纯回放域）；`requoteWallNowMs()` 在 `_test_requote_wall_ms` 之后返回 `_last_tick_biz_ms`/`_last_exchange_time_ms`；`processTick` `tc.timestamp` 在 `now_ms==0` 时回退 `_last_exchange_time_ms` 而非墙钟；`onCloseoutTimer` 与 `processCancelMaintenance` 的 `biz_now` 回退在回放模式下不混墙钟。所有既有 `now < last`/`==0` 哨兵保护保持有效。添加 `friend struct FutuBtClockTestAccess;`。
+3. `src/WtFutuCore/CloseoutExecutor.h/.cpp`：新增非虚 `setReplayClockSource(std::function<uint64_t()>)` 与 `_replay_clock_fn`（与 `_clock_fn` 同用 `_clock_mtx` 保护）；`monotonicNowMs()` 优先级改为 `_clock_fn`（单测）> `_replay_clock_fn`（回测装配，返回值 `max(v,1)` 避开 `0` 哨兵）> `steadyNowMs()`（实盘不变）。所有内部超时/deadline/backoff 本就统一经 `monotonicNowMs()` 读取，域内自洽。添加 `friend struct FutuBtClockTestAccess;`。
+4. `src/WtFutuCore/FutuRiskMonitor.h/.cpp`：新增 `std::atomic<bool> _closeout_replay_clock{false}` 与 `setCloseoutReplayClock(bool)`；`monotonicNowMs()` 在 `_clock_fn` 为空且 `_closeout_replay_clock` 为 true 时返回 `_current_time`（与 `rateWindowNowMs()` 完全同源的回放时钟），否则照旧 `steadyNowMs()`。覆盖 `checkCloseoutRetry`/`transitionCloseoutSub`/`resetCloseoutRetryBudgetForSection` 的 closeout 计时；风控阈值判定本身不依赖告警节流，行为更安全可复现。添加 `friend struct FutuBtClockTestAccess;`。
+5. `src/WtFutuCore/CloseoutOrchestrator.h/.cpp`：新增非虚 `setReplayClockMode(bool)` 与 `_replay_clock_mode`（默认 false）；`_replay_clock_mode` 下 `processTriggerImpl` 的 `_observed_section_entry_steady_ms` 与 `handleFailedCrossSectionCleanup` 的 `now_steady` 改用 `tc.timestamp`（回放 epoch ms，回退 `_now_ms`）；`resolveTimerHms` 优先取 `ctx->stra_get_time()`；`checkTimerTrigger`/`onTimer` 用 `_now_ms` 回放时刻替代 `wallNowMs()`。更新 `_now_ms` 注释口径。添加 `friend struct FutuBtClockTestAccess;`。
+6. `src/WtFutuCore/UftFutuMmStrategy.h/.cpp`：
+   - 一-5：在 `handleMarketDataUpdate` 的 `_portfolio->markToMarket(stdCode, mid)` 之前，若 `tick->preclose() > 0` 先调 `_portfolio->seedDayAnchor(stdCode, tick->preclose())`（复用既有公开方法，仅在 `cs->preclose<=0` 时写入，不覆盖外部已播种值、不伪造 `pre_settle`）；数据源真无 `preclose` 时告警与 `hasInvalidCloseBasis()` 抑制链保持原样。
+   - 一-4 backlog：把 `on_tick` 中的积压检测块原样抽取为非虚私有方法 `void updateBacklogGauge()`；`_is_backtest` 下直接保持 `_coordinator->setBacklog(0)`（必要时才调用）并复位 `_backlog_offset_min_ms`，不再用真实墙钟减回放时间触发 L1/L2 降级；实盘分支逐字保留原逻辑。
+   - `handleQuotingAutoResume` 的 `now_clock` 在 `_is_backtest` 下恒用 `_exchange_time_ms`（不混 `wallNowMs`）。
+   - 添加 `friend struct FutuBtClockTestAccess;`。
+7. `src/WtFutuCore/FutuRuntimeOps.cpp`：`_quoting_paused_since` 两处写入（`:1010`、`:1204`）在 `_is_backtest` 下写 `_exchange_time_ms`（与 `handleQuotingAutoResume` 读侧同为纯回放域），实盘不变。
+8. `src/WtFutuCore/FutuModuleAssembler.cpp`：在 `assemble` 完成 `_closeout_orch.setDeps` 之后新增统一装配注入块：`if (s._is_backtest)` 时为 `_coordinator`、全部 `_quoters`（带 `sp->_exchange_time_ms` 回放回调）、`_closeout_executor`（回放源）、`_risk_monitor`（closeout replay clock）、`_closeout_orch` 开启回放时钟模式。实盘 `s._is_backtest==false` 不进入此块，行为零变化。
+9. 新增单测 `src/TestUnits/test_futu_bt_clock_preclose.cpp`（由 `TestUnits` 的 `file(GLOB *.cpp)` 自动纳入，链接 `WtFutuCore`）：覆盖上述各组件回放模式时钟纯回放域、单测注入钩子优先级、closeout 重试退避按回放推进、首拍 `handleMarketDataUpdate` 预播种 `preclose` 后不锁存假告警且 `daily_pnl` 用恒等式口径、backlog 回测恒 0 且实盘分支不变。
+10. 运维项（不改任何框架源码）：
+    - 二-2：对线上仅定向同步仓库已托管且通过测试的 `scripts/deployment/wt_restart.sh` 到 `dist/monitor/wt_restart.sh`（先跑 `SYNC_OPS_PRECHECK_ONLY=1 sync_ops_scripts.sh` 与本地 49 项测试；远端先备份 `.bak_<TS>`、`.new_ops_sync` 暂存、`bash -n` 校验、原子 `mv`、双端 sha256 核对；**绝不用全量 `sync_ops_scripts.sh --apply` 触碰 `channel_watchdog.sh` 等其他文件**；同步脚本本身不重启进程）。
+    - 二-3：线上 `config.yaml` 先备份 `config.yaml.bak_7keys_<TS>`，用行级精确插入（保留全部注释/排版，不经 PyYAML dump 重排）在 `futu_mm_ec_live` 与 `futu_mm_ma_live` 两个策略的 `params.closeout` 下插入 6 个默认值键、在 `params.risk.frequency` 下插入 `sideBreakerMaxWindowQty: 0.0`；PyYAML 解析前后深度 diff 断言「除新增 14 个键（2 策略 × 7 键）外其余解析结构逐值全等」，跑 `check_yaml_dupkeys.py` 与策略唯一性预检通过后原子替换。
+
+### 4. 验证与上线计划
+
+1. 原生 ext4 全新目录同步源码 Release 构建：`WtFutuCore`、全部 `TestUnits`（重编所有测试二进制防 ABI 漂移）与回测相关目标（`WtBtRunner`、`WtUftCore`、`WtDataStorage` 等）全量构建；跑 `TestUnits`（无 filter）、`TestUnitsCore`、`TestUnitsUft`、`test_parser_esunny`、`test_uft_mocker`、`test_event_notifier`、`ctest` 全量回归。
+2. 新增单测单独验证并确认在旧逻辑上必失败的关键断言（如 `cancel_time` 含 steady 推进差、首拍假告警锁存、回放时钟下 closeout 重试按真实时间误触发）在旧基线代码上反向验证（或基线对照确认）。
+3. 回测可复现性 A/B（用 `/tmp/opencode/run_bt_clean.py` 同一套自洽二进制）：
+   - 新构建 D2 配置无 shim 连跑 ≥3 次 + **单核 CPU 争抢 0/1/3/5 负载各跑 1 次**：全部 `trades/closes/funds/positions` 4 CSV sha256 **逐字节一致**（对照修复前基线 4 组 sha 互不相同）；D2 首拍假告警 `close-basis day anchor unavailable` 降为 **0**，D2 日亏强平链仍真实触发（有 `Daily loss limit breached`）。
+   - D1 无外部 `preClose` 配置：数值日亏强平抑制仍成立（`DAILY_LOSS` 强平抑制日志在、`Daily loss limit breached` 为 0），`hasInvalidCloseBasis` 语义未破坏。
+   - 不同 `JITTER_SEED` 的敌对真实时钟随机抖动 shim（`jitter_clock.so`）下跑 D2：4 CSV 仍逐字节一致（修复前基线 `1224` vs shim `949`/`951` 不一致）。
+4. 线上部署纪律：
+   - 严格从已提交干净 SHA 克隆到原生 ext4 用官方 `scripts/deployment/build_futu_release.sh` 构建 **5 件套整包**（`WtUftRunner`+`libWtUftCore.so`+`uft/libWtFutuCore.so`+`traders/libTraderEsunny.so`+`parsers/libParserEsunny.so`），manifest sha256 与 `git_dirty=false` 校验通过后才上传。
+   - 上传 staging 校验 → 远端备份旧 5 件套 → 生产目录 `.new_<TS>` 校验 sha → 原子 `mv` 全部 5 件套 → 确认新 `config.yaml` 与 `wt_restart.sh` 已就位且预检通过 → 在非交易时段（避开 21:00 开盘撮合及夜盘流动性高峰，或安排在收盘后安全窗口）用新 `wt_restart.sh` **只执行一次官方重启**。
+   - 验收：新脚本日志输出「登录成功」并清零 `fail_count`（不再「登录结果未知」）；`Logs/Runner_*.log` 中两策略 `CONFIG-AUDIT` 为 `unknown=0 read_missing=0`；单实例运行、`/proc/<pid>/maps` 加载新 inode、持仓 `pos_bod` 重锚一致、`maxConsecutiveSameSide` 仍为 5、`HaltGate`/`useBilateralQuote` 不变、crontab 15 条无 `DISABLED`、`channel_watchdog.sh` md5 保持 `cb36bafa8ce866a664e4404d415c58db`。
+
+
+### 5. 第一轮实测后的补充根因与第二扩展清单（2026-12-25 21:20，用户授权范围内同项收口）
+
+- 第一轮增量构建后实测：6 个单测套件全绿（`TestUnits` 492/492 含新增 8 项、`TestUnitsCore` 52、`TestUnitsUft` 35、3 个独立测试全过）；一-5 首拍假告警在 D2 已由基线 `6` 降为 `0` 且日亏强平仍触发、D1 真缺 preclose 告警保留且 `DAILY_LOSS` 抑制链有效（2 次 4 CSV 逐字节一致）。
+- 但 D2 回测（触发日亏 IRREVERSIBLE 强平）仍出现运行间分叉（`trades` 940/942/944），逐笔对比显示**前 939 笔（强平触发前）完全相同，分叉恰从强平后补发平仓单开始**（A 在 14:02 补平 vs B 在 14:20 补平）。
+- 根因：`RiskCoordinator::_drivePersistentForceFlat` 的 500ms 强平补发节流读 `RiskCoordinator::monotonicNowMs()`（默认真实 `steadyNowMs()`，`RiskCoordinator.cpp:36/172`）；回测同步回放数秒跑完数小时行情，500ms 真实时钟节流是否到点取决于 CPU 负载/调度，直接决定哪些 replay tick 补发强平单。
+- 同步盘点收口另外两处业务计时（写读两侧统一纯回放域，实盘不变）：
+  - `maybeDecayErrorQuotingState` 的 30s 无错衰减（读 `UftFutuMmStrategy.cpp:1098` + 写 `FutuRuntimeOps.cpp:890` `_last_order_error_steady_ms`）：回测统一用 `_exchange_time_ms`；
+  - `handleCoordinatorTick` 的 `_channel_cancel_resweep_ids` 1s 撤单重扫节流（读 `UftFutuMmStrategy.cpp:1234` + 写 `FutuRuntimeOps.cpp:503` `_last_cancel_resweep_steady_ms`）：回测统一用 `_exchange_time_ms`。
+- 已确认属日志/MQ/perf 展示节流不改的点：`FutuRiskMonitor:467/814`（告警/日志节流）、`SpreadArbitrageManager:931`（非 EMERGENCY 仅外发通知节流，EMERGENCY 走独立 `_active_emergency_keys` 边沿锁存）、`UnifiedOrderTracker`/`FutuRuntimeOps` 的 `steadyNowNs`（仅 ORDER_TO_ACK/CANCEL_TO_ACK 性能指标）、`FutuPortfolio` 脏盘口 warn 节流、`on_tick` 心跳与 perf guard。
+- 补充修改文件（均在 `src/WtFutuCore/` 内 + 模块单测文件）：
+  1. `RiskCoordinator.h/.cpp`：新增 `_replay_clock_fn`（与 `_clock_fn` 同受 `_clock_mtx` 保护）与非虚 `setReplayClockSource`，`monotonicNowMs()` 优先级 `_clock_fn` > `_replay_clock_fn`（`max(v,1)` 避开 0 哨兵）> `steadyNowMs()`；加 `friend struct FutuBtClockTestAccess;`。
+  2. `StrategyCoordinator.h`：新增非虚内联 `setRiskCoordReplayClockSource(fn)` 转发给 `_risk_coord`（不改虚表）。
+  3. `FutuModuleAssembler.cpp`：回测统一注入块中给 `StrategyCoordinator` 转发注入 `replayNowFn` 到 `RiskCoordinator`。
+  4. `UftFutuMmStrategy.cpp` / `FutuRuntimeOps.cpp`：上述两处 `_last_order_error_steady_ms` 与 `_last_cancel_resweep_steady_ms` 在 `_is_backtest` 下写读均用 `_exchange_time_ms`。
+  5. `src/TestUnits/test_futu_bt_clock_preclose.cpp`：补 `RiskCoordinator` 回放时钟优先级单测；然后重编全量测试重跑 6 套件与回测 A/B 矩阵。
+
+
+#### 补充实现细节（错误衰减回放时钟显式开关）
+
+既有单测 `test_fix_runtime_lifecycle.cpp:ErrorLatch1050...` 手工搭夹具（不经 `FutuModuleAssembler`）并直接把 `_last_order_error_steady_ms` 写成 `steadyNowMs()` 域值测试衰减。为不改该既有测试且保持其断言强度：新增 `UftFutuMmStrategy` 私有 `bool _error_decay_replay_clock = false;`（装配层 `if (s._is_backtest)` 内置 true），`maybeDecayErrorQuotingState` 与 `FutuRuntimeOps.cpp` 拒单写入侧均按 `_error_decay_replay_clock` 选择回放 `_exchange_time_ms` / 默认 `steadyNowMs`。生产回测走装配层恒为 true（纯回放域）；手工非装配夹具保持原默认行为，既有测试零修改通过。

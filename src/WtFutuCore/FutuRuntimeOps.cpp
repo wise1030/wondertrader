@@ -500,7 +500,8 @@ void FutuRuntimeOps::onChannelReady(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         }
     }
     s._channel_cancel_resweep_ids.clear();
-    s._last_cancel_resweep_steady_ms = futu::steadyNowMs();
+    s._last_cancel_resweep_steady_ms =
+        s._is_backtest ? s._exchange_time_ms.load(std::memory_order_acquire) : futu::steadyNowMs();
     if (!zombie_ids.empty()) {
         WTSLogger::error("UftFutuMmStrategy[{}] channel ready with {} zombie orders -> per-id stra_cancel (slots/tracker kept until terminal)",
                          s.id(),
@@ -887,7 +888,9 @@ void FutuRuntimeOps::onEntrust(
     if (!bSuccess) {
         if (futu::isValidLocalId(localid)) {
             s.recordRejectLocalId(localid); // 有界 4096 FIFO 伴生集合
-            s._last_order_error_steady_ms.store(futu::steadyNowMs(), std::memory_order_release);
+            s._last_order_error_steady_ms.store(
+                s._error_decay_replay_clock ? s._exchange_time_ms.load(std::memory_order_acquire) : futu::steadyNowMs(),
+                std::memory_order_release);
         }
         is_closeout_order =
             ((_order_router && _order_router->isOrderFromSource(localid, Source::CLOSEOUT)) ||
@@ -1006,8 +1009,9 @@ void FutuRuntimeOps::onEntrust(
             if (_trading_state.setQuotingPhaseWithErrorOrigin(QuotingPhase::ERROR, TradingState::ERR_ORIGIN_ORDER_REJECT)) {
                 const uint32_t streak = s._error_pause_streak.fetch_add(1, std::memory_order_acq_rel) + 1;
                 _quoting_paused_since =
-                    _exchange_time_ms > 0 ? _exchange_time_ms.load(std::memory_order_acquire)
-                                          : TimeUtils::getLocalTimeNow();
+                    (s._is_backtest || _exchange_time_ms > 0)
+                        ? _exchange_time_ms.load(std::memory_order_acquire)
+                        : static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
                 WTSLogger::error("UftFutuMmStrategy[{}] Quoting ERROR-PAUSED (count={}/threshold={}, streak={}) "
                                  "localid={} -> exponential-backoff auto-resume",
                                  s.id(), cur_err, threshold, streak, localid);
@@ -1201,7 +1205,9 @@ void FutuRuntimeOps::onChannelLost(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     // 1. 立即暂停所有交易和报价
     _trading_state.setQuotingPhase(QuotingPhase::RISK_HALTED);
     _quoting_paused_since =
-        _exchange_time_ms > 0 ? _exchange_time_ms.load(std::memory_order_acquire) : TimeUtils::getLocalTimeNow();
+        (s._is_backtest || _exchange_time_ms > 0)
+            ? _exchange_time_ms.load(std::memory_order_acquire)
+            : static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
 
     // 2. 发出 MM 撤单请求 (断连时无法保证立即成交/撤成, 槽位保留至回报或恢复同步)
     size_t mm_order_refs = 0;

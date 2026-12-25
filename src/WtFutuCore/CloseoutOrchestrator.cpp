@@ -65,7 +65,9 @@ bool CloseoutOrchestrator::processTriggerImpl(wtp::IUftStraCtx* ctx, TickContext
         if (cur_section_key != _observed_section_key) {
             _observed_section_key = cur_section_key;
             _observed_section_entry_min = cur_min_of_day;
-            _observed_section_entry_steady_ms = steadyNowMs();
+            // 回测回放时钟模式下 section 进入基准时刻用 tc.timestamp/_now_ms 回放 epoch ms (与下方 now_steady 同域)
+            _observed_section_entry_steady_ms =
+                _replay_clock_mode ? (tc.timestamp > 0 ? tc.timestamp : _now_ms) : steadyNowMs();
         }
         if (state != CloseoutSub::FAILED) {
             _failed_episode_active = false;
@@ -194,7 +196,8 @@ bool CloseoutOrchestrator::handleFailedCrossSectionCleanup(const TickContext& tc
 
     // 开盘 grace: 新节首次观察需至少跨过 1 分钟 (或 steady 已走满 60s), 避开刚开盘撮合未稳首拍
     const uint32_t mins_in_section = (cur_min_of_day + 1440U - _observed_section_entry_min) % 1440U;
-    const uint64_t now_steady = steadyNowMs();
+    const uint64_t now_steady =
+        _replay_clock_mode ? (tc.timestamp > 0 ? tc.timestamp : _now_ms) : steadyNowMs();
     const bool steady_grace_ok =
         (now_steady >= _observed_section_entry_steady_ms &&
          now_steady - _observed_section_entry_steady_ms >= 60000ULL);
@@ -340,6 +343,17 @@ void CloseoutOrchestrator::resetExecutionTrackingLocked()
 
 uint32_t CloseoutOrchestrator::resolveTimerHms(wtp::IUftStraCtx* ctx, uint64_t now_ms) const
 {
+    // 回测回放时钟模式: 优先回放 tick 时间, 兜底按回放 epoch ms 当日分钟数换算 HHMM (绝不读真实 wallHhmmNow)
+    if (_replay_clock_mode) {
+        if (ctx && ctx->stra_get_time() > 0)
+            return ctx->stra_get_time();
+        const uint64_t base_ms = (now_ms > 0 && now_ms <= 100000000000ULL) ? now_ms : _now_ms;
+        if (base_ms > 0) {
+            const uint64_t mins = (base_ms % 86400000ULL) / 60000ULL;
+            return static_cast<uint32_t>((mins / 60ULL) * 100ULL + (mins % 60ULL));
+        }
+        return 0;
+    }
     // now_ms 为 Unix epoch ms (~1.79e12) 表示实盘 timer 线程 → 用本地墙钟 HHMM, 防无 tick 时 ctx->stra_get_time 冻结在 14:58
     if (now_ms > 100000000000ULL)
         return wallHhmmNow();
@@ -354,8 +368,9 @@ bool CloseoutOrchestrator::checkTimerTrigger(wtp::IUftStraCtx* ctx, bool is_trad
     TickContext tc{};
     if (_deps.anchor_code)
         tc.code = *_deps.anchor_code;
-    tc.time_hms = resolveTimerHms(ctx, wallNowMs());
-    tc.timestamp = wallNowMs();
+    const uint64_t clk_ms = (_replay_clock_mode && _now_ms > 0) ? _now_ms : wallNowMs();
+    tc.time_hms = resolveTimerHms(ctx, clk_ms);
+    tc.timestamp = clk_ms;
     tc.date = ctx ? ctx->stra_get_date() : 0;
     tc.is_trading_session = is_trading_session;
     const bool active = processTriggerImpl(ctx, tc);
@@ -507,6 +522,10 @@ void CloseoutOrchestrator::onTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms, bool 
 
     _last_is_trading_session = is_trading_session;
     _session_flag_valid = true;
+
+    // 回测回放时钟模式: timer 兜底入口使用最近回放业务时刻 _now_ms, 不混外部真实墙钟 epoch ms
+    if (_replay_clock_mode && _now_ms > 0)
+        now_ms = _now_ms;
 
     // timer 兜底: IDLE 也允许按窗口首触发 (解决 14:58 单 tick 后断供整天不触发); FAILED 非交易时段
     // 在 processTriggerImpl 内触发 FAILED_FINAL 一次; COMPLETED 跨 section 复位也可在无 tick 时发生。

@@ -212,12 +212,17 @@ public:
     /// 出现才从 level.order_ids/_order_id_to_level 移除并 recomputeLevelQty, 释放槽位供重挂。
     void reconcileSlotsWithTracker(wtp::IUftStraCtx* ctx);
 
-    /// 设置 reconcileSlotsWithTracker 的 miss 确认宽限期 (ms, 单调时钟计量, 默认 2000ms; 0=下轮即清)
+    /// 设置 reconcileSlotsWithTracker 的 miss 确认宽限期 (ms, 单调时钟计量[回测回放模式下为回放业务时钟], 默认 2000ms; 0=下轮即清)
     void setReconcileGraceMs(uint64_t graceMs)
     {
         RecursiveSpinGuard _g(_lock);
         _reconcile_grace_ms = graceMs;
     }
+
+    /// 回测统一回放时钟模式 (报告遗留一-4, 非虚接口不改虚表): 开启后 effectiveNowLocked 与槽位 miss 宽限期
+    /// 均只用业务回放时钟, 不叠加真实 steady_clock 推进差也不回退真实墙钟; replay_now_fn 为无 refreshQuotes 基准时的回放时钟源。
+    /// 实盘默认 false, 时钟行为完全不变。仅由装配层在初始化期调用。
+    void setReplayClockMode(bool enable, std::function<uint64_t()> replay_now_fn = nullptr);
 
     /// B+: 发送撤单但**保留** slot id (发送即遗忘是 2026-08-19 僵尸单事故根源)。
     /// id 在 onOrder 终态 (Cncld/全成) 时才从 slot 移除; 未确认前挂单门禁
@@ -424,6 +429,13 @@ private:
     /// CORE-07: 最近一次 refreshQuotes 的业务 now 与对应 steadyNowMs, 供 cancelAll/cancelSide 推算同域 now
     uint64_t _last_quote_now_ms = 0;
     uint64_t _last_quote_steady_ms = 0;
+
+    // 回测统一回放时钟模式 (默认 false=实盘原路径; 仅装配层初始化期写入, 运行期只读)
+    bool _replay_clock_mode = false;
+    std::function<uint64_t()> _replay_clock_fn;
+
+    /// 单元测试受控观测通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuBtClockTestAccess;
 
     //==========================================================================
     // refreshQuotes 子函数 (重构: 报单控制分离)

@@ -537,12 +537,28 @@ bool StrategyCoordinator::useLiveWallClock() const
 
 uint64_t StrategyCoordinator::maintSteadyNowMs() const
 {
-    return _test_steady_ms ? _test_steady_ms() : futu::steadyNowMs();
+    if (_test_steady_ms)
+        return _test_steady_ms(); // 单测显式注入恒最高优先
+    if (_replay_clock_mode) {
+        // 报告遗留一-4: 回测维护节流/非报价 1s 节拍/补撤节流统一走纯回放业务时钟 (首拍前为 0, 调用点均有 0/回退保护)
+        if (_last_tick_biz_ms > 0)
+            return _last_tick_biz_ms;
+        return _last_exchange_time_ms;
+    }
+    return futu::steadyNowMs();
 }
 
 uint64_t StrategyCoordinator::requoteWallNowMs() const
 {
-    return _test_requote_wall_ms ? _test_requote_wall_ms() : static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
+    if (_test_requote_wall_ms)
+        return _test_requote_wall_ms(); // 单测显式注入恒最高优先
+    if (_replay_clock_mode) {
+        if (_last_tick_biz_ms > 0)
+            return _last_tick_biz_ms;
+        if (_last_exchange_time_ms > 0)
+            return _last_exchange_time_ms;
+    }
+    return static_cast<uint64_t>(TimeUtils::getLocalTimeNow());
 }
 
 void StrategyCoordinator::currentSessionTime(wtp::IUftStraCtx* ctx, uint32_t actiontime,
@@ -722,7 +738,10 @@ ProcessingResult StrategyCoordinator::processTick(
     tc.date = ctx->stra_get_date();
     tc.actiontime = tick->actiontime();
     // 毫秒时间戳(epoch/replay), 用于冷却期/信号/closeout retry 等业务时钟; 不参与时段/休市 HHMM 判定
-    tc.timestamp = (now_ms > 0) ? now_ms : TimeUtils::getLocalTimeNow();
+    tc.timestamp = (now_ms > 0) ? now_ms
+                               : ((_replay_clock_mode && _last_exchange_time_ms > 0)
+                                      ? _last_exchange_time_ms
+                                      : static_cast<uint64_t>(TimeUtils::getLocalTimeNow()));
     _last_uft_ctx = ctx; // 缓存非拥有 ctx 供 handleCancelReject 即时重撤
     _last_tick_actiontime = tc.actiontime;
     _last_tick_biz_ms = tc.timestamp;
@@ -963,8 +982,17 @@ void StrategyCoordinator::onCloseoutTimer(wtp::IUftStraCtx* ctx, uint64_t now_ms
     // 业务时钟与 quoter place_time/cancel_time 同域: 最近 tick 业务基准 + steady 推进量 (无基准回退传入 now_ms)。
     const uint64_t st_now = maintSteadyNowMs();
     uint64_t biz_now = now_ms;
-    if (_last_tick_biz_ms > 0 && st_now >= _last_tick_biz_steady_ms)
+    if (_replay_clock_mode) {
+        // 回测回放模式: 不做 steady 推进外推, 直接用纯回放业务时钟
+        if (_last_exchange_time_ms > 0)
+            biz_now = _last_exchange_time_ms;
+        else if (_last_tick_biz_ms > 0)
+            biz_now = _last_tick_biz_ms;
+        else
+            biz_now = 0;
+    } else if (_last_tick_biz_ms > 0 && st_now >= _last_tick_biz_steady_ms) {
         biz_now = _last_tick_biz_ms + (st_now - _last_tick_biz_steady_ms);
+    }
     // timer 兜底走非报价维护节拍 (1s steady 外层节流, 不做报价优化 STALE —— 休市/静默期无新鲜 mid 绝不判 STALE);
     // 正常报价态每拍 tick 路径已以 allow_stale=true 执行高频维护。
     processCancelMaintenance(ctx, biz_now, false /*allow_stale*/, std::string(), 0.0, 1.0);
@@ -1773,7 +1801,10 @@ void StrategyCoordinator::processCancelMaintenance(wtp::IUftStraCtx* ctx, uint64
     }
 
     _last_maint_canceled = false;
-    const uint64_t biz_now = now_ms > 0 ? now_ms : (_last_tick_biz_ms > 0 ? _last_tick_biz_ms : futu::wallNowMs());
+    const uint64_t biz_now = now_ms > 0 ? now_ms
+                                       : (_last_tick_biz_ms > 0 ? _last_tick_biz_ms
+                                                               : (_replay_clock_mode ? _last_exchange_time_ms
+                                                                                    : futu::wallNowMs()));
     bool canceled_any = false;
 
     // 3) MM tracker: 超时撤单重发 + zombie 升级/存活集合刷新 (所有态必做);

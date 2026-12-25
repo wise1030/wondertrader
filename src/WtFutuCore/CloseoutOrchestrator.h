@@ -84,6 +84,10 @@ public:
     /// timer 路径主动触发检查 (IDLE 且处于 closeout 窗口时即使无 tick 也可触发); 返回当前是否处于 closeout 窗口。
     bool checkTimerTrigger(wtp::IUftStraCtx* ctx, bool is_trading_session);
 
+    /// 回测统一回放时钟模式 (报告遗留一-4, 非虚): 开启后跨节 grace 计时与 timer 入口时刻使用回放业务时间 (tc.timestamp/_now_ms),
+    /// 不读真实 steadyNowMs()/wallNowMs()/wallHhmmNow()。实盘默认 false 保持原逻辑。
+    void setReplayClockMode(bool enable) { _replay_clock_mode = enable; }
+
     /// CORE-12c/§6.5: S 在 onEntrust(localid, false) 且属于 CLOSEOUT 源时调用, 记录真实柜台/引擎拒单 (非本方主动撤)。
     void notifyEntrustFailed(uint32_t localid) { notifyOrderTerminal(localid, true, 0.0); }
 
@@ -120,7 +124,11 @@ private:
     bool _closeout_hedge_pending = false;
     uint32_t _closeout_hedge_wait_ticks = 0;
     std::unordered_set<uint32_t> _closeout_pending_ids;
-    uint64_t _now_ms = 0; ///< 仅透传/日志, 不作为内部超时退避时钟
+    uint64_t _now_ms = 0; ///< 实盘仅透传/日志 (回测 _replay_clock_mode 下兼作回放时钟基准)
+    bool _replay_clock_mode = false; ///< 回测统一回放时钟模式 (仅装配层初始化期设置, 生产实盘恒 false)
+
+    /// 单元测试受控观测通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuBtClockTestAccess;
     double _last_bid1_qty = 0;
     double _last_ask1_qty = 0;
 

@@ -142,6 +142,10 @@ public:
     /// 测试接缝 (非虚): 注入单调时钟函数, 传 nullptr/空恢复 steadyNowMs
     void setMonotonicClockForTest(std::function<uint64_t()> clock_fn);
 
+    /// 回测统一回放时钟源 (报告遗留一-4, 非虚): 仅由装配层在回测模式注入; 优先级低于 setMonotonicClockForTest,
+    /// 高于默认 steadyNowMs。内部全部 drain/settle/timeout/backoff 本就统一经 monotonicNowMs() 读取, 域内自洽。
+    void setReplayClockSource(std::function<uint64_t()> clock_fn);
+
     void start(wtp::IUftStraCtx* ctx, const char* code, uint64_t close_time_ms, double hedge_ratio);
     void run(wtp::IUftStraCtx* ctx, const MarketSnapshot& snap);
     void reset();
@@ -266,8 +270,12 @@ private:
     std::unordered_set<uint32_t> _self_cancelled_ids;    ///< 本方超时主动撤过的 id (Orchestrator 区分 self_canceled)
     std::unordered_map<uint32_t, uint64_t> _cancel_grace_deadline; ///< 超时撤单后 steady 域宽限截止时间
     std::function<uint64_t()> _clock_fn;                 ///< 测试时钟注入, 受 _clock_mtx 保护
+    std::function<uint64_t()> _replay_clock_fn;          ///< 回测装配回放时钟注入, 受 _clock_mtx 保护 (实盘恒空)
     mutable std::mutex _clock_mtx;
     double _per_contract_last_abs_sum = -1.0;            ///< 上轮残仓绝对差合计 (判零成交追价用)
+
+    /// 单元测试受控观测通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuBtClockTestAccess;
 };
 
 } // namespace futu

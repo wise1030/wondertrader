@@ -29,17 +29,32 @@ namespace futu {
 uint64_t RiskCoordinator::monotonicNowMs() const
 {
     std::function<uint64_t()> fn;
+    std::function<uint64_t()> rfn;
     {
         std::lock_guard<std::mutex> lk(_clock_mtx);
         fn = _clock_fn;
+        rfn = _replay_clock_fn;
     }
-    return fn ? fn() : steadyNowMs();
+    if (fn)
+        return fn(); // 单测显式注入恒最高优先
+    if (rfn) {
+        // 报告遗留一-4: 回测强平节流按回放时钟推进 (下限 >=1ms 避开 _last_force_flat_attempt_ms 0 哨兵)
+        const uint64_t v = rfn();
+        return v > 0 ? v : 1;
+    }
+    return steadyNowMs();
 }
 
 void RiskCoordinator::setMonotonicClockForTest(std::function<uint64_t()> clock_fn)
 {
     std::lock_guard<std::mutex> lk(_clock_mtx);
     _clock_fn = std::move(clock_fn);
+}
+
+void RiskCoordinator::setReplayClockSource(std::function<uint64_t()> clock_fn)
+{
+    std::lock_guard<std::mutex> lk(_clock_mtx);
+    _replay_clock_fn = std::move(clock_fn);
 }
 
 namespace

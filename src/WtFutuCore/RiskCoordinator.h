@@ -67,6 +67,10 @@ public:
     /// 非虚测试接缝: 注入持续强平节流/告警限频用的单调时钟 (默认 steadyNowMs)
     void setMonotonicClockForTest(std::function<uint64_t()> clock_fn);
 
+    /// 回测统一回放时钟源 (报告遗留一-4, 非虚): 仅由装配层在回测模式注入; 优先级低于 setMonotonicClockForTest,
+    /// 高于默认 steadyNowMs。使 IRREVERSIBLE 持续强平 500ms 节流 (_drivePersistentForceFlat) 按回放时间推进。
+    void setReplayClockSource(std::function<uint64_t()> clock_fn);
+
 private:
     /// CORE-12: halt 期间持续收敛强平 (≥500ms 节流, 交易时段与盘口有效门, closeout 活跃时安全让位)
     uint64_t monotonicNowMs() const;
@@ -111,6 +115,10 @@ private:
     uint64_t _last_warn_action_ms = 0;           // WARN action 上次日志 steady ms
     uint64_t _warn_action_count = 0;             // WARN case 触发处理次数 (边沿/限频后实际处理)
     std::function<uint64_t()> _clock_fn;         // 测试单调时钟注入 (受 _clock_mtx 保护)
+    std::function<uint64_t()> _replay_clock_fn;  // 回测回放时钟源注入 (受 _clock_mtx 保护; 实盘恒空)
     mutable std::mutex _clock_mtx;
+
+    /// 单元测试受控观测通道 (仅测试二进制定义, 生产零调用)
+    friend struct FutuBtClockTestAccess;
 };
 } // namespace futu
