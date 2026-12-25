@@ -1000,3 +1000,16 @@
 #### 10.6 补充勘误（2026-12-26 00:09，实测线上真实 `/api/state` 修正判据）
 
 对线上真实快照拉取核验发现：进程启动早期 `_channel_ready` 之前的一次 pre-ready `on_tick` 回调已写入 `_ui_last_tick_wall_ms[i]`，随后早退使 `_tick_count=0`、`last_price=0`、`preclose=0`，但 `md_age_ms` 为 `3677702`（非 `-1`），故首版 `md_age_ms < 0` 判据在真实数据上会被启动 pre-ready tick 干扰。已将 `basisAwaitingFirstTick(c)` 修正为 `!c.close_basis_ok && !(Number(c.last_price) > 0)`（尚无有效价格即等待有效行情首拍；有真实成交价仍缺 `preclose` 或锚才告警），并用**线上实时 `/api/state` 快照**实测验证新渲染输出 `global-alerts` 为空字符串、卡片徽章为「待首拍锚」。线上 8080 静态 `app.js` 已原子更新并经带 cookie HTTP 请求验证 sha256 `23d9f905a75cd342ed771ea27148f002809fbb3d27e44004cf990a1965d30b5a`（Runner 与 UI 中间件 PID 均未变、零重启）。同时确认全服务器仅一份 FutuConsole `app.js`、8080 服务 HTTP 返回即新版；若浏览器仍显示旧文案，系打开中的标签页仍在用内存旧 JS 每 1Hz 重绘（数据刷新但代码不重载），需手动刷新整个网页（F5 或 Ctrl+F5）。
+
+
+### 10.7 FutuConsole 布局与组件优化升级（2026-12-26 00:35，已上线，零进程重启）
+
+- **结合策略实际的布局重构（仅监控展示层；热参写 HTML/JS/API 参数完全未动）**：
+  - 业务化运行状态卡片替代内部枚举标签：区分「报价状态正常（实际挂单取决于交易时段与行情）」与「平仓已完成（待下一有效交易时段自动恢复）/收盘平仓中/风控停机/平仓终态失败」，消除休市时 EC「正常报价」像挂单、MA「收盘平仓」像仍在平仓的歧义。
+  - 三核心 KPI（日亏 PnL 与口径徽标/限额条；组合 Delta 与软限进度条 + 内嵌 `软限 > 合约 maxPosition 硬顶` 提示；名义总敞口紧凑显示与持仓合约数）+ 五枚状态胶囊（行情流新鲜度、日亏锚三态、closeout 子态、热参版本与落盘一致性、敞口热参锁 `allow_risk`）+ `<details>` 折叠诊断详情；未启用策略 `AO` 收敛为一行提示。
+  - 合约表由 15 列精简为 11 列，**健康标记前置第 2 列**消除横向滚动盲点；合并「最新价/买卖一/宽度」为一个盘口单元格，报价参数值下方显示来源徽标；无有效价显示 `—`。
+  - 「实时事件流」与「巡检/看门狗告警」改为 `.duo-panels` 双栏并排（<1280px 自动单列），末列长文本自动换行全文可读、免横向滚动。
+  - 视觉统一：分段式一级 Tab、tabular-nums 等宽数字防刷新跳动、金额千分位/紧凑单位格式化、表格斑马纹与 hover、热参分组行与聚焦视觉增强（`<main id="view-hotparam">` HTML 与 `renderHp*` 100% 未改）。
+- **双基线兼容与安全**：线上版严格基于线上现行 `index.html`/`styles.css`/`app.js`（与线上旧版 `main.py` 配套、看门狗 2 列、热参请求无 `refVersion` 差异）打补丁；仓库版同步保留仓库 `refVersion` CAS 与看门狗 3 列/`wd-show-option`/`risk_alert` 特性。
+- **验证**：Python `html.parser` 校验全部 `$("...")` ID 存在且无重复 ID；严格 Node `vm`（对 HTML 中不存在的 ID 返回 `null`）跑真实快照与模拟行情态 `renderAll`、页签切换与热参表渲染全过（每行严格 11 列）；本地 Chromium 截图自检 1600px/1366px 宽屏与笔记本布局及热参页签视觉，真实 Chromium 点击测试「MA/全部」筛选与下拉框 `change` 事件通过；UI Python 测试 **16/16**。
+- **上线与回滚**：仅原子替换远端 `dist/monitor/futu-ui/web/` 下 `index.html`/`styles.css`/`app.js`（HTTP 8080 带 cookie 实测 `/`、`/styles.css`、`/app.js` 三 URL 均 HTTP 200、`Cache-Control: no-cache` 且 sha256 与新文件完全一致），`/api/state` 正常。**`WtUftRunner`（PID `3165531`）与 UI 中间件（PID `2126678`）全程未重启**。原版三件套备份在 `dist/monitor/futu-ui/backups/ui_v2_20261226_003530/`。用户浏览器需整页刷新一次（`Ctrl+F5`）加载新 HTML/CSS/JS。
