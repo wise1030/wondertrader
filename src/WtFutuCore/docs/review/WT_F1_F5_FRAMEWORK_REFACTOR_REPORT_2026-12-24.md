@@ -890,3 +890,97 @@
 
 **完整性自校验**：既有文件修改共 **128** 个（分组求和与逐文件去重集合相等断言通过），全新新增文件 **7** 个；相对任务前基线无删除文件。
 
+
+
+---
+
+## 十、后续状态追记与授权遗留项闭环记录（2026-12-25 追记，纯追加）
+
+> 本节为正式报告落盘后的状态追记与后续执行记录。追记不改动前文任何字节；前文与「当前状态」冲突的表述以本节实测数据为准。
+
+### 10.1 前文已过时状态表述的正式更正
+
+- **Git 状态更正**：前文 §1 第 5 条、§9.6.6 的「未 `git add`/`commit`/`push`、HEAD=`21e5b996…`」是任务执行期纪律记录。其后按用户指令已将前序基线 151 文件与本批 F1–F5+复核+报告 135 文件分两组提交并推送到 GitHub `origin/master`：
+  - Commit 1（前序基线）：`67b64e0712628bc5ea2d16eeed39add4357f7a9d`
+  - Commit 2（F1–F5 与复核）：`b2ead813394ba89ac47e47b09d77c1304b96e98b`
+  - 本轮授权遗留项代码提交：`280cac95c31c679f23b4a72e23f841aba0d17984`（详见 10.2/10.3），均已快进推送（非 `--force`）。
+- **线上部署状态更正**：前文第六章与 §9.6.6 的「线上未部署本批任何新代码/新库、PID `2724473`、旧 md5 `ffc40317…`」为 2026-12-24 22:24 的只读快照。2026-12-25 15:45 已将期货 UFT 5 件套整包部署至线上 `/home/ubuntu/projects/wondertrader/dist/WtRunnerFutu`（旧件备份于 `bak_f1f5_20261225_154503/`，manifest 存于 `manifest_f1f5_deploy.json`），当次进程 PID `3041444` 登录与通道就绪。随后 20:40 由线上原预置 cron 正常重启一次（PID `3119907`）。本轮 23:06 最新一次受控部署见 10.3。
+
+### 10.2 本轮用户授权完成的 4 项遗留任务
+
+用户指令授权范围：完成报告原文遗留 **一-4、一-5**，以及报告落盘后待办 **二-2、二-3**；一-3 与二-5 仅作详细解释不改代码。其余策略红线（`HaltGate=legacy`、`useBilateralQuote=false`、`maxConsecutiveSameSide` 不擅改、不拆 `_cb_mtx`、`pre_settle` 不顶替 `pre_close`、不解析柜台错误码文本、不伪造 `on_entrust(true)`、保留 `is_my_order`）全部保持。方案按模块纪律先纯追加写入 `src/WtFutuCore/AGENTS.md` 再改代码（原文前缀逐字节未变）。代码与测试改动严格限于 `src/WtFutuCore/` 内 17 个文件与新增测试 `src/TestUnits/test_futu_bt_clock_preclose.cpp`（17 改 + 1 新增 + `AGENTS.md` 纯追加 = 共 18 个路径），**未修改任何框架库源码或公共虚接口头文件**；所有新增方法均为非虚函数。
+
+#### （1）一-4：回测模式统一只读注入回放时钟
+
+- **根因实测证据**：
+  - 单符号拦截分解（`LD_PRELOAD` 分项测试）：仅改 `time`/`ftime`/`gettimeofday`/`system_clock::now` 时 D2 成交恒为 `1224` 不变；仅改 `steady_clock::now` 或 `clock_gettime(CLOCK_MONOTONIC)` 后成交立刻变为 `951`（且两者 sha 不同）——证实 `steady_clock` 真实推进量直接改变了回测成交。
+  - **零 `LD_PRELOAD` 真实 CPU 争抢**：`taskset -c 0` 绑单核叠加 0/1/3/5 个空转负载，修复前基线 D2 成交笔数分别为 `1230/1234/1231/1236`（另一轮为 `1227/1225/1233/1235`），多组 `trades.csv` sha256 互不相同。
+  - 代码时钟漏网点：除报告 7.3 已列的 `FutuQuoter`（`effectiveNowLocked` 叠加真实 steady、`reconcileSlotsWithTracker` 槽位 miss）、`StrategyCoordinator`（`maintSteadyNowMs`/`requoteWallNowMs`/`tc.timestamp` 回退）、`UftFutuMmStrategy` `backlog`（真实墙钟减回放时间触发 L1/L2 降级跳过 STP 校准/相关性/统计）外，A/B 对比逐笔定位还发现 **`RiskCoordinator` IRREVERSIBLE 强平 500ms 补发节流（`_drivePersistentForceFlat`）默认读真实 `steadyNowMs()`**（前 939 笔在强平触发前完全一致，分叉恰从强平后补发开始）及 closeout 重试链（`CloseoutExecutor` 内部 drain/settle/backoff、`FutuRiskMonitor::checkCloseoutRetry` 的 `fail_time`/`monotonicNowMs()`、`CloseoutOrchestrator` 跨节 `steady_grace_ok` 与 timer 入口）混用真实时钟；另收口 `_last_order_error_steady_ms` 30s 无错衰减与 `_last_cancel_resweep_steady_ms` 1s zombie 重扫两处计时。
+- **修改方案**：装配层 `FutuModuleAssembler::assemble` 在 `s._is_backtest` 时统一调用各组件非虚开关/时钟源接口（`setReplayClockMode`、`setReplayClockSource`、`setCloseoutReplayClock`、`setRiskCoordReplayClockSource`），回测业务计时与节流统一走回放 `_exchange_time_ms`/`_current_time`/`req.now`/`tc.timestamp`；`_quoting_paused_since` 写读两侧在回测统一纯回放域；`updateBacklogGauge()` 在回测恒保持 `backlog=0`（level 0）。**实盘 `_is_backtest=false` 路径逐字保持原 `steady/wall` 逻辑；各组件单测显式 `set*ClockForTest` 注入钩子优先级恒最高**；`maybeDecayErrorQuotingState` 的回放衰减通过显式 `_error_decay_replay_clock`（装配层回测置 true）开启，保证既有手工最小夹具单测契约不变。
+- **验证结果**：
+  - Release 单测无 filter 全过：`TestUnits` **493/493**（含新增 9 项 `FutuBtClock` 单测，既有测试零修改）、`TestUnitsCore` **52/52**、`TestUnitsUft` **35/35**、`test_event_notifier`/`test_parser_esunny`（10 组）/`test_uft_mocker`（11 组）全过；`ctest` **36/36**；`nm -D` 三个测试二进制强 `T wtp::TraderAdapter` 均为 **0**。
+  - ASan+UBSan 6 套件无排除全跑（`UBSAN_OPTIONS=halt_on_error=1`、ASan `detect_leaks=0`）：全部 `rc=0`、ASan 硬错误 **0**、UBSan `runtime error` **0**（`TestUnits` 493/493）；新增 9 个 `FutuBtClock` 用例单独开 `detect_leaks=1` 运行 **LSan 泄漏报告 0 条**。
+  - 回测矩阵（同一套自洽二进制、隔离目录，`logcfgbt_warn.yaml`）：
+
+| 场景 | 修复前基线 `b2ead813` | 修复后（`280cac95` 构建） |
+|---|---|---|
+| D2（外部 `preClose` + 低日亏触发真实强平）无 shim 原生连跑 | 偶发漂移，CPU 争抢下 4 组 sha 互不相同 | **3 次连跑 4 CSV 全部逐字节一致**（`trades=953`、sha256 `aacbdaf486cd…`） |
+| D2 单核绑核叠加 0/1/3/5 CPU 争抢负载 | `trades` 1230/1234/1231/1236（4 个不同 sha） | **全部与安静跑逐字节一致**（`trades=953`、同一 sha `aacbdaf486cd…`） |
+| D2 敌对随机时钟 `jitter_clock.so`（`steady`/`system` 随机跳动）seed 11/22/33 | `trades=949`（与无 shim 基线不一致） | **全部与无 shim 安静跑逐字节一致**（同一 sha `aacbdaf486cd…`） |
+| D2 日亏强平业务有效性 | 有 `Daily loss limit breached` | 仍真实触发（`dl_breach>0`） |
+| D1（无外部 `preClose`）抑制链 | 数值强平抑制、2 次一致 | `Daily loss limit breached=0`、抑制日志 `dl_supp>0` 保留、2 次 4 CSV 一致（`trades=3037`） |
+| 5 日跨日带套利回测 `_ec_5d_arb.yaml` | — | 2 次安静跑与 1 次单核 2 负载 + 并发 ASan 编译重负载跑（`11.5s` vs `38.7s`）`13,420` 笔 **4 CSV 全部逐字节一致**（`trades` sha256 `326529bac406cc06…`） |
+
+#### （2）一-5：首拍 `markToMarket` 前先播种 `tick->preclose()` 日锚
+
+- **实现**：`UftFutuMmStrategy::handleMarketDataUpdate` 在 `_portfolio->markToMarket(stdCode, mid)` 前，若 `tick->preclose() > 0` 先调既有公开方法 `_portfolio->seedDayAnchor(stdCode, tick->preclose())`（仅当 `cs->preclose<=0` 时写入，不覆盖外部已播种值、绝不使用 `pre_settle`）。消除同拍后面 `_portfolio->onTick` 才填 `preclose` 导致首拍 `markToMarket` 提前永久锁存「每日每合约一次」假告警的问题。
+- **实测**：D2 日志 `close-basis day anchor unavailable` 从基线 **`6` 条降为 `0` 条**（所有 D2 矩阵运行均为 0），日亏锚正常有效；D1（数据源真无 `preclose`）真缺失告警仍按原样触发（6 条）且 `hasInvalidCloseBasis()` 抑制链不变。
+
+#### （3）二-2：线上 `wt_restart.sh` 登录成败检测同步与 trap 小修
+
+- **根因**：仓库 `scripts/deployment/wt_restart.sh` 已包含 `snapshot_log_sizes`/`collect_new_runner_logs` 按字节偏移读 `Logs/Runner_*.log` 本次启动增量并匹配 `login succeed`（大小写不敏感）与 `login failed|initialization failed|failed_final` 的实现；线上 crontab 调用的 `/home/ubuntu/projects/wondertrader/dist/monitor/wt_restart.sh` 仍是 12-06 旧版（md5 `4b856023…`），只 grep `$START_LOG` 的 `"Login succeed"`，12-23 起连续值守窗报「登录结果未知, 不计数」。
+- **同步与安全验证**：
+  - 本地 `test_ops_scripts.py` **49/49** 通过，`SYNC_OPS_PRECHECK_ONLY=1` 通过；dry-run 对比确认其他 9 个差异脚本（含 `start.sh` 等）与 `channel_watchdog.sh` **均不触碰**（`channel_watchdog.sh` 全程 md5 `cb36bafa8ce866a664e4404d415c58db` 未变）。
+  - 首次定向同步（远端备份 `wt_restart.sh.bak_20261225_213228`、`.new_ops_sync` 暂存 `bash -n` 后原子 `mv`）前，用 `WT_RESTART_LIB_ONLY=1` 只读实测：`precheck_config` 通过；`20:40:04` 偏移增量 95,317 字节中 `login succeed` 命中 **2** 次；当前 EOF 增量 **0 字节**零误报。
+  - 23:06 官方重启实际使用该新脚本打印 **`登录成功 (进程 3165531)`**、`rc=0`、`fail_count=0`。该次运行暴露原仓库脚本一处小瑕疵：`main()` 内 `local state_dir` 返回后离开作用域，`EXIT` trap 在 `set -u` 下打印 `state_dir: unbound variable` 并残留 `/tmp/wt_restart_state.*` 空目录（不影响 `rc=0` 与登录检测结果）。
+  - 已修复仓库 `scripts/deployment/wt_restart.sh`（改用全局 `STATE_DIR` 与 `${STATE_DIR:-}` 保护），并在 `test_ops_scripts.py` 增加「stderr 不含 `unbound variable`、指定 `TMPDIR` 下临时状态目录零残留」断言，**49/49 通过且实测无新增 `/tmp` 残留目录**。修复版已二次原子同步到线上（备份 `wt_restart.sh.bak_trap_*`），最终线上脚本 sha256 = **`90c7f5d56edd4788c9f992a1186a723f68b8c1c4104992ec1707d7a84415468e`**；**仅替换脚本文件，未因此重启 Runner**（同步前后 Runner PID `3165531` 未变），23:06 残留临时目录已清理。该脚本将在下一次自然调用（如明早 08:40 cron）起生效并直接打印登录成功且无 trap 噪声。
+
+#### （4）二-3：线上 `config.yaml` 补齐 7 个可选键默认值
+
+- **内容与核验**：在 `futu_mm_ec_live` 与 `futu_mm_ma_live` 两个启用策略的 `params.closeout` 下各插入 `hedgeDeltaOnly: false`、`maxBatchSize: 20`、`settleQuiesceMs: 200`、`maxSlipTicks: 20.0`、`inflightTimeoutMs: 5000`、`retryBackoffMs: 200`（各 6 行，共 6 个不同键），在 `params.risk.frequency` 下各插入 `sideBreakerMaxWindowQty: 0.0`（1 行）——全部等于代码当前内置默认值，生效语义零变化。
+- **纯插入证明**：用 PyYAML 节点 `start_mark` 精确行列定位插入，文本行级 diff 为 **4 处纯 insert（+6、+1、+6、+1 共 +14 行）**，无任何删改行；`safe_load` 前后深 diff 除新增的 14 个预期叶子路径（类型与值精确断言）外**其余全部解析结构零差异**，`maxConsecutiveSameSide` 仍为 `5`；`check_yaml_dupkeys.py` 与策略唯一性预检均通过。切换后线上 `config.yaml` sha256 = **`fed69f9eac074be62296ac2a7f30220ef55f9e15d58f59c5669f11018adf1463`**（旧版 sha256 `957bd584207b54baee7217c663792e2a1eb0df46f2933b4553d1890f84835247`），备份于 `$D/config.yaml.bak_bt_clock_20261225_230600`（`$D=/home/ubuntu/projects/wondertrader/dist/WtRunnerFutu`）。
+- **启动实测**：两策略启动审计由 `present=99 read=96 unknown=0 read_missing=7` 变为 **`present=106 read=96 unknown=0 read_missing=0`**。
+
+### 10.3 2026-12-25 23:06 5 件套整包切换与一次官方重启验收
+
+- **构建谱系**：从刚推送提交 `280cac95c31c679f23b4a72e23f841aba0d17984` 干净克隆至原生 ext4（detached HEAD、工作树干净），用官方 `scripts/deployment/build_futu_release.sh` 全新构建 5 件套，`manifest.json` 记录 `git_commit=280cac95…`、`git_dirty=false`、`patchelf` `$ORIGIN` 相对 RUNPATH。上传远端独立 staging `/home/ubuntu/deploy_staging/bt_clock_280cac95/` 后，双端核对 5 文件 sha256、`ldd` 无 `not found` 且 `libWtUftCore.so` 解析到同包 staging 副本，并 `nm` 核实新回放时钟符号存在。
+- **部署窗口与原子流程**：线上 MA 夜盘 21:00–23:00 交易、22:58 触发夜盘 closeout（22:58:02 已完成），故选择 **23:06（收盘且 closeout 结束后）** 执行，避免盘中重启与 closeout 窗口干扰。远端调度器在服务器本地单次 `sleep` 到 `2026-12-25 23:06:00+08:00` 唤醒，切换脚本硬校验日期为当天且 `HHMM` 在 `23:05–23:40` 内（不满足直接拒绝退出）后：备份当前 5 件套至 `$D/bak_bt_clock_20261225_230600/`（按生产相对目录完整布局）与 `config.yaml.bak_bt_clock_20261225_230600` → 生产同目录放 `.new_<TS>` 并逐一校验 sha256 → 原子 `mv` 全部 5 二进制与 `config.yaml` → **只执行一次**官方新 `wt_restart.sh`（失败不自动重试、不自动回滚）。
+- **部署后 5 文件 sha256（线上实测与 manifest 一致）**：
+
+| 文件（相对 `$D`） | sha256 |
+|---|---|
+| `WtUftRunner` | `55378474617959ddadd46a30ae83ac7541760e3014eac7a5e78ba128a37bcc0c` |
+| `libWtUftCore.so` | `5a10ec8c31f36578d085789b543365a943cff9ec11b0629679c3241b305eadfa` |
+| `uft/libWtFutuCore.so` | `fcac48d0b9f2537f828e86dd807cbb014a02931100fcf920255fc9eaa6df9e9e` |
+| `traders/libTraderEsunny.so` | `3ae66ca036aa295afdfe5c1a5bdfb7ec8f9e6a4040764e09c5ffb3cc4b0133dc` |
+| `parsers/libParserEsunny.so` | `981783e0258cd6128a2dce7d86f476c29d230a7ded5cdf69ae2bfa59d3d821b0` |
+
+- **重启与健康验收结果**（脚本内 `health_result.json` 判定 `critical_ok=true`，退出码 0；随后 23:09:30 只读复查再次确认）：
+  - 新版 `wt_restart.sh` 输出 `登录成功 (进程 3165531)`，`rc=0`，失败计数 `/tmp/wt_restart_login_fail_count` 为 `0`；无 `登录结果未知`。
+  - 唯一运行实例 **PID `3165531`**（23:06:02 启动，已连续稳定运行），`/proc/<pid>/maps` 中 `libWtUftCore.so` 与 `uft/libWtFutuCore.so` 映射 inode 与磁盘新文件完全一致；磁盘 5 文件 sha256 与上表完全一致；生产目录零残留 `.new_*` 文件。
+  - 业务日志：新进程启动后 `Trader login succeed`、`API Is Ready`、`Trading channel ready` 均出现；启动切片（自首个 `Reading parsers config` 起）无 `SIGSEGV`/`app terminated`/`double free`。
+  - `CONFIG-AUDIT` 两策略实测均为 **`present=106 read=96 unknown=0 read_missing=0`**；`pos_bod re-anchored` 4 条，`hotparam kernel ready` 2 个（`fixed={}` 空覆盖快照正常恢复）；`HaltGate` 日志确认 `quoting gate mode = legacy`。
+  - 持仓重启前后净手数完全一致：`INE.ec2701=+1`、`INE.ec2612=-1`（`ec_live`）；`CZCE.MA701`、`MA705` 在 22:58 夜盘 closeout 已平至 `net=0`，重启前后均为 `0`；启动时 closeout 窗口补检在 1s 内 `DRAINING→COMPLETED` 完成、无残余平仓单发出。
+  - 运维红线核对：crontab 非空行 **15** 条、`DISABLED` 行 **0**（sha 未变）、`channel_watchdog.sh` md5 `cb36bafa8ce866a664e4404d415c58db` 未变、23:05 后无新增看门狗告警日志。启动时 `errCode:-13` 订阅报错 20 条均为过期远月 EC24xx/25xx 合约，经核对 08:40/15:45/20:40/23:06 四次启动均为 20 条，属既有常态，非本次引入；4 个活跃合约均正常订阅就绪。`portfolio_max_delta(30) > contract maxPosition(24)` 静态参数提示保留未动（属未授权项二-4）。
+
+### 10.4 本轮按要求仅详细解释、不改代码的两项
+
+- **一-3（实盘 `getUndoneQty` 口径）**：接口 `IUftStraCtx.h` 注释「买正卖负」，但实盘 `TraderAdapter` `_undone_qty` 为**账户/通道级非负未成交总手数聚合**（买卖均加正数、`quote` 双腿量一起计入、小于 0 钳 0），而回测 `UftMocker::stra_get_undone` 为**本策略单子的带方向净在途手数（可为负）**。回测与实盘语义不同，且实盘混含做市/套利/平仓多源挂单（`ArbExecutionBridge.cpp:119` 已因此弃用该接口判断 arb 在途而改用 localid 台账，Futu 主链路当前不依赖它）。属接口契约分歧，未擅改数值；后续若统一需业务裁定并审计全仓库调用方对正负号的假设。
+- **二-5（热参快照 `risk_tier` 硬门禁）**：`max_delta` 与 `contract_max_delta` 在 `FutuHotParamLive` 规格表为 `risk_tier=1` 敞口敏感参数；`allowRiskHotUpdate=false`（线上现状）时，快照 `fixed` 只要显式含任一 `risk_tier` 键（`decodeHotStateSnapshot` 无条件置 `overridden=1`，即使值等于基线），即按「整批原子拒绝、不恢复半份快照」原则拒掉主 `.json` 与 `.bak` 并回退静态基线、重写为 `fixed={}`。这是防风险敞口参数持久化暗中放大及防半新半旧状态的刻意保护，维持现状；若未来要持久化 `max_delta`，建议直接改 `config.yaml` 静态 `maxDelta`，是否放宽 `allowRiskHotUpdate` 由风控/业务拍板。
+
+### 10.5 本轮未授权、仍保留的其余待办（供后续选择）
+
+- SSH 密码轮换改密钥认证（§7.4，历史 `scripts/deployment/deploy-futu.sh:70` 曾硬编码密码入 git 历史；本次脚本与提交均未写入明文密码）。
+- `TraderCTP`/`TraderCTPOpt` 仿真柜台「在途查询未回包时停机 <3s」联网专项演练（R-03 建议）；线上 CTA `WtRunner`/`WtRunnerOption` 与未启用的 `libParserCTP.so`/`libTraderCTP.so` 仍未替换为本次构建版本（各自自洽运行；若升级须按各自完整依赖整包同批替换，严禁新旧 `.so` 混跑）。
+- §9.5 其余保留披露项（`WTSPoolObject` TLS 池生命周期契约、`allocate` OOM 判空小修、`SignalHook` `sigaltstack`/手写帧扫描与部分 Runner `ExitHandler` 含日志、`initLogger` 畸形 `logcfg.yaml` fail-safe 校验、LSan 缓存驻留治理、`quote` 双腿 localid、`onRspOrders` T0–T1 窗口、`removeSink` 热拔保护、`initExt` 边界、`HftMocker` 多线程/多次 RNG、`UftMocker`/`ParserEsunny` 细项等）。
+- 线上 `portfolio_max_delta(30) > contract maxPosition(24)` 静态数值关系确认（二-4，未动配置数值）；远端 `remote_cutover_f1f5.sh` 包装脚本 `ls | head` SIGPIPE 打印小尾巴与首轮 staging 目录清理（仅运维目录整理，不影响生产）；远端回滚备份 `$D/bak_f1f5_20261225_154503/` 与 `$D/bak_bt_clock_20261225_230600/` 均保留，回滚须 5 件套整套进行（并配套对应 `config.yaml` 备份）。
