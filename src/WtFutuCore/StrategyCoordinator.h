@@ -22,6 +22,7 @@
 #include "SpreadOptimizer.h"
 #include "AsyncArbitrageExecutor.h"
 #include "TradingState.h"
+#include "QuoteGate.h"
 #include "FutuRiskMonitor.h"
 #include "RiskLiquidator.h"
 #include "RiskCoordinator.h"
@@ -346,7 +347,9 @@ public:
     }
     bool isToxicPauseActiveForTest() const { return _toxic_pause_active; }
     bool isRateBreachActiveForTest() const { return _risk_coord.isRateBreachActive(); }
-    uint64_t getHaltShadowMismatchCountForTest() const { return _halt_shadow_mismatch; }
+
+    /// 唯一 MM 报价门禁 (纯只读 O(1), 无日志/计数/节流副作用; 不含 closeout/break/rate, 由各入口原位判)
+    QuoteGateResult evaluateQuoteGate(const std::string& code) const;
 
     /// V10-R9: 补挂限频判定 (纯函数, 单测锁定)。单向窗口 now < last+interval → 拦截;
     /// 等值/冻结/回拨时钟均拦截。interval_ms=0 → 禁用 (恒放行)。
@@ -382,11 +385,9 @@ private:
     void currentSessionTime(wtp::IUftStraCtx* ctx, uint32_t actiontime, uint32_t& out_hhmm, uint32_t& out_sec) const;
     bool isHhmmOrderable(const std::string& code, uint32_t hhmm) const;
     bool isInSectionBreakNow(wtp::IUftStraCtx* ctx, const std::string& code, uint32_t actiontime) const;
-    bool canQuoteForCode(const std::string& code) const;
     uint64_t maintSteadyNowMs() const;
     uint64_t requoteWallNowMs() const;
     std::string resolveOrderCodeForCancelAll(const std::string& code) const;
-    void sampleHaltShadow(uint64_t now_ms);
     // P0: processTick 所有返回路径的 RAII 收尾 (早退也结窗/输出 KPI 摘要; t2q 样本只在正常完成时记录)
     void finishProcessTickPerf(uint64_t start_steady_ns, bool completed_normally,
                                ProcessingResult& result, uint64_t tsc_tick0);
@@ -491,18 +492,6 @@ public:
     {
         return _trading_state ? _trading_state->qphase == QuotingPhase::RISK_HALTED : false;
     }
-    inline bool isQuotingPaused() const
-    {
-        return _trading_state ? _trading_state->qphase == QuotingPhase::ERROR : false;
-    }
-    inline bool isLongBlocked() const
-    {
-        return _trading_state ? _trading_state->long_blocked.load(std::memory_order_acquire) : false;
-    }
-    inline bool isShortBlocked() const
-    {
-        return _trading_state ? _trading_state->short_blocked.load(std::memory_order_acquire) : false;
-    }
     // setTradingHalted removed — use setQuotingPhase(RISK_HALTED) or enterCloseout()
     void resetSession();
     void resetDaily();
@@ -574,17 +563,6 @@ private:
     // F-core P2(2026-09-17): 5min 健康巡检行节流 + realized 滞后计数基线
     uint64_t _last_kpi_ms = 0;
     uint64_t _last_reallag = 0;
-    // F-core P1-6 阶段 1(2026-09-19): halt 原因位图影子对比 (1min 节拍; 行为零变更)
-    uint64_t _last_halt_shadow_ms = 0;
-    uint64_t _halt_shadow_mismatch = 0;      ///< 累计不一致次数 (入 KPI)
-    uint64_t _last_halt_shadow_bits = 0;     ///< 上次位图 (仅用于抑制重复 WARN)
-    uint64_t _last_halt_shadow_legacy = 0;   ///< 上次 legacy 集合 (同上)
-
-    /// §20.9 批 1: 本策略实例 halt 位图读点 (_trading_state 未接线时回退空位图)
-    uint64_t _haltBits() const
-    {
-        return _trading_state ? _trading_state->haltReasons().raw() : 0;
-    }
     uint64_t _last_shadowstale = 0; ///< §20.9 批 4: 上次 KPI 行打印时的 shadowstale 累计 (求窗口增量)
     uint64_t _nan_tick_cnt = 0;                 // v7.7 C3: nan tick 计数 (原 static thread_local)
     uint64_t _limit_skip_cnt = 0;               // 锁板单边盘口 skip 计数 (日志节流)
@@ -668,7 +646,7 @@ private:
     std::unordered_set<std::string> _toxic_pause_codes;
     std::unordered_set<std::string> _market_pause_codes;
     // P0 / 1E①: 本拍 processQuoting 计算出的 SpreadOptimizer pause_quoting 合约集合 (只供事件补挂 requoteAfterFill
-    // 查询防撤后补挂回; 故意不放进 canQuoteForCode 以免 processQuoting 入口早退导致永不再重算恢复)。
+    // 查询防撤后补挂回; 故意不放进 evaluateQuoteGate 以免 processQuoting 入口早退导致永不再重算恢复)。
     std::unordered_set<std::string> _pause_quoting_codes;
     std::unordered_map<std::string, uint64_t> _pause_cancel_steady_ms; ///< code -> 上次停报存量撤单 steady ms (500ms 节流)
     std::unordered_map<std::string, uint64_t> _side_pause_warn_steady_ms; // side_pause WARN 1s 节流

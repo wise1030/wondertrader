@@ -1236,7 +1236,8 @@ TEST(FixPrimitivesW1O, TradingStateTryResumeFromPrecheckSemanticsUnchanged)
     EXPECT_EQ(ts.qphase.load(), QuotingPhase::MARKET);
     EXPECT_TRUE(ts.tryResumeFrom(QuotingPhase::MARKET));
     EXPECT_EQ(ts.qphase.load(), QuotingPhase::NORMAL);
-    EXPECT_FALSE(ts.haltReasons().has(HR_QPHASE_MARKET));
+    EXPECT_TRUE(ts.canQuote());
+    EXPECT_EQ(ts.errorOrigin(), TradingState::ERR_ORIGIN_NONE);
 
     // RISK_HALTED 不被低优先级 expected 恢复
     ts.qphase.store(QuotingPhase::RISK_HALTED);

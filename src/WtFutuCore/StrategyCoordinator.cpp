@@ -9,7 +9,7 @@
 #include "CloseoutOrchestrator.h"  // 19.34: Stage0 触发决策调用
 #include "OrderApiGuard.h"
 #include "FutuConfigAudit.h" // F-core P1-4(2026-09-19): 配置读取审计
-#include "HaltGate.h"       // F-core P1-6 阶段 2: 报价门禁统一求值
+#include "QuoteGate.h"      // 单一纯只读报价门禁
 #include "FutuPortfolio.h"
 #include "FutuQuoter.h"
 #include "FutuRiskMonitor.h"
@@ -270,22 +270,19 @@ void StrategyCoordinator::loadConfigFromVariant(wtp::WTSVariant* cfg)
     _cfg.use_spread_arbitrage = FutuConfig::readBool(cfg, "useSpreadArbitrage", _cfg.use_spread_arbitrage);
     _cfg.use_signal_aggregator = FutuConfig::readBool(cfg, "use_signal_aggregator", _cfg.use_signal_aggregator);
 
-    // F-core P1-6 阶段 2(2026-09-19): 报价门禁模式 (根级 haltGate.mode: legacy|union|bits)
-    //   缺省 legacy = 与切换前逐比特一致; union = 既有标志 ∪ 原因位图 (只可能多停);
-    //   bits = 仅原因位图 (阶段 4 删旧标志后的目标态)。激活前需影子期 halt_shadow 归零。
+    // 门禁已收敛为固定单一 evaluateQuoteGate (废除 mode 开关与进程级 static)。
+    // haltGate.mode 键仅做兼容读取 (保留 noteRead 审计记账, 维持线上 unknown=0 审计基线):
+    //   "legacy" 静默; 非 "legacy" 值打一次性启动 WARN 提示已废弃忽略。
     if (wtp::WTSVariant* hg = cfg->get("haltGate"))
     {
-        ConfigAudit::instance().noteRead(hg, "mode"); // F-core P1-4: 读取记账 (防审计误报 unknown)
-        HaltGateMode m = HaltGate::mode();
-        const char* mode_str = hg->getCString("mode");
-        if (mode_str != nullptr && HaltGate::parseMode(mode_str, m))
-            HaltGate::setMode(m);
-        else if (mode_str != nullptr)
-            WTSLogger::warn("[HALT-GATE] unknown haltGate.mode '{}' (legacy|union|bits), keeping {}",
-                            mode_str,
-                            HaltGate::modeName(HaltGate::mode()));
+        ConfigAudit::instance().noteRead(hg, "mode");
+        const char* mode_cstr = hg->getCString("mode");
+        const std::string mode_str = (mode_cstr != nullptr) ? mode_cstr : "legacy";
+        if (mode_str != "legacy") {
+            WTSLogger::warn("[HALT-GATE] haltGate.mode='{}' 已废弃并忽略: 报价门禁已固定为单一 evaluateQuoteGate", mode_str);
+        }
     }
-    WTSLogger::info("[HALT-GATE] quoting gate mode = {}", HaltGate::modeName(HaltGate::mode()));
+    WTSLogger::info("[HALT-GATE] unified read-only evaluateQuoteGate active (mode switch removed)");
 
     // §20.9 批 3: OrderRouter 分源限速 (默认=历史硬编码值; 未配置时行为与批前逐比特一致)
     if (wtp::WTSVariant* or_node = cfg->get("orderRouter"))
@@ -446,6 +443,8 @@ void StrategyCoordinator::wireDeps(const CoordinatorDeps& deps)
     _risk_monitor = deps.risk_monitor;
     _order_router = deps.order_router;
     _trading_state = deps.trading_state;
+    if (_risk_monitor && _trading_state)
+        _risk_monitor->setTradingStateForGate(_trading_state);
     _quoters = deps.quoters;
     _spread_opts = deps.spread_opts;
     _market_data = deps.market_data;
@@ -631,28 +630,29 @@ bool StrategyCoordinator::isInSectionBreakNow(wtp::IUftStraCtx* ctx, const std::
     return _phase_mgr.inSectionBreak(code, hhmm, sec);
 }
 
-bool StrategyCoordinator::canQuoteForCode(const std::string& code) const
+QuoteGateResult StrategyCoordinator::evaluateQuoteGate(const std::string& code) const
 {
-    if (!_trading_state)
-        return false;
-    if (_trading_state->phase.load(std::memory_order_acquire) != MmPhase::QUOTING)
-        return false;
-    const QuotingPhase q = _trading_state->qphase.load(std::memory_order_acquire);
-    if (q == QuotingPhase::RISK_HALTED || q == QuotingPhase::ERROR)
-        return false;
-    if (_risk_monitor && _risk_monitor->isTradingHalted())
-        return false;
-    // 按合约 zombie 闩锁拦截 (retainZombieHalts 在重连同步后保留存活 zombie 合约闩锁, 即使全局 resume 也不对该合约报价)
-    if (_risk_monitor && _risk_monitor->isZombieHalted(code))
-        return false;
-
-    // §6.4: 按合约停报 —— 集合非空时只拦截集合内合约 (策略级 qphase 镜像不被兄弟合约翻回 NORMAL,
-    //       但也不株连未暂停合约的正常报价); 集合为空而 qphase 仍处 MARKET/TOXICITY (外部直接切入) 则按全局停报处理。
-    const bool market_paused = (_market_pause_codes.count(code) > 0) ||
-                               (_market_pause_codes.empty() && q == QuotingPhase::MARKET);
-    const bool toxic_paused = (_toxic_pause_codes.count(code) > 0) ||
-                              (_toxic_pause_codes.empty() && q == QuotingPhase::TOXICITY);
-    return !(market_paused || toxic_paused);
+    QuoteGateInputs in;
+    in.has_trading_state = (_trading_state != nullptr);
+    if (_trading_state) {
+        in.phase_is_quoting = (_trading_state->phase.load(std::memory_order_acquire) == MmPhase::QUOTING);
+        const QuotingPhase q = _trading_state->qphase.load(std::memory_order_acquire);
+        in.q_risk_halted = (q == QuotingPhase::RISK_HALTED);
+        in.q_error = (q == QuotingPhase::ERROR);
+        in.q_market = (q == QuotingPhase::MARKET);
+        in.q_toxicity = (q == QuotingPhase::TOXICITY);
+    }
+    if (_risk_monitor) {
+        in.rm_trading_halted = _risk_monitor->isTradingHalted();
+        in.zombie_halted = _risk_monitor->isZombieHalted(code);
+        in.rm_quoting_paused = _risk_monitor->isQuotingPaused();
+    }
+    // §6.4 按合约停报: 集合非空只拦集合内合约; 集合为空且 qphase 仍处 MARKET/TOXICITY 时全局兜底
+    in.market_paused = (_market_pause_codes.count(code) > 0) ||
+                       (_market_pause_codes.empty() && in.q_market);
+    in.toxic_paused = (_toxic_pause_codes.count(code) > 0) ||
+                      (_toxic_pause_codes.empty() && in.q_toxicity);
+    return evaluateQuoteGateState(in);
 }
 
 void StrategyCoordinator::tryConsumeCloseoutResume()
@@ -664,53 +664,6 @@ void StrategyCoordinator::tryConsumeCloseoutResume()
     }
 }
 
-void StrategyCoordinator::sampleHaltShadow(uint64_t now_ms)
-{
-    if (_last_halt_shadow_ms != 0 && now_ms >= _last_halt_shadow_ms && now_ms - _last_halt_shadow_ms < 60000)
-        return;
-    _last_halt_shadow_ms = now_ms;
-
-    uint64_t legacy = 0;
-    if (_risk_monitor) {
-        if (_risk_monitor->isTradingHalted())
-            legacy |= HaltReasons::bitOf(HR_RISK_HALT);
-        if (_risk_monitor->isQuotingPaused())
-            legacy |= HaltReasons::bitOf(HR_QUOTING_PAUSED);
-        if (_risk_monitor->isLongBlocked())
-            legacy |= HaltReasons::bitOf(HR_LONG_BLOCKED);
-        if (_risk_monitor->isShortBlocked())
-            legacy |= HaltReasons::bitOf(HR_SHORT_BLOCKED);
-    }
-    if (_order_tracker && !_order_tracker->getAliveZombieContracts().empty())
-        legacy |= HaltReasons::bitOf(HR_ZOMBIE_LATCH);
-    if (_trading_state) {
-        switch (_trading_state->qphase.load(std::memory_order_acquire)) {
-        case QuotingPhase::RISK_HALTED: legacy |= HaltReasons::bitOf(HR_QPHASE_RISK); break;
-        case QuotingPhase::ERROR: legacy |= HaltReasons::bitOf(HR_QPHASE_ERROR); break;
-        case QuotingPhase::TOXICITY: legacy |= HaltReasons::bitOf(HR_QPHASE_TOXICITY); break;
-        case QuotingPhase::MARKET: legacy |= HaltReasons::bitOf(HR_QPHASE_MARKET); break;
-        default: break;
-        }
-    }
-    if (_risk_coord.isRateBreachActive())
-        legacy |= HaltReasons::bitOf(HR_RATE_BREACH);
-
-    const uint64_t bits = _haltBits();
-    if (bits != legacy) {
-        ++_halt_shadow_mismatch;
-        if (bits != _last_halt_shadow_bits || legacy != _last_halt_shadow_legacy) {
-            WTSLogger::warn("[P1-6-HALT-SHADOW] bits={} legacy={} (mismatch #{}) -- "
-                            "原因位图与既有标志不一致, 影子期需归零后再切换读点",
-                            HaltReasons::describe(bits),
-                            HaltReasons::describe(legacy),
-                            _halt_shadow_mismatch);
-        }
-    }
-    _last_halt_shadow_bits = bits;
-    _last_halt_shadow_legacy = legacy;
-}
-
-//==========================================================================
 // Main Entry Point
 //==========================================================================
 
@@ -774,13 +727,9 @@ ProcessingResult StrategyCoordinator::processTick(
         !_section_break_active &&
         !isInSectionBreakNow(ctx, tc.code, tc.actiontime) &&
         !(_risk_monitor && _risk_monitor->isCloseoutActiveForMmPause()) &&
-        (_trading_state && _trading_state->canQuote());
+        evaluateQuoteGate(tc.code).can_quote;
     _last_maint_canceled = false;
     processCancelMaintenance(ctx, tc.timestamp, normal_quoting_state, tc.code, top_mid, top_tick_size);
-
-    // §4.3: halt_shadow 纯观测采样移到早退之前 (break/halt/closeout/preCheck 早退 tick 也被影子对比覆盖)
-    if (perf_on)
-        sampleHaltShadow(tc.timestamp);
 
     // CORE-11d: 跨 section 复位恢复信号在 Stage 0 早退之前消费, 确保白盘 COMPLETED → 21:00 夜盘必能恢复相位
     tryConsumeCloseoutResume();
@@ -946,14 +895,12 @@ void StrategyCoordinator::finishProcessTickPerf(uint64_t start_steady_ns, bool c
     if (_last_kpi_ms == 0 || now_steady_ms < _last_kpi_ms || now_steady_ms - _last_kpi_ms >= 300000) {
         uint64_t reallag = _portfolio ? _portfolio->getRealizedLagEvents() : 0;
         uint64_t shadowstale = _portfolio ? _portfolio->getShadowStaleEvents() : 0;
-        WTSLogger::info("[PERF] kpi {} reallag={} shadowstale={} hotlog={}/{} halt_shadow={}",
+        WTSLogger::info("[PERF] kpi {} reallag={} shadowstale={} hotlog={}/{}",
                         _perf_monitor->formatKpi(),
                         reallag >= _last_reallag ? (reallag - _last_reallag) : reallag,
                         shadowstale >= _last_shadowstale ? (shadowstale - _last_shadowstale) : shadowstale,
                         HotLogGate::emitted(),
-                        HotLogGate::skipped(),
-                        _halt_shadow_mismatch);
-        WTSLogger::info("[PERF] halt-gate {}", HaltGate::statusLine(_haltBits()));
+                        HotLogGate::skipped());
         if (_risk_monitor) {
             WTSLogger::info("[PERF] recovery-gate rejects={} last=[{}]",
                             _risk_monitor->getRecoveryRejectCount(),
@@ -1092,7 +1039,7 @@ bool StrategyCoordinator::processSectionBreak(wtp::IUftStraCtx* ctx, TickContext
         bool arb_resumed = false;
         if (_arb_executor) {
             // B2 fix: RISK_HALTED 时不复活 arb - 由 checkRisk 恢复路径统一复活
-            if (!HaltGate::blocked(isTradingHalted(), _haltBits())) {
+            if (!isTradingHalted()) {
                 AsyncArbConfig arbCfg = _arb_executor->getConfig();
                 arbCfg.enabled.store(true);
                 _arb_executor->setConfig(arbCfg);
@@ -1138,7 +1085,7 @@ bool StrategyCoordinator::preCheck(wtp::IUftStraCtx* ctx, TickContext& tc, wtp::
     // B4-06: preCheck 不再因频控超限提前 return false 截胡 checkRisk 与撤单维护!
     // 改为只读记录 tc.rate_limit_exceeded:
     //   - 后续 Stage 4 checkRisk 仍能收到 checkRiskLimits 的 ORDER_RATE (orders >= max, max>0) violation,
-    //     R8-a 持续超 order_rate_pause_ms → ERROR + 全撤 + HR_RATE_BREACH 链路保持可达;
+    //     R8-a 持续超 order_rate_pause_ms → ERROR + 全撤链路保持可达;
     //   - 常规限频的"停发新单"效果由 processQuoting 入口检查 tc.rate_limit_exceeded 实现;
     //   - 旧单不遗忘 (撤单维护 processCancelMaintenance 已在 processTick 早退前执行)。
     tc.rate_limit_exceeded = (_risk_monitor && !_risk_monitor->checkRateLimits());
@@ -1435,28 +1382,22 @@ bool StrategyCoordinator::processQuoting(wtp::IUftStraCtx* ctx, TickContext& tc,
         return false;
 
     // closeout 活跃/COMPLETED 等跨 section 复位前窗口一律不挂 MM 新单
-    if (_risk_monitor && (_risk_monitor->isCloseoutActivelyFlattening() || _risk_monitor->isCloseoutActiveForMmPause()))
+    // (isCloseoutActivelyFlattening 是 isCloseoutActiveForMmPause 的子集, 单判一次数学恒等且少拿一次锁)
+    if (_risk_monitor && _risk_monitor->isCloseoutActiveForMmPause())
         return false;
 
-    // B4-06: 常规限频停发新单 (checkRisk 已在 Stage 4 先行执行, ORDER_RATE 与 R8-a 未被截胡)
+    // B4-06: 常规限频停发新单 (checkRisk 已在 Stage 4 先行执行, ORDER_RATE 与 R8-a 未被截胡; 限频只停新不撤存量)
     if (tc.rate_limit_exceeded)
         return false;
 
-    // F-core P1-6 阶段 2: 门禁统一求值 —— 按合约停报语义 (canQuoteForCode: 集合内合约/全局 MARKET/TOXICITY
-    // 才拦截, 兄弟合约的 qphase 镜像不误伤未暂停合约的正常报价)
-    if (HaltGate::blocked(!canQuoteForCode(tc.code), _haltBits())) {
-        return false;
-    }
-
-    if (!_quoters || !_portfolio)
+    if (!_quoters || !_portfolio || !tc.quoter)
         return false;
 
-    if (!tc.quoter)
-        return false;
-
-    // 显式 per-code 停报集合防御 (冗余于 canQuoteForCode, 防未来镜像逻辑改动漏拦)
-    if (_market_pause_codes.count(tc.code) > 0 || _toxic_pause_codes.count(tc.code) > 0) {
-        tc.quoter->cancelAll(ctx);
+    // 唯一 MM 报价门禁 (纯只读, 按合约隔离): zombie/内部 fail-safe 等 cancel_mm=true 原因立即撤本合约存量 MM 单
+    const QuoteGateResult pg = evaluateQuoteGate(tc.code);
+    if (!pg.can_quote) {
+        if (pg.cancel_mm)
+            tc.quoter->cancelAll(ctx);
         return false;
     }
 
@@ -1666,10 +1607,9 @@ bool StrategyCoordinator::processQuoting(wtp::IUftStraCtx* ctx, TickContext& tc,
     qs.spread_mult = spread_mult;
     qs.l0_bid = l0_bid;
     qs.l0_ask = l0_ask;
-    // allow 初始化: 按合约可报价口径 (不被兄弟合约的 MARKET/TOXICITY qphase 镜像株连) + 方向软禁
-    const bool code_can_quote = canQuoteForCode(tc.code);
-    qs.allow_bid = code_can_quote && (_trading_state ? !_trading_state->long_blocked.load(std::memory_order_acquire) : true);
-    qs.allow_ask = code_can_quote && (_trading_state ? !_trading_state->short_blocked.load(std::memory_order_acquire) : true);
+    // allow 初始化: 入口 evaluateQuoteGate 已放行 (can_quote==true), 此处叠加方向软禁单源状态
+    qs.allow_bid = _trading_state ? !_trading_state->long_blocked.load(std::memory_order_acquire) : true;
+    qs.allow_ask = _trading_state ? !_trading_state->short_blocked.load(std::memory_order_acquire) : true;
 
     _quote_chain.run(pctx, qs);
 
@@ -1976,7 +1916,7 @@ bool StrategyCoordinator::processAutoCancel(wtp::IUftStraCtx* ctx, const TickCon
     // 单一事实源 (CORE-07): 所有撤单确认/重试/zombie 维护只在 processCancelMaintenance 一处实现。
     // processTick 正常路径已在早退前调用过维护, 本公开入口保留供外部直接调用时委托同一实现 (不重复维护两遍)。
     const bool normal_q = !_section_break_active &&
-                          (_trading_state && _trading_state->canQuote()) &&
+                          evaluateQuoteGate(tc.code).can_quote &&
                           !(_risk_monitor && _risk_monitor->isCloseoutActiveForMmPause());
     processCancelMaintenance(ctx, tc.timestamp, normal_q, tc.code, tc.mid,
                              tc.tick_size > 0 ? tc.tick_size : 1.0, true /*force_run*/);
@@ -2029,15 +1969,15 @@ bool StrategyCoordinator::requoteAfterFill(wtp::IUftStraCtx* ctx, const std::str
         isInSectionBreakNow(ctx, code, _last_tick_actiontime)) {
         return false;
     }
-    // P0 / 1A② / 1E①: 本合约 SpreadOptimizer 处于 pause_quoting 或有未清 zombie 闩锁时不做事件补挂
-    if (_pause_quoting_codes.count(code) > 0 ||
-        (_risk_monitor && _risk_monitor->isZombieHalted(code))) {
+    // P0 / 1A② / 1E①: 本合约 SpreadOptimizer 处于 pause_quoting 时不做事件补挂。
+    // _pause_quoting_codes 仅在 processQuoting 内 SpreadOptimizer 后 insert/erase, 必须留在此单独判
+    // (绝不放进 evaluateQuoteGate: 否则 processQuoting 入口早退使 erase 不可达而自锁永久停报)。zombie 由下方统一 gate 判。
+    if (_pause_quoting_codes.count(code) > 0) {
         return false;
     }
 
-    // CORE-01 入口硬门 2: closeout 活跃平仓态 (isCloseoutActivelyFlattening) 或非 IDLE 的跨 section 暂停窗口
-    // (isCloseoutActiveForMmPause 含 COMPLETED/FAILED — 白盘完成到 21:00 复位窗口内绝不补任何 MM 新单)。
-    if (_risk_monitor && (_risk_monitor->isCloseoutActivelyFlattening() || _risk_monitor->isCloseoutActiveForMmPause())) {
+    // CORE-01 入口硬门 2: closeout 非 IDLE 跨 section 暂停窗口 (含 COMPLETED/FAILED, 原双判子集 OR 恒等化简)
+    if (_risk_monitor && _risk_monitor->isCloseoutActiveForMmPause()) {
         return false;
     }
 
@@ -2058,11 +1998,16 @@ bool StrategyCoordinator::requoteAfterFill(wtp::IUftStraCtx* ctx, const std::str
     if (from_fill)
         _event_dispatcher.dispatch(CoordinatorEvent::FillReceived); // C10: fire at fill entry
 
-    // 报价状态门 (按合约停报感知, 不被兄弟合约 MARKET/TOXICITY 镜像误伤) + 风控 HALT 显式拦截交 HaltGate 求值
-    const bool legacy_blocked = !canQuoteForCode(code) ||
-                                (_risk_monitor != nullptr && _risk_monitor->isTradingHalted());
-    if (HaltGate::blocked(legacy_blocked, _haltBits()))
+    // 唯一 MM 报价门禁 (纯只读, 原行原位: 在节流 peek/FillReceived 之后, 时段门/频控/checkPreTradePosition 之前)
+    const QuoteGateResult rg = evaluateQuoteGate(code);
+    if (!rg.can_quote) {
+        if (rg.cancel_mm) {
+            auto qit = _quoters->find(code);
+            if (qit != _quoters->end() && qit->second)
+                qit->second->cancelAll(ctx);
+        }
         return false;
+    }
 
     // V10-R8-b: 时段/竞价撮合分钟禁止补挂 —— 事件驱动补挂绕过 preCheck; 与时段门同源 (bStrict=true + 当前墙钟)。
     if (!isOrderSubmissionAllowed(ctx, code.c_str()))
@@ -2127,6 +2072,8 @@ bool StrategyCoordinator::requoteAfterFill(wtp::IUftStraCtx* ctx, const std::str
     // 风控: 同侧连续成交熔断暂停期不重挂（防止 fill→requote→fill 循环）。
     // 暂停期过后 verdict 自动失效, 报价随下一 tick / 后续成交恢复。
     if (decision.risk.halt_quoting) {
+        // V3 明示差异修正: 与 Quoter 内 refreshQuotes 对 halt_quoting 的 cancelAll 对齐, 补事件补挂撤存量缺口
+        quoter->cancelAll(ctx);
         return false;
     }
     if (decision.risk.side_pause_bid || decision.risk.side_pause_ask) {
@@ -2140,6 +2087,8 @@ bool StrategyCoordinator::requoteAfterFill(wtp::IUftStraCtx* ctx, const std::str
                             decision.risk.side_pause_bid,
                             decision.risk.side_pause_ask);
         }
+        // V3 明示差异修正: 与 Quoter 内 side_pause 的 cancelAll 对齐, 补事件补挂撤存量缺口
+        quoter->cancelAll(ctx);
         return false;
     }
 

@@ -29,7 +29,7 @@
 #include "SideFillBreaker.h"
 #include "RiskLimitsConfig.h"
 #include "SpinLockGuard.h"
-#include "HaltReason.h" // F-core P1-6 阶段 1: 原因位图镜像 (影子模式)
+#include "TradingState.h" // 方向软禁单源 (注入 _ts_gate 后读写 TS 原子位)
 #include "../Share/LockFreeRingBuffer.hpp"
 #include "../WTSTools/WTSLogger.h"
 
@@ -262,13 +262,11 @@ public:
     {
         SpinLockGuard _g(_zombie_halt_lock);
         _zombie_halt[code] = true;
-        _hrRaise(HR_ZOMBIE_LATCH); // §20.9 批 1: 实例位图镜像 (未注入则跳过)
     }
     void clearZombieHalts()
     {
         SpinLockGuard _g(_zombie_halt_lock);
         _zombie_halt.clear();
-        _hrClear(HR_ZOMBIE_LATCH); // §20.9 批 1
     }
     /// 查询合约是否处于 zombie 闩锁 (2026-08-26: HALT_QUOTING 日志区分触发源 --
     /// zombie 闩锁与 maxPosition 硬闸门共用 halt_quoting 标志, 日志需可分辨)
@@ -292,16 +290,14 @@ public:
             else
                 ++it;
         }
-        // F-core P1-6 阶段 1 / §20.9 批 1: 闩锁集合清空 ⇒ 清原因位 (与 clearZombieHalts 同口径)
-        if (_zombie_halt.empty())
-            _hrClear(HR_ZOMBIE_LATCH);
     }
 
 
     void setRecoveryConfig(const RecoveryConfig& config) { _recovery_config = config; }
 
-    /// §20.9 批 1: 注入本策略的 halt 原因位图 (owner=TradingState; 未注入则镜像静默跳过)
-    void setHaltReasons(HaltReasons* hr) { _halt_reasons = hr; }
+    /// 方向软禁单源接线: 注入后 blockLong/Short、isLong/ShortBlocked 与内部读写统一走 TradingState
+    /// (未注入的独立裸 RM 单测回退本地 _long_blocked/_short_blocked 成员, 行为自洽)。
+    void setTradingStateForGate(TradingState* ts) { _ts_gate = ts; }
 
     void setCloseoutConfig(const CloseoutConfig& config)
     {
@@ -430,9 +426,9 @@ public:
 
     inline bool isTradingHalted() const { return _trading_halted.load(std::memory_order_relaxed); }
 
-    inline bool isLongBlocked() const { return _long_blocked.load(std::memory_order_relaxed); }
+    inline bool isLongBlocked() const { return isLongBlockedInternal(); }
 
-    inline bool isShortBlocked() const { return _short_blocked.load(std::memory_order_relaxed); }
+    inline bool isShortBlocked() const { return isShortBlockedInternal(); }
 
     inline bool isQuotingPaused() const { return _quoting_paused.load(std::memory_order_relaxed); }
 
@@ -459,41 +455,25 @@ public:
     /// Returns true if successfully resumed, false if IRREVERSIBLE
     bool resumeTrading();
 
-    /// Block opening long positions (幂等: 仅 false→true 边沿广播告警, 已 blocked 只确保原因位)
+    /// Block opening long positions (幂等: 仅 false→true 边沿广播告警)
     void blockLong()
     {
-        if (_long_blocked.exchange(true, std::memory_order_relaxed)) {
-            _hrRaise(HR_LONG_BLOCKED);
-            return;
-        }
-        _hrRaise(HR_LONG_BLOCKED); // §20.9 批 1: 实例位图
-        broadcastAlert("LONG_BLOCKED", "Opening long positions has been blocked");
+        if (!exchangeLongBlockedInternal(true))
+            broadcastAlert("LONG_BLOCKED", "Opening long positions has been blocked");
     }
 
-    /// Block opening short positions (幂等: 仅 false→true 边沿广播告警, 已 blocked 只确保原因位)
+    /// Block opening short positions (幂等: 仅 false→true 边沿广播告警)
     void blockShort()
     {
-        if (_short_blocked.exchange(true, std::memory_order_relaxed)) {
-            _hrRaise(HR_SHORT_BLOCKED);
-            return;
-        }
-        _hrRaise(HR_SHORT_BLOCKED); // §20.9 批 1: 实例位图
-        broadcastAlert("SHORT_BLOCKED", "Opening short positions has been blocked");
+        if (!exchangeShortBlockedInternal(true))
+            broadcastAlert("SHORT_BLOCKED", "Opening short positions has been blocked");
     }
 
     /// Unblock long positions
-    void unblockLong()
-    {
-        _long_blocked.store(false, std::memory_order_relaxed);
-        _hrClear(HR_LONG_BLOCKED); // §20.9 批 1
-    }
+    void unblockLong() { setLongBlockedInternal(false); }
 
     /// Unblock short positions
-    void unblockShort()
-    {
-        _short_blocked.store(false, std::memory_order_relaxed);
-        _hrClear(HR_SHORT_BLOCKED); // §20.9 批 1
-    }
+    void unblockShort() { setShortBlockedInternal(false); }
 
     /// 实际发出的软告警计数 (仅 log_soft=true 且命中告警分支时递增, 不受重复节流调用影响)
     uint64_t getPendingDrainWarnCount() const { return _pending_drain_warn_count.load(std::memory_order_relaxed); }
@@ -534,6 +514,7 @@ public:
     inline uint32_t getNightCloseTime() const { return _closeout_config.night_close_time; }
 
     /// Check if closeout has been triggered (V8-R6/WS-A: 锁内读)
+    /// 注: 实现与 isCloseoutActiveForMmPause() 完全等价 (state != IDLE), 保留方法名兼容既有调用
     inline bool isCloseoutTriggered() const
     {
         RecursiveSpinGuard _g(_halt_domain_lock);
@@ -548,6 +529,7 @@ public:
     }
 
     /// Check if currently in active closeout execution states (对齐活跃子集: TRIGGERED/DRAINING/ASSESSING/EXECUTING/RETRYING)
+    /// 注: 等价于 isCloseoutActivelyFlattening(), 是其子集口径; 两入口冗余 OR 可化简为单个 isCloseoutActiveForMmPause()
     inline bool isCloseoutFlattening() const
     {
         return isCloseoutActivelyFlattening();
@@ -723,10 +705,39 @@ private:
     //   均为罕见事件路径); 无跨锁调用外部模块, 锁序安全(halt_lock→portfolio_lock 单向)。
     std::atomic<RiskCategory> _halt_category{RiskCategory::REVERSIBLE};
 
-    // §20.9 批 1: 本策略实例位图 (owner=TradingState, assembler 注入; nullptr=镜像跳过)
-    HaltReasons* _halt_reasons = nullptr;
-    void _hrRaise(HaltReason r) { if (_halt_reasons) _halt_reasons->raise(r); }
-    void _hrClear(HaltReason r) { if (_halt_reasons) _halt_reasons->clear(r); }
+    // 方向软禁单源访问: _ts_gate 非空时读写 TradingState, 否则读写本地兜底成员。
+    // 类内所有 _long_blocked/_short_blocked 读写一律经以下访问器, 禁止直接摸成员!
+    TradingState* _ts_gate = nullptr;
+    bool isLongBlockedInternal() const
+    {
+        return _ts_gate ? _ts_gate->long_blocked.load(std::memory_order_acquire)
+                        : _long_blocked.load(std::memory_order_relaxed);
+    }
+    void setLongBlockedInternal(bool v)
+    {
+        if (_ts_gate) _ts_gate->long_blocked.store(v, std::memory_order_release);
+        else _long_blocked.store(v, std::memory_order_relaxed);
+    }
+    bool exchangeLongBlockedInternal(bool v)
+    {
+        return _ts_gate ? _ts_gate->long_blocked.exchange(v, std::memory_order_acq_rel)
+                        : _long_blocked.exchange(v, std::memory_order_relaxed);
+    }
+    bool isShortBlockedInternal() const
+    {
+        return _ts_gate ? _ts_gate->short_blocked.load(std::memory_order_acquire)
+                        : _short_blocked.load(std::memory_order_relaxed);
+    }
+    void setShortBlockedInternal(bool v)
+    {
+        if (_ts_gate) _ts_gate->short_blocked.store(v, std::memory_order_release);
+        else _short_blocked.store(v, std::memory_order_relaxed);
+    }
+    bool exchangeShortBlockedInternal(bool v)
+    {
+        return _ts_gate ? _ts_gate->short_blocked.exchange(v, std::memory_order_acq_rel)
+                        : _short_blocked.exchange(v, std::memory_order_relaxed);
+    }
 
     mutable RecursiveSpinLock _halt_domain_lock;
 

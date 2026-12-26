@@ -563,7 +563,6 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
     // D1-03: init 失败后框架仍回调 on_init 时 fail-closed 自救, 绝不启动 timer/arb/订阅/报价
     if (_init_failed.load(std::memory_order_acquire)) {
         _startup_aborted.store(true, std::memory_order_release);
-        TradingState::setExternalLocking(true);
         _trading_state.setQuotingPhase(QuotingPhase::RISK_HALTED);
         if (_risk_monitor)
             _risk_monitor->haltTrading(RiskCategory::IRREVERSIBLE);
@@ -574,9 +573,7 @@ void UftFutuMmStrategy::on_init(IUftStraCtx* ctx)
         return;
     }
 
-    // v7.4 P0-2: 实盘回调多线程 (框架核实: MdSpi/TdSpi/ticker 三线程),
-    // 全部回调已由 _cb_mtx 串行化, 通知 TradingState 停用单线程 tid 断言
-    TradingState::setExternalLocking(true);
+    // v7.4 P0-2: 实盘回调多线程 (框架核实: MdSpi/TdSpi/ticker 三线程), 全部回调由 _cb_mtx 串行化
 
     // 保存ctx指针
     _main_ctx = ctx;

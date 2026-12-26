@@ -537,9 +537,8 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     closeout_cfg.night_close_time = cc.night_close_time;
     closeout_cfg.night_minutes_before = cc.night_minutes_before;
     _risk_monitor->setCloseoutConfig(closeout_cfg);
-    // §20.9 批 1: 注入本策略 halt 原因位图 (owner = 策略壳 _trading_state;
-    //   替代原进程级 static, 修复双策略共享污染 11-06 根因)
-    _risk_monitor->setHaltReasons(&s._trading_state.haltReasons());
+    // 方向软禁单源: RM 的 block/isBlocked 直接读写 _trading_state 原子位
+    _risk_monitor->setTradingStateForGate(&s._trading_state);
 
     // CORE-09: 告警桥 sink 接线 -> FutuUiBridge 推送 risk_alert (type 固定 "risk_alert", code=alertType, text 带 sid 前缀)
     {
@@ -571,8 +570,6 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
     if (_coordinator) {
         deps.risk_monitor = _risk_monitor.get();
     }
-    // §20.9 批 1: 本策略位图随 deps 下发 (RiskCoordinator rate-breach 镜像消费)
-    deps.halt_reasons = &s._trading_state.haltReasons();
 
     // 19.33: CloseoutOrchestrator 切片改由统一聚合下发 (消灭 orch_deps 第二填充源)。
     // 与 RiskMonitor 同链 (FutuConfigMap→CoordinatorConfig), 消灭最后的直读双链。

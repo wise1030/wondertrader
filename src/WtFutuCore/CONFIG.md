@@ -277,7 +277,7 @@ R15-a 规程：禁止整文件覆盖，单键热更/sed。见 §1）。
 
 **生产 coordinator.yaml 样例取值**（审计 present=114 / read=93，见 §2.6；节选关键项）：`useMarketMaking/useSpreadArbitrage/use_signal_aggregator: true`；
 **`useAsyncArbThread: false`、`usePerformanceMonitor: false`（样例保守默认；线上实跑均为 true）**；`usePerformanceAnalyzer: false`；
-`haltGate.mode: legacy`；`bilateralStatsLogIntervalSec: 300` / `bilateralStatsLogDir: ./Logs`；
+`haltGate.mode: legacy`（已废弃兼容键，门禁固定为 `evaluateQuoteGate`）；`bilateralStatsLogIntervalSec: 300` / `bilateralStatsLogDir: ./Logs`；
 `pipeline.paramUpdateInterval: 100` / `pipeline.alphaSensitivity: 2.0`；
 `modules.zombieLatch: {reprobeMs: 45000, telemetryMs: 60000, maxHoldMs: 120000}`；`modules.skewDriver.hrSlowWindowMs: 300000`；
 `modules.toxicityDetector.enabled: true`；`modules.spreadOptimizer.pauseSpreadMultRatio: 0.9`；`modules.selfTradePrevention.enabled: true`。
@@ -324,13 +324,13 @@ R15-a 规程：禁止整文件覆盖，单键热更/sed。见 §1）。
 与热参注册键重叠的字段，仅在该键被显式热参覆盖时运行时取热参值；未被显式覆盖的键仍以本静态文件为基线（见 §4 优先级链）。
 > **生产样例 vs 线上（2026-09-19 核对）**：`src/WtFutuCore/config/coordinator.yaml` 是**保守样例**——
 > `useAsyncArbThread: false`、`usePerformanceMonitor: false`；**线上实跑两者均为 true**（低延迟套利线程 + 性能采集）。
-> `haltGate.mode` 两侧当前均为 `legacy`（P1-6 阶段 2 未激活）。其余差异见 §2.5。
+> `haltGate.mode` 两侧当前均为 `legacy`（现已废弃兼容读取，不再切换门禁模式）。其余差异见 §2.5。
 
 ### 3.1 根级开关与运行参数
 
 | 键 | 类型 | 示例 | 缺省 | 生效 | 说明（加载点 StrategyCoordinator.cpp） |
 |---|---|---|---|---|---|
-| **haltGate.mode** | string | legacy | **legacy** | 启动 | **P1-6 阶段 2(2026-09-19)**：报价门禁求值模式 —— `legacy`=仅既有标志（与切换前逐比特一致）/ `union`=既有标志 ∪ 原因位图（只可能多停，不会少停）/ `bits`=仅原因位图（阶段 4 删旧标志后的目标态）。门禁点 3 处：`processQuoting` / `requoteAfterFill` / arb 复活门；恢复、相位同步、订单结果标注等位置**保持精确 legacy 语义**，不受本键影响。切换前置 = 影子期 `[PERF] kpi` 的 `halt_shadow=0`（≥3 交易日）|
+| **haltGate.mode** | string | legacy | **legacy** | 启动 | **已废弃兼容键（2026-12-26 起）**：`HaltGate` 三模式开关与影子位图已废除，报价门禁固定为单一纯只读 `StrategyCoordinator::evaluateQuoteGate`（`QuoteGate.h`）。本键仅兼容读取以防 `ConfigAudit` 报 unknown：`legacy` 静默，非 `legacy` 值打 WARN 忽略 |
 | useMarketMaking | bool | true | true | 启动 | MM 总开关；false 级联关 toxicity/spreadOptimizer(:237,260-263) |
 | useSpreadArbitrage | bool | true | false | 启动 | 套利开关；=true 时 STP 强制开启(Assembler:309-312) |
 | useAsyncArbThread | bool | false | **true** | 启动 | **回测必须 false**（主线程同步保可复现，Assembler:145） |
@@ -729,8 +729,7 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
 
 - `performance.alertThrottleMs`：CRITICAL 告警同通道日志限频（默认 5min）；p99 判定样本 = 最近一个 60s 汇总周期（P2 窗口化），EPISODE 计数逐窗口统计。
 - `logging.hotQuote*`：热路径 debug 日志闸门（默认 true + 1/10 采样）。
-- `[PERF] kpi` 行（每 5min）：`t2q_p99/fc_p99/n/crit_ep/warn_ep/max_p99/reallag/hotlog/halt_shadow`
-  —— 其中 `halt_shadow` 为 P1-6 阶段 1 的原因位图影子对比不一致计数（影子期需保持 0）。
+- `[PERF] kpi` 行（每 5min）：`t2q_p99/fc_p99/n/crit_ep/warn_ep/max_p99/reallag/hotlog`（原 `halt_shadow` 与 `[PERF] halt-gate` 位图行随影子双写一并删除）。
 
 ---
 *文档生成：2026-08-24③，基于当时 HEAD 行号锚点；后续提交可能漂移，以方法名检索为准。*

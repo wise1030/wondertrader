@@ -350,7 +350,7 @@ TEST(U3RiskResume, ApplyClearsAllHaltState)
 	rm.blockShort();
 	widen.onHardWiden(0.95, 0.9);
 	ASSERT_EQ(widen.multiplier(), 1.5);
-	ASSERT_TRUE(ts.haltReasons().has(HR_QPHASE_RISK));
+	ASSERT_EQ(ts.qphase.load(), QuotingPhase::RISK_HALTED);
 
 	RiskResume::apply(ts, rm, widen, nullptr, "test");
 
@@ -361,7 +361,7 @@ TEST(U3RiskResume, ApplyClearsAllHaltState)
 	EXPECT_FALSE(rm.isLongBlocked());
 	EXPECT_FALSE(rm.isShortBlocked());
 	EXPECT_DOUBLE_EQ(widen.multiplier(), 1.0) << "riskWiden 必须归一 (残留会永久放大报价宽度)";
-	EXPECT_EQ(ts.haltReasons().raw(), 0ull);
+	EXPECT_EQ(ts.errorOrigin(), TradingState::ERR_ORIGIN_NONE);
 
 	// 幂等: 二次调用无副作用
 	RiskResume::apply(ts, rm, widen, nullptr, "test2");

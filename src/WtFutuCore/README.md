@@ -39,7 +39,7 @@ src/WtFutuCore/
 ├── RiskCoordinator.*             # 风控统一入口 + taker 减仓
 ├── RiskLiquidator.*              # 强平执行
 ├── TradingState.h                # 分层状态机（phase/qphase/方向软禁）
-├── HaltReason.h / HaltGate.h     # 停机原因位图 + 三模式报价门禁（默认 legacy）
+├── QuoteGate.h                   # 单一纯只读报价门禁（QuoteBlockReason / QuoteGateResult）
 ├── FutuPortfolio.*               # 持仓/Delta 账本（引擎影子簿对账）
 ├── CloseoutOrchestrator.*        # 收盘触发/驱动（含原 Trigger 职责）
 ├── CloseoutExecutor.*            # 收盘渐进执行
@@ -71,7 +71,7 @@ src/WtFutuCore/
   └─ 装配层（FutuModuleAssembler + ApplicationDeps：依赖注入 + validate 启动 fail-fast）
       └─ 协调层（StrategyCoordinator：单 tick 流水线 + QuotePolicyChain 决策链）
           └─ 领域层（Quoter / Tracker / RiskMonitor / Portfolio / Arb / Closeout / Signals）
-              └─ 基础设施（HotParam / Performance / SessionPhase / HotLogGate / HaltGate）
+              └─ 基础设施（HotParam / Performance / SessionPhase / HotLogGate / QuoteGate）
 ```
 
 **线程模型**（实盘四类线程，策略内以属主化 + 小组件自旋锁收敛共享状态）：
@@ -156,10 +156,10 @@ on_tick(_cb_mtx)
   通道恢复时若 halt 存续则 arb 不自动复活。
 
 ### 5.5 停机/暂停体系
-- `TradingState.qphase`（报价相位）与 `FutuRiskMonitor._trading_halted`（交易停机）
-  双轨；停机原因镜像到 `HaltReasons` 原子位图（影子双写，5min KPI 报告分歧计数）。
-- 报价门禁经 `HaltGate` 求值：三模式 `legacy`（默认，仅既有标志）/ `union` /
-  `bits`；切换为纯配置改动。
+- `TradingState.qphase`（报价相位）与 `FutuRiskMonitor._trading_halted`（交易停机）双轨，由统一门禁合并判停；
+  方向软禁 `long_blocked/short_blocked` 以 `TradingState` 为单源（`FutuRiskMonitor` 注入后读写同一原子位）。
+- MM 报价门禁统一经纯只读 `StrategyCoordinator::evaluateQuoteGate(code)`（`QuoteGate.h`）求值：
+  无 mode 开关、无原因位图镜像双写，按合约隔离判定 halt/相位/zombie/market/toxic 集合/quoting_paused。
 - ERROR 相位单轨：下单错误走指数退避自探恢复，不消耗风控恢复预算。
 - 日亏基准与熔断：日亏权威基准为昨收 `pre_close` 恒等式 `(pos×last − pos_bod×preclose)×mult + day_cashflow`
   （`pos_bod` 于启动持仓恢复完成后由 `reanchorPosBodAfterSync` 重锚，修复此前早于 `membin` 加载快照为 0

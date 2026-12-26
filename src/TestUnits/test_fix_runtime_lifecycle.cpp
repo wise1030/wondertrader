@@ -701,6 +701,32 @@ TEST_F(W2SRuntimeLifecycle, ConfigPerfLatencyNegativeNoWrapAndReadDoubleNaN)
     cfg2->release();
 }
 
+TEST_F(W2SRuntimeLifecycle, LoaderRejectsUseBilateralQuoteTrueEvenWithObligationZero)
+{
+    // 漏口回归: 旧校验仅拒绝 useBilateralQuote=true && obligationLevel!=0,
+    // obligationLevel=0 配 true 会被放行; V3 改为无条件 fail-closed。
+    {
+        const std::string y = makeValidBaseConfigYaml(kTestCode, "", "", "  baseQty: 5.0\n  useBilateralQuote: true\n");
+        wtp::WTSVariant* cfg = parseYamlText(y);
+        ASSERT_NE(cfg, nullptr);
+        FutuMmConfig mm;
+        std::vector<ContractInfo> infos;
+        EXPECT_FALSE(FutuConfigLoader::load(cfg, mm, infos, "w2s_bq_true_obl0")) << "useBilateralQuote=true (obligationLevel=0) 必须拒绝加载";
+        cfg->release();
+    }
+    // 显式 false 正常放行
+    {
+        const std::string y = makeValidBaseConfigYaml(kTestCode, "", "", "  baseQty: 5.0\n  useBilateralQuote: false\n");
+        wtp::WTSVariant* cfg = parseYamlText(y);
+        ASSERT_NE(cfg, nullptr);
+        FutuMmConfig mm;
+        std::vector<ContractInfo> infos;
+        EXPECT_TRUE(FutuConfigLoader::load(cfg, mm, infos, "w2s_bq_false")) << "useBilateralQuote=false 应正常通过 loader";
+        EXPECT_FALSE(mm.quoting.use_bilateral_quote);
+        cfg->release();
+    }
+}
+
 TEST_F(W2SRuntimeLifecycle, NormalizeTwoSegCodeRules)
 {
     std::string out;

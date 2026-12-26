@@ -528,14 +528,12 @@ bool FutuConfigLoader::load(wtp::WTSVariant* cfg,
                 _config.quoting.scout_qty,
                 _config.quoting.base_qty);
         }
-        // v7.2: 路径A(handleBilateralQuote)硬编码 i==0 且不感知 scoutQty/obligationLevel,
-        //   与 scout 多层结构(obligationLevel!=0)不兼容 -> L0 会被当双边义务单处理.
-        //   路径A为"后议"项, 当前配置均 useBilateralQuote=false 不触发; 此处告警堵潜在误用
-        if (_config.quoting.use_bilateral_quote && _config.quoting.obligation_level != 0) {
-            WTSLogger::error("UftFutuMmStrategy[{}] useBilateralQuote=true 与 obligationLevel={} 不兼容 "
-                             "(路径A硬编码L0双边, 不支持scout多层); 设 useBilateralQuote=false 或 obligationLevel=0",
-                             id,
-                             _config.quoting.obligation_level);
+        // useBilateralQuote 键继续读取 (上方 readBool 已 noteRead 审计记账, 线上 false 不受影响)。
+        // 路径A(handleBilateralQuote)当前未启用: Esunny ReqOfferInsertNew 要求每腿 1~65535 整数手且部分交易所强制两腿等量,
+        // 且其 localid/ReplaceId 撤单模型与现有槽位模型未对齐 -> loader 层 fail-closed 锁死 true (含 obligationLevel=0 组合)。
+        if (_config.quoting.use_bilateral_quote) {
+            WTSLogger::error("UftFutuMmStrategy[{}] useBilateralQuote=true 当前不支持 (原生报价接口手数/等量约束与路径A未对齐, 未启用); "
+                             "必须设 useBilateralQuote=false", id);
             return false;
         }
         // Item 3: 与热参 bounds/交叉校验共用 param_spec 单一规格 ([0.5, 20] 与 (0, 100])

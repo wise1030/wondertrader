@@ -4,14 +4,12 @@
 //     ① 合法/非法转移矩阵 ② 失败→限时重试链 ③ **卡死守卫**(非 force reset 被状态机拒绝,
 //     session begin 必须用 force=true 硬清) —— 对应 2026-08-31 R8-c 立案的
 //     "closeout FAILED 后重试死锁/上一日残留 FLATTENING 导致永久死锁" 同类缺陷;
-//     ④ 触发即 pauseQuoting ⇒ P1-6 原因位图应出现 QUOTING_PAUSED (跨阶段一致性)。
+//     ④ 触发即 pauseQuoting ⇒ RM.isQuotingPaused() 同步为 true (跨阶段一致性)。
 //==============================================================================
 
 #include <gtest/gtest.h>
 
 #include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/HaltReason.h"
-#include "../WtFutuCore/HaltGate.h"
 
 using namespace futu;
 
@@ -50,18 +48,15 @@ void driveTo(FutuRiskMonitor& rm, CloseoutSub target, uint64_t ts)
 TEST(FutuCloseoutState, TriggerChainAndTimestamps)
 {
 	FutuRiskMonitor rm;
-	HaltReasons hr;                 // §20.9 批 1: 实例位图
-	rm.setHaltReasons(&hr);
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::IDLE);
 	EXPECT_FALSE(rm.isCloseoutTriggered());
 
-	hr.clearAll();
 	rm.markCloseoutTriggered(1000);
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::TRIGGERED);
 	EXPECT_TRUE(rm.isCloseoutTriggered());           // 非 IDLE 即视为"清算进行中"
 	EXPECT_GT(rm.getCloseoutSubInfo().trigger_time, 0u); // CORE-11c: trigger_time 内部 steadyNowMs 域 (忽略外部 ts)
-	// 触发时 pauseQuoting() ⇒ P1-6 原因位图必须同步出现 QUOTING_PAUSED (跨阶段一致性)
-	EXPECT_TRUE(hr.has(HR_QUOTING_PAUSED));
+	// 触发时 pauseQuoting() ⇒ RM.isQuotingPaused() 必须同步为 true (跨阶段一致性)
+	EXPECT_TRUE(rm.isQuotingPaused());
 
 	rm.markCloseoutDraining(2000);
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::DRAINING);
@@ -72,15 +67,12 @@ TEST(FutuCloseoutState, TriggerChainAndTimestamps)
 	EXPECT_TRUE(rm.isCloseoutCompleted());
 	EXPECT_GE(rm.getCloseoutSubInfo().complete_time, rm.getCloseoutSubInfo().flatten_start); // steady 单调不减
 
-	hr.clearAll();
 }
 
 // 非法转移必须被状态机拒绝且不改状态 (IDLE 只能 → TRIGGERED)
 TEST(FutuCloseoutState, IllegalTransitionsRejected)
 {
 	FutuRiskMonitor rm;
-	HaltReasons hr;
-	rm.setHaltReasons(&hr);
 	EXPECT_FALSE(rm.transitionCloseoutSub(CloseoutSub::EXECUTING, 1));
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::IDLE);
 	EXPECT_FALSE(rm.transitionCloseoutSub(CloseoutSub::COMPLETED, 1));
@@ -91,15 +83,12 @@ TEST(FutuCloseoutState, IllegalTransitionsRejected)
 	EXPECT_FALSE(rm.transitionCloseoutSub(CloseoutSub::ASSESSING, 11));
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::TRIGGERED);
 
-	hr.clearAll();
 }
 
 // 失败 → 限时重试: 早于 retry_interval 拒绝, 到点放行; 超过 max_retries 后不再重试
 TEST(FutuCloseoutState, FailedRetriesAreBoundedAndTimed)
 {
 	FutuRiskMonitor rm;
-	HaltReasons hr;
-	rm.setHaltReasons(&hr);
 	uint64_t fake_steady = 100000; // CORE-11c: checkCloseoutRetry 内部只读单调时钟, 注入可控时钟替代外部 ts 参数
 	rm.setMonotonicClockForTest([&]() { return fake_steady; });
 	driveTo(rm, CloseoutSub::FAILED, 100);
@@ -119,8 +108,6 @@ TEST(FutuCloseoutState, FailedRetriesAreBoundedAndTimed)
 
 	// 重试预算耗尽 (retry_count >= max_retries) ⇒ 不再重试 (需人工干预)
 	FutuRiskMonitor rm2;
-	HaltReasons hr2;
-	rm2.setHaltReasons(&hr2);
 	uint64_t fake_steady2 = 500000;
 	rm2.setMonotonicClockForTest([&]() { return fake_steady2; });
 	for (uint32_t i = 0; i < 5; ++i)
@@ -135,7 +122,6 @@ TEST(FutuCloseoutState, FailedRetriesAreBoundedAndTimed)
 	fake_steady2 = rm2.getCloseoutSubInfo().fail_time + rm2.getCloseoutSubInfo().retry_interval_ms + 500;
 	EXPECT_FALSE(rm2.checkCloseoutRetry(fake_steady2));
 
-	hr.clearAll();
 }
 
 // 卡死守卫: 非 force 的 reset 被状态机拒绝 (EXECUTING → IDLE 非法), force=true 必须硬清
@@ -143,8 +129,6 @@ TEST(FutuCloseoutState, FailedRetriesAreBoundedAndTimed)
 TEST(FutuCloseoutState, SessionBeginForceResetBreaksStuckState)
 {
 	FutuRiskMonitor rm;
-	HaltReasons hr;
-	rm.setHaltReasons(&hr);
 	driveTo(rm, CloseoutSub::EXECUTING, 100);
 	ASSERT_EQ(rm.getCloseoutSub(), CloseoutSub::EXECUTING);
 
@@ -165,15 +149,12 @@ TEST(FutuCloseoutState, SessionBeginForceResetBreaksStuckState)
 	rm.resetCloseout(true);
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::IDLE);
 
-	hr.clearAll();
 }
 
 // COMPLETED → IDLE 是唯一允许的"回 IDLE"转移 (夜盘收尾后复位)
 TEST(FutuCloseoutState, CompletedAllowsResetToIdle)
 {
 	FutuRiskMonitor rm;
-	HaltReasons hr;
-	rm.setHaltReasons(&hr);
 	rm.markCloseoutTriggered(1);
 	rm.markCloseoutDraining(2);
 	rm.markCloseoutCompleted(3);
@@ -182,7 +163,6 @@ TEST(FutuCloseoutState, CompletedAllowsResetToIdle)
 	rm.resetCloseout(false); // COMPLETED → IDLE 在矩阵内, 无需 force
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::IDLE);
 
-	hr.clearAll();
 }
 
 // 12-06 U2-3 回归: 重试耗尽 → FAILED_FINAL 一次性升级闩锁 ——
@@ -192,8 +172,6 @@ TEST(FutuCloseoutState, CompletedAllowsResetToIdle)
 TEST(FutuCloseoutState, MaxRetryExhaustionLatchesFailedFinalOnce)
 {
 	FutuRiskMonitor rm;
-	HaltReasons hr;
-	rm.setHaltReasons(&hr);
 
 	// 耗尽重试预算 (默认 max_retries=3): 驱动 4 个 FAILED 周期
 	for (uint32_t i = 0; i < 4; ++i)
@@ -231,5 +209,4 @@ TEST(FutuCloseoutState, MaxRetryExhaustionLatchesFailedFinalOnce)
 		<< "resetCloseout 后闩锁必须清除, 新周期首个重试应放行";
 	EXPECT_EQ(rm.getCloseoutSub(), CloseoutSub::RETRYING);
 
-	hr.clearAll();
 }

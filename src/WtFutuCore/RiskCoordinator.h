@@ -26,7 +26,7 @@ struct TickContext;
 class RiskCoordinator
 {
 public:
-    /// F-core P1-6 阶段 1(2026-09-19): ORDER_RATE 持续违规窗口是否活跃 (影子对比用;
+    /// ORDER_RATE 持续违规窗口是否活跃 (R8-a 持续时长判定用;
     ///   Md 单写者, 读侧一次 load, 无锁)
     bool isRateBreachActive() const { return _rate_breach_since_ms != 0; }
 
@@ -35,6 +35,9 @@ public:
     {
         _deps = deps;
         _deps.validate("RiskCoordinator");
+        // 方向软禁单源接线: 覆盖 StrategyCoordinator::wireDeps 与裸 RiskCoordinator 单测
+        if (_deps.risk_monitor && _deps.trading_state)
+            _deps.risk_monitor->setTradingStateForGate(_deps.trading_state);
         // 19.33-cleanup: cfg 消费者契约固化 (checkRisk 配置读取)
         if (!_deps.cfg)
             WTSLogger::error("[DEPS] RiskCoordinator: required dep 'cfg' is null");

@@ -28,8 +28,7 @@
  *   策略层 _cb_mtx 大锁为永久基线 (V8-R4: 细粒度开关已删),
  *   本类的原子化保证大锁移除后单字段读写/转移依然安全。
  *
- *   DEBUG 构建 _writer_tid 断言: 原子化后单写者契约已废弃,
- *   setExternalLocking(true) 恒停用 (策略 on_init 调用)。
+ *   原子化后单写者 tid 断言已废弃移除; 复合一致性由策略层 _cb_mtx 保证。
  *==========================================================================
  *
  * Part of WtFutuCore - Futures High-Frequency Market Making Engine
@@ -38,12 +37,6 @@
 
 #include <cstdint>
 #include <atomic>
-#include "HaltReason.h" // F-core P1-6 阶段 1: 原因位图镜像 (影子模式)
-
-#ifndef NDEBUG
-#include <cassert>
-#include <thread>
-#endif
 
 namespace futu
 {
@@ -102,7 +95,8 @@ struct TradingState
     // 查询接口
     //==========================================================================
 
-    /// 能否报价（做市阶段 + NORMAL 子状态）
+    /// 相位粗态是否可报价（仅 phase==QUOTING && qphase==NORMAL，非下单最终许可；
+    /// 最终 MM 报价许可看 StrategyCoordinator::evaluateQuoteGate）
     bool canQuote() const
     {
         return phase.load(std::memory_order_acquire) == MmPhase::QUOTING &&
@@ -134,30 +128,24 @@ struct TradingState
     /// 进入收盘平仓阶段
     void enterCloseout()
     {
-        _check_writer_thread();
         phase.store(MmPhase::CLOSEOUT, std::memory_order_release);
     }
 
     /// 退出到做市报价阶段（夜盘平仓完成 / session reset）
     void exitToQuoting()
     {
-        _check_writer_thread();
         phase.store(MmPhase::QUOTING, std::memory_order_release);
         qphase.store(QuotingPhase::NORMAL, std::memory_order_release);
-        // 12-06 U2-1: 补镜像 —— 其余全部 qphase 写路径 (setQuotingPhase/tryResumeFrom/
-        // resumeFromRisk/reset) 均调 mirrorQPhase, 独漏本函数; 夜盘 closeout 恢复后
-        // HR_QPHASE_* 残留置位, halt_shadow 影子计数永久不匹配、statusLine 误报,
-        // UNION/BITS 门禁阶段将误停报。
-        mirrorQPhase(QuotingPhase::NORMAL);
+        _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
     }
 
     //==========================================================================
     // QUOTING 子状态转移
     //==========================================================================
 
-    /// QuotingPhase 转移校验
-    /// RISK_HALTED → NORMAL 仅允许通过 resumeFromRisk()
-    /// 其他状态间自由转移（互相抢占）
+    /// QuotingPhase 转移校验谓词 (注释与实际白名单对齐, 不改代码行为)
+    /// 实际白名单: RISK_HALTED -> NORMAL 谓词允许 (正式风控恢复仍须走 resumeFromRisk()/RiskResume 受控序列,
+    /// 调用方不得用裸 setQuotingPhase(NORMAL) 绕过恢复预算); ERROR -> NORMAL/RISK_HALTED/ERROR; 其余自由抢占
     static constexpr int ERR_ORIGIN_NONE = 0;
     static constexpr int ERR_ORIGIN_ORDER_REJECT = 1;
     static constexpr int ERR_ORIGIN_ORDER_RATE = 2;
@@ -189,7 +177,6 @@ struct TradingState
     /// 同源或非 ERROR 目标幂等时不覆盖已存在的非零来源, 防止 ORDER_RATE 被普通调用覆盖为拒单来源。
     bool setQuotingPhaseWithErrorOrigin(QuotingPhase q, int origin)
     {
-        _check_writer_thread();
         QuotingPhase cur = qphase.load(std::memory_order_acquire);
         for (;;) {
             if (cur == q) {
@@ -208,7 +195,6 @@ struct TradingState
             if (qphase.compare_exchange_weak(cur, q, std::memory_order_acq_rel, std::memory_order_acquire))
             {
                 _error_origin.store(q == QuotingPhase::ERROR ? origin : ERR_ORIGIN_NONE, std::memory_order_release);
-                mirrorQPhase(q); // F-core P1-6 阶段 1: 影子镜像
                 return true;
             }
         }
@@ -226,22 +212,18 @@ struct TradingState
     /// 注: H 退出仍走 resumeFromRisk(). 不要用 tryResumeFrom(RISK_HALTED).
     bool tryResumeFrom(QuotingPhase expected)
     {
-        _check_writer_thread();
         // P-3: 稳态恢复检查 (如 NORMAL 下反复 tryResumeFrom(TOXICITY/MARKET)) 先只读预退,
         // 避免每拍 1~2 次必败的 lock cmpxchg; 仅当前值==expected 才进入原 CAS 语义。
         QuotingPhase cur = qphase.load(std::memory_order_acquire);
         if (cur != expected)
             return false;
         if (cur == QuotingPhase::NORMAL) {
-            // 保持原 CAS(NORMAL->NORMAL) 幂等成功 + 镜像刷新语义
-            mirrorQPhase(QuotingPhase::NORMAL);
-            return true;
+            return true; // 幂等 NORMAL->NORMAL
         }
         for (;;) {
             if (qphase.compare_exchange_weak(cur, QuotingPhase::NORMAL, std::memory_order_acq_rel, std::memory_order_acquire))
             {
                 _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
-                mirrorQPhase(QuotingPhase::NORMAL); // F-core P1-6 阶段 1
                 return true;
             }
             if (cur != expected)
@@ -252,10 +234,8 @@ struct TradingState
     /// 风控恢复（RISK_HALTED → NORMAL 的唯一合法路径）
     void resumeFromRisk()
     {
-        _check_writer_thread();
         qphase.store(QuotingPhase::NORMAL, std::memory_order_release);
         _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
-        mirrorQPhase(QuotingPhase::NORMAL); // F-core P1-6 阶段 1
     }
 
     //==========================================================================
@@ -264,115 +244,21 @@ struct TradingState
 
     void reset()
     {
-        _check_writer_thread();
         phase.store(MmPhase::QUOTING, std::memory_order_release);
         qphase.store(QuotingPhase::NORMAL, std::memory_order_release);
         _error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release);
         long_blocked.store(false, std::memory_order_release);
         short_blocked.store(false, std::memory_order_release);
-        // F-core P1-6 阶段 1 影子镜像复位 + §20.9 批 1 实例位图复位
-        mirrorQPhase(QuotingPhase::NORMAL);
-        _halt_reasons.clear(HR_LONG_BLOCKED);
-        _halt_reasons.clear(HR_SHORT_BLOCKED);
-    }
-
-    /// F-core P1-6 阶段 1(2026-09-19): qphase → 原因位镜像 (影子模式; 阶段 1 无门禁读取)
-    /// §20.9 批 1(2026-11-12): 由 static 改实例方法 —— 位图 per-strategy, 随本状态实例
-    void mirrorQPhase(QuotingPhase q)
-    {
-        _halt_reasons.clear(HR_QPHASE_RISK);
-        _halt_reasons.clear(HR_QPHASE_ERROR);
-        _halt_reasons.clear(HR_QPHASE_TOXICITY);
-        _halt_reasons.clear(HR_QPHASE_MARKET);
-        switch (q)
-        {
-        case QuotingPhase::RISK_HALTED: _halt_reasons.raise(HR_QPHASE_RISK); break;
-        case QuotingPhase::ERROR: _halt_reasons.raise(HR_QPHASE_ERROR); break;
-        case QuotingPhase::TOXICITY: _halt_reasons.raise(HR_QPHASE_TOXICITY); break;
-        case QuotingPhase::MARKET: _halt_reasons.raise(HR_QPHASE_MARKET); break;
-        default: break;
-        }
     }
 
     //==========================================================================
-    // 方向级软禁
+    // 方向级软禁 (单源存储; FutuRiskMonitor 注入本类后与其共享同一状态)
     //==========================================================================
 
-    void blockLong()
-    {
-        _check_writer_thread();
-        long_blocked.store(true, std::memory_order_release);
-        _halt_reasons.raise(HR_LONG_BLOCKED); // F-core P1-6 阶段 1 (§20.9 批 1: 实例位图)
-    }
-    void unblockLong()
-    {
-        _check_writer_thread();
-        long_blocked.store(false, std::memory_order_release);
-        _halt_reasons.clear(HR_LONG_BLOCKED); // F-core P1-6 阶段 1 (§20.9 批 1)
-    }
-    void blockShort()
-    {
-        _check_writer_thread();
-        short_blocked.store(true, std::memory_order_release);
-        _halt_reasons.raise(HR_SHORT_BLOCKED); // F-core P1-6 阶段 1 (§20.9 批 1)
-    }
-    void unblockShort()
-    {
-        _check_writer_thread();
-        short_blocked.store(false, std::memory_order_release);
-        _halt_reasons.clear(HR_SHORT_BLOCKED); // F-core P1-6 阶段 1 (§20.9 批 1)
-    }
-
-    /// §20.9 批 1: 本策略实例的 halt 原因位图 (owner; 镜像由本类写入, 门禁/影子经此读取)
-    HaltReasons& haltReasons() { return _halt_reasons; }
-    const HaltReasons& haltReasons() const { return _halt_reasons; }
-
-    //==========================================================================
-    // 日志/调试
-    //==========================================================================
-
-private:
-    //==========================================================================
-    // §20.9 批 1(2026-11-12): per-strategy halt 原因位图 (owner)
-    //   修复进程级 static 被双策略共享的污染 (11-06 根因实锤: ec halt 置位全局
-    //   RISK_HALT → ao 影子对比全天分歧); 由本类镜像写入, 经 haltReasons() 读取。
-    //==========================================================================
-    HaltReasons _halt_reasons;
-
-    //==========================================================================
-    // P1-7: DEBUG-only 线程契约校验
-    //   v7.6 原子化后单写者契约已废弃; 保留仅为过渡期观察,
-    //   setExternalLocking(true) 恒停用 (策略 on_init 调用)。
-    //==========================================================================
-#ifndef NDEBUG
-    mutable std::thread::id _writer_tid{};
-    static inline std::atomic<bool> s_external_locking{false};
-
-public:
-    static void setExternalLocking(bool on)
-    {
-        s_external_locking.store(on);
-    }
-
-private:
-    void _check_writer_thread() const
-    {
-        if (s_external_locking.load(std::memory_order_relaxed))
-            return;
-        auto cur = std::this_thread::get_id();
-        if (_writer_tid == std::thread::id{}) {
-            _writer_tid = cur;
-        } else {
-            assert(_writer_tid == cur && "TradingState write from different thread!");
-        }
-    }
-#else
-public:
-    static void setExternalLocking(bool) {}
-
-private:
-    void _check_writer_thread() const {}
-#endif
+    void blockLong() { long_blocked.store(true, std::memory_order_release); }
+    void unblockLong() { long_blocked.store(false, std::memory_order_release); }
+    void blockShort() { short_blocked.store(true, std::memory_order_release); }
+    void unblockShort() { short_blocked.store(false, std::memory_order_release); }
 };
 
 } // namespace futu

@@ -38,7 +38,6 @@
 #include "../WtFutuCore/OrderRouter.h"
 #include "../WtFutuCore/QuotePolicyChain.h"
 #include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/HaltReason.h"
 
 #include "../Includes/IUftStraCtx.h"
 #include "../Includes/WTSContractInfo.hpp"
@@ -179,7 +178,6 @@ struct RcRig
     UnifiedOrderTracker tracker;
     QuotePolicyChain chain;
     CoordinatorConfig cfg;
-    HaltReasons hr;
     RiskCoordinator coord;
     uint64_t fake_steady = 50'000'000ULL;
     std::atomic<uint64_t> paused_since{0};
@@ -196,14 +194,12 @@ struct RcRig
         deps.order_tracker = &tracker;
         deps.quote_chain = &chain;
         deps.cfg = &cfg;
-        deps.halt_reasons = &hr;
         deps.order_error_count = &err_count;
         deps.quoting_paused_since = &paused_since;
         deps.cancel_all_quotes = [this](wtp::IUftStraCtx*) { ++cancel_all_calls; };
         coord.setDeps(deps);
         coord.setMonotonicClockForTest([this] { return fake_steady; });
         rm.setMonotonicClockForTest([this] { return fake_steady; });
-        rm.setHaltReasons(&hr);
 
         PortfolioParams pp = pf.getParams();
         pp.max_loss = 1e9;         // 默认大亏线, 需要日亏的测试自行改小
@@ -777,7 +773,7 @@ TEST(P0RiskCoordinatorR8a, OrderRateErrorDecoupledFromRejectCountAndAutoResumesW
     r.coord.checkRisk(&r.ctx, r.tick(true), false);
     EXPECT_NE(r.ts.qphase.load(), QuotingPhase::ERROR);
     EXPECT_TRUE(r.coord.isRateBreachActive());
-    EXPECT_TRUE(r.hr.has(HR_RATE_BREACH));
+    EXPECT_EQ(r.ts.errorOrigin(), TradingState::ERR_ORIGIN_NONE);
 
     r.fake_steady += 1100; // 持续超 1000ms 且窗口内仍有 20 笔新单
     r.rm.recordOrders(20);
@@ -802,7 +798,6 @@ TEST(P0RiskCoordinatorR8a, OrderRateErrorDecoupledFromRejectCountAndAutoResumesW
     EXPECT_EQ(r.ts.errorOrigin(), TradingState::ERR_ORIGIN_NONE);
     EXPECT_EQ(r.err_count.load(), 7u) << "自恢复不得改写 _order_error_count 为 threshold-1 或清零";
     EXPECT_FALSE(r.coord.isRateBreachActive());
-    EXPECT_FALSE(r.hr.has(HR_RATE_BREACH));
 
     // 拒单来源 (ERR_ORIGIN_ORDER_REJECT) 的 ERROR: 即使频控窗口完全正常也不得被 ORDER_RATE 自恢复抢恢
     EXPECT_TRUE(r.ts.setQuotingPhase(QuotingPhase::ERROR));

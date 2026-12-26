@@ -279,8 +279,6 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
         if (_deps.risk_monitor->checkRateLimits()) {
             if (_deps.trading_state->tryResumeFrom(QuotingPhase::ERROR)) {
                 _rate_breach_since_ms = 0;
-                if (_deps.halt_reasons)
-                    _deps.halt_reasons->clear(HR_RATE_BREACH);
                 WTSLogger::info("[RISK] ORDER_RATE window recovered -> resume from ERROR to NORMAL "
                                 "(origin=ORDER_RATE, order_error_count untouched)");
             }
@@ -385,7 +383,6 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
         if (rate_breach) {
             if (_rate_breach_since_ms == 0 || now_ms < _rate_breach_since_ms) {
                 _rate_breach_since_ms = now_ms;
-                if (_deps.halt_reasons) _deps.halt_reasons->raise(HR_RATE_BREACH);
             } else if (
                 _deps.risk_monitor->getRateLimits().order_rate_pause_ms > 0 && // 0=禁用 R8-a 护栏 (RiskLimitsConfig 注释契约)
                 now_ms - _rate_breach_since_ms >= _deps.risk_monitor->getRateLimits().order_rate_pause_ms) {
@@ -405,7 +402,6 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
             }
         } else {
             _rate_breach_since_ms = 0;
-            if (_deps.halt_reasons) _deps.halt_reasons->clear(HR_RATE_BREACH);
         }
     }
 
@@ -462,13 +458,14 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
         case RiskAction::BLOCK_SIDE_LONG: {
             const bool already_risk_halted =
                 _deps.trading_state && _deps.trading_state->qphase == QuotingPhase::RISK_HALTED;
+            // 方向锁单源: rm->blockLong 写单源原子位并触发 false->true 边沿告警; ts->blockLong 幂等兜底
+            if (_deps.risk_monitor) {
+                _deps.risk_monitor->blockLong();
+                _deps.risk_monitor->pauseQuoting();
+            }
             if (_deps.trading_state) {
                 _deps.trading_state->blockLong();
                 _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
-            }
-            if (_deps.risk_monitor) {
-                _deps.risk_monitor->blockLong(); // 同步 RM _long_blocked 布尔 (B4/§4.3)
-                _deps.risk_monitor->pauseQuoting();
             }
             // 幂等存量撤单: 回调只支持全撤 (无分侧参数), 在进入 RISK_HALTED 边沿全撤一次,
             // 避免停报期间旧报价留在场内挨逆向; 恢复路径会完整 unblock/reset。
@@ -487,13 +484,13 @@ bool RiskCoordinator::checkRisk(wtp::IUftStraCtx* ctx, const TickContext& tc, bo
         case RiskAction::BLOCK_SIDE_SHORT: {
             const bool already_risk_halted =
                 _deps.trading_state && _deps.trading_state->qphase == QuotingPhase::RISK_HALTED;
+            if (_deps.risk_monitor) {
+                _deps.risk_monitor->blockShort();
+                _deps.risk_monitor->pauseQuoting();
+            }
             if (_deps.trading_state) {
                 _deps.trading_state->blockShort();
                 _deps.trading_state->setQuotingPhase(QuotingPhase::RISK_HALTED);
-            }
-            if (_deps.risk_monitor) {
-                _deps.risk_monitor->blockShort(); // 同步 RM _short_blocked 布尔
-                _deps.risk_monitor->pauseQuoting();
             }
             if (!already_risk_halted && _deps.cancel_all_quotes)
                 _deps.cancel_all_quotes(ctx);

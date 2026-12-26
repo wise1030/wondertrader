@@ -597,7 +597,6 @@ RiskAction FutuRiskMonitor::determineActionWithCategory(const std::vector<RiskVi
 void FutuRiskMonitor::haltTrading(RiskCategory category, double pnl_snapshot, bool loss_triggered)
 {
     _trading_halted.store(true, std::memory_order_relaxed);
-    _hrRaise(HR_RISK_HALT); // §20.9 批 1: 实例位图镜像 (替代原进程级 static)
     {
         RecursiveSpinGuard _g(_halt_domain_lock);
         _halt_category.store(category, std::memory_order_release);
@@ -628,7 +627,6 @@ bool FutuRiskMonitor::resumeTrading()
             return true; // 已非 halt 幂等成功, 不重复广播
         }
         _trading_halted.store(false, std::memory_order_relaxed);
-        _hrClear(HR_RISK_HALT); // §20.9 批 1: 实例位图
         _halt_timestamp = 0;
         _was_loss_triggered = false;
     }
@@ -646,7 +644,6 @@ void FutuRiskMonitor::pauseQuoting()
     {
         RecursiveSpinGuard _g(_halt_domain_lock); // V8-R6/WS-A
         _pause_timestamp = _current_time.load(std::memory_order_relaxed);
-        _hrRaise(HR_QUOTING_PAUSED); // §20.9 批 1: 实例位图
     }
     broadcastAlert("QUOTING_PAUSED", "Quoting paused due to risk limits");
 }
@@ -661,7 +658,6 @@ void FutuRiskMonitor::resumeQuoting()
     {
         RecursiveSpinGuard _g(_halt_domain_lock); // V8-R6/WS-A
         _pause_timestamp = 0;
-        _hrClear(HR_QUOTING_PAUSED); // §20.9 批 1: 实例位图
     }
     broadcastAlert("QUOTING_RESUMED", "Quoting resumed after risk normalized");
 }
@@ -859,7 +855,7 @@ bool FutuRiskMonitor::checkAndRecover(const FutuPortfolio* portfolio)
         recovered = true;
     }
 
-    if (_long_blocked.load(std::memory_order_relaxed) || _short_blocked.load(std::memory_order_relaxed)) {
+    if (isLongBlockedInternal() || isShortBlockedInternal()) {
         ContractState breached_buf;
         const ContractState* breached =
             (portfolio && portfolio->getPositionBreachedSnapshot(breached_buf)) ? &breached_buf : nullptr;
@@ -892,19 +888,12 @@ void FutuRiskMonitor::resetDaily()
         }
 
         _trading_halted.store(was_irreversible, std::memory_order_relaxed); // Stay halted if IRREVERSIBLE
-        _long_blocked.store(false, std::memory_order_relaxed);
-        _short_blocked.store(false, std::memory_order_relaxed);
+        setLongBlockedInternal(false);
+        setShortBlockedInternal(false);
         _quoting_paused.store(was_irreversible, std::memory_order_relaxed); // Stay paused if IRREVERSIBLE
-        if (was_irreversible) {
-            _hrRaise(HR_RISK_HALT);
-            _hrRaise(HR_QUOTING_PAUSED);
-        } else {
-            _hrClear(HR_RISK_HALT);
-            _hrClear(HR_QUOTING_PAUSED);
+        if (!was_irreversible) {
             _was_loss_triggered = false; // 非 irreversible 的日切清理残余亏损标记
         }
-        _hrClear(HR_LONG_BLOCKED);
-        _hrClear(HR_SHORT_BLOCKED);
         _halt_timestamp = 0;
         _pause_timestamp = 0;
         _last_recovery_check = 0;
@@ -947,8 +936,6 @@ bool FutuRiskMonitor::clearIrreversible()
         _halt_category.store(RiskCategory::REVERSIBLE, std::memory_order_release);
         _trading_halted.store(false, std::memory_order_relaxed);
         _quoting_paused.store(false, std::memory_order_relaxed);
-        _hrClear(HR_RISK_HALT); // §20.9 批 1: 实例位图
-        _hrClear(HR_QUOTING_PAUSED);
         _halt_timestamp = 0;
         _pause_timestamp = 0;
         _was_loss_triggered = false;
@@ -1380,7 +1367,6 @@ void FutuRiskMonitor::resetCloseout(bool force)
         if (!_trading_halted.load(std::memory_order_relaxed)) {
             _quoting_paused.store(false, std::memory_order_relaxed);
             _pause_timestamp = 0;
-            _hrClear(HR_QUOTING_PAUSED);
         }
     } else {
         WTSLogger::warn("FutuRiskMonitor: resetCloseout blocked by state machine, "
@@ -1408,7 +1394,6 @@ bool FutuRiskMonitor::resetCloseoutForNewSection()
     if (!_trading_halted.load(std::memory_order_relaxed)) {
         _quoting_paused.store(false, std::memory_order_relaxed);
         _pause_timestamp = 0;
-        _hrClear(HR_QUOTING_PAUSED);
     }
     WTSLogger::warn("[CLOSEOUT] resetCloseoutForNewSection: FAILED -> IDLE (residual confirmed flat, "
                     "retry/final latches cleared)");

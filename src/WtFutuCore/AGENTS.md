@@ -8200,3 +8200,442 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 - 静态 ID 唯一且全覆盖、主表 `<thead>` 10 列/合约表 `<thead>` 9 列校验；严格 Node `vm` 测试跨所真实快照、单所 6 品种涨跌与标题断言、单所 8 品种异常筛选/搜索节点不变/行点击下钻/翻页/`<details>` 记忆/切换所菜单 `window.open` mock 验证、热参页签兼容。
 - 本地 Chromium 对「当前跨所 2 品种」「模拟 CZCE 6 品种盘中涨跌」「模拟 SHFE 8 品种含异常」截图人工读图（检查 1080 高度首屏容纳度与 1366 宽度不横滚），真实浏览器点击/搜索/切换所链接测试。
 - 线上备份现版到 `backups/ui_v4_<TS>/` 后原子替换三静态文件，HTTP 8080 带 cookie 验三 URL sha 与零进程重启，并用线上实时 `/api/state` 渲染实测；仓库同步提交推送（含报告补记）。
+
+
+---
+
+## 方案（2026-12-26，用户提出并认可方向，待用户最终确认本计划后执行）：废除 HaltGate mode 三档开关，收敛单一合理报价门禁（QuoteGate）
+
+> **状态**：方案已按用户要求写入本文件（§1 第 3 步）。**当前仅落盘方案，未修改任何代码/配置/测试，未构建未部署**。必须等用户明确回复确认本计划（或指定调整项）后，方可进入 §1 第 4 步改代码。
+
+### 一、用户意图与目标
+用户指示：「haltgate 等等是否可以重构简化，废除 haltgate model，直接按照默认模式重构，当然首先要保证这个模式合理，不一定就是 legacy，其他方向认可」。
+- 废除 `HaltGate` 三档模式开关（`legacy`/`union`/`bits`）与进程级 `static _mode`，不再提供运行时切换门禁语义的能力；
+- 不盲目保留 `legacy` 的历史缺陷，也不采用会把按合约/按侧隔离拉平的 `union`/`bits`（`bits != 0` 粒度问题），而是直接收敛到**一个经过论证的、合理的、唯一的报价门禁求值模型**；
+- 顺带清理围绕它生长出来的冗余机制（影子位图双写 `HaltReasons`/`mirrorQPhase`/`sampleHaltShadow`、`RM` 与 `TradingState` 双份方向软禁布尔、`pauseQuoting` 置位却不被报价门读取的孤儿标志等）。
+
+### 二、只读根因核查（已完成，证据链）
+1. **`HaltGate` 现状**：`HaltGate.h:37-112` 仅做 `blocked(legacy_blocked, bits)` 三档分发；`_mode` 为类级 `static`（`:112`），`StrategyCoordinator.cpp:279` 读配置初值又继承全局 `HaltGate::mode()`，多策略同进程改一个会污染另一个。全模块仅 3 个业务调用点（`StrategyCoordinator.cpp:1095` 休息段恢复 arb、`:1447` `processQuoting`、`:2064` `requoteAfterFill`）。
+2. **影子位图双写系统冗余且已多次发生漂移**：
+   - 存储：`TradingState::_halt_reasons`（`TradingState.h:340`），经 `mirrorQPhase`（`:281`）、`blockLong/Short`（`:301-323`）写入；`FutuRiskMonitor` 经 `setHaltReasons`/`_hrRaise`/`_hrClear` 约 25 处写入（`FutuRiskMonitor.h/.cpp`）；`RiskCoordinator.cpp:283,388,408` 经 `_deps.halt_reasons` 写 `HR_RATE_BREACH`。
+   - 双写漂移实证：`TradingState.h:147-151` 注释自己记录了 `exitToQuoting` 曾漏调 `mirrorQPhase` 导致 `HR_QPHASE_*` 永久残留、影子计数永久不匹配的历史 bug。
+   - 影子消费：`sampleHaltShadow`（`StrategyCoordinator.cpp:667-711`）被 `if (perf_on)`（`:782-783`）门控，KPI `halt_shadow` 在线时常为未采样的 0；只服务于「验证位图能否替代旧标志」这一过渡目标。
+3. **方向软禁双份存储、读写分离**：
+   - `FutuRiskMonitor` 有 `_long_blocked/_short_blocked`（`FutuRiskMonitor.h:711-712`），`TradingState` 也有 `long_blocked/short_blocked`（`TradingState.h:98-99`）；两者 `blockLong` 各写各的不互通。
+   - `RiskCoordinator.cpp:466-495` 只能手工连调两次（`ts->blockLong(); rm->blockLong();`）保持同步。
+   - **报价实际只读 TS 那份**（`StrategyCoordinator.cpp:1671-1672` `qs.allow_bid/ask`）；**RM 的 `isLongBlocked()` 报价路径无人读**，只在 RM `checkAndRecover`（`FutuRiskMonitor.cpp:862`）自读自解 → 若某路径只调 `rm.blockLong()`，RM 以为禁了买而报价根本没禁。
+4. **`pauseQuoting()` 孤儿标志**：`FutuRiskMonitor` `_quoting_paused` 在 closeout 触发（`FutuRiskMonitor.cpp:1146,1338,1353`）和 EXPOSURE BREACH（`RiskCoordinator.cpp:471,496`）置位，但 `canQuoteForCode`（`StrategyCoordinator.cpp:634-656`）**不读它**，只有恢复判定（`RiskCoordinator.cpp:541`）与影子比对读它（`HaltGate.h:19-21` 注释自承）。复核生命周期：`_quoting_paused` 由 `resumeQuoting()`（`RiskResume::apply` 必调）与 `resetCloseout`（`:1381` 非 halt 时）、`resetCloseoutForNewSection`（`:1409`）、`resetDaily`（`:897`）成对清理，无跨日泄漏路径。
+5. **三套拦截位置分裂导致同原因不同处置**：
+   - 入口 `canQuoteForCode` 管 phase/qphase/halt/zombie/per-code market/toxic 集合，但**不含** `_pause_quoting_codes`、`halt_quoting`（maxPosition 超硬顶）、`side_pause`（同向熔断）、`_quoting_paused`；
+   - `_pause_quoting_codes` 由 `processQuoting` 自己查，`requoteAfterFill` 另外单独查（口径两份）；
+   - `verdict.halt_quoting`/`side_pause` 在 `FutuQuoter::refreshQuotes` 末尾（`FutuQuoter.cpp:558-567`）才触发 `cancelAll`；而 `requoteAfterFill` 里查到 `halt_quoting`/`side_pause` 只 `return false` **不撤存量**（审计 A9），`processQuoting` 又因 `canQuoteForCode` 对 zombie 提前 return 绕过 Quoter `cancelAll`（审计 D-13，导致 zombie 合约非 pending 兄弟 MM 单漏撤至 10–15s STALE）；
+   - 全局 `TradingState::canQuote()`（只看 `phase==QUOTING && qphase==NORMAL`）在 `processTick:777` 和 `processAutoCancel:1979` 被用作撤单维护 `normal_q` 参数：A 合约进入 per-code TOXICITY/MARKET 使全局 qphase 非 NORMAL 时，健康合约 B 的 STALE 主动撤单被连带关闭（审计 D4）。
+
+### 三、备选方案与取舍
+- **方案 A（最小删除：只删 `HaltGate` 类，3 处调用点直接写回现有布尔表达式）**：
+  - 优点：行为与当前 `legacy` 100% 逐字节一致，风险最小。
+  - 缺点：只是去掉一层 wrapper，入口/补挂/Quoter 三套判断分裂、`RM/TS` 双份 `long_blocked`、影子位图双写、UI 显示 NORMAL 黑盒全部原样保留——未达成用户「保证这个模式合理、简化重构」的目标。
+- **方案 B（推荐：废除 `HaltGate` 三模式 + 删除有状态影子位图双写 + 收敛为一个无状态纯函数 `evaluateQuoteGate`，统一合约级裁决结构，合并方向锁单源）**：
+  - 以 `canQuoteForCode` 的**按合约隔离语义**为基底（保留 `canQuote` 集合优先于全局 qphase 兜底的正确逻辑），把入口/补挂/Quoter 重复且分叉的硬拦截收敛进唯一函数，输出「允许买/允许卖/撤存量买/撤存量卖/主原因枚举」结构化结果；
+  - 需要原因展示时（UI 快照、KPI 日志）**直接调用同一个纯函数实时计算**，不存任何镜像状态 → 数学上不可能再出现「门禁停报而 UI 显示 NORMAL」或「位图与标志不一致」；
+  - 对当前 `legacy` 的差异仅限于下表列明的 4 项**已审计确认的缺陷修正**，其余主路径行为严格等价（避免一刀切照抄 legacy 的不合理处）。
+- 结论：采用**方案 B**。
+
+### 四、单一默认门禁模型设计（无 mode、无状态镜像、纯函数求值）
+
+#### 1. 新建 `src/WtFutuCore/QuoteGate.h`（纯 POD 类型与原因枚举，无存储状态）
+```cpp
+enum class QuoteBlockReason : uint32_t {
+    None = 0, SessionOrBreak, CloseoutActive, RiskHalt, ErrorBackoff,
+    ZombieHalt, MarketPause, ToxicPause, OptimizerPause, QuotingPaused,
+    RateLimited, MaxPositionHalt, SideFillBreaker, LongSideBlocked, ShortSideBlocked,
+    SelfTradeOrPolicy, InternalFailSafe
+};
+const char* quoteBlockReasonName(QuoteBlockReason r); // 纯静态字符串映射，供 UI/日志直接使用
+
+struct QuoteGateResult {
+    bool allow_bid = false;
+    bool allow_ask = false;
+    bool cancel_bid = false;     // 是否应立即撤本合约 MM 买侧存量
+    bool cancel_ask = false;     // 是否应立即撤本合约 MM 卖侧存量
+    QuoteBlockReason reason = QuoteBlockReason::None;
+};
+```
+（若某场景需同时表达多原因，可附加 `uint32_t aux_reason_mask`，但主 reason 按固定优先级输出一个确定值，保证日志/UI 可复现。）
+
+#### 2. `StrategyCoordinator` 唯一求值入口
+`QuoteGateResult evaluateQuoteGate(const std::string& code, const PreTradeDecision* pre_decision = nullptr) const`（非虚私有/内部方法，公开一个只读包装供 UI 快照组装调用）。
+- **纯只读求值、零堆分配、零 IO、零写状态**（`pre_decision` 为空时内部调一次 `checkPreTradePosition` 获取 `RiskVerdict`；调用方已有 `decision` 时直接复用避免重复计算），全程由既有 `_cb_mtx` 串行保护。
+- **固定求值优先级与规则**（前项命中即返回对应 `reason`，输出 `allow/cancel`）：
+  1. 内部/阶段硬门：`!_trading_state` → `InternalFailSafe`（双停双撤）；`_section_break_active` 或 `isInSectionBreakNow` 非交易时段 → `SessionOrBreak`（双停双撤，与现 `processQuoting` 休市撤一致）；closeout 非 IDLE 窗口 `isCloseoutActiveForMmPause()` → `CloseoutActive`（双停双撤 MM）。
+  2. 策略级风控/错误相位：`_risk_monitor->isTradingHalted()` 或 `qphase==RISK_HALTED` → `RiskHalt`（双停双撤 MM；只撤 MM，不动 closeout/强平通道，红线不变）；`qphase==ERROR` → `ErrorBackoff`（双停双撤）。
+  3. 按合约隔离暂停（**严格按 code 判定，不株连兄弟合约**）：
+     - `isZombieHalted(code)` → `ZombieHalt`（双停双撤）；
+     - 本合约在 `_market_pause_codes` 中（或集合空且 qphase==MARKET，沿用现兜底） → `MarketPause`；本合约在 `_toxic_pause_codes` 中（同理） → `ToxicPause`；
+     - 本合约在 `_pause_quoting_codes` 中 → `OptimizerPause`；
+     - `_risk_monitor->isQuotingPaused()` → `QuotingPaused`（名实对齐：置了 pause 位门禁就读它；复核现有置位点全部伴随 closeout 或 RISK_HALTED 已停场景，生命周期有 `resumeQuoting`/`resetCloseout` 配对清理，不产生新的可达停报差异）。
+  4. 事前风控硬裁决（复用本次 `PreTradeDecision.risk`，统一 tick 与事件补挂动作）：
+     - `verdict.halt_quoting` → `MaxPositionHalt`（双停双撤，事件路径也立即撤存量）；
+     - `verdict.side_pause_bid || verdict.side_pause_ask` → 按 `verdict.side_pause_bid/ask` 映射对应侧 `allow=false/cancel=true`（**本批不改 SideFillBreaker 是否双边镜像的现有配置行为，只把返回结构支持单侧，线上 `maxConsecutiveSameSide=5` 数值不动**）。
+  5. 方向/流控软门（只关对应侧 `allow`，不株连另一侧）：
+     - `!long_blocked` 判定（统一读唯一真源 TS `long_blocked`）与 `verdict.pending_drain_bid` → 影响 `allow_bid/cancel_bid`；`short_blocked`/`pending_drain_ask` 对称影响 `allow_ask/cancel_ask`；
+     - 以上都通过后 `allow_bid/allow_ask = true, cancel_* = false, reason = None`。
+  - `block_add`、`qty_decay`、alpha/skew 仍属于 `StrategyInputs` 数量/价格软参数，由 `PreTradeDecision.strategy` 与 Quoter 原样处理，**不混入硬 gate**（保持软硬与 delta/position 分层红线）。
+
+#### 3. 调用点统一（消灭三套分叉与重复 `cancelAll`）
+- `processQuoting`（原 `:1429-1700` 区段）：
+  - 先调 `g = evaluateQuoteGate(tc.code, &decision)`；
+  - 若 `!g.allow_bid || !g.allow_ask`：按 `g.cancel_bid/cancel_ask` 调 `cancelAll` 或 `cancelSide`（**注意顺序**：先查 `g` 做必要撤单，再返回 false；需要 `checkPreTradePosition` 时提前算一次并传入，避免重复计算）；
+  - 通过后，把 `g` 已判定的方向软禁与后续 PolicyChain 的 `qs.allow_bid/ask` 按 `&` 合并，保持 LimitPrice/ArbCloseSync/FillRetreat 行为不变（PolicyChain 自身处理不变，gate 不重复执行 PolicyChain 纯价格保护项以免顺序漂移）。
+  - 为保证改动最小且行为确定：`processQuoting` 重构严格保持「休市/break → closeout → rate → gate → SpreadOptimizer → PolicyChain → Quoter」的执行次序，仅把原先散落在 `:1434-1461`、`:1687-1700`、Quoter `verdict` 早退中的重复拦截归并到同一 `evaluateQuoteGate` 裁决；`FutuQuoter` 内 `verdict.halt_quoting`/`side_pause` 分支保留作为防御兜底（幂等 `cancelAll`）。
+- `requoteAfterFill`：入口硬门改为调用同一个 `evaluateQuoteGate(code)`（保留它自己的节流 peek、时段 `isOrderSubmissionAllowed`、closeout 门在 gate 中已有则去重，但保持检查顺序语义）；当 `!g.allow_*` 时按 `g.cancel_*` 执行撤单后返回 false（**修掉原先 `halt_quoting`/`side_pause`/`zombie` 只 return 不撤存量的问题**）。
+- `processSectionBreak` 休息结束 arb 复活门（原 `:1095`）：不再走 `HaltGate::blocked(isTradingHalted(), bits)`，直接判 `!isTradingHalted() && _trading_state.qphase != RISK_HALTED && _trading_state.qphase != ERROR`（与原 legacy 左值一致：`isTradingHalted()`）。
+- 撤单维护 `normal_q`（`processTick:777` 与 `processAutoCancel:1979`）：由全局 `_trading_state->canQuote()` 改为**按当前合约 `evaluateQuoteGate(code)` 是否 `reason==None`（或非合约级暂停，采用显式判断 `phase==QUOTING && qphase==NORMAL && 本合约不在 market/toxic pause 集合`）**——使合约 A 的 TOXICITY/MARKET 不再关掉健康合约 B 的 STALE 撤单维护（对应用户认可的跨合约不株连优化方向）。
+
+### 4. 双份方向软禁合并与 `pauseQuoting` 处理
+- **唯一真源定为 `TradingState::long_blocked/short_blocked`**（报价链和 `canBuy/canSell` 已读它）：
+  - `FutuRiskMonitor` 增加注入的 `TradingState* _ts_gate`（装配 `FutuModuleAssembler` 在 `setHaltReasons` 原位置改为 `setTradingStateForGate(&s._trading_state)`，未注入的裸单测实例回退原本地原子量兼容）；
+  - `RM::blockLong/unblockLong/isLongBlocked`（含 `blockShort` 对称）改为：若有 `_ts_gate` 则直接调 `_ts_gate->blockLong()/unblockLong()`、读 `_ts_gate->long_blocked`；无 `_ts_gate` 时走原本地成员。删除或保留本地兜底成员仅作未注入测试用（私有成员，非框架 ABI）。
+  - `RiskCoordinator.cpp:466-495` 删除手工成对双调中的重复项（只调一处即可同时生效，保留 TS 调用、RM 委托自动同源）；`RiskResumeHelper.h` 的 `rm.unblock*` 与 `ts.unblock*` 变为同一存储幂等写，可去重为一组。
+  - `RM::resetDaily`（`:895-896`）在 `_ts_gate` 存在时同步调 `_ts_gate->unblockLong/unblockShort`（同时 TS `reset()` 在 `onSessionBegin` 也会清，幂等一致）。
+- `TradingState` 的 `canQuote()/canBuy()/canSell()/isActive()` 方法**签名保留**（大量现有单测直接断言它们），仅更新注释明确：`canQuote()` 只表达 `(phase==QUOTING && qphase==NORMAL)` 相位粗态，**不作为下单最终许可**；下单许可唯一入口是 `evaluateQuoteGate`。删除 `TradingState::_halt_reasons` 成员与 `mirrorQPhase/haltReasons` 及相关调用。
+
+### 5. 删除影子位图与三档开关的清单（分文件精确清单）
+1. **删除文件**：`src/WtFutuCore/HaltGate.h`、`src/WtFutuCore/HaltReason.h`（实施前先确认 `src/WtFutuCore/CMakeLists.txt` 无显式头文件清单依赖，若是 `file(GLOB)` 删头后重新 `cmake` configure 即可）。
+2. **新建文件**：`src/WtFutuCore/QuoteGate.h`（枚举、`QuoteGateResult` POD 与 `quoteBlockReasonName` 声明/纯函数实现）。
+3. **`TradingState.h`**：去掉 `#include "HaltReason.h"`、`_halt_reasons`、`mirrorQPhase()`、`haltReasons()` 以及 `blockLong/Short/unblock/reset/setQuotingPhase/tryResumeFrom/resumeFromRisk/exitToQuoting` 内全部 `mirrorQPhase` 与 `_halt_reasons` 调用；其余 phase/qphase/CAS 转移与 `ERROR` 来源守卫逻辑逐字保留。
+4. **`FutuRiskMonitor.h/.cpp`**：去掉 `setHaltReasons`、`_halt_reasons`、`_hrRaise/_hrClear` 及全部调用（约 25 处），新增 `setTradingStateForGate(TradingState*)` 与 `_ts_gate` 成员及方向锁委托；`_quoting_paused` 与其 `pauseQuoting/resumeQuoting` 接口保留。
+5. **`ApplicationDeps.h` / `FutuModuleAssembler.cpp`**：删除 `ApplicationDeps::halt_reasons` 成员及其在 `FutuModuleAssembler.cpp:575` 的赋值、`:542` 的 `setHaltReasons` 改为 `setTradingStateForGate`（含 `RiskCoordinator` 装配传递处同步）。
+6. **`RiskCoordinator.cpp`**：删除 `:282-283, 388, 408` 的 `_deps.halt_reasons` 双写（`HR_RATE_BREACH` 触发/恢复逻辑本身不变，`_rate_breach_since_ms` 与 `ORDER_RATE` 相位逻辑原样保留）；`:466-495` 方向锁去重为单写。
+7. **`RiskResumeHelper.h`**：合并重复的 `unblock` 调用为幂等单组（RM 委托 TS 后两者等价）。
+8. **`StrategyCoordinator.h/.cpp`**：
+   - 删除 `#include "HaltGate.h"`、`sampleHaltShadow()`、`_haltBits()`、`getHaltShadowMismatchCountForTest()`、`_last_halt_shadow_*`/`_halt_shadow_mismatch` 成员、`processTick` 中 `if (perf_on) sampleHaltShadow` 调用、KPI 行里的 `halt_shadow={}` 字段与 `[PERF] halt-gate` 行（或改为打印本拍各合约 gate reason 计数的简短无状态汇总，不依赖位图）；
+   - 删除 `:275-288` 的 `haltGate.mode` `HaltGate::parseMode/setMode` 代码块，**替换为兼容读取 `FutuConfig::readString(haltGate, "mode", "legacy")`**：值为 `"legacy"` 时静默；非 `"legacy"` 时打一次性 `WARN`「`haltGate.mode` 已废弃，统一使用单门禁模型（忽略配置值）」。**保留读取该键的目的**：线上 `coordinator_ec.yaml`/`coordinator_ma.yaml` 根节点已有 `haltGate: { mode: "legacy" }`，若不读它 `ConfigAudit` 会把该键报为 `unknown=1`（破坏线上 `unknown=0` 审计基线）；配置源 yaml 文件本批**不必修改**（保持线上配置零改动即可跑）。
+   - 实现 `evaluateQuoteGate`，改造 `processQuoting`、`requoteAfterFill` 入口、`:1095` arb 恢复门、`:777/:1979` 维护 `normal_q`；`canQuoteForCode` 可保留为 `evaluateQuoteGate(code, nullptr)` 的薄包装或改为私有仅内部调用，消除两套并存（优先让 `canQuoteForCode` 委托 `evaluateQuoteGate` 中不含 `verdict` 的纯相位部分，避免其他调用方语义突变——实施时先核对 `canQuoteForCode` 所有调用方再定）。
+9. **UI 桥快照接入（可选同批小改或留作下一批，默认建议同批小改）**：`UftFutuMmStrategy.cpp` 组装 `FutuUiSnapshotData` 处，对每个合约调一次只读 `evaluateQuoteGate` 取得 `reason`，把 `quote_block_reason`（uint32/字符串）填入合约快照（若动 `FutuUiBridge.h` POD 布局，需同步 `FutuUiBridge.cpp` JSON 序列化并全量重编；若希望严格控制本批爆炸半径，可将 UI 字段接入拆为紧随其后的独立小批，先在本批提供 `evaluateQuoteGate` 接口供下一批 UI 直接调用——**推荐拆为独立小批**，使本批聚焦门禁内核纯化、零 UI 结构变化，降低联调复杂度）。
+
+### 6. 测试同步与新增测试（`src/TestUnits/`）
+- **清理/改写旧镜像与 mode 测试**：
+  - `test_futu_halt_reasons.cpp`：删除其中 `FutuHaltGate` 三模式测试（`LegacyModeIgnoresBits`/`UnionModeAddsBitsOnly`/`BitsModeIgnoresLegacy` 等）与纯 `HaltReasons` 存储测试（或重写为 `test_quote_gate.cpp` 新测试文件专测 `evaluateQuoteGate` 与 `quoteBlockReasonName`）；
+  - `test_fix_coordinator_guards.cpp`：去掉 `:39` include、`:375` `HaltGate::setMode`、`:404/:463` `deps.halt_reasons` 赋值，删除或改写 `:1769-1840` 测「早退触发 halt_shadow 采样」的用例（改为测「早退/非早退下 `evaluateQuoteGate` 结果始终与权威状态一致」）；
+  - `test_futu_closeout_state.cpp`：去掉 `HaltGate.h`/`HaltReason.h` include、`hr` 实例与 4 处 `rm.setHaltReasons(&hr)`；
+  - `test_fix_order_tracker_router.cpp:1239`：原断言 `EXPECT_FALSE(ts.haltReasons().has(HR_QPHASE_MARKET))` 改为断言权威状态 `ts.qphase` 与 `evaluateQuoteGate` 实际输出（保持原测试验证意图）；
+  - `test_p0_risk_guards.cpp:199`：去掉 `deps.halt_reasons = &hr`；
+  - 其它 grep 到的 `haltReasons`/`HaltGate` 引用全部清零后编译验证。
+- **新增确定性单测（覆盖单一模型语义与 4 处有意修正）**：
+  1. 按合约隔离：A 合约在 `_market_pause_codes`/`_toxic_pause_codes` 中或 zombie halt，断言 `evaluateQuoteGate(A)` 拦截且 `evaluateQuoteGate(B)` 不受株连（对应旧 `union` 会误伤 B 的场景）；
+  2. 方向软禁单源验证：`rm->blockLong()` 后，无需手工调 `ts->blockLong()`，直接断言 `ts.long_blocked==true` 且 `evaluateQuoteGate` 的 `allow_bid=false`、`allow_ask` 不受单边影响；`ts->blockShort()` 后 `rm->isShortBlocked()==true`；
+  3. `pauseQuoting()` 名实一致：`rm->pauseQuoting()` 使 gate 停报（reason=`QuotingPaused`），`resumeQuoting()`/`resetCloseout` 后恢复；
+  4. 4 处有意行为修正的行为契约测试：
+     - `maxPosition` 超硬顶时，`requoteAfterFill` 与 `processQuoting` 都发出撤存量 MM 请求且不发新单；
+     - zombie halt 合约存在非 pending 兄弟 MM 单时，gate 输出 `cancel=true` 驱动撤该合约全部 MM 存量；
+     - A 合约进入 per-code TOXICITY/MARKET 导致全局 `qphase` 镜像非 NORMAL 时，B 合约撤单维护 `normal_q` 仍为 true（B 的 STALE 维护不被关停）；
+  5. 不可抢占与红线保护回归：`RISK_HALTED` 不能被 gate 之外的写入翻 NORMAL、`ERROR` 退避不被非预期路径恢复；closeout/RISK_REDUCE 纯平仓发单路径**不经过** `evaluateQuoteGate`（强平/收盘平仓永不被 MM 报价门禁卡死，这是红线！单测断言 closeout 活跃与 halt 期间 `OrderRouter::submitExit*` 调用不受 gate 拦截）。
+
+### 7. 行为差异对照与验收判据
+- **严格等价的主路径**：无 halt/无 zombie/无 pause/未超仓的正常报价计算（SpreadOptimizer、PolicyChain、Quoter 价格与手数公式）逐字节不变；`TradingState` phase/qphase CAS 转移与 `ERROR` 来源守卫不变；`HaltGate=legacy` 下原来的按合约集合隔离逻辑保留。
+- **有意改变的 4 处（全部在本方案明示并配测试）**：① 事件补挂/入口对 `maxPosition halt` 与 zombie halt 即时撤存量（修 A9/D-13）；② `_pause_quoting_codes` 与 `isQuotingPaused()` 纳入统一门禁（前者当前仅 processQuoting/requote 各查一半，统一后消除分叉；后者当前可达置位点均已被其它门拦截故现网零差异）；③ 健康合约 STALE 维护不被兄弟合约全局 qphase 株连（修 D4）；④ 方向锁双源合一（消除只写 RM 不生效的隐患）。
+- **构建与回归纪律**：
+  - 严格在 Linux 原生 ext4 新建干净构建目录（不在 `/mnt/d` 增量 make），同步源文件用 Python 用户态读写 + sha256 回读校验；
+  - 因 `TradingState`/`FutuRiskMonitor`/`StrategyCoordinator`/`ApplicationDeps` 成员布局变化，**全量重编 `WtFutuCore`、`TestUnits` 及所有链接 `libWtFutuCore.so` 的测试目标**，严禁混用旧 `.o`/旧测试二进制；
+  - 全量跑 `TestUnits`（除已知框架 `test_session.test_allday` 按当前基线约定外全绿，不得新增失败）、`TestUnitsUft`、`TestUnitsCore`、UI Python 测试与 ops 脚本测试；
+  - 红线静态扫描：非授权框架目录 `git diff` 为 0；新增代码 0 处柜台错误码/文本解析、0 处 `pre_settle(` 调用、无伪造 `on_entrust(true)`、不拆 `_cb_mtx`；`maxConsecutiveSameSide` 线上 5 未动；`useBilateralQuote` 保持 false；
+  - 回测确定性 A/B（固定 `time(NULL)` shim 或固定种子）：预期由于「事件补挂在回测本就不发新单、回测撤单必成无 zombie、正常回测 closeout/覆盖逻辑变化」，本批对逐 tick 报价主路径的影响应极小——若出现非预期成交轨迹大漂移，必须逐条归因到 4 处明示修正并核对回测中 `_pause_quoting_codes` 与 `pending_drain` 分布，写归因报告后再请用户决定是否部署；线上部署须整包同批、避开交易时段与 22:58 closeout，本计划**不含未授权上线动作**。
+
+
+---
+
+## 方案 v2 复核修订（2026-12-26，对上方 QuoteGate/HaltGate/useBilateralQuote/retreat 方案的逐行复核修正；仍待用户确认后执行，本步未改代码）
+
+> **效力说明**：上一节「方案（废除 HaltGate mode…）」为 v1。本次用户要求复核三部分并深挖更多可简化逻辑，逐行核对源码后确认 v1 总体方向正确，但 **v1 的 QuoteGate 设计本身有 5 个实现级漏洞**，照 v1 直接写代码会引发单边停对侧、偷告警节流预算等回归。**本节取代 v1 中冲突的具体描述**（未在此处修改的 v1 目标与边界继续有效），本版仍标记「**待用户确认后才改代码**」。
+
+### 一、v1 QuoteGate 方案复核出的 5 个漏洞与 v2 修正
+
+#### 漏洞 1（最严重）：单边 `allow=false` 若在入口早退会把健康对侧也停掉
+- **v1 问题描述**：v1 定义了 `allow_bid/allow_ask/cancel_bid/cancel_ask` 四个独立 bool，并在 `processQuoting` 改造说明里写「若 `!g.allow_bid || !g.allow_ask`：按 cancel 撤单，再返回 false」，同时把 `long_blocked`/`short_blocked`/`pending_drain` 映射进 `allow=false`。
+- **后果**：只要买侧单边软禁（`long_blocked` 或 `pending_drain_bid`），`!g.allow_bid` 为 true 就会提前 `return false`，导致**健康的 ask 侧完全不算价、不挂单**，直接违背单边隔离语义。且 4 个 bool 有 16 种组合，允许 `allow=true & cancel=true` 自相矛盾态存在。
+- **v2 修正**：结果结构改为**显式区分「整轮是否跳过报价计算」与「进入计算后的侧许可」**：
+  ```cpp
+  struct QuoteGateResult {
+      bool proceed = false;        // true=继续进入 SpreadOptimizer/PolicyChain；false=整轮跳过
+      bool cancel_bid = false;     // 跳过（或单边阻断）时是否撤买侧 MM 存量
+      bool cancel_ask = false;     // 跳过（或单边阻断）时是否撤卖侧 MM 存量
+      bool allow_bid = false;      // 仅当 proceed=true 时作为 PolicyChain 前的初始 allow 参考
+      bool allow_ask = false;
+      QuoteBlockReason reason = QuoteBlockReason::None;
+  };
+  ```
+  调用铁律：入口**只看 `if (!g.proceed)`** 决定是否提前 return（并按 `cancel_bid/cancel_ask` 执行撤单）；`proceed=true` 时即便 `allow_bid=false` 也**必须继续跑定价和 PolicyChain 让健康 ask 侧正常报价**。`long_blocked/short_blocked` 不放进 `proceed` 判定（不导致整轮跳过），只映射到 `allow_bid/allow_ask` 初值并在 `:1671` 处统一使用。
+
+#### 漏洞 2：`evaluateQuoteGate` 自称「纯只读」却调用了带日志/节流副作用的函数
+- **复核源码实锤**：
+  1. `FutuRiskMonitor::checkPreTradePositionImpl`（`FutuRiskMonitor.cpp:1473`）每次调用都执行 `computeSoftWarnLogOnce(code)` **推进每拍一次的 `log_soft` 预算时间戳**，并在 `computeInventoryStrategyInputs` 里 `fetch_add` `_strategy_cap_warn_count`、打 WARN 日志（`:1592,1605,1631`）。若 gate 在 `pre_decision==nullptr` 时内部调它（或未来 UI 高频调它），**会提前吃掉当拍软告警配额，使 12-24 刚修好的 `[STRATEGY] LONG delta cap` 告警又不打印**（`FutuRiskMonitor.cpp:1471-1472` 注释专门记录过该预算机制）。
+  2. `FutuRiskMonitor::checkRateLimits()`（`:446-479`）也非纯函数：会 `pruneRateWindows` 改写窗口环，且超限时更新 `_last_rate_warn_ms` 并打 `[RISK] ORDER_RATE breach` WARN（`:465-476`）。gate 内调它会消费告警节流额度并加 `_rate_lock` 开销。
+  3. `isInSectionBreakNow(ctx, code, actiontime)`（`StrategyCoordinator.cpp:623`）依赖 `ctx` 与 `actiontime`，且 `processQuoting:1434` 传的是 `tick->actiontime() > 0 ? ... : tc.actiontime`，而 `requoteAfterFill:2029` 传的是 `_last_tick_actiontime`——两个调用点时间基准本就不同，gate 只收 `code` 在内部重算会强行改变其中一处行为。
+- **v2 修正**：
+  - `evaluateQuoteGate` 必须**严格纯只读**：签名改为由调用方传入已计算好的结果引用与值参数（**取消 `pre_decision=nullptr` 内部重算分支**）：
+    `QuoteGateResult evaluateQuoteGate(const std::string& code, const PreTradeDecision& decision, bool rate_limited) const`（其中 `rate_limited` 在 tick 路径传 `tc.rate_limit_exceeded`，事件补挂路径由调用方按原位置自行查 `checkRateLimits()` 结果或传参）。
+  - gate 内部**只读** `_trading_state` 字段/纯 getter、`_risk_monitor` 纯 getter（`isTradingHalted`、`isZombieHalted`、`isQuotingPaused`、`isCloseoutActivelyFlattening`、`isCloseoutActiveForMmPause`）、Coordinator 三个 pause 集合 `count` 以及传入的 `decision.risk` 字段——**绝不调用 `checkPreTradePosition` 和 `checkRateLimits`**。
+  - 时段/小节休息门（需要 `ctx`/`actiontime`/`isOrderSubmissionAllowed`）**保留在各调用点原处**，不搬进 gate（它俩本来就已各自实现 CORE-01 休市门，重复搬进 gate 既重复又是改时基）。
+
+#### 漏洞 3：v1 给各暂停原因拍脑袋写「双停双撤」会改变撤单 owner 与「限频只停新」语义
+- **源码对照事实**：
+  - `processQuoting`（`:1434-1455`）里：休市/break、closeout 活跃窗、`tc.rate_limit_exceeded`、以及 `!canQuoteForCode` 在 `legacy` 下**全部只是 `return false` 不撤单**（`ERROR`/`RISK_HALTED`/MARKET/TOXICITY 集合在入口也不撤）；
+  - `requoteAfterFill`（`:2028-2065`）里：休市/break、closeout、`canQuoteForCode` false 也**全部只是 `return false` 不撤单**；
+  - 各类撤单的现有 owner 分别是：`processSectionBreak`（break 撤单与 500ms 幂等补撤）、`CloseoutOrchestrator`（closeout 撤 MM）、`updateSignals` 内 pause 段（`StrategyCoordinator.cpp:1376-1384` 每 500ms 节流对 market/toxic 集合 `cancelAll`）、触发 halt 时的风控边沿撤单；
+  - `:1458-1461` 那段看似「集合暂停撤存量」的 `tc.quoter->cancelAll` 位于 `:1447` return **之后**，条件已被 `canQuoteForCode` 覆盖 → **物理不可达**（注释写「冗余防御」其实从来没执行过）。
+- **v2 修正（`cancel_*` 标志严格按现有 owner 分工定义，不为凑统一乱改撤单职责）**：
+  - `proceed=false` 且 `cancel_bid=cancel_ask=false`（**只停新、不动存量，维持现有 owner 撤单**）：休市/break、closeout 非 IDLE 窗、`rate_limited`（限频只停新，B4-06 明确）、RM halt / `qphase` RISK_HALTED / ERROR、per-code MARKET/TOXICITY 集合暂停（存量已由 `updateSignals` pause 段 500ms 撤）；
+  - `proceed=false` 且 **`cancel_* = true`（gate 统一驱动撤存量，仅覆盖原本就该撤或存在撤单缺口的项）**：
+    - `verdict.halt_quoting`（超 `maxPosition`）：逐 tick 路径原本就在 Quoter `refreshQuotes` `cancelAll`（只是提前到定价前省计算，撤单行为等价），事件补挂路径由此补齐撤存量（**明示的有意修正 A9**）；
+    - `isZombieHalted(code)`：逐 tick 原本意图在 Quoter 撤但因入口早退被绕过（`:1458` 又不可达），统一在 gate 输出撤存量（**明示的有意修正 D-13**）；事件路径同步撤；
+    - `verdict.side_pause_*`：与现 Quoter `refreshQuotes:564-567` 的 `cancelAll` 对齐（两侧当前镜像则 `cancel_bid/cancel_ask` 同值；只停新不撤的误解消除）；
+    - `_pause_quoting_codes`（SpreadOptimizer `pause_quoting`）：与原 `processQuoting:1627-1636` 已有的 `cancelAll` 对齐，同时前置到定价前统一拦截（事件路径原有拦截只是不撤，本批若改事件路径也撤属行为变化——**为最小差异，事件路径对 OPT_PAUSE 可设 `cancel=false` 仅停新，保持与 v1 声称的线上行为差异最小；或明确把「事件路径 OPT_PAUSE 也撤」列为第 5 处可选修正，默认不选**）。
+
+#### 漏洞 4：方向锁委托到 TS 后，RM 内部直读本地 `_long_blocked` 会读到旧值
+- **源码证据**：`FutuRiskMonitor.cpp:862`（`checkAndRecover` 判 `_long_blocked || _short_blocked` 才调 `unblockLong/unblockShort`）、`:895-896`（`resetDaily` 直接 `_long_blocked.store(false)`）直接操作成员变量。若外部 `rm.blockLong()` 委托写进了 TS 而本地 `_long_blocked` 没更新，`checkAndRecover:862` 读到 false 就不会走 `:867` unblock 分支。
+- **v2 修正**：在 `FutuRiskMonitor` 内新增私有统一访问器（如 `isLongBlockedInternal()` / `setLongBlockedInternal(bool)`，按 `_ts_gate` 非空分发到 TS，否则读写本地兜底成员），**`FutuRiskMonitor` 内所有对 `_long_blocked/_short_blocked` 的读写（含 `canRecover`、`checkAndRecover:862`、`resetDaily:895`、`clearIrreversible` 等）一律改为只调这两个访问器，禁止直接 `.load/.store` 成员**。现有 5 处直接断言 `rm.isLongBlocked()` 的测试（`test_fix_closeout_risk.cpp:2011,2054`、`test_p0_risk_guards.cpp:575,582`、`test_u3_1206_module_tests.cpp:361`）继续通过。
+
+#### 漏洞 5：`canQuoteForCode` 与 `processQuoting:1670` 的关系需一并收敛
+- **全量扫描证实 `canQuoteForCode` 只有 3 个调用点**（`StrategyCoordinator.cpp:1447, 1670, 2062`），外部和测试零直接调用。
+- `:1670` 在 `PolicyChain` 前又算了一次 `code_can_quote = canQuoteForCode(tc.code)`：在 `_cb_mtx` 内从 `:1447` 通过到 `:1670` 之间没有任何操作把本 code 加入 market/toxic 集合或改变 qphase（`SpreadOptimizer` 只可能写 `_pause_quoting_codes` 与 `res.pause_quoting`，不在 `canQuoteForCode` 内）→ `:1670` 的 `code_can_quote` **恒等于 true**。
+- **v2 修正**：改造后 `canQuoteForCode` 保留为一个薄的内部 helper（直接实现相位+pause 集合判定）或完全内联进 `evaluateQuoteGate`；`:1670` 不再重算 `canQuoteForCode`，直接使用 gate 给出的 `allow_bid/allow_ask`（`proceed=true` 时）。
+
+### 二、除了影子双写，还可以简化哪些逻辑（逐条核对后的分级清单）
+
+#### A 类：零行为变化的纯简化（建议并入本批一起完成，已核对安全）
+1. **删 `HaltGate` 类与 `HaltReasons` 影子双写全套**（含 `HaltGate.h`/`HaltReason.h` 文件、`sampleHaltShadow`、`_haltBits`、`_hrRaise/_hrClear`、`setHaltReasons`、`deps.halt_reasons` 及 `RiskCoordinator.cpp:283,388,408` 位图写点、`sampleHaltShadow` 的 KPI `halt_shadow` 与 `[PERF] halt-gate` 行）。
+2. **删不可达死代码 `StrategyCoordinator.cpp:1457-1461`**（前述证明永远到不了）。
+3. **删 `:1670` 重复 `canQuoteForCode` 调用**（并入 `evaluateQuoteGate` 统一返回的初值）。
+4. **合并 `requoteAfterFill` 三处重复判断**：`:2034` 与 `canQuoteForCode:646` 重复查 `isZombieHalted`、`:2063` 与 `canQuoteForCode:643` 重复查 `isTradingHalted`（改由一次 `evaluateQuoteGate` 调用完成）；`:2040` 与 `processQuoting:1438` 重复的 closeout 双判定也归并一处（gate 内统一 `isCloseoutActivelyFlattening() || isCloseoutActiveForMmPause()`，与两入口现有写法完全一致——注意两入口现有 closeout 条件本来就一模一样，都是这两个 OR！）。
+5. **删 `StrategyCoordinator.h:494-505` 三个零调用死包装**：`isQuotingPaused()`、`isLongBlocked()`、`isShortBlocked()`（全源码 `.h/.cpp` 扫描证实生产与测试均 0 调用）。
+6. **删 `TradingState` 单写者调试残留整套**：`setExternalLocking`、`_writer_tid`、`s_external_locking`、`_check_writer_thread()`（含 6 处函数内 `_check_writer_thread()` 调用）以及 `UftFutuMmStrategy.cpp:566,579` 两行 `TradingState::setExternalLocking(true)`。理由：Release 下全是空函数；Debug 下从 `on_init` 入口即被置 `true` 恒跳过（`:360`），线程安全由 `_cb_mtx` 保证（`UftFutuMmStrategy.cpp:578` 注释自证）。整套同删后 Release 与 Debug 行为 100% 不变（**注意必须整套删，不能只删 `setExternalLocking` 而把 Debug 断言放出来**）。
+
+#### B 类：低风险状态收口（本批可附带小改，但明确不改变转移白名单）
+7. **方向锁单源合并**（按上述「漏洞 4」修正方式实施，对外方法签名不变，测试不断言失效）。
+8. **`TradingState` 细节收口（只清脏值不改行为）**：`exitToQuoting()`（`TradingState.h:142`）删去 `mirrorQPhase` 后补一行 `_error_origin.store(ERR_ORIGIN_NONE)`，消除它把 `qphase` 强置 NORMAL 时 `_error_origin` 残留旧值的隐患。
+9. **`TradingState::canTransitionQuoting` 与 `canQuote` 注释纠偏（不改代码行为）**：`canTransitionQuoting`（`:170`）允许 `RISK_HALTED -> NORMAL`（`next==NORMAL`）与注释「仅允许 resumeFromRisk」矛盾——本批只把注释改实话或保持代码不动并注释标明调用约束，**不在本批收紧白名单**（避免误伤现有恢复调用点）；`canQuote()` 注释明确「仅相位粗态，非下单最终许可」。`canBuy/canSell` 目前生产 0 调用仅 1 个单测调用，保留不删但不在主链另开旁路。
+
+#### C 类：很有价值但不建议夹进本批的简化（需独立批次 + 专项测试）
+10. **四条 HALT 恢复路径合一**（路径 A `RiskCoordinator.cpp:291-340`、路径 B 成交驱动 `FutuRuntimeOps.cpp:388-436`、路径 C `violations.empty()` `RiskCoordinator.cpp:538-563`、路径 D `onChannelReady` `FutuRuntimeOps.cpp:600-607` 绕过 `canRecover`）：它们恢复的冷却/预算/PnL 门差异大，合并收益很大但风险高，单独立项做。
+11. **`RM::_trading_halted` 与 `TS::qphase==RISK_HALTED` 关系**：**不能简单合并成一个**（delta rate breach 只设 `qphase=RISK_HALTED` 不设 RM halt，两者触发源与恢复路径不同）——在 gate 内统一判「任一即停」即可，不要合并存储。
+12. **`RM::_quoting_paused` / `_pause_timestamp`**：**不删字段**（`canRecover:704-711` 用它做 pause 冷却期判定，5 处单测断言它）。简化方式是「让 gate 统一读它、注释写清它是 closeout/BLOCK_SIDE 暂停计时载体」，而非消灭它。
+13. **`pending_drain` 双层撤单重复**：Coordinator `processQuoting:1687-1695` 先 `cancelSide` 再把 `allow=false` 传 Quoter，Quoter 又按 `qty=0` 走一次撤单（靠 `tryMarkPendingCancel` 幂等所以不会重发撤请求，但有重复遍历）——留待 Quoter 层整理批再收。
+
+### 三、`useBilateralQuote` 复核结论（补充精确测试证据）
+- 现有 loader 条件（`FutuConfigLoader.cpp:534`）只拒绝 `use_bilateral_quote && obligation_level != 0`——**存在 `useBilateralQuote: true` + `obligationLevel: 0` 的放行漏洞**（一旦有人配 0，破损路径 A 就会真跑）。
+- 改为 `if (_config.quoting.use_bilateral_quote) { WTSLogger::error(...); return false; }` 后**对现有全部测试零影响**：全量扫描 `.h/.cpp/.yaml` 共 20 处引用，所有 yaml（`config.yaml:102`、`config_demo_prod.yaml:68,176`）均为 `false`；唯一设 true 的是 `test_fix_order_tracker_router.cpp:523`（直接构造 `QuoterConfig` 赋值，**绕过 loader**），只要不删 `FutuQuoter` 内 `handleBilateralQuoteUnlocked` 函数它就能继续编译通过。
+- 保留 `useBilateralQuote` 键读取防 `ConfigAudit` unknown。
+- **该唯一路径 A 测试本身有误导性**（`test_fix_order_tracker_router.cpp:519-538`）：mock `stra_quote` 返回 `{UINT_MAX, 1001}`、`{1000, 0}` **两个不同 localid**，而实盘 `UftStraContext::stra_quote` 固定返回 `{L, L}` 同号——它测的是「两个独立 ID 各归一侧」的理想情形，**掩盖了实盘 `{L,L}` 同号冲突**，给人「路径 A 有测试覆盖」的假象。建议下一批连 `handleBilateralQuoteUnlocked` 死代码一起删时同步删此测试；本批只锁 loader 不删函数。
+
+### 四、`retreat` 复核补充（精确到行级的公式边界）
+1. **成交价锚本身保留**：`min(l0_bid, P_last_buy - R*tick)` 在 `FillRetreatPolicy` 处严格保证「冷却期内比最新成交价至少退 R 跳」，盘口不变也退、盘口逆向跌时退更多——用户认可的方向正确。
+2. **唯一会把最终挂出 bid 往 mid 方向拉回（压缩退幅）的代码位置已精确定位**：
+   - 在 `FillRetreatPolicy` 之后，只有 `FutuQuoter.cpp:121-122` 的 `if (force_ask_obligation) qr.bidPrice = max(qr.bidPrice, bid_floor)`（`bid_floor = mid - 10t`）和 `:127-128` `if (force_bid_obligation) qr.askPrice = min(qr.askPrice, ask_cap)`（`ask_cap = mid + 10t`）会往激进方向抬/压价格；
+   - 触发数学条件：买侧 `mid - P_buy < (R - obligationMaxSpreadTicks)*tick`（线上 `R=10, obligationMaxSpreadTicks=10` 时化简为 `P_buy < mid`，被动买成交于 bid 几乎总满足）；卖侧对称 `P_sell > mid`。即线上参数下 **一旦进入 `force_*_obligation`，retreat 退幅会被义务带宽 cap 截断**（截断幅度 = `mid - P_buy` 那一小截半价差，不会退得比 `mid ∓ 10t` 更近）；非 `force` 下没有这一步 `max/min`，retreat 退幅不会被压缩。
+3. **`maxPriceDeviation` 的区别**：非 force 侧超 `maxPriceDeviation` 走的是 `qty=0` 不挂（`FutuQuoter.cpp:248-250`），**不会把退价往 mid 拉得更近**，但会导致该侧 5s 内完全没报价。业务取舍交用户拍板：
+   - 默认推荐「钳在 `mid ± safe_dev*tick` 安全边界继续挂远价」（优先保持该侧有报价，`safe_dev` 取 12~14 < 20）；
+   - 若用户更坚持「严格不少于 R 跳，宁可不挂」，则保留 `qty=0` 但打明确日志——两种取舍都写进方案由用户选，不静默决定。
+4. **覆盖写非单调方向补充**：`SelfTradeCalibrator.cpp:161` 每次覆盖 `buy_price`——若先低价成交 100、反弹中残余单又以高价 101 成交，锚被刷成 101，退价上限从 `100-R` 抬到 `101-R`（**退让反而放松**）。若要「冷却期内底线只严不松」，买方向锚可改为冷却窗内累计成交 VWAP 或最低成交价（`min` 单调锚），而非无条件 last price（改动会影响行为，列入 retreat 专项批与回测 A/B 验证）。
+5. **retreat 实施顺序建议（独立小批，不与 HaltGate 结构纯化混在同一回测 A/B 里）**：
+   - 第一批（门禁纯化批）：只做 HaltGate mode 删除 + 影子双写删除 + `QuoteGate` + A/B 类简化（不含 retreat 公式变更，确保回测差异只归因于门禁 4 处明示修正）；
+   - 第二批（retreat 专项批）：先把 `recordFill` 挪到 `requoteAfterFill` 之前（**这一步是独立的时序 bug 修复**）→ 存量单 retreat 撤单不被 sticky 豁免 → `force` cap 截断观测日志 → 时间平滑衰减/锚单调性/来源过滤与 `retreatTicks` 参数建议（线上参数改动另行报批）。分两个独立批次验收，回测 A/B 归因清晰不互相污染。
+
+
+---
+
+## 终稿执行规范 V3（2026-12-26 最后一轮复核后定稿，唯一权威执行依据）
+
+> **权威声明**：本节是对前两轮《方案（废除 HaltGate mode…）》（v1）与《方案 v2 复核修订》（v2）最后一轮逐行复核后的**完全自包含定稿**。**本批实际执行时仅以本 V3 节为准**；上方所有 v1、v2 同名计划章节自此**全部作废归档，不再作为任何执行或实现细节依据**。
+> **状态**：仍遵守模块 §1「用户确认后修复」——本 V3 落盘时**未修改任何代码**。用户回复确认执行本 V3 后即可直接开工（本批范围内无任何未决参数/取舍）。
+
+### 一、最后一轮复核在 V2 中抓出的 2 个致命隐患与化解方式
+
+1. **`_pause_quoting_codes` 若放进 `processQuoting` 入口 gate 会造成自锁永久停报（P0 级纸面缺陷，已拦截）**：
+   - 全源码扫描证实 `_pause_quoting_codes` 的 `insert`（`StrategyCoordinator.cpp:1628`）与 `erase`（`:1637`）**都只发生在 `processQuoting` 内部 `SpreadOptimizer::computeOptimalQuote` 之后**（另外只有 `resetSession` 的 `clear()` 在 `:2274`）。它的设计本职（`:1628` 注释）就是「供 Td 撤成事件补挂 `requoteAfterFill` 拦截」。
+   - V1/V2 曾计划把它放进 `processQuoting` 入口 gate：一旦某拍 `SpreadOptimizer` 置位，下一拍入口 gate 就会提前 return 使 `SpreadOptimizer` 不再运行 → `:1637` 的 `erase` 永远执行不到 → **合约一次短暂停报变成直到 session 重置才恢复的永久停报**。
+   - **V3 定稿**：`_pause_quoting_codes` **完全不进 `evaluateQuoteGate`**。tick `processQuoting` 入口完全不查它（与线上逐字一致，靠下一拍重算 `SpreadOptimizer` 自愈）；事件 `requoteAfterFill` 保留在原 `:2033` 位置单独查它并 `return false` 不撤（与线上逐字一致）。
+   - 对比验证其它集合不会自锁：`_market_pause_codes`/`_toxic_pause_codes` 的增删在 `updateSignals`（`:1348-1355`）和 `qphase` 恢复（`:1367-1368`）都在 `processQuoting` **之前**独立运行；`_quoting_paused` 的清除在 `RiskCoordinator::checkRisk`/`RiskResume::apply`（Stage 4）与 `resetCloseout`（Stage 0）也都在 `processQuoting` 之前或事件路径独立运行。因此这三个状态放进入口 gate **均无自锁风险**。
+
+2. **V2 混合 gate 签名会迫使 `requoteAfterFill` 提前计算 `checkPreTradePosition` / `checkRateLimits`（副作用与时序漂移）**：
+   - `requoteAfterFill` 中 `decision` 原本在 `:2119` 才算（在节流 peek `:2048`、相位门 `:2062`、时段门 `:2068`、频控 `:2072`、深度检查 `:2081` 之后）；若在 `:2062` gate 签名里要求传 `PreTradeDecision` 或 `checkRateLimits()` 结果，就不得不把 `:2119` 或 `:2072` 提前到节流/时段门之前 → 大量原本早早 return 的调用会白跑 `checkPreTradePosition`（偷 `log_soft` 预算并打 WARN）或提前触发 `checkRateLimits` 的 `ORDER_RATE` WARN 节流。
+   - **V3 定稿**：`evaluateQuoteGate` **签名只需要 `code` 一个参数**，内部**完全不碰** `PreTradeDecision`、`checkPreTradePosition`、`checkRateLimits`、`ctx`、时钟与 `_pause_quoting_codes`。频控、节流 peek、时段门全部留在各入口**原行原位**。
+
+### 二、本批执行范围（收敛为完全无未决项的两个小项）
+
+**本批只做**：① HaltGate mode 废除与单一纯函数门禁收敛 + 影子双写删除 + A/B 类简化 + 明示的 4 处行为修正；② `useBilateralQuote` 在 loader 层 fail-closed 锁死 `true`。
+**retreat 改动与 UI 桥 `quote_block_reason` 字段**：**明确不放进本批**，分别作为后续独立小批实施（retreat 的超 `maxPriceDeviation` 取舍与参数调整放到 retreat 专项批由用户拍板后再定稿），确保本批回测 A/B 差异可干净归因、接口布局最小变动。
+
+### 三、唯一门禁 `evaluateQuoteGate` 完整定义（照此实现无任何自由发挥空间）
+
+#### 1. `src/WtFutuCore/QuoteGate.h`（新建，纯无状态头文件）
+```cpp
+#pragma once
+#include <cstdint>
+namespace futu {
+
+enum class QuoteBlockReason : uint32_t {
+    None = 0,
+    RiskHalt,          // RM isTradingHalted() 或 qphase==RISK_HALTED
+    ErrorBackoff,      // qphase==ERROR
+    ZombieHalt,        // 本合约 isZombieHalted(code)
+    MarketPause,       // 本合约 market pause（集合内或空集合 qphase 兜底）
+    ToxicPause,        // 本合约 toxic pause（同上）
+    QuotingPaused,     // RM isQuotingPaused()
+    InternalFailSafe   // _trading_state 为空
+};
+
+const char* quoteBlockReasonName(QuoteBlockReason r); // 纯静态 const char* 映射，不分配内存
+
+struct QuoteGateResult {
+    bool can_quote = false;        // false=调用方立即跳过本轮 MM 报价计算
+    bool cancel_mm = false;        // 本拍早退时是否应立即对该合约 quoter 执行 cancelAll(ctx)
+    QuoteBlockReason reason = QuoteBlockReason::None;
+};
+
+} // namespace futu
+```
+
+#### 2. `StrategyCoordinator::evaluateQuoteGate(const std::string& code) const`（唯一实现）
+- 纯只读、O(1)、零堆分配、零日志、零计数修改、不取任何业务大锁（仅 RM getter 自带短自旋锁）。
+- 严格按下列顺序判定并立即返回（其余字段默认）：
+  1. `if (!_trading_state)` → `{false, true, QuoteBlockReason::InternalFailSafe}`；
+  2. `if (_risk_monitor && _risk_monitor->isTradingHalted())` → `{false, false, QuoteBlockReason::RiskHalt}`；
+  3. `q = _trading_state->qphase.load(std::memory_order_acquire)`；`if (q == RISK_HALTED)` → `{false, false, RiskHalt}`；`if (q == ERROR)` → `{false, false, ErrorBackoff}`；
+     （同时保留 phase 检查：`if (_trading_state->phase.load(std::memory_order_acquire) != MmPhase::QUOTING)` → `{false, false, RiskHalt}`——与现 `canQuoteForCode:638` 一致放在 phase 检查位置）
+  4. **本合约 zombie**：`if (_risk_monitor && _risk_monitor->isZombieHalted(code))` → **`{false, true, ZombieHalt}`**（`cancel_mm=true` 补两路径 zombie 兄弟 MM 单撤单缺口）；
+  5. **market/toxic 集合（逐字复刻现 `canQuoteForCode:651-655` 语义）**：
+     `market_paused = (_market_pause_codes.count(code) > 0) || (_market_pause_codes.empty() && q == MARKET)`；为真 → `{false, false, MarketPause}`；`toxic_paused` 同理 → `{false, false, ToxicPause}`；
+  6. `_risk_monitor && _risk_monitor->isQuotingPaused()` → `{false, false, QuotingPaused}`（现网可达置位点均已被上述项挡住，故线上零差异）；
+  7. 默认返回 `{true, false, None}`。
+- **删除 `canQuoteForCode`**（已核实全源码只有 3 个内部调用点 `:1447, 1670, 2062`，外部与测试零调用，全部改走 `evaluateQuoteGate`）。
+
+#### 3. 各调用点精确改法（保持原有未点名行序与副作用不变）
+
+**A. `processQuoting`（`StrategyCoordinator.cpp:1429` 起）**：
+1. `:1431-1435`（`!tick`、休市/break 门）**原样保留**；`:1438` closeout 判断简化为 `if (_risk_monitor && _risk_monitor->isCloseoutActiveForMmPause()) return false;`（与原 `isCloseoutActivelyFlattening() || isCloseoutActiveForMmPause()` 数学恒等，因前者状态集合是后者 `state != IDLE` 的子集——少拿一次 `_halt_domain_lock`）；`:1441-1444` `tc.rate_limit_exceeded` 原样保留。
+2. 将 `:1451-1455` 的 `_quoters/_portfolio/tc.quoter` 纯判空检查**上移到 gate 之前**（纯判空零副作用），随后在原 `:1447` 位置执行：
+   ```cpp
+   const QuoteGateResult pg = evaluateQuoteGate(tc.code);
+   if (!pg.can_quote) {
+       if (pg.cancel_mm && tc.quoter) tc.quoter->cancelAll(ctx);
+       return false;
+   }
+   ```
+3. **删除不可达的 `:1457-1461`**（`if (_market_pause_codes... || _toxic_pause_codes...) { cancelAll; return false; }`）。
+4. 后续 `cold_start`、`checkPreTradePosition`（原 `:1507-1512`）、`HALT_QUOTING` 进出边沿日志 `_halt_quoting_state`（原 `:1515-1536`）、`p_ctx` 填充、`SpreadOptimizer` 调用与 `_pause_quoting_codes` insert/erase（原 `:1627-1637`）、`PolicyChain` 全部**保持原行原位不动**。
+5. `:1670` 删除 `code_can_quote` 重算；`:1671-1672` 改为：
+   `qs.allow_bid = _trading_state ? !_trading_state->long_blocked.load(std::memory_order_acquire) : true;`
+   `qs.allow_ask = _trading_state ? !_trading_state->short_blocked.load(std::memory_order_acquire) : true;`
+   （因为走到这里 `pg.can_quote` 已必为 true，行为完全等价。）
+6. Quoter `refreshQuotes` 内部 `verdict.halt_quoting`/`side_pause` 的 `cancelAll` 分支**保留不动**作防御兜底——因此正常超 `maxPosition` tick 的 `cancelAll` 仍由 Quoter 发出、`_last_quote_params` 缓存写入、`processQuoting` 返回 `true` 等微观行为与线上一字不差。
+
+**B. `requoteAfterFill`（`StrategyCoordinator.cpp:2017` 起）**：
+1. `:2019-2031`（空参、补挂开关、休市门）原样保留。
+2. 原 `:2033-2036` 改为只判 `_pause_quoting_codes`（zombie 交给下面统一 gate）：
+   `if (_pause_quoting_codes.count(code) > 0) return false;`（位置不动，不撤）。
+3. `:2038-2042` closeout 判断同样简化为单个 `isCloseoutActiveForMmPause()`（恒等）。`:2047-2055` 节流 peek、`:2058-2059` dispatch **原样保留**。
+4. 在原 `:2062-2065` 位置改为：
+   ```cpp
+   const QuoteGateResult rg = evaluateQuoteGate(code);
+   if (!rg.can_quote) {
+       if (rg.cancel_mm) {
+           auto qit = _quoters->find(code);
+           if (qit != _quoters->end() && qit->second) qit->second->cancelAll(ctx);
+       }
+       return false;
+   }
+   ```
+5. `:2068` `isOrderSubmissionAllowed`、`:2072` `checkRateLimits()`、`:2081` 深度门、`:2087` 缓存读取、`:2119` `checkPreTradePosition` **全部原行原位不动**。
+6. **事件补挂撤存量缺口补齐（明示行为修正之一）**：在原 `:2129-2144`（`decision` 已算好、`quoter` 指针在 `:2078` 已定义处）：
+   - 原 `if (decision.risk.halt_quoting) return false;` 改为先 `quoter->cancelAll(ctx);` 再 `return false;`；
+   - 原 `side_pause` 分支在 `return false` 前同样补 `quoter->cancelAll(ctx);`（与 Quoter 对 `side_pause` 执行 `cancelAll` 对齐）。
+
+**C. 其余两处门禁调用点**：
+1. `processSectionBreak` 恢复 arb（`:1095`）：`if (!HaltGate::blocked(isTradingHalted(), _haltBits()))` 改为 `if (!isTradingHalted())`（原 `legacy` 左值就是 `isTradingHalted()`，恒等）。
+2. 撤单维护 `normal_q`（`:775-779` 与 `:1978-1980`）：去掉其中的全局 `_trading_state->canQuote()`，改为按当前合约的相位与集合判断（明示行为修正：不被兄弟合约全局 `qphase` 镜像株连 STALE 撤单）：
+   `const bool normal_q = !_section_break_active && _trading_state && _trading_state->phase == MmPhase::QUOTING && (_trading_state->qphase == QuotingPhase::NORMAL || ((_market_pause_codes.empty()) && (_toxic_pause_codes.empty()))) && !(_risk_monitor && _risk_monitor->isCloseoutActiveForMmPause());`
+   —— 化简清晰写法：用一个私有纯 helper 或在调用处写明确条件：`phase == QUOTING && qphase != RISK_HALTED && qphase != ERROR && !market_paused(code) && !toxic_paused(code)`（复用 `evaluateQuoteGate(code).can_quote` 即可——**直接调 `evaluateQuoteGate(code).can_quote`**！`evaluateQuoteGate` 不含 closeout 因为外层已有 `isCloseoutActiveForMmPause` 检查，而 `:775` 外层已有 `!isCloseoutActiveForMmPause` → 直接用 `evaluateQuoteGate(code).can_quote` 替换 `_trading_state->canQuote()`，最简且无重复代码；注意 `:1979` `processAutoCancel` 里同时去掉 `!isCloseoutActiveForMmPause` 重复项只留一份）。
+
+### 四、明示相对线上 `legacy` 的全部行为差异（只有这 4 处，无其他暗改）
+1. **zombie halt 合约的 MM 存量撤单补齐**：原 `processQuoting` 因 zombie 在入口 return 绕过撤单（漏到 10s STALE）、`requoteAfterFill` 只 return 不撤 → 现 gate 返回 `cancel_mm=true` 立即 `cancelAll`（B+ 幂等）。
+2. **事件补挂 `requoteAfterFill` 在 `maxPosition halt` 与 `side_pause` 时补齐 `cancelAll`**（原仅 `return false`）。
+3. **健康合约 B 的 STALE 撤单维护不被合约 A 的 per-code MARKET/TOXICITY 全局 `qphase` 镜像关闭**（`normal_q` 改按本合约 `evaluateQuoteGate(code).can_quote` 判定）。
+4. **`isQuotingPaused()` 进入统一门禁**：已核实当前全部置位点（closeout 触发、EXPOSURE BREACH）在到达报价门前已被 closeout/halt 条件拦截，故**现网可达行为零差异**，仅消除未来单独调用 `pauseQuoting()` 不生效的隐患。
+
+### 五、随本批一起做的零行为变化简化（全部经调用方核实）
+1. 删除 `HaltGate.h`、`HaltReason.h` 两文件（先确认 CMake 非显式头列表）；删除 `TradingState::_halt_reasons`/`mirrorQPhase`/`haltReasons`、`FutuRiskMonitor` `setHaltReasons`/`_hrRaise`/`_hrClear` 及全部约 25 处调用、`RiskCoordinator.cpp:283,388,408` `_deps.halt_reasons` 三处写、`ApplicationDeps::halt_reasons` 及 `FutuModuleAssembler` 对应注入、`StrategyCoordinator` 的 `sampleHaltShadow`/`_haltBits`/`getHaltShadowMismatchCountForTest`/`_halt_shadow_*` 成员与 `if (perf_on) sampleHaltShadow` 调用；KPI 行删除 `halt_shadow={}` 字段与 `[PERF] halt-gate` 行（同步更新 `CONFIG.md` 对应说明为纯文档小改，不影响代码）。
+2. 删除不可达 `:1457-1461` 与 `:1670` 重复 `canQuoteForCode`。
+3. 删除 `StrategyCoordinator.h:494-505` 三个零调用的 `isQuotingPaused()/isLongBlocked()/isShortBlocked()` 包装（保留 `isMarketPauseCodeForTest` 等测试包装）。
+4. **整套删除** `TradingState` 的 `setExternalLocking`、`_writer_tid`、`s_external_locking`、`_check_writer_thread()` 与函数内全部 `_check_writer_thread()` 调用，并删除 `UftFutuMmStrategy.cpp:566,579` 两行调用（Release 与 Debug 均零行为变化）。
+5. 简化 `processQuoting:1438` 与 `requoteAfterFill:2040` 为单个 `isCloseoutActiveForMmPause()`；在 `FutuRiskMonitor.h` 给同义函数（`isCloseoutTriggered` 与 `isCloseoutActiveForMmPause` 同为 `state!=IDLE`；`isCloseoutFlattening` 与 `isCloseoutActivelyFlattening` 相同）补注释说明等价关系，**不改公共函数名**以免破坏既有测试调用。
+6. **方向软禁单源合并**：`FutuRiskMonitor` 加 `_ts_gate` 指针与 `setTradingStateForGate(TradingState*)`（`FutuModuleAssembler` 在原 `setHaltReasons` 处注入 `&s._trading_state`），新增私有 `isLongBlockedInternal()/setLongBlockedInternal(bool)/isShortBlockedInternal()/setShortBlockedInternal(bool)`（`_ts_gate` 非空走 TS，否则走本地兜底成员）；**RM 全文件所有 `_long_blocked/_short_blocked` 读写（含 `checkAndRecover:862`、`resetDaily:895-896`、`canRecover`、`clearIrreversible` 等）一律只经内部访问器**，`isLongBlocked()` 等 public 方法签名不变。`RiskCoordinator.cpp:466-495` 删手工双调（只调一次 `ts->block*` 或 `rm->block*`，注入同源后均等价），`RiskResumeHelper.h` 去重 unblock 调用（保留幂等）。
+7. `TradingState::exitToQuoting` 补 `_error_origin.store(ERR_ORIGIN_NONE, std::memory_order_release)`；`canTransitionQuoting`、`canQuote()` 仅做注释纠偏（不改转移白名单代码）。
+8. 保留 `pauseQuoting/resumeQuoting/isQuotingPaused` 与 `_quoting_paused/_pause_timestamp` 字段（`canRecover:704` 冷却与单测依赖）。
+
+### 六、配置兼容与 `useBilateralQuote` loader 锁死
+- `haltGate.mode`：删除 `HaltGate` 调用，但用 `FutuConfig::readString(haltGateVariant, "mode", "legacy")`（沿用现有读取方式含 ConfigAudit 记账）读取该键——`"legacy"` 静默；非 `"legacy"` 打一次性 WARN 提示已废弃忽略。**保留 yaml 键与读取是为了线上 `unknown=0` 审计基线不破**，线上两个 `coordinator_*.yaml` 零改动。
+- `useBilateralQuote`：`FutuConfigLoader.cpp:534` 条件从 `if (use_bilateral_quote && obligation_level != 0)` 改为 **`if (_config.quoting.use_bilateral_quote)`** → `WTSLogger::error` 明确提示原生双边 quote 接口当前未启用（Esunny 需每腿≥1、部分所等量，且路径 A localid/撤单模型未对齐）并 `return false`。保留 `useBilateralQuote` 键读取与 `FutuQuoter` 内路径 A 函数代码（已核实对全部现有测试零影响）。
+
+### 七、测试同步与新增用例（精确文件清单）
+- **修改既有测试**（随 `TestUnits` 全量重编）：
+  - `src/TestUnits/test_futu_halt_reasons.cpp`：删除 `HaltGate` 三模式测试与 `HaltReasons` 位图测试（该测试文件其余若不依赖这两个类则保留；若整文件专测这两类则删除该文件并从测试清单移除），新建 `test_quote_gate.cpp` 专测 `evaluateQuoteGate`；
+  - `test_fix_coordinator_guards.cpp`：删 `#include "HaltGate.h"`、`:375` `setMode`、`:404/:463` `deps.halt_reasons` 赋值；删除/改写测 `halt_shadow` 的用例（约 `:1769-1840`）；若有断言 `getHaltShadowMismatchCountForTest` 的调用同步清理；
+  - `test_futu_closeout_state.cpp`：删两个旧 include、`hr` 变量与 `rm.setHaltReasons(&hr)`；
+  - `test_fix_order_tracker_router.cpp:1239`：将 `ts.haltReasons().has(...)` 改为断言 `ts.qphase`（或等价 gate 状态）；
+  - `test_p0_risk_guards.cpp:199`：删 `deps.halt_reasons = &hr`（`hr` 若不再用一并删）。
+  - 全局 grep 确认 `HaltGate|HaltReasons|halt_reasons|setHaltReasons|mirrorQPhase|sampleHaltShadow|getHaltShadowMismatchCountForTest|setExternalLocking` 在非文档 `.h/.cpp` 中引用清零（历史注释说明可更新）。
+- **新增 `test_quote_gate.cpp` 覆盖**：
+  1. 按合约隔离：A 合约 market/toxic 集合或 zombie 时 `evaluateQuoteGate(B).can_quote==true`；A zombie 时 `evaluateQuoteGate(A).cancel_mm==true`；
+  2. 方向锁单源：注入 TS 后 `rm->blockLong()` 直接使 `ts.long_blocked==true` 且 `rm->isLongBlocked()==true`，`rm->checkAndRecover`/unblock 对称生效；裸 `RM`（无 TS 注入）测试自洽；
+  3. `isQuotingPaused` 门禁：置位后 `can_quote==false`，`resumeQuoting`/`resetCloseout` 后恢复；
+  4. 4 处行为差异专项：① zombie 合约带非 pending 兄弟 MM 单时 `processQuoting` 早退返回 `false` 且 mock `stra_cancel` 对该兄弟单发出撤单；② `requoteAfterFill` 在 `maxPosition halt`/`side_pause` 时发 `cancelAll` 且不发新单；③ A 进 market/toxic 集合时 `processCancelMaintenance` 收到的 `normal_q` 对 B 为 true；④ 常态 `evaluateQuoteGate` 无副作用（重复调用 100 次不改 `risk_monitor` 告警计数与 `quote` 输出）；
+  5. 红线保护：HALT/closeout 时 `evaluateQuoteGate` 不影响 `OrderRouter::submitExitLong/Short` 纯平仓路径；`RISK_HALTED`/`ERROR` 相位守卫不变。
+- `useBilateralQuote` loader 测试：补一个 `loadConfig` 用例验证 `useBilateralQuote: true`（即使 `obligationLevel: 0`）返回 `false`，`false` 正常通过。
+
+### 八、构建、验证与上线边界
+- Linux 原生 ext4 干净构建目录全量重编 `WtFutuCore` 与全部测试目标（因 `TradingState`/`FutuRiskMonitor`/`StrategyCoordinator`/`ApplicationDeps` 类布局变化严禁增量混 `.o`）；跨 `/mnt/d` 同步源码用 Python 用户态读写 + sha256 回读核对。
+- 跑全量 `TestUnits`（按当前基线除已知框架 `test_session.test_allday` 外全绿，不得新增失败）、`TestUnitsUft`、`TestUnitsCore`、UI pytest 与 ops pytest；红线静态扫描（框架非授权目录 diff=0、0 错误码文本解析、0 `pre_settle(`、无伪造 `on_entrust(true)`、`_cb_mtx` 未动、线上 `maxConsecutiveSameSide` 未动）。
+- 回测固定时钟/固定种子 A/B：本批 tick 主报价路径理论上应高度接近基线（明示差异主要影响撤单维护 STALE 时机、zombie/事件撤单），若有轨迹差异必须逐条归因并写入完成报告。
+- **不含线上部署动作**（将来若部署须用户单独批准窗口、5 件套整包原子替换）。retreat 修正与 UI `quote_block_reason` 展示在后续独立批次分别提出方案并报批。
+
+
+---
+
+## 执行与验证记录 V3 实施完成（2026-12-26，用户已指令「按照v3版本执行」；仅本地实施验证，未 commit/push、未部署线上）
+
+> **状态**：V3 终稿执行规范已实施完毕并完成全量构建、测试、红线与回测 A/B 验证。**尚未 commit / push，线上文件与进程零改动。** 下方上方 v1/v2 旧计划章节保持作废归档状态，本批实际执行以 V3 节 + 本记录为准。
+
+### 1. 实施内容（与 V3 一致项）
+- 删除 `HaltGate.h`、`HaltReason.h`；新增纯无状态头文件 `QuoteGate.h`（`QuoteBlockReason` 8 值枚举 + `quoteBlockReasonName` 静态映射 + 纯 POD `QuoteGateResult`/`QuoteGateInputs` + 纯函数 `evaluateQuoteGateState`）。
+- `StrategyCoordinator::evaluateQuoteGate(const std::string& code) const` 为唯一入口门禁（纯只读 O(1)，绝不调用 `checkPreTradePosition`/`checkRateLimits`/时钟/日志；不含 closeout/break/rate；`_pause_quoting_codes` 不进 gate，保留在 `requoteAfterFill:1972` 原位置单独判防自锁）。
+- `processQuoting`/`requoteAfterFill` 按 V3 行序接入 `pg.cancel_mm` / `rg.cancel_mm`（仅 zombie 与 `_trading_state==nullptr` fail-safe 触发 `cancelAll`）；事件补挂在 `decision.risk.halt_quoting` 与 `side_pause_*` 原分支 `return false` 前补 `quoter->cancelAll(ctx)`（`quoter` 在原 :2078 已保证非空）；tick 路径超 `maxPosition`/`side_pause` 继续走 Quoter 原 `refreshQuotes` 分支不动。
+- 4 处明示差异之外的 A/B 类简化全部完成：删不可达 `:1457-1461`、删 `:1670` 重复 `canQuoteForCode`、删 `canQuoteForCode`/`sampleHaltShadow`/`_haltBits`/`_halt_shadow_*`/`getHaltShadowMismatchCountForTest`、删 KPI `halt_shadow` 与 `[PERF] halt-gate` 行、删 `StrategyCoordinator.h` 三个零调用包装、整套删 `TradingState` `setExternalLocking`/`_writer_tid`/`s_external_locking`/`_check_writer_thread` 与 `UftFutuMmStrategy.cpp` 两行调用、`exitToQuoting` 补清 `_error_origin`、转移白名单代码未动仅注释纠偏、closeout 两处双判 OR 化简为单 `isCloseoutActiveForMmPause()`、`isCloseoutTriggered`/`isCloseoutFlattening` 补等价注释但保留公共名。
+- 方向软禁单源：`FutuRiskMonitor` 注入 `_ts_gate`（在 `FutuModuleAssembler`、`StrategyCoordinator::wireDeps`、`RiskCoordinator::setDeps` 三处自动注入），6 个私有内部访问器承担全部 `_long_blocked`/`_short_blocked` 读写（`FutuRiskMonitor.cpp` 对成员直读写为 0）；未注入裸 RM 回退本地成员。`haltGate.mode` 保留 `cfg->get("haltGate")` + `noteRead(hg, "mode")` + `getCString("mode")` 兼容读取，`legacy` 静默、非 `legacy` WARN 忽略，线上 yaml 零改动。
+- `useBilateralQuote`：`FutuConfigLoader.cpp` 改为 `if (_config.quoting.use_bilateral_quote)` 一律报错 `return false`（堵住 `obligationLevel=0` 漏口），键读取与 `FutuQuoter` 路径 A 函数保留，对现有测试零改动影响。
+
+### 2. 实施过程中对 V3 文字两处歧义的保守安全裁定（已核实更稳、不改业务红线）
+1. **`processAutoCancel` 外层 `!isCloseoutActiveForMmPause()` 保留**：因 `evaluateQuoteGate` 按 V3 定义不含 closeout，`processAutoCancel` 的 `normal_q` 写成 `!_section_break_active && evaluateQuoteGate(tc.code).can_quote && !(_risk_monitor && _risk_monitor->isCloseoutActiveForMmPause())`，避免误删唯一的 closeout 守卫（`processTick:727` 外层亦保留原 closeout 检查）。V3 文字「去掉 `!isCloseoutActiveForMmPause` 重复项」中的所谓重复项在外层只有这一处，删它会漏 closeout，故不删。
+2. **`RiskResumeHelper.h` 幂等 `ts.unblockLong/Short()` 保留 + `BLOCK_SIDE` 顺序 `rm->block*()` 在前**：`U3RiskResume.ApplyClearsAllHaltState` 等单测用未链接的裸 `ts`+`rm` 调 `RiskResume::apply` 并断言 `ts.canBuy()`，删 `ts.unblock*` 会使其失败。保留幂等双调在已链接路径只是同一原子位多 store 一次 false（恢复罕见路径，零行为差）。`BLOCK_SIDE_LONG/SHORT` 改为先 `rm->block*()`（写单源原子位并保证 false→true 边沿告警恰好一次）再 `ts->block*()`（幂等兜底未注入场景），解决了若先 `ts->blockLong` 会导致链接后 `rm->blockLong` 读到 `was=true` 而不发 `LONG_BLOCKED` 告警的问题。
+
+### 3. 测试同步
+- 删除 `src/TestUnits/test_futu_halt_reasons.cpp`（整文件专测位图与三模式）；新建 `src/TestUnits/test_quote_gate.cpp`（7 个用例：纯函数映射/优先级/万次级纯度确定性、方向锁链接与裸 RM 兜底、`resetDaily`/`checkAndRecover` 内部访问器写穿 TS、`RiskCoordinator::setDeps` 自动链接与单次边沿告警、`exitToQuoting` 清 `_error_origin`）。
+- `test_fix_coordinator_guards.cpp`：清旧 include/`setMode`/`halt_reasons`/`haltReasons` 断言，删 `HaltShadowSamplesTicksThatEarlyReturnAtSectionBreak` 影子测试，新增 7 个 `QuoteGateV3` 集成测试（zombie 撤非 pending 存量+按合约隔离、`maxPosition halt` 事件补挂撤单、`side_pause` 事件补挂撤单、A 进 market pause 时 B 的 STALE 维护不被株连、`_pause_quoting_codes` 不进 tick 入口 gate 防自锁且事件补挂仍原位拦截、`quoting_paused` 入门禁 + `RISK_HALTED`/RM halt/closeout 下 `OrderRouter::submitExitLong/Short` 平仓完全畅通、gate 重复 500 次零副作用）。
+- 同步清理 `test_futu_closeout_state.cpp`、`test_fix_order_tracker_router.cpp`、`test_p0_risk_guards.cpp`、`test_u3_1206_module_tests.cpp` 的位图断言/字段；`test_fix_runtime_lifecycle.cpp` 新增 `LoaderRejectsUseBilateralQuoteTrueEvenWithObligationZero`（同时验证 `false` 正常通过）。
+- 全 `src` 非文档 `.h/.cpp` 扫描：`HaltGate`/`HaltReasons`/`halt_reasons`/`HR_*` 枚举/`mirrorQPhase`/`haltReasons()`/`sampleHaltShadow`/`setExternalLocking`/`_check_writer_thread` 引用 **0 残留**。
+
+### 4. 构建、单测、红线与回测 A/B 验证结果（Linux 原生 ext4）
+- **构建**：基线 `HEAD=c057ddc6` 用 `git archive` 解到 `/root/v3_ab/base/src`（全新 `/root/v3_ab/base/build` Release），V3 用 Python 用户态复制并逐文件 sha256 核对到 `/root/v3_ab/v3/src`（全新 `/root/v3_ab/v3/build` Release）。两树 `WtFutuCore`、`WtBtRunner`、`TestUnits`、`TestUnitsCore`、`TestUnitsUft`、`WtDataStorage`、`WtDataStorageAD` 全量构建 rc=0（无 `/mnt/d` 增量 `.o` 混用）。
+- **C++ 单测**（同轮 `LD_LIBRARY_PATH` 指向本树完整 `bin`）：
+  - 基线 `TestUnits`：**493/493 通过（rc=0）**。
+  - V3 `TestUnits`：**495/495 通过（rc=0）**（账目：493 − 13 个被删旧位图/影子用例 + 15 个新用例 = 495）；`TestUnitsCore`：**52/52**；`TestUnitsUft`：**35/35**。
+  - 注：首次全量跑曾因新测试 `PriorityOrderAndPurityDeterminism` 末尾少置回 `toxic_paused` 失败 1 例（纯测试笔误，生产实现正确），修正测试预期后重编 `TestUnits`（未动生产 `.so`）全量 495/495 通过。
+- **Python 测试**：UI middleware pytest **16/16 通过**；ops `test_ops_scripts.py` **49/49 通过**。
+- **静态红线**：改动仅限 `src/WtFutuCore/` 与 `src/TestUnits/`，框架目录 0 diff；新增行 0 `pre_settle`、0 柜台错误码/文本解析、0 伪造 `on_entrust(true)`；`_cb_mtx` 代码零改动；线上 `maxConsecutiveSameSide`、所有 yaml、`useBilateralQuote:false` 线上配置未动。
+- **回测 A/B**（`ec_native3_1d.yaml` 单日 EC 三合约，`coordinator.yaml` 实测 `useAsyncArbThread:false`、`haltGate.mode:legacy`；固定时钟 shim `full_clock2_a.so` + `WT_BT_SEED=42`；`run_bt_clean.py` 每边使用本树一致 `WtBtRunner`+`libWtFutuCore.so`+`libWtUftCore.so`+存储库，每边跑 2 次）：
+  - 两边内部 2 次运行 `trades/closes/funds/positions.csv` sha256 **各自 100% 可重复**。
+  - **`funds.csv`、`positions.csv` 跨基线/V3 sha256 完全一致**（期末资金与期末持仓 100% 相同）。
+  - **全部 1500 个成交时间戳按 `(code,time,direct,action,price)` 聚合手数 100% 一致**：总成交手数两边均 `3969.0`、总手续费均 `27386.1`、`closes` 聚合手数一致。`trades.csv` 原始行 sha 不同（基线 3037 行、V3 3040 行）的唯一原因是 3 个时间戳（`14:00:09.000`、`14:21:49.500`、`14:36:53.500`）同刻同价同向平仓出现「一行 2 手 vs 两行 1 手」的撮合回报分组拆分及同刻 `OPEN/CLOSET` 日志先后次序互换（策略 info 日志逐文件 diff 亦证实除同刻次序外无其它业务决策差异）。
+  - 归因：日志中本日多次出现 `qphase_market=true market_set=1`（如 13:55–14:15）时段，对应 V3 **明示差异③**（健康合约 B 的 STALE 撤单维护不再被兄弟 A 的全局 `qphase==MARKET` 镜像关闭）与差异①②的同刻撤单/补挂时机调整，改变了同毫秒批次内撤单与成交回报派发顺序，未改变任何成交价/量/时刻的经济结果。
+  - **`CONFIG-AUDIT` 完全保持基线**：`config.yaml@uft` 两边均 `present=82 read=83 unknown=0 read_missing=26`；`coordinator.yaml` 两边均 **`present=115 read=95 unknown=0 read_missing=1`**（兼容读取 `noteRead` 使 `read` 计数一分不差）；`spread_arbitrage.yaml` 两边均 `present=70 read=55 unknown=0 read_missing=0`。V3 启动行正确打印 `[HALT-GATE] unified read-only evaluateQuoteGate active (mode switch removed)`，全日志 0 处 `halt_shadow=` KPI 残留、0 处 `[PERF] halt-gate` 残留。
+- **后续独立批次（不在本批）**：retreat 专项修正批（含 `maxPriceDeviation` 超界取舍待拍板）与 UI 桥 `quote_block_reason` 展示批按 V3 规划后续单独提方案报批。本批成果仅在本地工作树，未 commit/push。
