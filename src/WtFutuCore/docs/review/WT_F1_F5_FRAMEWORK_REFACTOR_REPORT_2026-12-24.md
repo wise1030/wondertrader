@@ -1025,3 +1025,15 @@
   - **多品种防撑屏细节**：策略数 >6 时顶栏桥胶囊改为单个紧凑汇总 `桥在线 N/M (悬停明细)`（title 列全部状态），顶栏保持单行；全局告警区 `#global-alerts` 限高 `168px` 内滚动；`opsRunStatus` 同时参考 `closeout_str`（避免 `DRAINING` 但相位未到 CLOSEOUT 时显示绿「报价状态正常」）；热参工作台仅用 CSS 压缩概览小卡（`minmax(165px,1fr)`）与 `#hp-strategy-filter` 单行横向滚动（`min-width:0`），多品种热参交互绑定完全不变。
 - **验证与上线**：严格 Node `vm` 两套基线全过（真实 2 策略渲染 2 行矩阵+1 详情卡；合成 25 策略渲染 25 行矩阵+仅 1 详情卡、top-5 异常顺序精确 `sid_05,sid_12,sid_03,sid_21,sid_08`、`<details>` 重绘仍 `open`、点行下钻矩阵仍 25 行、驾驶舱卡筛选往返、状态胶囊筛选、搜索节点不变、翻页、热参页渲染；后 4 项边界断言含顶栏汇总胶囊、静态卡无 `data-fstat`、P21 `DRAINING` 显示「收盘平仓中」）。本地 Chromium 对真实与 25 策略合成数据截图人工读图，并在真实 Chromium 浏览器 DOM 中完成点击矩阵行与搜索输入交互测试（`BROWSER_V3_OK`）。
 - **线上与回滚**：线上仍以线上现行基线（与线上旧 `main.py` 配套）打矩阵补丁，备份上一版三件套到 `dist/monitor/futu-ui/backups/ui_v3_20261226_114836/`（更早一版备份在 `backups/ui_v2_20261226_003530/`），原子替换后经 HTTP 8080 带 cookie 校验 `/`、`/styles.css`、`/app.js` 三 URL sha256 与新文件完全一致，拉取线上实时 `/api/state` 用上线版文件渲染实测：矩阵 2 行、详情卡 1 张、全局告警为空、默认下钻详情为 EC。`WtUftRunner`（PID `3165531`）与 UI 中间件（PID `2126678`）全程零重启。浏览器需整页刷新一次（`Ctrl+F5`）加载新版 HTML/CSS/JS。
+
+
+### 10.9 「一交易所一进程 + 一对一独立 UI Web」自适应布局上线（2026-12-26，零进程重启）
+
+- **业务模型适配**：每个交易所独立 Runner 进程（5–8 品种策略）配各自独立 UI Web（一对一），沿用现有中间件单目录原生模式（不多进程聚合后端）；当前线上 `EC(INE)+MA(CZCE)` 跨所测试进程自适应显示为 `期货做市进程监控`，将来单所进程自动识别合约交易所前缀显示 `CZCE 郑商所` / `SHFE 上期所` 等所名与主题色竖条，`document.title` 同步设为 `CZCE · FutuConsole` / `SHFE · FutuConsole` 便于多浏览器标签页区分。
+- **布局结构**（热参写逻辑、`<main id="view-hotparam">` HTML、事件流、看门狗、`renderAll`/`applyState`/`setView`/`renderAlerts` 均经函数级括号提取断言逐字节未改）：
+  - 顶栏：自适应交易所品牌 `#brand-title`（色条+中文名）+ 桥在线胶囊（≤8 个平铺，更多汇总）+ 真实策略/合约规模 `#proc-meta` + 原安全标签与热参可控标签；新增「切换交易所」下拉 `#exchange-switch-select`，由静态 JSON 配置 `<script type="application/json" id="exchange-links-cfg">` 驱动（各所独立部署目录的 `index.html` 里填其它所 UI URL 列表即可，**不依赖中间件改动/重启**），无其它所配置时自动隐藏；有配置时 `change` 后 `window.open(url, "_blank", "noopener")` 新标签页打开并复位选中项（自动过滤与当前页相同的 URL）。
+  - 6 格驾驶舱：前 4 格（全部/正常/暂停异常/停机）可点击筛选并往返取消，后 2 格（Closeout 概况、日亏合计参考并注明口径）为纯展示静态卡。
+  - 主对比表 `#main-panel`（10 列，5–8 行**全显不加滚动限高**，保持 `st.strategies` 原数组固定排位）：品种/sid、运行状态、最新价与**较昨收涨跌%（↑↓箭头，统一正绿负红与 PnL 同色系防歧义）**、日亏 PnL 与口径迷你徽标、组合Δ/软限细条、净持仓/硬顶与合约数、非零合约持仓摘要、报价参数(s/q)与来源徽标、热参版本落盘与覆盖项数、详情按钮；静态工具栏含 5 个状态胶囊与静态搜索框 `#main-search`（不 innerHTML 替换不丢焦点）。
+  - 下钻详情区 `#detail-panel`（**左右并排**：左约 42% 放紧凑 2×2 运行详情卡（日亏 PnL/组合Δ/持仓/浮盈）+ 状态胶囊 + `<details>`（`toggle` 捕获记忆重绘保持 open），右约 58% 放**去掉重复「策略」列后的 9 列合约明细表**，消除窄栏横滚；断点 `<1380px` 自动回退上下排列）。点击主表行切换详情不收主表，支持上一/下一品种循环切换，筛选后选中品种不在过滤结果内时自动落到过滤后第一个。
+- **验证**：严格 Node `vm` 两套基线全过（跨所真实快照自适应进程标题、单所 6 品种品牌与涨跌%、8 品种行点击/筛选/搜索节点不变/上下翻页/`<details>` 重绘保持 open/切换所菜单 `window.open` 与自过滤/热参页渲染）。真实 Chromium 截图自检当前跨所、CZCE 6 品种（1600×1180 下一屏内完整容纳驾驶舱+主表+左右详情区）、SHFE 8 品种 1366 宽度；真实浏览器连续多次 WS 推送下验证 `<details>` 保持 open、点行下钻与 `window.open` 跨所跳转测试通过（`CHROME_V4_OK`）；UI Python 测试 **16/16**。
+- **线上部署与验证**：仅原子替换线上三静态文件（现版三件套备份在 `dist/monitor/futu-ui/backups/ui_v4_20261226_124313/`），HTTP 8080 带 cookie 校验 `/`、`/styles.css`、`/app.js` 三 URL sha256 与新文件一致、`no-cache` 生效，`WtUftRunner`（PID `3165531`）与 UI 中间件（PID `2126678`）零重启。拉取线上实时 `/api/state` 用上线文件渲染实测：`document.title = "FutuConsole · 进程监控"`（跨所进程自适应正确）、主表 2 行、详情为 EC、误报告警 0。浏览器需 `Ctrl+F5` 整页刷新一次。
