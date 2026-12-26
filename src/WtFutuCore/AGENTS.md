@@ -8182,3 +8182,21 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 - 静态 ID 与 11 列头一致检查；严格 Node `vm`（mock 支持事件监听存储与冒泡模拟）跑真实快照 + **25 策略压力模拟（含停机/暂停/有仓/平仓中）** 验证：矩阵恰好 25 行而详情卡仅 1 张、异常排序置顶、状态胶囊筛选、搜索过滤、点行切换详情、prev/next、`<details>` 重绘后仍 `open`、热参页签切换与 `param_state` 表渲染正常。
 - 本地 Chromium 对真实 2 策略快照与合成 25 策略快照截图人工读图，并做真实点击行/筛选/搜索交互测试。
 - 线上仍以当前线上三件套为基线（先核 sha 与线上磁盘一致），备份原版三件套到 `backups/ui_v3_<TS>/` 后原子替换，HTTP 8080 带 cookie 校验三 URL sha 全同、进程 PID 不变零重启；仓库同步保留 `refVersion` 与看门狗 3 列特性后提交推送。
+
+
+---
+
+## 计划（2026-12-26，用户认可「一交易所=一进程+一对一独立 UI Web」方案）：自适应单所布局实现
+
+用户认可模型：每个交易所独立 Runner 进程（5–8 品种策略），每个进程配一个独立 UI Web（沿用现有中间件单目录原生模型，不多进程聚合后端）。本次实现 UI 自适应兼容当前线上 `EC(INE)+MA(CZCE)` 跨所测试进程，将来单所进程自动显示所名：
+
+1. **自适应品牌与顶栏**：从 `contracts[].code` 前缀识别交易所集合；恰为 1 个交易所（SHFE/CZCE/DCE/INE/CFFEX/GFEX）时顶栏标题与 `document.title` 显示该所（如 `CZCE 郑商所 · 做市监控` / `CZCE · FutuConsole`）与主题竖条色，否则显示 `期货做市进程监控` / `FutuConsole · 进程监控`；顶栏显示真实桥在线与合约规模（不伪造 PID）；`#hp-mode-tag` 与安全标签不动；「切换交易所」下拉 `#exchange-switch-select` 读取静态 `<script type="application/json" id="exchange-links-cfg">` 配置（不依赖中间件改动/重启），无其它所链接时自动隐藏，有配置时 change 后 `window.open(url, "_blank", "noopener")` 新 Tab 打开并重置 value。
+2. **6 格驾驶舱 `#fleet-summary`**：前 4 格（全部/正常/需关注/停机）可点击筛选矩阵，后 2 格（Closeout 概况、本所日亏参考合计注明口径）纯静态不带 `data-fstat`。
+3. **5–8 行全显品种对比主表 `#main-panel` / `#main-body`**：10 列（品种/sid、运行状态、最新价与较昨收涨跌%（统一正绿负红配 ↑↓ 箭头与 PnL 同色系防歧义，无 preclose 显待拍）、日亏 PnL 与口径迷你徽标、组合Δ/软限细条、净持仓/合约数、非零合约摘要、报价参数 spread/qty 与来源徽标、热参版本落盘与覆盖项数、详情按钮）；默认按 `st.strategies` 原数组顺序固定排位（5–8 行肌肉记忆，不频繁换位），不加行数限高全显；工具栏全为静态元素（`#strategy-filter` 5 个状态胶囊 + 静态 `#main-search` 输入框不被 innerHTML 重绘不丢焦点）。
+4. **下方左右并排详情区 `#detail-panel`**：左栏（约 42%）紧凑 2×2 指标详情卡（日亏 PnL、组合Δ/软限、持仓与合约数、浮盈/总敞口）+ 状态胶囊 + `<details>`（`toggle` capture 记忆 `diagOpenMap` 重绘保持 open）；右栏（约 58%）**去掉重复「策略」列后的 9 列合约明细表**（`#contracts-body`，与 `<thead>` 9 列一致），适配右栏宽度无横滚；断点 `<1350px` 回退上下排列。上一/下一品种循环切换，点击主表行只切换详情不收主表；`<details>` 与滚动父容器静态化保留状态。
+5. **零改动边界**：`renderAll`/`applyState`/`setView`/`renderAlerts`/`renderEvents`/`renderWatchdogAlerts`/`renderHp*`/热参 API 全部逐字节保留各自基线实现；`<main id="view-hotparam">` HTML 逐字节不变；线上以当前线上 v3 三件套为基线（先核 sha），仓库以当前 repo 三件套为基线（保留 `refVersion` 与 3 列看门狗）。
+
+### 验证与上线
+- 静态 ID 唯一且全覆盖、主表 `<thead>` 10 列/合约表 `<thead>` 9 列校验；严格 Node `vm` 测试跨所真实快照、单所 6 品种涨跌与标题断言、单所 8 品种异常筛选/搜索节点不变/行点击下钻/翻页/`<details>` 记忆/切换所菜单 `window.open` mock 验证、热参页签兼容。
+- 本地 Chromium 对「当前跨所 2 品种」「模拟 CZCE 6 品种盘中涨跌」「模拟 SHFE 8 品种含异常」截图人工读图（检查 1080 高度首屏容纳度与 1366 宽度不横滚），真实浏览器点击/搜索/切换所链接测试。
+- 线上备份现版到 `backups/ui_v4_<TS>/` 后原子替换三静态文件，HTTP 8080 带 cookie 验三 URL sha 与零进程重启，并用线上实时 `/api/state` 渲染实测；仓库同步提交推送（含报告补记）。

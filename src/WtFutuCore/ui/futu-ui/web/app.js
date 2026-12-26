@@ -5,6 +5,9 @@
   let lastState = null;
   let eventsBuf = [];
   let stratFilter = "ALL";
+  let mainQuery = "";
+  let selectedStrategyKey = "";
+  const diagOpenMap = {};
   let evtTypeFilter = "ALL";
   let evtLabelFilter = "ALL";
   let showOptionAlerts = false;
@@ -80,27 +83,62 @@
 
   function renderHeader(st) {
     const arr = st.strategies || [];
-    let badges;
-    if (arr.length <= 6) {
-      badges = arr.map(function (s) {
+    const brand = exchangeBrandInfo(st);
+    document.title = brand.docTitle;
+    const bt = $("brand-title");
+    if (bt) {
+      bt.style.borderLeftColor = brand.color;
+      const subTxt = brand.isSingle ? "做市监控与热参" : "监控与热参";
+      bt.innerHTML = esc(brand.title) + '<span class="sub" style="margin-left:10px;font-size:12px;font-weight:400;color:var(--muted)">' + subTxt + '</span>';
+    }
+
+    let online = 0, totalContracts = 0;
+    for (const s of arr) {
+      if (s.status === "connected") online++;
+      totalContracts += ((s.snapshot && s.snapshot.contracts) || []).length;
+    }
+    if (arr.length <= 8) {
+      $("link-badges").innerHTML = arr.map(function (s) {
         return '<span class="pill">' + linkDot(s.status) + esc(s.label) + " <span style='color:var(--muted)'>" + esc(s.status) + "</span></span>";
       }).join("");
     } else {
-      // 多品种 (>6) 时顶栏桥状态汇总为一个紧凑胶囊，避免 25 个胶囊把顶栏撑成多行
-      let online = 0;
-      const detailLines = arr.map(function (s) {
-        if (s.status === "connected") online++;
-        return String(s.label || "") + ": " + String(s.status || "-");
-      });
-      badges = '<span class="pill" title="' + esc(detailLines.join("\n")) + '">' + linkDot(online === arr.length ? "connected" : "connecting") +
-        '桥在线 ' + online + '/' + arr.length + ' <span style="color:var(--muted)">(悬停明细)</span></span>';
+      $("link-badges").innerHTML = '<span class="pill">' + linkDot(online === arr.length ? "connected" : "connecting") + "桥在线 " + online + "/" + arr.length + "</span>";
     }
-    $("link-badges").innerHTML = badges;
+
+    const pm = $("proc-meta");
+    if (pm) pm.textContent = "策略 " + arr.length + " 个 · 合约 " + totalContracts + " 个 · 桥 " + online + "/" + arr.length;
+
     const tag = $("hp-mode-tag");
     if (tag) {
-      const anyCtrl = (st.strategies || []).some(function (x) { return !!x.param_control; });
+      const anyCtrl = arr.some(function (x) { return !!x.param_control; });
       tag.textContent = anyCtrl ? "热参 UI 可控 (命令通道)" : "热参只读模式 (写开关未开)";
       tag.className = "tag " + (anyCtrl ? "tag-safe" : "tag-ro");
+    }
+
+    const sw = $("exchange-switch-select");
+    const cfgNode = document.getElementById("exchange-links-cfg");
+    if (sw && cfgNode) {
+      let links = [];
+      try {
+        const raw = cfgNode.textContent || "[]";
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) links = parsed.filter(function (x) { return x && x.label && x.url; });
+      } catch (e) { links = []; }
+      const selfHref = (typeof location !== "undefined" && location.origin) ? (location.origin + (location.pathname || "/")) : "";
+      links = links.filter(function (x) { return String(x.url).replace(/\/$/, "") !== selfHref.replace(/\/$/, ""); });
+      if (!links.length) {
+        sw.style.display = "none";
+      } else {
+        sw.style.display = "inline-block";
+        const key = JSON.stringify(links);
+        if (sw.dataset.linksKey !== key) {
+          sw.innerHTML = '<option value="">切换交易所 ▾</option>' + links.map(function (x) {
+            return '<option value="' + esc(x.url) + '">' + esc(x.label) + '</option>';
+          }).join("");
+          sw.dataset.linksKey = key;
+        }
+        sw.value = "";
+      }
     }
   }
 
@@ -285,7 +323,6 @@
     return fmtFixed(n, 0);
   }
 
-  // 业务化运行状态（纯展示层）：把内部相位枚举翻译为值班可读状态，避免休市时把内部 QUOTING/CLOSEOUT 误读为正在挂单/平仓
   function opsRunStatus(snap) {
     const e = (snap && snap.engine) || {};
     if (snap.closeout_failed_final || e.closeout_failed_final) {
@@ -305,7 +342,7 @@
       }
       return { cls: "pill-amber", text: "收盘平仓中", sub: "closeout 子态 " + co + " · 完成后暂停做市报价" };
     }
-    if (e.qphase_str === "NORMAL" && e.phase_str === "QUOTING") {
+    if ((e.qphase_str || "NORMAL") === "NORMAL" && e.phase_str === "QUOTING") {
       return { cls: "pill-green", text: "报价状态正常", sub: "内部报价相位正常 · 实际挂单取决于交易时段与行情" };
     }
     const m = { TOXICITY: "毒性暂停", MARKET: "波动暂停", ERROR: "下单错误退避", RISK_HALTED: "风控暂停" };
@@ -332,9 +369,36 @@
     return '<span class="' + cls + '">' + esc(text) + '</span>';
   }
 
-  let selectedStrategyKey = "";
-  let matrixQuery = "";
-  const diagOpenMap = {};
+  const EXCHANGE_META = {
+    SHFE:  { cn: "上期所", color: "#38bdf8" },
+    CZCE:  { cn: "郑商所", color: "#fbbf24" },
+    DCE:   { cn: "大商所", color: "#22c55e" },
+    INE:   { cn: "上期能源", color: "#a78bfa" },
+    CFFEX: { cn: "中金所", color: "#f87171" },
+    GFEX:  { cn: "广期所", color: "#2dd4bf" }
+  };
+
+  function exchangeBrandInfo(st) {
+    const seen = {};
+    for (const s of (st.strategies || [])) {
+      const cs = (s.snapshot && s.snapshot.contracts) || [];
+      for (const c of cs) {
+        const code = String(c.code || "");
+        const dot = code.indexOf(".");
+        if (dot > 0) {
+          const ex = code.slice(0, dot).toUpperCase();
+          if (EXCHANGE_META[ex]) seen[ex] = true;
+        }
+      }
+    }
+    const keys = Object.keys(seen);
+    if (keys.length === 1) {
+      const ex = keys[0];
+      const meta = EXCHANGE_META[ex];
+      return { isSingle: true, code: ex, color: meta.color, title: ex + " " + meta.cn, docTitle: ex + " · FutuConsole" };
+    }
+    return { isSingle: false, code: "", color: "#38bdf8", title: "期货做市进程监控", docTitle: "FutuConsole · 进程监控" };
+  }
 
   function strategyKeyOf(s) {
     if (!s) return "";
@@ -361,7 +425,7 @@
     if (basisRealMissingCount(snap) > 0) return "attn";
     const ps = s.param_state;
     if (ps && typeof ps.version === "number" && Number(ps.persisted_version) !== Number(ps.version)) return "attn";
-    return "normal"; // 休市无行情/待首拍且持仓同步完成也算运行正常
+    return "normal";
   }
 
   function hasAnyPosition(s) {
@@ -370,67 +434,36 @@
     return false;
   }
 
-  function severityRankOf(s) {
-    const snap = s.snapshot || {};
-    const e = snap.engine || {};
-    if (!s.snapshot || s.status === "sid_mismatch" || s.sid_mismatch || s.status !== "connected") return 0;
-    if (snap.closeout_failed_final || e.closeout_failed_final || e.closeout_str === "FAILED_FINAL") return 0;
-    if (e.halted || e.closeout_str === "FAILED") return 1;
-    if ((e.qphase_str || "NORMAL") !== "NORMAL") return 2;
-    const co = e.closeout_str || "IDLE";
-    if (co !== "IDLE" && co !== "COMPLETED") return 3;
-    if (basisRealMissingCount(snap) > 0) return 4;
-    const ps = s.param_state;
-    if (ps && typeof ps.version === "number" && Number(ps.persisted_version) !== Number(ps.version)) return 5;
-    return 10;
-  }
-
-  function getSortedStrategies(st) {
-    const arr = (st.strategies || []).slice();
-    arr.sort(function (a, b) {
-      const ra = severityRankOf(a), rb = severityRankOf(b);
-      if (ra !== rb) return ra - rb;
-      const la = String(a.label || ""), lb = String(b.label || "");
-      return la < lb ? -1 : (la > lb ? 1 : 0);
-    });
-    return arr;
-  }
-
-  function matchesMatrixFilter(s) {
+  function getMainRows(st) {
     const f = stratFilter || "ALL";
-    if (f === "__NORMAL") { if (categoryOfStrategy(s) !== "normal") return false; }
-    else if (f === "__ATTN") { if (categoryOfStrategy(s) !== "attn") return false; }
-    else if (f === "__HALT") { if (categoryOfStrategy(s) !== "halt") return false; }
-    else if (f === "__POS") { if (!hasAnyPosition(s)) return false; }
-    else if (f !== "ALL") { if (String(s.label || "") !== f) return false; }
-
-    const q = (matrixQuery || "").toLowerCase();
-    if (!q) return true;
-    const snap = s.snapshot || {};
-    const codes = ((snap.contracts || []).map(function (c) { return c.code || ""; })).join(" ");
-    const hay = (String(s.label || "") + " " + String(s.sid || "") + " " + String(snap.sid || "") + " " + codes).toLowerCase();
-    return hay.indexOf(q) >= 0;
-  }
-
-  function getFilteredStrategies(st) {
-    return getSortedStrategies(st).filter(matchesMatrixFilter);
+    const q = (mainQuery || "").toLowerCase();
+    return (st.strategies || []).filter(function (s) {
+      if (f === "__NORMAL" && categoryOfStrategy(s) !== "normal") return false;
+      if (f === "__ATTN" && categoryOfStrategy(s) !== "attn") return false;
+      if (f === "__HALT" && categoryOfStrategy(s) !== "halt") return false;
+      if (f === "__POS" && !hasAnyPosition(s)) return false;
+      if (!q) return true;
+      const snap = s.snapshot || {};
+      const codes = ((snap.contracts || []).map(function (c) { return c.code || ""; })).join(" ");
+      const hay = (String(s.label || "") + " " + String(s.sid || "") + " " + String(snap.sid || "") + " " + codes).toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
   }
 
   function resolveSelectedStrategy(st) {
-    const all = st.strategies || [];
-    if (!all.length) return null;
-    const filtered = getFilteredStrategies(st);
+    const rows = getMainRows(st);
+    if (!rows.length) return null;
     if (selectedStrategyKey) {
-      const inAll = all.find(function (x) { return strategyKeyOf(x) === selectedStrategyKey; });
-      if (inAll && (filtered.length === 0 || filtered.some(function (x) { return strategyKeyOf(x) === selectedStrategyKey; }))) return inAll;
+      const hit = rows.find(function (x) { return strategyKeyOf(x) === selectedStrategyKey; });
+      if (hit) return hit;
     }
-    return filtered[0] || all[0];
+    return rows[0];
   }
 
   function stepDetailStrategy(dir) {
     if (!lastState) return;
-    let pool = getFilteredStrategies(lastState);
-    if (!pool.length) pool = getSortedStrategies(lastState);
+    let pool = getMainRows(lastState);
+    if (!pool.length) pool = (lastState.strategies || []).slice();
     if (!pool.length) return;
     const cur = resolveSelectedStrategy(lastState);
     const curKey = strategyKeyOf(cur);
@@ -442,11 +475,19 @@
     renderContracts(lastState);
   }
 
+  function chgPctHtml(lastPrice, preclose) {
+    const l = Number(lastPrice), p = Number(preclose);
+    if (!(l > 0) || !(p > 0)) return '<span class="m-chg-flat">待首拍</span>';
+    const pct = (l - p) / p * 100.0;
+    if (pct > 0.0001) return '<span class="m-chg-up">+' + pct.toFixed(2) + '% ↑</span>';
+    if (pct < -0.0001) return '<span class="m-chg-dn">' + pct.toFixed(2) + '% ↓</span>';
+    return '<span class="m-chg-flat">0.00%</span>';
+  }
+
   function renderCards(st) {
     const arr = st.strategies || [];
     let nConnected = 0, nNormal = 0, nAttn = 0, nHalt = 0, nCoDone = 0, nCoRun = 0;
-    let sumPnl = 0, pnlCnt = 0, mixedBasis = false;
-    let closeBasis = true, mirrorBasis = false;
+    let sumPnl = 0;
     for (const s of arr) {
       if (s.status === "connected") nConnected++;
       const cat = categoryOfStrategy(s);
@@ -455,97 +496,81 @@
       const co = e.closeout_str || "IDLE";
       if (co === "COMPLETED") nCoDone++;
       else if (co !== "IDLE") nCoRun++;
-      if (s.snapshot && s.snapshot.portfolio) {
-        sumPnl += Number(s.snapshot.portfolio.daily_pnl) || 0;
-        pnlCnt++;
-        if (s.snapshot.portfolio.daily_pnl_basis === "close") closeBasis = closeBasis && true;
-        else mirrorBasis = true;
-        if (s.snapshot.portfolio.daily_pnl_basis !== "close" && closeBasis) mixedBasis = true;
-      }
+      if (s.snapshot && s.snapshot.portfolio) sumPnl += Number(s.snapshot.portfolio.daily_pnl) || 0;
     }
-    const hasMix = arr.some(function (s) { return s.snapshot && s.snapshot.portfolio && s.snapshot.portfolio.daily_pnl_basis !== "close"; }) &&
-                   arr.some(function (s) { return s.snapshot && s.snapshot.portfolio && s.snapshot.portfolio.daily_pnl_basis === "close"; });
-    const pnlNote = hasMix ? "昨收/镜像混合口径仅参考" : (mirrorBasis ? "镜像口径仅供参考" : "昨收锚口径");
+    const hasClose = arr.some(function (s) { return s.snapshot && s.snapshot.portfolio && s.snapshot.portfolio.daily_pnl_basis === "close"; });
+    const hasMirror = arr.some(function (s) { return s.snapshot && s.snapshot.portfolio && s.snapshot.portfolio.daily_pnl_basis !== "close"; });
+    const pnlNote = (hasClose && hasMirror) ? "昨收/镜像混合口径仅参考" : (hasMirror ? "镜像口径仅供参考" : "昨收锚口径");
 
     function fc(key, label, valHtml, subHtml, color) {
-      const clickable = key !== "__CO" && key !== "__PNL";
-      const act = (clickable && stratFilter === key) ? " active" : "";
+      const clickable = (key === "ALL" || key === "__NORMAL" || key === "__ATTN" || key === "__HALT");
+      const act = (clickable && (stratFilter || "ALL") === key) ? " active" : "";
       return '<div class="fleet-card' + (clickable ? "" : " static") + act + '"' + (clickable ? ' data-fstat="' + key + '"' : '') + '>' +
         '<div class="fk">' + label + '</div>' +
         '<div class="fv"' + (color ? ' style="color:' + color + '"' : '') + '>' + valHtml + '</div>' +
         '<div class="fs">' + subHtml + '</div></div>';
     }
     $("fleet-summary").innerHTML =
-      fc("ALL", "策略总览（点击筛选）", nConnected + "/" + arr.length, "在线桥 / 配置策略数", "") +
+      fc("ALL", "本所/本进程品种（点击筛选）", nConnected + "/" + arr.length, "在线桥 / 策略总数", "") +
       fc("__NORMAL", "运行正常", String(nNormal), "含休市待首拍正常态", "#22c55e") +
-      fc("__ATTN", "需关注", String(nAttn), "暂停/退避/执行中/未落盘", nAttn > 0 ? "#f59e0b" : "") +
-      fc("__HALT", "风控停机/失败", String(nHalt), nHalt > 0 ? "需立即核查" : "无停机", nHalt > 0 ? "#ef4444" : "#22c55e") +
+      fc("__ATTN", "暂停 / 异常", String(nAttn), "退避/执行中/未落盘", nAttn > 0 ? "#f59e0b" : "") +
+      fc("__HALT", "风控停机 / 失败", String(nHalt), nHalt > 0 ? "需立即核查" : "无停机", nHalt > 0 ? "#ef4444" : "#22c55e") +
       fc("__CO", "Closeout 状态", '<span style="font-size:16px">' + nCoDone + "完成 / " + nCoRun + '进行</span>', "平仓完成待下节不报价", "#60a5fa") +
-      fc("__PNL", "策略日亏合计(参考)", '<span style="font-size:19px" class="' + pnlCls(sumPnl) + '">' + fmtFixed(sumPnl, 0) + '</span>', pnlNote, "");
+      fc("__PNL", "日亏合计(参考)", '<span style="font-size:19px" class="' + pnlCls(sumPnl) + '">' + fmtFixed(sumPnl, 0) + '</span>', pnlNote, "");
 
-    const filtered = getFilteredStrategies(st);
+    const rows = getMainRows(st);
     const sel = resolveSelectedStrategy(st);
     const selKey = strategyKeyOf(sel);
-    $("matrix-count").textContent = "显示 " + filtered.length + " / " + arr.length + " 个策略";
+    $("main-count").textContent = "显示 " + rows.length + " / " + arr.length + " 个品种";
 
-    const mHtml = filtered.map(function (s) {
+    if (!rows.length) {
+      $("main-body").innerHTML = '<tr><td colspan="10" class="empty">无匹配筛选条件的品种 <button type="button" class="fbtn btn-xs" data-clear-main-filter="1" style="margin-left:10px">清除筛选</button></td></tr>';
+      return;
+    }
+
+    const html = rows.map(function (s) {
       const snap = s.snapshot || {};
       const e = snap.engine || {};
       const p = snap.portfolio || {};
       const cs = snap.contracts || [];
       const key = strategyKeyOf(s);
       const stInfo = opsRunStatus(snap);
-      const selCls = (sel && key === selKey) ? " selected-row" : "";
+      const selCls = (key === selKey) ? " main-selected" : "";
 
-      // 行情年龄
-      let bestAge = null;
-      for (const c of cs) {
-        const a = Number(c.md_age_ms);
-        if (isFinite(a) && a >= 0 && (bestAge === null || a < bestAge)) bestAge = a;
-      }
-      let feedHtml;
-      if (bestAge === null || !cs.some(function (c) { return Number(c.last_price) > 0; })) {
-        feedHtml = '<span style="color:var(--muted)">无有效价</span><div class="m-sub">休市/待拍</div>';
-      } else {
-        const col = bestAge < 1500 ? "var(--green)" : (bestAge < 5000 ? "var(--amber)" : "var(--red)");
-        feedHtml = '<span style="color:' + col + '">' + (bestAge < 10000 ? Math.round(bestAge) + "ms" : (bestAge / 1000).toFixed(1) + "s") + '</span>';
-      }
+      const c0 = cs.length ? cs[0] : {};
+      const lastPx = Number(c0.last_price) || 0;
+      const lastHtml = lastPx > 0 ? '<span style="font-weight:700">' + fmtNum(lastPx) + '</span>' : '<span style="color:var(--muted)">—</span>';
+      const pxCell = '<div>' + lastHtml + chgPctHtml(lastPx, c0.preclose) + '</div>' +
+        '<div class="m-sub">' + (c0.code ? esc(String(c0.code).split(".").pop()) : "—") + '</div>';
 
-      // closeout / 风控
-      const co = e.closeout_str || "-";
-      let coHtml;
-      if (e.halted) coHtml = '<span style="color:' + (e.halt_category_str === "IRREVERSIBLE" ? "#f87171" : "#fbbf24") + ';font-weight:600">停机(' + esc(e.halt_category_str === "IRREVERSIBLE" ? "不可逆" : "可逆") + ')</span>';
-      else if (co === "COMPLETED") coHtml = '<span style="color:#60a5fa">已完成</span><div class="m-sub">' + esc(e.qphase_str || "-") + '</div>';
-      else if (co === "IDLE") coHtml = '<span style="color:#94a3b8">IDLE</span><div class="m-sub">' + esc(e.qphase_str || "-") + '</div>';
-      else coHtml = '<span style="color:#fbbf24;font-weight:600">' + esc(co) + '</span>';
-
-      // 日亏 PnL + 口径迷你徽标
       const basisMini = e.close_basis_valid
         ? '<span class="basis-mini bm-ok">锚</span>'
         : (basisRealMissingCount(snap) > 0 ? '<span class="basis-mini bm-miss">缺锚</span>' : '<span class="basis-mini bm-wait">待拍</span>');
       const pnlHtml = '<span class="' + pnlCls(p.daily_pnl) + '" style="font-weight:700">' + fmtFixed(p.daily_pnl, 0) + '</span>' + basisMini;
 
-      // 组合 Delta / 软限
       const dSoft = Number(p.max_delta_soft) || 0;
       const dUtil = Math.min(100, Math.max(0, (p.delta_util || 0) * 100));
       const dCls = dUtil >= 90 ? "mini-bar crit" : (dUtil >= 70 ? "mini-bar warn" : "mini-bar");
       const deltaHtml = fmtFixed(p.total_delta, 1) + '<span style="color:var(--muted)">/' + fmtFixed(dSoft, 0) + '</span>' +
         '<div class="' + dCls + '"><div style="width:' + dUtil + '%"></div></div>';
 
-      // 持仓摘要（非零合约前 2 个短代码）
+      let sumPos = 0, sumMax = 0;
+      for (const c of cs) { sumPos += Number(c.position) || 0; sumMax += Number(c.max_position) || 0; }
+      const posHtml = '<div><b>' + fmtFixed(sumPos, 0) + '</b><span style="color:var(--muted)">/' + fmtFixed(sumMax, 0) + '</span></div><div class="m-sub">' + cs.length + ' 个合约</div>';
+
       const posItems = [];
       for (const c of cs) {
         if (Math.abs(Number(c.position) || 0) > 0.001) {
-          const shortCode = String(c.code || "").split(".").pop();
-          posItems.push(esc(shortCode) + ":" + fmtFixed(c.position, 0));
+          posItems.push(esc(String(c.code || "").split(".").pop()) + ":" + fmtFixed(c.position, 0));
         }
       }
-      const fullPosTitle = posItems.join(", ");
-      let posHtml;
-      if (!posItems.length) posHtml = '<span style="color:var(--muted)">全部已平(0)</span>';
-      else posHtml = '<span class="pos-sum" title="' + esc(fullPosTitle) + '">' + posItems.slice(0, 2).join(", ") + (posItems.length > 2 ? " 等" + posItems.length : "") + '</span>';
+      const posBrief = posItems.length ? (posItems.slice(0, 2).join(", ") + (posItems.length > 2 ? " 等" + posItems.length : "")) : "全部已平(0)";
+      const posBriefHtml = '<span class="pos-sum" title="' + esc(posItems.join(", ")) + '" style="color:' + (posItems.length ? "#dbe7ff" : "var(--muted)") + '">' + posBrief + '</span>';
 
-      // 热参版本/落盘与覆盖项数
+      const sp = c0.base_spread, bq = c0.base_qty;
+      const paramHtml = (sp !== undefined ? fmtNum(sp) : "-") + ' / ' + (bq !== undefined ? fmtNum(bq) : "-") +
+        '<div class="src-line">' + srcBadge(c0.base_spread_src) + '</div>';
+
       const ps = s.param_state || null;
       let hpHtml = '<span style="color:var(--muted)">—</span>';
       if (ps && typeof ps.version === "number") {
@@ -554,23 +579,23 @@
         let ovN = 0;
         if (Array.isArray(ps.params)) { for (const it of ps.params) { if (it && it.overridden) ovN++; } }
         hpHtml = '<span><i class="dot-inline" style="background:' + dotCol + '"></i>v' + esc(ps.version) + '</span>' +
-          '<div class="m-sub" style="color:' + (ovN > 0 ? "#fbbf24" : "var(--muted)") + '">覆盖 ' + ovN + (ps.allow_risk ? " · 锁开" : "") + '</div>';
+          '<div class="m-sub" style="color:' + (ovN > 0 ? "#fbbf24" : "var(--muted)") + '">覆盖 ' + ovN + '</div>';
       }
 
-      return '<tr class="matrix-row' + selCls + '" data-select-sid="' + esc(key) + '">' +
+      return '<tr class="main-row' + selCls + '" data-select-sid="' + esc(key) + '" style="cursor:pointer">' +
         '<td><div class="m-sym">' + esc(s.label) + '</div><div class="m-sid">' + esc(snap.sid || s.sid || "") + '</div></td>' +
         '<td><span class="m-pill ' + stInfo.cls + '">' + esc(stInfo.text) + '</span></td>' +
-        '<td>' + feedHtml + '</td>' +
-        '<td>' + coHtml + '</td>' +
+        '<td>' + pxCell + '</td>' +
         '<td class="num">' + pnlHtml + '</td>' +
         '<td class="num">' + deltaHtml + '</td>' +
-        '<td>' + posHtml + '</td>' +
+        '<td class="num">' + posHtml + '</td>' +
+        '<td>' + posBriefHtml + '</td>' +
+        '<td class="num">' + paramHtml + '</td>' +
         '<td>' + hpHtml + '</td>' +
         '<td><button type="button" class="fbtn btn-xs">详情</button></td>' +
       '</tr>';
     }).join("");
-
-    $("matrix-body").innerHTML = mHtml || '<tr><td colspan="9" class="empty">无匹配筛选条件的策略（可清空搜索或切换「全部」）</td></tr>';
+    $("main-body").innerHTML = html;
   }
 
   function renderStrategyFilter(st) {
@@ -592,22 +617,7 @@
       return '<button type="button" class="fbtn' + ((stratFilter || "ALL") === d[0] ? " active" : "") + '" data-s="' + d[0] + '">' + d[1] + '</button>';
     }).join("");
 
-    // 品种快速定位下拉: 仅当品种列表变化时重建 option, 避免每秒刷新干扰下拉操作
     const labels = arr.map(function (s) { return s.label; });
-    const key = labels.join("|");
-    const jsel = $("matrix-jump-select");
-    if (jsel) {
-      if (jsel.dataset.labelsKey !== key) {
-        jsel.innerHTML = '<option value="">按品种定位…</option>' + labels.map(function (l) {
-          return '<option value="' + esc(l) + '">' + esc(l) + '</option>';
-        }).join("");
-        jsel.dataset.labelsKey = key;
-      }
-      if (labels.indexOf(stratFilter) >= 0) jsel.value = stratFilter;
-      else if (jsel.value && labels.indexOf(jsel.value) < 0) jsel.value = "";
-    }
-
-    // 事件流策略下拉: 保持原有行为
     const esel = $("evt-strategy-filter");
     if (esel) {
       let cur = esel.value || "ALL";
@@ -619,161 +629,106 @@
     }
   }
 
-  function strategyCardHtml(s, diagKey) {
-      if (!s.snapshot) return '<div class="ops-card"><div class="empty">该策略尚无快照</div></div>';
-      const snap = s.snapshot;
-      const e = snap.engine || {};
-      const p = snap.portfolio || {};
-      const cs = snap.contracts || [];
-      const age = s.snapshotAgeMs;
-      const stInfo = opsRunStatus(snap);
+  function detailCompactCardHtml(s) {
+    const snap = s.snapshot || {};
+    const e = snap.engine || {};
+    const p = snap.portfolio || {};
+    const cs = snap.contracts || [];
+    const stInfo = opsRunStatus(snap);
 
-      let hasAwaitBasis = false;
-      for (const c of cs) { if (basisAwaitingFirstTick(c)) { hasAwaitBasis = true; break; } }
-      const basisBadge = p.daily_pnl_basis === "close"
-        ? '<span class="basis-badge basis-close">昨收锚</span>'
-        : (e.close_basis_valid
-          ? '<span class="basis-badge basis-mirror">镜像口径</span>'
-          : (hasAwaitBasis ? '<span class="badge-wait">镜像 · 待首拍</span>' : '<span class="basis-badge basis-mirror">镜像 · 缺锚</span>'));
-      const lossUtilPct = Math.min(100, Math.max(0, (p.loss_util || 0) * 100));
-      const deltaUtilPct = Math.min(100, Math.max(0, (p.delta_util || 0) * 100));
-      const lossBarCls = lossUtilPct >= 80 ? "crit" : (lossUtilPct >= 50 ? "warn" : "");
-      const deltaBarCls = deltaUtilPct >= 90 ? "crit" : (deltaUtilPct >= 70 ? "warn" : "");
+    let hasAwait = false, realMiss = 0;
+    for (const c of cs) {
+      if (basisAwaitingFirstTick(c)) hasAwait = true;
+      if (!c.close_basis_ok && !basisAwaitingFirstTick(c)) realMiss++;
+    }
+    const basisBadge = p.daily_pnl_basis === "close"
+      ? '<span class="basis-badge basis-close">昨收锚</span>'
+      : (e.close_basis_valid ? '<span class="basis-badge basis-mirror">镜像口径</span>'
+        : (hasAwait ? '<span class="badge-wait">镜像 · 待首拍</span>' : '<span class="basis-badge basis-mirror">镜像 · 缺锚</span>'));
 
-      let minMaxPos = null;
-      for (const c of cs) {
-        const mp = Number(c.max_position);
-        if (isFinite(mp) && mp > 0 && (minMaxPos === null || mp < minMaxPos)) minMaxPos = mp;
-      }
-      let deltaSub = "";
-      if (minMaxPos !== null && Number(p.max_delta_soft) > minMaxPos) {
-        deltaSub = '<div class="kpi-sub" style="color:#fbbf24" title="组合软上限高于合约持仓硬顶：触及硬顶时风控会先停报">软限 ' + fmtFixed(p.max_delta_soft, 0) +
-          ' &gt; 单合约硬顶 ' + fmtFixed(minMaxPos, 0) + '（达硬顶先停报）</div>';
-      } else if (minMaxPos !== null) {
-        deltaSub = '<div class="kpi-sub">合约硬顶 maxPosition = ' + fmtFixed(minMaxPos, 0) + '</div>';
-      } else {
-        deltaSub = '<div class="kpi-sub">软限利用率 ' + deltaUtilPct.toFixed(1) + '%</div>';
-      }
+    let basisChip = e.close_basis_valid
+      ? '<span class="chip ok">日亏锚: 正常</span>'
+      : (realMiss > 0 ? '<span class="chip warn">日亏锚: 缺失(' + realMiss + ')</span>' : '<span class="chip muted">日亏锚: 待首拍</span>');
 
-      let nonZeroPos = 0;
-      for (const c of cs) { if (Math.abs(Number(c.position) || 0) > 0.001) nonZeroPos++; }
+    const coStr = e.closeout_str || "-";
+    const coChipCls = (coStr === "FAILED" || coStr === "FAILED_FINAL" || snap.closeout_failed_final) ? "chip err"
+      : (coStr !== "IDLE" ? "chip info" : "chip muted");
 
-      let basisChip = "";
-      if (e.close_basis_valid) {
-        basisChip = '<span class="chip ok" title="preclose 与 pos_bod 锚均有效">日亏锚: 正常</span>';
-      } else {
-        let realMiss = 0;
-        for (const c of cs) { if (!c.close_basis_ok && !basisAwaitingFirstTick(c)) realMiss++; }
-        basisChip = realMiss > 0
-          ? '<span class="chip warn" title="有行情后仍缺 preclose 或 pos_bod 锚">日亏锚: 缺失(' + realMiss + ')</span>'
-          : '<span class="chip muted" title="尚未收到有效价格行情，preclose 随首拍下发">日亏锚: 待首拍</span>';
-      }
+    const ps = s.param_state || null;
+    let hpChip = '<span class="chip muted">热参未接入</span>';
+    if (ps && typeof ps.version === "number") {
+      const okP = (ps.persisted !== false) && (Number(ps.persisted_version) === Number(ps.version));
+      hpChip = '<span class="chip ' + (okP ? "ok" : "warn") + '">热参 v' + esc(ps.version) + (okP ? " · 已落盘" : " · 待落盘") + '</span>';
+    }
+    const riskLockChip = (ps && ps.allow_risk)
+      ? '<span class="chip warn">敞口热参锁: 开</span>'
+      : '<span class="chip muted">敞口热参锁: 关</span>';
 
-      const coStr = e.closeout_str || "-";
-      let coChipCls = "chip muted";
-      if (snap.closeout_failed_final || e.closeout_failed_final || coStr === "FAILED" || coStr === "FAILED_FINAL") coChipCls = "chip err";
-      else if (coStr === "COMPLETED") coChipCls = "chip info";
-      else if (coStr !== "IDLE") coChipCls = "chip info";
+    let sumPos = 0, nonZero = 0;
+    for (const c of cs) {
+      const v = Number(c.position) || 0;
+      sumPos += v;
+      if (Math.abs(v) > 0.001) nonZero++;
+    }
 
-      const ps = s.param_state || null;
-      let hpChip = '<span class="chip muted">热参状态未接入</span>';
-      let riskLockChip = '<span class="chip muted" title="allowRiskHotUpdate=false：max_delta 等敞口参数禁止热调">敞口热参锁: 关</span>';
-      if (ps) {
-        if (typeof ps.version === "number") {
-          const okPers = (ps.persisted !== false) && (Number(ps.persisted_version) === Number(ps.version));
-          hpChip = '<span class="chip ' + (okPers ? "ok" : "warn") + '" title="内存版本 v' + esc(ps.version) + ' / 落盘版本 ' + esc(ps.persisted_version) + '">热参 v' + esc(ps.version) + (okPers ? " · 已落盘" : " · 待落盘") + '</span>';
-        }
-        riskLockChip = ps.allow_risk
-          ? '<span class="chip warn" title="allowRiskHotUpdate=true：允许热调 max_delta 等敞口敏感参数">敞口热参锁: 开</span>'
-          : '<span class="chip muted" title="allowRiskHotUpdate=false：max_delta / contract_max_delta 禁止运行期热调">敞口热参锁: 关</span>';
-      }
+    const diagKey = "detail_" + strategyKeyOf(s);
+    const openAttr = diagOpenMap[diagKey] ? " open" : "";
+    const dropped = (snap.ui_health && snap.ui_health.evt_dropped) || 0;
+    const age = s.snapshotAgeMs;
 
-      const feedChip = feedChipHtml(snap);
-      const dropped = (snap.ui_health && snap.ui_health.evt_dropped) || 0;
-      const openAttr = diagOpenMap[diagKey] ? " open" : "";
-
-      return '<div class="scard ops-card">' +
-        '<div class="ops-top">' +
-          '<div class="ops-title">' + esc(s.label) + ' <span class="sid">' + esc(snap.sid) + ' · T' + esc(snap.tdate) + '</span></div>' +
-          '<div class="ops-head-right">' +
-            '<span class="phase-pill ' + stInfo.cls + '">' + esc(stInfo.text) + '</span>' +
-            '<div class="ops-sub-note">' + esc(stInfo.sub) + '</div>' +
-          '</div>' +
+    return '<div class="detail-compact-card">' +
+      '<div class="dc-head">' +
+        '<div class="dc-title">' + esc(s.label) + ' <span class="sid">' + esc(snap.sid || "") + '</span></div>' +
+        '<span class="phase-pill ' + stInfo.cls + '" style="font-size:11px;padding:3px 8px">' + esc(stInfo.text) + '</span>' +
+      '</div>' +
+      '<div class="kpi2-grid">' +
+        '<div class="kpi2"><div class="k">日亏 PnL ' + basisBadge + '</div><div class="v ' + pnlCls(p.daily_pnl) + '">' + fmtFixed(p.daily_pnl, 0) + '</div><div class="s">限额 ' + fmtComma(p.max_loss) + '</div></div>' +
+        '<div class="kpi2"><div class="k">组合 Delta / 软限</div><div class="v">' + fmtFixed(p.total_delta, 1) + ' <span class="m-sub">/' + fmtFixed(p.max_delta_soft, 0) + '</span></div><div class="s">软限占比 ' + Math.round(Math.min(100, (p.delta_util || 0) * 100)) + '%</div></div>' +
+        '<div class="kpi2"><div class="k">净持仓合计</div><div class="v">' + fmtFixed(sumPos, 0) + '</div><div class="s">非零持仓 ' + nonZero + '/' + cs.length + ' 合约</div></div>' +
+        '<div class="kpi2"><div class="k">浮盈 / 总敞口</div><div class="v">' + fmtFixed(p.unrealized_pnl, 0) + '</div><div class="s">总敞口 ' + fmtCompactMoney(p.gross_exposure) + '</div></div>' +
+      '</div>' +
+      '<div class="status-chips">' +
+        feedChipHtml(snap) + basisChip +
+        '<span class="' + coChipCls + '">closeout: ' + esc(coStr) + '</span>' +
+        hpChip + riskLockChip +
+      '</div>' +
+      '<details class="diag-details" data-diag-key="' + esc(diagKey) + '"' + openAttr + '><summary>诊断详情（引擎枚举 · 事件健康）</summary>' +
+        '<div class="diag-body">' +
+          '<span><span class="dk">phase/qphase</span>' + esc(e.phase_str || "-") + ' / ' + esc(e.qphase_str || "-") + '</span>' +
+          '<span><span class="dk">backlog</span>L' + esc(e.backlog_level || 0) + '</span>' +
+          '<span><span class="dk">tick</span>' + esc(e.tick_count || 0) + '</span>' +
+          '<span><span class="dk">快照年龄</span>' + (age === null || age === undefined ? "-" : Math.round(age) + "ms") + '</span>' +
+          '<span><span class="dk">事件丢弃</span>' + esc(dropped) + '</span>' +
+          '<span><span class="dk">锚定合约</span>' + esc(e.anchor_code || "-") + '</span>' +
         '</div>' +
-        '<div class="kpi-trio">' +
-          '<div class="kpi-box loss">' +
-            '<div class="lbl">日亏基准 PnL ' + basisBadge + '</div>' +
-            '<div class="kpi-num ' + pnlCls(p.daily_pnl) + '">' + fmtFixed(p.daily_pnl, 0) + '</div>' +
-            '<div class="bar-wrap"><div class="bar-fill ' + lossBarCls + '" style="width:' + lossUtilPct + '%"></div></div>' +
-            '<div class="kpi-sub">限额 ' + fmtComma(p.max_loss) + ' · 占用 ' + lossUtilPct.toFixed(1) + '%</div>' +
-          '</div>' +
-          '<div class="kpi-box delta">' +
-            '<div class="lbl">组合 Delta / 软限 max_delta</div>' +
-            '<div class="kpi-num">' + fmtFixed(p.total_delta, 1) + ' <span class="kpi-unit">/ ' + fmtFixed(p.max_delta_soft, 0) + '</span></div>' +
-            '<div class="bar-wrap"><div class="bar-fill ' + deltaBarCls + '" style="width:' + deltaUtilPct + '%"></div></div>' +
-            deltaSub +
-          '</div>' +
-          '<div class="kpi-box accent">' +
-            '<div class="lbl">名义总敞口 / 持仓合约</div>' +
-            '<div class="kpi-num">' + fmtCompactMoney(p.gross_exposure) + '</div>' +
-            '<div class="kpi-sub">持仓 ' + nonZeroPos + '/' + cs.length + ' 个 · 净Δ ' + fmtFixed(p.net_delta, 1) + '</div>' +
-            '<div class="kpi-sub">浮盈 ' + fmtFixed(p.unrealized_pnl, 0) + '</div>' +
-          '</div>' +
-        '</div>' +
-        '<div class="status-chips">' +
-          feedChip + basisChip +
-          '<span class="' + coChipCls + '">closeout: ' + esc(coStr) + '</span>' +
-          hpChip + riskLockChip +
-        '</div>' +
-        '<details class="diag-details" data-diag-key="' + esc(diagKey) + '"' + openAttr + '><summary>诊断详情（引擎枚举 · 延迟 · 事件健康）</summary>' +
-          '<div class="diag-body">' +
-            '<span><span class="dk">phase/qphase</span>' + esc(e.phase_str) + ' / ' + esc(e.qphase_str) + '</span>' +
-            '<span><span class="dk">backlog</span>L' + esc(e.backlog_level) + '</span>' +
-            '<span><span class="dk">tick</span>' + esc(e.tick_count) + '</span>' +
-            '<span><span class="dk">快照年龄</span>' + (age === null || age === undefined ? "-" : Math.round(age) + "ms") + '</span>' +
-            '<span><span class="dk">锚定合约</span>' + esc(e.anchor_code || "-") + '</span>' +
-            '<span><span class="dk">事件丢弃</span>' + esc(dropped) + '</span>' +
-          '</div>' +
-        '</details>' +
-      '</div>';
+      '</details>' +
+    '</div>';
   }
 
-  function contractsRowsHtml(s) {
+  function detailContractRowsHtml(s) {
     const rows = [];
     if (!s.snapshot || !s.snapshot.contracts) return "";
     s.snapshot.contracts.forEach(function (c) {
       const ts = Number(c.tick_size) || 1;
       const widthT = (c.bid1 > 0 && c.ask1 > 0) ? ((c.ask1 - c.bid1) / ts).toFixed(1) : "-";
-      const age = Number(c.md_age_ms);
       const hasPrice = Number(c.last_price) > 0;
       const lastHtml = hasPrice ? fmtNum(c.last_price) : '<span style="color:var(--muted)">—</span>';
       const bookSub = '<div class="c-sub">B ' + (Number(c.bid1) > 0 ? fmtNum(c.bid1) : "—") +
         ' · A ' + (Number(c.ask1) > 0 ? fmtNum(c.ask1) : "—") + (widthT !== "-" ? ' · ' + widthT + 't' : '') + '</div>';
-      let ageHtml = '<span style="color:var(--muted)">休市/待拍</span>';
-      if (hasPrice && isFinite(age) && age >= 0) {
-        const col = age < 1500 ? "var(--green)" : (age < 5000 ? "var(--amber)" : "var(--red)");
-        ageHtml = '<span style="color:' + col + '">' + (age < 10000 ? Math.round(age) + "ms" : (age / 1000).toFixed(1) + "s") + '</span>';
-      }
-      const awaitingBasis = basisAwaitingFirstTick(c);
       const precloseHtml = c.preclose > 0 ? fmtNum(c.preclose)
-        : (awaitingBasis ? '<span style="color:var(--muted)">待首拍</span>' : '<span style="color:var(--amber)">0(缺失)</span>');
+        : (basisAwaitingFirstTick(c) ? '<span style="color:var(--muted)">待首拍</span>' : '<span style="color:var(--amber)">0(缺)</span>');
       const posDiff = Math.abs(Number(c.position) - Number(c.shadow_net)) > 1e-6;
-      const marks = [];
-      if (!c.close_basis_ok) marks.push(awaitingBasis ? '<span class="mark">待首拍昨收</span>' : '<span class="mark mark-warn">preclose缺</span>');
-      if (c.shadow_stale) marks.push('<span class="mark mark-warn">shadow_stale</span>');
-      if (!c.is_active) marks.push('<span class="mark">非活跃</span>');
-      if (posDiff) marks.push('<span class="mark mark-warn">双账差</span>');
-      if (marks.length === 0) marks.push('<span class="mark mark-ok">正常</span>');
+      let healthHtml = '<span class="mark mark-ok">正常</span>';
+      if (c.shadow_stale || posDiff) healthHtml = '<span class="mark mark-warn">' + (c.shadow_stale ? "stale" : "双账差") + '</span>';
+      else if (!c.close_basis_ok) healthHtml = basisAwaitingFirstTick(c) ? '<span class="mark">待首拍</span>' : '<span class="mark mark-warn">缺锚</span>';
 
       rows.push("<tr>" +
-        "<td style='font-weight:600'>" + esc(s.label) + "</td>" +
-        "<td>" + marks.join("") + "</td>" +
         "<td class='c-code'>" + esc(c.code) + "</td>" +
+        "<td>" + healthHtml + "</td>" +
         "<td><div class='book-main'>" + lastHtml + "</div>" + bookSub + "</td>" +
         "<td class='num'>" + precloseHtml + "</td>" +
-        "<td>" + ageHtml + "</td>" +
-        "<td class='num'><div style='font-weight:600'>" + fmtFixed(c.position, 0) + "</div><div class='c-sub'>影子 " + fmtFixed(c.shadow_net, 0) + "</div></td>" +
-        "<td class='num'>" + fmtFixed(c.pos_bod, 0) + "<span class='c-sub' style='margin-left:4px'>/ 上限" + fmtFixed(c.max_position, 0) + "</span></td>" +
+        "<td class='num'>" + fmtFixed(c.position, 0) + "<span class='c-sub' style='margin-left:3px'>/" + fmtFixed(c.shadow_net, 0) + "</span></td>" +
+        "<td class='num'>" + fmtFixed(c.pos_bod, 0) + "<span class='c-sub'>/" + fmtFixed(c.max_position, 0) + "</span></td>" +
         "<td class='num " + pnlCls(c.daily_pnl) + "'>" + fmtFixed(c.daily_pnl, 0) + "</td>" +
         "<td class='num'>" + fmtNum(c.base_spread) + "<div class='src-line'>" + srcBadge(c.base_spread_src) + "</div></td>" +
         "<td class='num'>" + fmtNum(c.base_qty) + "<div class='src-line'>" + srcBadge(c.base_qty_src) + "</div></td>" +
@@ -786,17 +741,17 @@
     const sel = resolveSelectedStrategy(st);
     if (!sel) {
       $("detail-title").textContent = "下钻详情";
-      $("detail-card").innerHTML = '<div class="empty">无策略可展示</div>';
-      $("contracts-body").innerHTML = '<tr><td colspan="11" class="empty">无合约数据</td></tr>';
+      $("detail-card").innerHTML = '<div class="empty" style="padding:20px">当前筛选条件下无匹配品种（可在上方点「全部」清除筛选）</div>';
+      $("contracts-body").innerHTML = '<tr><td colspan="9" class="empty">无匹配合约</td></tr>';
       return;
     }
     $("detail-title").textContent = "下钻详情 · " + (sel.label || "") + "（" + strategyKeyOf(sel) + "）";
-    $("detail-card").innerHTML = strategyCardHtml(sel, "detail_" + strategyKeyOf(sel));
-    const rows = contractsRowsHtml(sel);
-    $("contracts-body").innerHTML = rows || '<tr><td colspan="11" class="empty">该策略暂无合约快照</td></tr>';
-    const allCnt = (st.strategies || []).length;
-    if ($("detail-prev")) $("detail-prev").disabled = (allCnt <= 1);
-    if ($("detail-next")) $("detail-next").disabled = (allCnt <= 1);
+    $("detail-card").innerHTML = detailCompactCardHtml(sel);
+    const rows = detailContractRowsHtml(sel);
+    $("contracts-body").innerHTML = rows || '<tr><td colspan="9" class="empty">该品种暂无合约快照</td></tr>';
+    const rowCount = getMainRows(st).length;
+    if ($("detail-prev")) $("detail-prev").disabled = (rowCount <= 1);
+    if ($("detail-next")) $("detail-next").disabled = (rowCount <= 1);
   }
 
   function renderWatchdogAlerts(st) {
@@ -951,7 +906,14 @@
     stratFilter = (stratFilter === k && k !== "ALL") ? "ALL" : k;
     if (lastState) renderAll();
   });
-  $("matrix-panel").addEventListener("click", function (e) {
+  $("main-panel").addEventListener("click", function (e) {
+    const clr = e.target.closest("[data-clear-main-filter]");
+    if (clr) {
+      stratFilter = "ALL"; mainQuery = "";
+      $("main-search").value = "";
+      if (lastState) renderAll();
+      return;
+    }
     const row = e.target.closest("[data-select-sid]");
     if (!row) return;
     selectedStrategyKey = row.getAttribute("data-select-sid") || "";
@@ -960,17 +922,19 @@
       renderContracts(lastState);
     }
   });
-  $("matrix-search").addEventListener("input", function (e) {
-    matrixQuery = (e.target.value || "").trim();
+  $("main-search").addEventListener("input", function (e) {
+    mainQuery = (e.target.value || "").trim();
     if (lastState) {
       renderCards(lastState);
       renderContracts(lastState);
     }
   });
-  $("matrix-jump-select").addEventListener("change", function (e) {
-    const v = e.target.value || "";
-    stratFilter = v ? v : "ALL";
-    if (lastState) renderAll();
+  $("exchange-switch-select").addEventListener("change", function (e) {
+    const url = e.target.value || "";
+    if (url && typeof window !== "undefined" && typeof window.open === "function") {
+      window.open(url, "_blank", "noopener");
+    }
+    e.target.value = "";
   });
   $("detail-prev").addEventListener("click", function () { stepDetailStrategy(-1); });
   $("detail-next").addEventListener("click", function () { stepDetailStrategy(1); });
