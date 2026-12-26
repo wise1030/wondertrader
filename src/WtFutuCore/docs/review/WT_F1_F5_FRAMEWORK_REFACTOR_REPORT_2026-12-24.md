@@ -1013,3 +1013,15 @@
 - **双基线兼容与安全**：线上版严格基于线上现行 `index.html`/`styles.css`/`app.js`（与线上旧版 `main.py` 配套、看门狗 2 列、热参请求无 `refVersion` 差异）打补丁；仓库版同步保留仓库 `refVersion` CAS 与看门狗 3 列/`wd-show-option`/`risk_alert` 特性。
 - **验证**：Python `html.parser` 校验全部 `$("...")` ID 存在且无重复 ID；严格 Node `vm`（对 HTML 中不存在的 ID 返回 `null`）跑真实快照与模拟行情态 `renderAll`、页签切换与热参表渲染全过（每行严格 11 列）；本地 Chromium 截图自检 1600px/1366px 宽屏与笔记本布局及热参页签视觉，真实 Chromium 点击测试「MA/全部」筛选与下拉框 `change` 事件通过；UI Python 测试 **16/16**。
 - **上线与回滚**：仅原子替换远端 `dist/monitor/futu-ui/web/` 下 `index.html`/`styles.css`/`app.js`（HTTP 8080 带 cookie 实测 `/`、`/styles.css`、`/app.js` 三 URL 均 HTTP 200、`Cache-Control: no-cache` 且 sha256 与新文件完全一致），`/api/state` 正常。**`WtUftRunner`（PID `3165531`）与 UI 中间件（PID `2126678`）全程未重启**。原版三件套备份在 `dist/monitor/futu-ui/backups/ui_v2_20261226_003530/`。用户浏览器需整页刷新一次（`Ctrl+F5`）加载新 HTML/CSS/JS。
+
+
+### 10.8 面向 20–30 品种的「矩阵 + 下钻」监控 UI 升级（2026-12-26，已上线，零进程重启）
+
+- **布局结构**（只改监控展示层；`<main id="view-hotparam">` HTML、`renderHp*`/`hpApi`、事件流 `renderEvents`、看门狗 `renderWatchdogAlerts`、`renderAll`/`applyState`/`setView` 经脚本逐字节断言与 HEAD 完全一致）：
+  - **顶部驾驶舱 6 格汇总条 `#fleet-summary`**：策略在线、运行正常、需关注、风控停机/失败、Closeout 状态（纯展示静态卡）、策略日亏合计参考（纯展示静态卡，注明口径混合仅供参考）；前 4 格可点击切换筛选矩阵（再次点击取消过滤）。
+  - **一行一策略健康矩阵 `#matrix-panel`**：固定 9 列（品种/sid、中文运行状态、行情年龄、closeout/风控、日亏 PnL 与口径迷你徽标、组合Δ/软限细进度条、非零持仓摘要、热参版本落盘与覆盖项数、详情按钮）；固定高度滚动窗 `max-height:420px`（25 行在矩阵框内滚动，下方详情不移位）。**异常自动置顶且行序稳定**（`severityRank`：桥异常/终态失败=0、风控停机=1、非 NORMAL 相位=2、closeout 执行中=3、有行情仍缺锚=4、热参未落盘=5、其余正常=10，同级按 label 字典序），休市无行情待首拍归为运行正常不误报「需关注」。
+  - **静态筛选工具栏**：`#strategy-filter` 5 个固定状态胶囊（数量不随策略数膨胀）、搜索框 `#matrix-search`（静态 input 从不 innerHTML 替换，输入不丢焦点、只重绘矩阵与详情）、品种定位下拉 `#matrix-jump-select`（仅品种列表变化时更新 `<option>`）。
+  - **下钻详情区 `#detail-panel`（矩阵正下方全宽）**：提取复用作战卡 `strategyCardHtml` 与 11 列合约行 `contractsRowsHtml`，只对当前选中 **1 个品种**渲染；点击矩阵任意行只切换详情不收起矩阵（选中行左侧蓝条高亮），附上一/下一品种循环切换按钮；`document` 捕获监听 `<details>` 的 `toggle` 存入 `diagOpenMap`，重绘恢复 `open` 属性，诊断详情展开后每秒刷新不再被合回。
+  - **多品种防撑屏细节**：策略数 >6 时顶栏桥胶囊改为单个紧凑汇总 `桥在线 N/M (悬停明细)`（title 列全部状态），顶栏保持单行；全局告警区 `#global-alerts` 限高 `168px` 内滚动；`opsRunStatus` 同时参考 `closeout_str`（避免 `DRAINING` 但相位未到 CLOSEOUT 时显示绿「报价状态正常」）；热参工作台仅用 CSS 压缩概览小卡（`minmax(165px,1fr)`）与 `#hp-strategy-filter` 单行横向滚动（`min-width:0`），多品种热参交互绑定完全不变。
+- **验证与上线**：严格 Node `vm` 两套基线全过（真实 2 策略渲染 2 行矩阵+1 详情卡；合成 25 策略渲染 25 行矩阵+仅 1 详情卡、top-5 异常顺序精确 `sid_05,sid_12,sid_03,sid_21,sid_08`、`<details>` 重绘仍 `open`、点行下钻矩阵仍 25 行、驾驶舱卡筛选往返、状态胶囊筛选、搜索节点不变、翻页、热参页渲染；后 4 项边界断言含顶栏汇总胶囊、静态卡无 `data-fstat`、P21 `DRAINING` 显示「收盘平仓中」）。本地 Chromium 对真实与 25 策略合成数据截图人工读图，并在真实 Chromium 浏览器 DOM 中完成点击矩阵行与搜索输入交互测试（`BROWSER_V3_OK`）。
+- **线上与回滚**：线上仍以线上现行基线（与线上旧 `main.py` 配套）打矩阵补丁，备份上一版三件套到 `dist/monitor/futu-ui/backups/ui_v3_20261226_114836/`（更早一版备份在 `backups/ui_v2_20261226_003530/`），原子替换后经 HTTP 8080 带 cookie 校验 `/`、`/styles.css`、`/app.js` 三 URL sha256 与新文件完全一致，拉取线上实时 `/api/state` 用上线版文件渲染实测：矩阵 2 行、详情卡 1 张、全局告警为空、默认下钻详情为 EC。`WtUftRunner`（PID `3165531`）与 UI 中间件（PID `2126678`）全程零重启。浏览器需整页刷新一次（`Ctrl+F5`）加载新版 HTML/CSS/JS。
