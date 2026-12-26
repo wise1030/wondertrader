@@ -385,3 +385,73 @@ details.diag-details summary:hover { color: var(--accent); }
 .group-row td { background: rgba(36, 56, 96, .48) !important; border-left: 3px solid rgba(56,189,248,.6); }
 .row-dirty td { background: rgba(245,158,11,.11) !important; }
 .hp-ov-card:hover { transform: translateY(-1px); box-shadow: 0 4px 14px rgba(0,0,0,.2); }
+
+
+/* ==================== 2026-12-26 UI v3 矩阵 + 下钻（承载 20–30 品种，纯展示层） ==================== */
+/* 顶部驾驶舱汇总条 */
+.fleet-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+@media (max-width: 1500px) { .fleet-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 780px) { .fleet-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.fleet-card {
+  background: linear-gradient(180deg, #141f36, #101a2e); border: 1px solid #263757; border-radius: 10px;
+  padding: 9px 12px; cursor: pointer; transition: border-color .15s, background .15s; min-width: 0;
+}
+.fleet-card:hover { border-color: rgba(56,189,248,.55); }
+.fleet-card.active { border-color: var(--accent); background: rgba(56,189,248,.12); box-shadow: 0 0 0 1px rgba(56,189,248,.25) inset; }
+.fleet-card.static { cursor: default; }
+.fleet-card .fk { font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 5px; }
+.fleet-card .fv { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; margin-top: 3px; line-height: 1.2; }
+.fleet-card .fs { font-size: 10.5px; color: var(--muted); margin-top: 3px; font-family: var(--mono); line-height: 1.3; }
+
+/* 矩阵工具栏 */
+.matrix-toolbar {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px;
+  padding: 8px 12px; border-bottom: 1px solid var(--border); background: rgba(22,33,58,.35);
+}
+.matrix-tools-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.matrix-search {
+  background: #0d1526; color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+  padding: 5px 10px; font-size: 12px; width: 220px; font-family: inherit; outline: none;
+}
+.matrix-search:focus { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(56,189,248,.18); }
+.matrix-jump-select { padding: 5px 8px; font-size: 12px; }
+
+/* 矩阵表格（限高滚动，下方详情不位移） */
+.matrix-wrap { max-height: 420px; overflow-y: auto; overflow-x: auto; }
+.matrix-table { font-variant-numeric: tabular-nums; }
+.matrix-table th, .matrix-table td { white-space: nowrap; }
+.matrix-table td { padding: 7px 10px; vertical-align: middle; }
+.matrix-row { cursor: pointer; }
+.matrix-row:hover td { background: rgba(56,189,248,.07) !important; }
+.matrix-row.selected-row td { background: rgba(56,189,248,.14) !important; border-top: 1px solid rgba(56,189,248,.28); border-bottom: 1px solid rgba(56,189,248,.28); }
+.matrix-row.selected-row td:first-child { border-left: 3px solid var(--accent); padding-left: 7px; }
+.m-sym { font-weight: 700; font-size: 13px; color: #e2e8f0; }
+.m-sid { font-size: 10px; color: var(--muted); font-family: var(--mono); margin-top: 1px; }
+.m-pill { display: inline-block; padding: 2px 8px; border-radius: 5px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.m-sub { font-size: 10.5px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+.mini-bar { width: 68px; height: 3px; margin: 4px 0 1px auto; background: rgba(36,50,79,.85); border-radius: 2px; overflow: hidden; }
+.mini-bar > div { height: 100%; background: var(--accent); }
+.mini-bar.warn > div { background: var(--amber); }
+.mini-bar.crit > div { background: var(--red); }
+.basis-mini { display: inline-block; font-size: 10px; padding: 0 4px; border-radius: 3px; margin-left: 4px; vertical-align: 1px; font-weight: 500; }
+.basis-mini.bm-ok { background: rgba(34,197,94,.16); color: var(--green); }
+.basis-mini.bm-wait { background: rgba(100,116,139,.2); color: #94a3b8; }
+.basis-mini.bm-miss { background: rgba(245,158,11,.2); color: var(--amber); }
+.pos-sum { font-family: var(--mono); font-size: 11.5px; color: #dbe7ff; }
+.dot-inline { display: inline-block; width: 6px; height: 6px; border-radius: 50%; margin-right: 4px; vertical-align: 1px; }
+
+/* 下钻详情区 */
+.detail-body { padding: 12px 14px 14px; }
+.detail-card-slot .ops-card { box-shadow: none; background: rgba(11, 18, 32, .42); }
+.detail-sub-title { font-size: 13px; font-weight: 600; color: #cbd5e1; margin: 12px 0 6px; }
+
+/* 热参工作台多品种 CSS 紧凑适配（不改 HTML/JS 绑定） */
+#hp-strategy-filter { flex-wrap: nowrap !important; overflow-x: auto; max-width: 100%; min-width: 0; flex: 1 1 auto; padding-bottom: 4px; }
+#hp-strategy-filter .fbtn { white-space: nowrap; flex-shrink: 0; }
+.hp-ov-strip { grid-template-columns: repeat(auto-fill, minmax(165px, 1fr)) !important; }
+.hp-ov-card { padding: 7px 9px; }
+
+/* 25 策略下防顶栏与告警区把矩阵挤出屏幕 */
+#link-badges { flex-wrap: nowrap; }
+.alerts { max-height: 168px; overflow-y: auto; padding-right: 4px; }
+.alerts:empty { max-height: 0; }

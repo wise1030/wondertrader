@@ -8162,3 +8162,23 @@ event_notifier rc=0 asan_hard_errors=0 lsan_report_markers=0 ubsan_runtime_error
 ## 计划（2026-12-26，用户明确授权）：仅补全 Includes/IUftStraCtx.h 的 stra_get_undone 双视角口径注释
 
 用户授权「Includes/IUftStraCtx.h 里 stra_get_undone 可以按建议补全注释」。仅替换 `stra_get_undone` 上方 `/* ... */` 注释块（声明该实盘账户级非负绝对值加总口径与 `UftMocker` 单策略买正卖负口径、调用约束勿跨环境依赖正负号），函数声明行与注释外所有字节逐字节不变（脚本断言注释外前缀/后缀逐字节相等），零 ABI 变化、不重新部署二进制；随附本 AGENTS.md 纯追加说明，提交 `docs(api)` 推送。
+
+
+---
+
+## 计划（2026-12-26 00:45，用户选定）：监控页升级为能承载 20–30 品种的「矩阵 + 下钻」版（热参写逻辑零改动）
+
+### 结构设计（替代 25 张作战卡平铺）
+1. **顶部驾驶舱汇总条 `#fleet-summary`**（6 格可点击汇总卡）：全部/在线、运行正常、需关注、停机失败、closeout 概况、参考日盈亏合计（标注各策略口径混合仅参考）；点击某汇总卡切换 `stratFilter` 筛选矩阵（再次点击同一卡回全部）。
+2. **一行一策略健康矩阵 `#matrix-panel`**（固定 9 列、`.matrix-wrap` 限高滚动窗，25 行也在面板内滚动不推走下方详情）：
+   - 列：`品种/策略(sid小字) | 运行状态(中文业务态) | 行情年龄/流 | closeout/风控 | 日亏PnL(口径迷你徽标) | 组合Δ/软限(细进度条) | 非零持仓摘要(前2合约) | 热参版本落盘与覆盖项数 | 下钻按钮`。
+   - 行序稳定性：`severityRank`（桥异常/终态失败=0、风控停机=1、非NORMAL相位=2、closeout执行中=3、有行情仍缺锚=4、热参未落盘=5、其余=10 含休市待首拍）+ 品种 label 字典序稳定排序（不按连续 PnL/年龄排，避免行每秒乱跳）；异常自然置顶。
+   - 筛选控件全部放**静态 HTML**（`#strategy-filter` 5 个固定状态胶囊、`#matrix-search` 搜索 input、`#matrix-jump-select` 品种下拉仅在品种列表变化时更新 option），杜绝 innerHTML 重绘输入框导致丢焦点。复用 `#strategy-filter` 既有 click 委托（改回调为 `renderAll()`）。
+3. **下钻详情区 `#detail-panel`（矩阵正下方全宽）**：提取原作战卡为 `strategyCardHtml(s, diagKey)`、原 11 列合约行为 `contractsRowsHtml(s)`，只对 `resolveSelectedStrategy`（选中 sid 在过滤结果中则保留，否则取过滤后第一个）选中的 **1 个品种**渲染到 `#detail-card` 与 `#contracts-body`；附上一/下一品种循环切换按钮（`#detail-prev`/`#detail-next`）；矩阵行/下钻按钮点击只切换下钻详情（不缩矩阵），行左侧蓝条高亮。
+4. **`<details>` 开合状态记忆**：`document.addEventListener("toggle", ..., true)` 捕获记录 `diagOpenMap[key] = el.open`，重绘时恢复 `open` 属性，解决每秒全量 innerHTML 把展开诊断详情合上的问题；矩阵/合约滚动容器为静态父节点，滚动位置天然保留。
+5. **保留不动**：`renderAll`/`applyState`/`renderAlerts`/`renderHeader`/`renderEvents`/`renderWatchdogAlerts`/`renderHp*` 及热参写 API；`<main id="view-hotparam">` HTML 逐字节不变；各端原有看门狗列数（线上 2 列、仓库 3 列含 `wd-show-option`）与 `<option>` 列表原样抽取保留。热参页多品种仅用 CSS 压缩概览小卡（`minmax(165px,1fr)`）与 `#hp-strategy-filter` 单行横向滚动（`min-width:0` 防撑破）。
+
+### 验证与上线
+- 静态 ID 与 11 列头一致检查；严格 Node `vm`（mock 支持事件监听存储与冒泡模拟）跑真实快照 + **25 策略压力模拟（含停机/暂停/有仓/平仓中）** 验证：矩阵恰好 25 行而详情卡仅 1 张、异常排序置顶、状态胶囊筛选、搜索过滤、点行切换详情、prev/next、`<details>` 重绘后仍 `open`、热参页签切换与 `param_state` 表渲染正常。
+- 本地 Chromium 对真实 2 策略快照与合成 25 策略快照截图人工读图，并做真实点击行/筛选/搜索交互测试。
+- 线上仍以当前线上三件套为基线（先核 sha 与线上磁盘一致），备份原版三件套到 `backups/ui_v3_<TS>/` 后原子替换，HTTP 8080 带 cookie 校验三 URL sha 全同、进程 PID 不变零重启；仓库同步保留 `refVersion` 与看门狗 3 列特性后提交推送。

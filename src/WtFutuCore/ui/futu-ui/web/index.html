@@ -31,34 +31,74 @@
 
   <!-- ==================== 实时监控视图（保持原只读监控面板） ==================== -->
   <main id="view-monitor" class="container">
-      <div id="strategy-cards" class="ops-grid"></div>
+            <div id="fleet-summary" class="fleet-grid"></div>
 
-      <section class="panel">
+      <section class="panel" id="matrix-panel">
         <div class="panel-head">
-          <div><h2>合约盘口 · 持仓锚账 · 生效报价参数</h2><span class="hint">健康状态前置第 2 列；最新价/买卖一合并展示；报价参数下方徽标为参数来源</span></div>
-          <div class="filters" id="strategy-filter"></div>
+          <div><h2>策略总览矩阵 <span id="matrix-count" class="hint"></span></h2><span class="hint">异常自动置顶 · 点击任意行在下方下钻查看该品种完整详情</span></div>
         </div>
-        <div class="table-wrap contracts-wrap">
-          <table id="contracts-table" class="data-table contracts-table">
+        <div class="matrix-toolbar">
+          <div class="filters" id="strategy-filter"></div>
+          <div class="matrix-tools-right">
+            <input type="text" id="matrix-search" class="matrix-search" placeholder="搜索品种 / sid / 合约 (如 MA)" autocomplete="off">
+            <select id="matrix-jump-select" class="matrix-jump-select"><option value="">按品种定位…</option></select>
+          </div>
+        </div>
+        <div class="table-wrap matrix-wrap">
+          <table id="matrix-table" class="data-table matrix-table">
             <thead>
               <tr>
-                <th>策略</th>
-                <th>健康状态</th>
-                <th>合约</th>
-                <th>最新价 / 买卖盘口</th>
-                <th class="num">昨收 preclose</th>
+                <th>品种 / 策略</th>
+                <th>运行状态</th>
                 <th>行情年龄</th>
-                <th class="num">持仓 / 影子</th>
-                <th class="num">pos_bod / 上限</th>
-                <th class="num">日盈亏</th>
-                <th class="num">baseSpread</th>
-                <th class="num">baseQty</th>
+                <th>closeout / 风控</th>
+                <th class="num">日亏 PnL</th>
+                <th class="num">组合Δ / 软限</th>
+                <th>非零持仓摘要</th>
+                <th>热参 / 覆盖</th>
+                <th>下钻</th>
               </tr>
             </thead>
-            <tbody id="contracts-body">
-              <tr><td colspan="11" class="empty">等待上游快照...</td></tr>
+            <tbody id="matrix-body">
+              <tr><td colspan="9" class="empty">等待上游快照...</td></tr>
             </tbody>
           </table>
+        </div>
+      </section>
+
+            <section class="panel" id="detail-panel">
+        <div class="panel-head">
+          <div><h2 id="detail-title">下钻详情</h2><span class="hint">点击上方矩阵任意行切换品种；仅渲染当前选中品种的详情与合约，多品种下保持轻量流畅</span></div>
+          <div class="filters">
+            <button id="detail-prev" type="button" class="fbtn btn-xs">◀ 上一品种</button>
+            <button id="detail-next" type="button" class="fbtn btn-xs">下一品种 ▶</button>
+          </div>
+        </div>
+        <div class="detail-body">
+          <div id="detail-card" class="detail-card-slot"></div>
+          <div class="detail-sub-title">选中品种合约盘口 · 持仓锚账 · 生效报价参数（11 列，健康状态前置）</div>
+          <div class="table-wrap contracts-wrap">
+            <table id="contracts-table" class="data-table contracts-table">
+              <thead>
+                <tr>
+                  <th>策略</th>
+                  <th>健康状态</th>
+                  <th>合约</th>
+                  <th>最新价 / 买卖盘口</th>
+                  <th class="num">昨收 preclose</th>
+                  <th>行情年龄</th>
+                  <th class="num">持仓 / 影子</th>
+                  <th class="num">pos_bod / 上限</th>
+                  <th class="num">日盈亏</th>
+                  <th class="num">baseSpread</th>
+                  <th class="num">baseQty</th>
+                </tr>
+              </thead>
+              <tbody id="contracts-body">
+                <tr><td colspan="11" class="empty">等待上游快照...</td></tr>
+              </tbody>
+            </table>
+          </div>
         </div>
       </section>
 
