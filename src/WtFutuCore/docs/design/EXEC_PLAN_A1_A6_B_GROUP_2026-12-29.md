@@ -132,3 +132,73 @@
    - **步骤 5：UI 同步与重启（A-5）**：备份线上 UI `main.py` 与 `web/` 三件套 → 上传仓库同源 4 文件核 sha → 用官方 `start_ui.sh` 重启**期货 UI 中间件**（精确 PID 锁定 `uvicorn main:app` 且 cwd 为 `dist/monitor/futu-ui/middleware`，绝不动期权 UI PID `937579` 与 CTA）→ 验证 `:8080` HTTP 200、三静态 URL sha 与新文件一致、`/api/state` 返回两策略在线且数据字段正常；失败立即用备份回滚 UI 并恢复旧 UI。
    - **步骤 6：A-6 远端收尾（窗口内）**：只清理经核对无用的过期 staging 子目录（如 `f1f5_b2ead813`，保留回滚备份目录不动）；SSH 密码由用户本人线下 `passwd` 修改；`:8080` 保持现状。
    - **回滚方案**：若步骤 4 Runner 健康验收不通过且无法当场定位安全恢复，按预先列出的完整回滚程序把 5 件套恢复为 `$R/bak_vXX_<TS>/` 内旧 5 件套、恢复 `config.yaml`/`coordinator_ec.yaml` 备份并执行一次官方 `wt_restart.sh`（回滚执行前需明确安全条件与通知用户，不盲目自动循环重启）。
+
+---
+
+## 七、执行结果与验收实录（2026-12-29 23:40 CST 全部完成；本地 commit 均未 push）
+
+### 1. 本地 Git commit 序列（`origin/master` 始终保持 `8fdb528c`，全程零 push）
+| Commit（前 10 位） | 内容 |
+|---|---|
+| `cb60e3bf55` | `feat(uft)`：原生 quote 双腿独立 localid 配对与归属登记（3 文件） |
+| `f92f0ad4a3` | `refactor(quoting)`：A/B1/B2 单对报价、统一 retreat、scout 与业务子目录重构（285 代码文件路径） |
+| `1001548ce3` | `chore(config,docs)`：配置脚本与 AGENTS/README/CONFIG/归档文档适配 |
+| `0b3b335727` | `tune(config)`：A-3 模板写入 `baseSpread=15.0, protectTicks=1.0, obligationMaxSpreadTicks=20` + `CONFIG.md` 同步 |
+| `05c0e95a56` | `fix(risk)`：B-1/B-3/B-4/B-7 修复与单测、B-8 核查结论、文档更新（官方 release 构建对应 commit，`git_dirty=false`） |
+
+### 2. B 组测试与反向红测验收（ext4 全新目录 `/root/v23b_src` + `/root/v23b_build`，`-j 8`）
+- **全量 Release 构建**：`WtFutuCore`、`TestUnits`、`TestUnitsCore`、`TestUnitsUft`、`WtBtRunner`、`WtUftRunner`、`WtDataStorage`、`WtDataStorageAD` 全部来自同一构建树；测试源码树与提交文件逐字节比对一致。
+- **测试套件结果**：
+  - `TestUnits` **535/535 全过**（基线 521 + 新增 14：`B1ArbQueueGate.*` 7 项、`B3SpreadRunaway.*` 2 项、`B4LockedBookAndStalePrice.*` 3 项、`B7ZombieTargetedCancel.*` 2 项；并更新了 4 个旧守卫测试断言对齐新语义）。
+  - `TestUnitsCore` **52/52**，`TestUnitsUft` **37/37**（未撞已知偶发 flake，无需豁免重跑）。
+  - UI `test_hotparam_api.py` **16/16**，ops `test_ops_scripts.py` **49/49**。
+  - `scripts/check_config_schema.py` `rc=0` 且 `Keys in source` 保持 `config: 100 / coordinator: 44`；`check_fields_sync.py` `rc=0` 输出 `PROTOCOL FIELD SYNC OK`；`nm -D` 导出 `createStrategyFact`/`deleteStrategyFact`；`src/Includes` 与框架公共虚表头零改动。
+- **旧逻辑反向验证（红测）**：在同一构建树上仅把 4 处核心门禁切回旧行为（B-1 取消门禁直接透传/外层跳过不清队、B-3 恢复 `>= max*0.9` 判旧 `spread_mult`、B-4 关闭单边与 timer stale 撤 MM、B-7 改回 `stra_cancel_all`），增量重编后跑 16 个目标用例：
+  - **15 个失败**（B-1 6/6 非保护类、B-3 2/2、B-4 3/3、B-7 新增 2/2 + 更新 2/2 守卫测试全红），新代码下全过。
+  - 唯一在旧逻辑下也通过的是 `B1ArbQueueGate.PureCloseEscapeNeverBlockedByRiskPhaseOrAge`——它本就是守护「纯平仓逃生不被风控相位/年龄门卡死」红线的保护测试，两边通过符合设计。
+  - 恢复修复源码后增量重编，`libWtFutuCore.so` sha256 与红测前**逐字节一致**（`539b4015801523e6...`），再次跑全套 `TestUnits` 535/535 通过。
+
+### 3. 多区间确定性回测结果与 v2.1 对比（有意行为修复，不硬求 sha 相同，要求确定/健康/勾稽无误）
+全部 5 组 ×2 运行（`WT_BT_SEED=42`、同一构建产物、base 口径与 `/root/run_v21_bt.py` 完全一致）：**两次运行 4 CSV sha256 100% 一致**、`unknown=0`、`baseSpread` 生效校验通过、`run_single` 原生 `identity_err=0.0` 与 `cp_match_err=0.0`、`no_old_pos_err=0`、退出码 0。
+| 组别 | v2.1 净收益 | v23b（B 组后）净收益 | 差值 | v23b 日度净收益 | v23b 期末残余总持仓 |
+|---|---|---|---|---|---|
+| `B1_bs15_pt1_w20_d1` | +124,164.60 | **+126,477.60** | +2,313.00 | `[126477.6]` | 0 |
+| `B1_bs15_pt1_w20_w5`（第 1 周 5 日） | +208,279.40 | **+201,414.00** | -6,865.40 | `[126477.6, 10435.4, -15588.0, 32960.2, 47128.8]` | 4 |
+| `B1_bs15_pt1_w20_xw3`（周外 3 天） | -30,529.60 | **-81,937.40** | -51,407.80 | `[-39059.0, -37969.6, -4908.8]` | 0 |
+| `A_bs15_pt1_w20_w5` | +100,615.00 | **+93,055.40** | -7,559.60 | `[54104.0, -106423.8, 17599.4, 42217.8, 85558.0]` | 0 |
+| `B2_bs15_pt1_w20_w5` | +89,745.20 | **+77,016.00** | -12,729.20 | `[74681.6, -21662.6, -23939.8, 17954.0, 29982.8]` | 2 |
+
+- **差异归因（日志实证）**：这些回测里 `useSpreadArbitrage=false`（arb 发单数 0、B-1 门禁丢弃 0）、zombie 升级/重探 0 次、单边/非有限盘口早退撤单 0 次——B-1/B-4/B-7 在这些回测路径上**零触发**；轨迹变化 **100% 来自 B-3**（旧逻辑把 `[2.7,3.0]` 保护性加宽误判 runaway 频繁撤光停报，`w5` 区间 `pause/SpreadOptimizer` 相关日志从 v2.1 的 95 条降到 1 条、`xw3` 从 31 条降到 1 条）。
+- **风险如实披露**：B-3 不再自停后，宽加宽区间的保护性挂单价差暴露时间变长，周外 3 天亏损从 -3.05 万扩大到 -8.19 万（与 E-3 一贯提示的周外风险同源）。线上 EC 采用用户拍板的 `15/1/20 + retreat 3/5s` 参数，必须按报价占空比、库存驻留与残余锁仓做上线后灰度盯盘。
+
+### 4. 线上一次性切换实录（2026-12-29 23:18–23:25 CST，安全非交易窗口）
+- **窗口判定**：切换前夜盘 22:58 closeout 已进入 `CLOSEOUT_COMPLETED`，23:00 收盘后 `Throughput: ticks=0/s, quotes=0/s, orders=0/s`，现场平静，距次日 `08:25`/`08:40` cron 超 9 小时。
+- **A-2 5 件套整包上线**：官方 `scripts/deployment/build_futu_release.sh --workdir /root/v23_rel_work --out /root/v23_rel_out --jobs 8` 从 `05c0e95a` 干净树构建（`git_dirty=false`、`patchelf=true`）。远端备份到 **`WtRunnerFutu/bak_v23_20261229_231904`**（旧 5 件套 + 旧 `config.yaml`/`coordinator_ec.yaml` + `backup_sha256.json`），同目录原子 `os.replace` 替换并核 sha、`ldd` 无 `not found`。官方 `dist/monitor/wt_restart.sh` **只执行一次（rc=0）**：停止旧 PID `878874`，启动新 PID `955814`（5 秒后 `login succeed`）。
+- **上线 5 件套 sha256 前 16 位**（磁盘与 `/proc/<pid>/maps` inode、`exe` inode 均核对一致，无 `(deleted)` 旧映射）：
+  - `WtUftRunner`：`1059caa086d9b85d`
+  - `libWtUftCore.so`：`6aab233da7219bc5`
+  - `uft/libWtFutuCore.so`：`de86779fbb62e0bb`
+  - `traders/libTraderEsunny.so`：`3ae66ca036aa295a`（网关源码未变，与旧包逐字节相同）
+  - `parsers/libParserEsunny.so`：`981783e0258cd612`（同上）
+- **A-3 / A-4 配置生效实证**（`Logs/Runner_2026-12-29.log` 23:19:06 段）：
+  - EC：`FutuHotParam[futu_mm_ec_live] Effective INE.ec2701: baseSpread=15 baseQty=10` 与 `INE.ec2612` 同 `15`；`SpreadOptimizer: 2 optimizers, baseSpread=15, maxDelta=20 (soft)`；`coordinator_ec.yaml` `retreatTicks=3/5000` 已补丁生效。
+  - MA：`baseSpread=3`、`maxDelta=20 (soft)`（原 `3.0` 报价与 retreat 保持不动）。
+  - 两策略 `Config validation passed (0 errors, 0 warnings)`、**不再出现** `portfolio_max_delta(30)`/`[HOTPARAM-CHECK]` 告警；热参快照 `version`（EC 8、MA 14）不变、`fixed={}`、`per_contract={}`、`overlaid_fixed=0`。
+  - `[CONFIG-AUDIT]` 5 个来源全部 `unknown=0`（硬门全过）；`coordinator` 两份与 `spread_arbitrage_ec` 均 `read_missing=0`。`config.yaml` 两份为 `read_missing=6`，经日志逐条核实就是那 6 个 v2.1 新增默认安全键（`quoteCancelRetryMs`、`quoteMinIntervalMs`、`scoutCancelBudgetRatio`、`scoutEnabled=false`、`scoutMoveCancelTicks`、`scoutOffsetTicks`），纯信息性缺省值提示（§5.4 已记录）。
+  - 启动瞬间因进程内存夜盘 COMPLETED 状态未跨进程持久化而补触发一次 `Night closeout`，因持仓全为 0 立即 `CLOSEOUT_COMPLETED`，**全程 0 笔平仓发单**；当前两策略持仓 `pos_bod=0` / `Total delta=0`、`QUOTING_RESUMED`、`Trading channel ready`，CTA `WtRunner` 与期权进程未受影响（crontab 15 行与两条 `40` 分值守行原样）。
+- **A-5 FutuConsole UI 同步**：
+  - 首轮 23:21:37 脚本按仓库 `start_ui.sh` 内部 `sleep 2` 返回码 `1` 触发了自动回滚——事后查明根因是 `start()` 固定 2 秒判定早于实际冷启动完成时间、且超时未杀子进程，导致立即回滚覆盖文件与尚在启动的 uvicorn 子进程交错产生误导性 ImportError。旧 UI 回滚后 HTTP 200 正常，Runner 未动。
+  - 随后改用无重叠安全脚本 `remote_switch_ui_v2.py`（先精确 PID 停干净并确认 `:8080` 释放 → 原子装 6 文件 → 忽略 `start_ui.sh` 内部 2s rc 自行轮询 40s）：**一次通过，未回滚**。新 UI PID `959855` 单实例、pidfile 一致；HTTP `/`、`/app.js`、`/styles.css` 返回体 sha 与仓库文件一致，`/app.js` 含 `bodyObj.ref_version` CAS；`/api/health` `EC`/`MA` 均 `connected` + `has_snapshot=true`；`:8080` 仍为 `0.0.0.0:8080`，`futu_ui.env` 未改；期权 UI 与 CTA PID 不变。当前有效回滚备份目录：`dist/monitor/futu-ui/backups/pre_a5_v2_20261229_232504`。
+- **A-6 远端 staging 清理**：删除 `/home/ubuntu/deploy_staging/f1f5_b2ead813`（6.1M）与 `bt_clock_280cac95`（6.2M）；`WtRunnerFutu/bak_*` 回滚备份目录清理前后均为 4 个（一个未删，含本次 `bak_v23_20261229_231904`）。`deploy_staging/` 下现仅保留本次新包 `v23_05c0e95a_20261229_231848`（含 `health_report_verified.json`、`rollback_runner_manual.sh` 备查）。
+
+### 5. 回滚路径（人工专用，绝不自动执行）
+- **Runner + 配置整包回滚**（仅在 `23:12–08:20` 非交易窗口由人工明确执行）：
+  `ssh ubuntu@129.211.5.54` 后运行：
+  `bash /home/ubuntu/deploy_staging/v23_05c0e95a_20261229_231848/rollback_runner_manual.sh /home/ubuntu/projects/wondertrader/dist/WtRunnerFutu/bak_v23_20261229_231904 --confirm-manual-rollback`
+  该脚本会先硬校验时间窗口与备份完整性、恢复 5 件套 + 2 yaml 后再执行一次官方 `wt_restart.sh`。回滚必须整包连同配置一起退，严禁单退 `libWtFutuCore.so`。
+- **UI 回滚**：备份文件在 `dist/monitor/futu-ui/backups/pre_a5_v2_20261229_232504`（仓库新版前）或 `pre_a5_20261229_232137`（最初旧线上 6 文件原样）。恢复 `main.py`/`futu_ui_client.py`/`web/` 三件套后用当前仓库版 `start_ui.sh`（或干净停止 `uvicorn main:app` 后 `start_ui.sh start` 并轮询 30s HTTP）拉起，勿盲信 `start_ui.sh` 2 秒返回码。
+
+### 6. 留给用户本人的线下事项（不阻塞本次上线闭环）
+1. **SSH 密码轮换**：本机 `~/.ssh/id_rsa` 密钥免密已实测正常，请本人尽快在服务器终端执行 `passwd` 修改 `ubuntu` 密码（改完密钥登录不受影响）。本方案全程未接触/打印明文密码或任何 token。
+2. **仿真账户保证金补足**：仿真 `20018`（资金不足拒单）按拍板由本人线下补足仿真保证金；参数侧 `baseQty=10`、`portfolio.maxDelta=20`、`maxConsecutiveSameSide=5` 已按拍板设置到位。
+3. **公网安全收敛（可选，另议）**：`:8080` 按拍板保持 `0.0.0.0` 现状；若后续要收敛，建议优先安全组限源 IP 或 SSH 隧道，再考虑 HTTPS 反代与告警 webhook（需用户提供 webhook URL）。

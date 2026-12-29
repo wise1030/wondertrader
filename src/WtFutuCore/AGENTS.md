@@ -10,19 +10,6 @@
 
 ---
 
-## 当前执行计划（2026-12-29 用户已拍板执行：A-1~A-6 本地先行 → B 组修复 → 非交易窗口一次性上线）
-
-> 详细分文件方案、根因证据、测试矩阵与上线/回滚步骤见 **`docs/design/EXEC_PLAN_A1_A6_B_GROUP_2026-12-29.md`**（本块在完成全部阶段后收敛状态更新至 §3 对应条目）。
-> 用户已确认的 5 项决策：
-> 1. 所有线上写动作（A-2 5 件套上线重启、A-4 线上 config 修改、A-5 UI 同步重启中间件、A-6 远端旧 staging 清理）**全部放到 B 组修复验证完成后，在同一安全非交易窗口一次性执行**；此前对线上只做只读核查与 scp 拉取副本。
-> 2. 上线前必修 **B-1 + B-3 + B-4 + B-7**；B-8 只读核查只挑零风险小项；B-5/B-6 另立专项不阻塞上线；B-2 不改公式。
-> 3. 仓内模板写 `baseSpread=15.0, protectTicks=1.0, obligationMaxSpreadTicks=20`；线上 B 组后窗口中 **EC 用优选全套（含 `retreatTicks=3/5000`）、MA 保持现有报价与 retreat 参数不变**（均显式 `quoteMode: "B1"`）；EC 因先修 B-1 P0 保持原套利开启，MA 保持原关闭。
-> 4. 线上 EC/MA `portfolio.maxDelta` 改 `20`（`< maxPosition=24`），`baseQty` 保持 `10`，`maxConsecutiveSameSide=5` 不动；仿真保证金由用户线下补足。
-> 5. SSH 密码由用户本人线下 `passwd` 修改（密钥免密已实测可用）；`:8080` 保持现状；A-6 远端清理绝不碰 `WtRunnerFutu/bak_*` 回滚备份。
-> 进度跟踪（2026-12-29 更新）：A-1（3 个本地 commit `cb60e3bf`/`f92f0ad4`/`1001548c`，未 push）✅ → A-3 模板 `15/1/20` 与 `CONFIG.md` 已改并验证、本地 commit `0b3b3357`（未 push）✅ → A-4 补丁脚本本地 dry-run/apply/幂等演练通过、A-5 配套 6 文件集（含 `futu_ui_client.py` 与仓库版 `start_ui.sh`）pytest 16/16 与字段同步通过、A-6 清理脚本就绪（脚本在 `/root/go_live_prep/`，未碰线上）✅ → **B-1/B-3/B-4/B-7 代码已实施、B-8 只读核查完成（8 项均非零风险小项，不改代码），正在 ext4 全量构建/测试/旧逻辑反向验证/多区间回测** → B 组全绿后本地 commit（不 push）并在安全非交易窗口一次性执行线上切换。
-
----
-
 ## 1. 工作纪律与硬红线（用户多次拍板，未经明确授权不得突破）
 
 ### 1.1 先规划后执行与修改范围
@@ -130,25 +117,25 @@ C++ 源码共 **134 个文件**（82 个头文件含 `LockFreeQueue.hpp` + 52 �
 
 | 编号 | 遗留事项与当前证据 | 状态与卡点 / 建议下一步 |
 |---|---|---|
-| **A-1** | **大量本地改动未 commit（含框架 `WtUftCore` 未提交改动）**：当前 `HEAD=8fdb528c`（12-26 23:36，已包含 V3 QuoteGate 提交）。工作树未 commit：`src/WtUftCore/TraderAdapter.cpp`、`TraderAdapter.h`（**`TraderAdapter` 类布局已变**）、`UftStraContext.cpp` 的 **UFT 双 localid 报价配对**支持（合计 224 行插入/51 行删除）；以及 12-27 三报价内核+Scout、强平逃生链第三批、v2.0、v2.1、v2.2 全部改动与 `scripts/check_config_schema.py` 路径适配 | **未 commit / 未 push**。风险：任何 `git checkout`/`git archive HEAD` 都会丢失双 localid 配对和三模式内核。建议用户拍板按主题分 2–4 个 commit 提交（先提交 UFT 配对+策略框架适配，再提交报价 v2.0/v2.1 与 v2.2 目录迁移），是否 push 由用户定 |
-| **A-2** | **线上 Runner 仍跑 12-25 旧版 5 件套，且不能单独换 `libWtFutuCore.so` 上线**：线上最后一次受控整包切换是 **2026-12-25 23:06**（提交 `280cac95` 构建的 5 件套，`WtUftRunner`+`libWtUftCore.so`+`uft/libWtFutuCore.so`+`libTraderEsunny.so`+`libParserEsunny.so`，当时验收 PID `3165531`、`unknown=0 read_missing=0`）。线上不含 V3 QuoteGate（`8fdb528c` 已 commit 未部署）及 A-1 全部未 commit 改动 | **未上线**。本地改了 `TraderAdapter` 布局且模式 A 依赖新 `libWtUftCore` 双 localid 配对 → 上线必须用 `scripts/deployment/build_futu_release.sh` 从已确认源码在 ext4 全量构建 **5 件套整包**，备份旧件后原子同批替换，在非交易时段用官方 `wt_restart.sh` 只执行一次重启。**严禁只换 `libWtFutuCore.so`** |
-| **A-3** | **上线前报价参数与套利开关未拍板（当前权威模板直接上线风险高）**：① 仓内 `config/config.yaml` 仍是 `baseSpread: 2.0, protectTicks: 1.0, obligationMaxSpreadTicks: 10, baseQty: 10`，回测窄宽/原参数对照组周亏（`bs15,pt1,W10` 组 **-22.91 万**、`baseSpread=2.5` 的 `orig_bs2p5_w10` 组 **-97.92 万**；模板原值 `baseSpread=2.0` 未单独跑矩阵）；回测相对优选 B1 为 `baseSpread=15, protectTicks=1, obligationMaxSpreadTicks=20, retreat 3跳/5s`（第 1 周 +20.83 万，**周外 3 天仍 -3.05 万**），优选值**未写入模板**。② 仓内 `coordinator.yaml` `useSpreadArbitrage: true`、`spread_arbitrage.yaml` `enabled: true` **默认开着价差套利**，而 B-1 的 Arb 队列 P0 门禁缺口未修 | **待用户拍板参数与开关**。上线前必须定稿：报价写哪套参数；套利是先修 B-1 P0 还是临时关 `useSpreadArbitrage`/`spread_arbitrage.enabled`；`quoteMode` 建议显式写 `B1`（线上 `useBilateralQuote` 必须 `false`，配 `true` 新 loader 拒启动）。另注意：若线上残留 `qtyDecayFactor: 0.7` 已被废止不生效，手数以 `baseQty` 为准 |
-| **A-4** | **线上 `baseQty` 与保证金/`maxPosition` 匹配及静态软限关系（报告二-4）**：12-26 审计线上 `baseQty` 为 10、`maxPosition` 为 24，仿真保证金不足触发 `ErrCode 20018` 拒单微循环；静态参数关系 `portfolio_max_delta(30) > contract maxPosition(24)` 未确认（`crossCheckIssues` 会持续告警） | **待用户拍板数值与账户处理**：补足仿真账户保证金，或评估下调 `baseQty`（如 2–4，改变建仓速度需评估）与 `maxDelta`/`maxPosition` 关系。数值未定前不改配置 |
-| **A-5** | **线上 FutuConsole UI 前后端与仓库分叉**：12-26 四轮 UI 升级虽已上线，但线上 `web/` 三件套是**在旧版 `main.py` 兼容基线上打的补丁版**，线上 `middleware/main.py` 也是旧版未重启；仓库版 `main.py` 与 `web/` 含 `ref_version` CAS（`ref_version` 在仓库 `main.py` 出现 16 次）等更完整保护。线上静态文件与仓库不同源 | **未对齐上线**。若要让线上用上仓库完整版（含 `ref_version` CAS 防并发覆盖），需同步线上 `middleware/main.py` 与 `web/` 三件套并**重启一次 UI 中间件**（Runner 可不动，但须批准窗口） |
-| **A-6** | **线下安全与运维杂项**：① git 历史曾推送明文 SSH 密码（当前 `deploy-futu.sh` 文件内已清理、强制显式 `SSHPASS` 环境变量）；② FutuConsole `:8080` 为明文 HTTP（`main.py` 无 SSL），仅回环/公网监听安全依赖外部控制，主动告警推送（企业微信/邮件 webhook）未对接（现有文件日志与 `logs/watchdog_alerts.jsonl`）；③ 远端首轮遗留 staging 目录与 `remote_cutover_f1f5.sh` SIGPIPE 打印小尾巴（备份回滚目录保留） | **需用户线下操作/低优运维**：① 用户尽快轮换线上 SSH 密码并改密钥认证（git 历史无法靠改文件消除）；② 公网访问收敛安全组 IP、走 SSH 隧道/WireGuard 或加 HTTPS 反代；③ 远端目录整理安排在非交易窗口 |
+| ~~A-1~~（已闭环，见 §4-16） | 已按用户授权完成本地分批 commit（不 push）：`cb60e3bf`（UFT 双 localid 配对）、`f92f0ad4`（报价 v2.0–v2.2 重构）、`1001548c`（配置脚本与文档归档）、`0b3b3357`（A-3 模板 15/1/20）、`05c0e95a`（B 组修复），均基于 `8fdb528c` | 已闭环并随 `05c0e95a` 整包上线；**全部仅在本地 commit，未 `git push`**；`origin/master` 仍为 `8fdb528c` |
+| ~~A-2~~（已闭环，见 §4-16） | 2026-12-29 23:19 在安全非交易窗口用官方 `build_futu_release.sh` 从干净 commit `05c0e95a`（`git_dirty=false`、`patchelf=true`）全量构建并整包原子切换 5 件套，官方 `wt_restart.sh` 只执行一次成功 | 已上线。新 PID `955814`（上线验收时），5 文件 sha16：`WtUftRunner=1059caa086d9b85d`、`libWtUftCore.so=6aab233da7219bc5`、`uft/libWtFutuCore.so=de86779fbb62e0bb`、网关两件不变；回滚备份 `WtRunnerFutu/bak_v23_20261229_231904` |
+| ~~A-3~~（已闭环，见 §4-16） | 仓内模板 `src/WtFutuCore/config/config.yaml` 已写 `baseSpread=15.0, protectTicks=1.0, obligationMaxSpreadTicks=20`（commit `0b3b3357`）。线上 **仅 EC 用优选全套**（`baseSpread=15.0, protectTicks=1.0, W_max=20, quoteMode=B1`、`coordinator_ec.yaml retreatTicks=3/retreatCooldownMs=5000`）；**线上 MA 保持原 `baseSpread=3.0/protectTicks=-1.0/W_max=10` 与 retreat `10/5000`**（显式 `quoteMode: B1`） | 已上线生效：日志 `FutuHotParam[futu_mm_ec_live] Effective ... baseSpread=15`、`[futu_mm_ma_live] ... baseSpread=3`。EC 保持原 `useSpreadArbitrage: true`（B-1 已先修门禁），MA 保持关闭。优选周外区间仍亏（见 §3 E-3 与 `docs/design/EXEC_PLAN_A1_A6_B_GROUP_2026-12-29.md` §七），上线后须按灰度盯盘 |
+| ~~A-4~~（参数侧已闭环，见 §4-16；保证金线下补足仍归用户） | 线上 EC/MA `portfolio.maxDelta` 已从 `30` 改为 `20`（`< maxPosition=24`），`baseQty=10` 与 `maxConsecutiveSameSide=5` 未动；仓内模板 `maxDelta=30` 未动 | 线上已生效：`maxDelta=20 (soft)`、`Config validation passed (0 errors, 0 warnings)`、`[HOTPARAM-CHECK]` 交叉告警消除，热参快照 `fixed={}`/`overlaid_fixed=0` 未覆盖。**仿真 `20018` 资金不足须由用户线下补足仿真保证金**（用户拍板本人线下处理） |
+| ~~A-5~~（已闭环，见 §4-16） | 线上 FutuConsole 已同步仓库同源 **6 文件**：`middleware/main.py`、`middleware/futu_ui_client.py`（仓库版 `main.py` 依赖其中的 `DISCONNECT_UNCERTAIN_HINT`，缺一不可）、`web/{app.js,index.html,styles.css}`、以及修正线上旧错配版的 `start_ui.sh`（旧线上脚本误读 `middleware.env`/`middleware.pid`/`python3 main.py`） | 已上线并重启期货 UI 中间件（新 PID `959855` 于验收时），`:8080` 保持 `0.0.0.0` 不变、`futu_ui.env` 未改。HTTP `/`、`/app.js`、`/styles.css` sha 与仓库一致，`/app.js` 含 `ref_version` CAS，`/api/health` `EC`/`MA` 均 `connected`+有快照；回滚备份 `dist/monitor/futu-ui/backups/pre_a5_v2_20261229_232504`（首轮回滚旧版备份 `pre_a5_20261229_232137`）。期权 UI 未动 |
+| **A-6**（远端目录清理已闭环；密码轮换/公网安全属用户线下项） | ① git 历史明文密码对应的线上 SSH 密码按用户拍板由**用户本人线下 `passwd` 修改**（本机 `~/.ssh/id_rsa` 免密已实测可用，改密码不影响密钥登录）；② `:8080` 按用户拍板保持 `0.0.0.0` 明文 HTTP+token 现状，HTTPS/安全组 IP/webhook 另议；③ **远端旧 staging 已清理**：已删 `/home/ubuntu/deploy_staging/` 下 `f1f5_b2ead813` 与 `bt_clock_280cac95`，`WtRunnerFutu/bak_*` 回滚备份全部保留 | 仅剩用户线下动作：SSH `passwd` 轮换密码、可选公网安全收敛/HTTPS/webhook。勿在重启脚本中加 `esunny_cleanup` 或自动回滚 |
 
 ### B. 策略层已确认未修的代码缺陷（当前代码行级实证）
 
 | 编号 | 遗留缺陷与当前代码证据 | 影响与修复方向（须先写方案确认） |
 |---|---|---|
-| **B-1** | **【P0】异步套利队列缺少风控相位/时段/年龄硬门禁**（12-26 审计阶段 1-1 未实施；复核补全精确行号链）：① `core/UftFutuMmStrategy.cpp:1444–1447` 调 `_arb_bridge.onTick` 外层只判 `!_startup_aborted`、`_spread_arb_manager`、`use_spread_arbitrage`、`_trading_state.phase != MmPhase::CLOSEOUT` 与 `!isSectionBreakActive()` —— 只判 `MmPhase` 的 `CLOSEOUT`，**未判 `qphase`（`RISK_HALTED` 等风控相位）**；② `arb/ArbExecutionBridge.cpp:33–44` 内层只判 `use_spread_arbitrage` 与 `isCloseoutFlattening()`；③ `arb/AsyncArbitrageExecutor.cpp:131–161` `processPendingOrders` 直接 pop 执行，`:115` 起回调只查同价挂单去重与平仓过冲，未读 `order.timestamp` 查请求年龄；④ 下游 `order/OrderRouter.cpp:87–90,143–146` `submitBuy/Sell` 只查参数、`checkRateLimit`、`checkSelfTradeForSource`，不查相位/交易时段 | 风控 HALT 或非交易时段时，已在异步队列里的套利单仍可能发出。与 A-3 联动：**未修好前若上线，建议先拍板关闭套利开关**。修复方向：关闭/停牌清队 + `processPendingOrders` 与回调 `enabled`/相位/时段/年龄硬门（不能阻塞 closeout/强平对冲链） |
+| ~~B-1~~（已修复并上线，见 §4-17） | 【原 P0】异步套利队列缺少风控相位/时段/年龄硬门禁：已在 `AsyncArbitrageExecutor` 增加同域单调年龄时钟 `enqueue_ms`，在 `ArbExecutionBridge` 单点收口开仓相位(`phase=QUOTING && qphase=NORMAL`)/`enabled`/`use_spread_arbitrage`/严格交易时段/驻留年龄(默认 3000ms)门禁并每拍清队释放 `in_flight`；外层跳过窗口调 `drainQueueOnly` 防冻结重放 | 已修复并随 `05c0e95a` 上线。**纯平仓 (`is_close`)、`processOrphanLegs` 对冲、`in_flight` 超时/过冲撤单逃生链不受风控相位/年龄门卡死**（专项单测 `PureCloseEscapeNeverBlockedByRiskPhaseOrAge` 锁定）。线上 EC 套利保持开启即依赖本门禁保护 |
 | **B-2**（复核降为 P3） | **【P3 低优先·死输出/口径残留，非报价 bug】`projected_long` 截负公式未改，但下游报价消费已基本断链**：`risk/FutuRiskMonitor.cpp:1562` 仍为 `projected_long = (delta > 0 ? delta : 0) + pending_buy * hr`（`projected_short` 对称），但当前 `force_ask/bid_obligation` 与 `block_add_long/short` 在 `quoting/` 均 **0 读取**；`p_ctx.contract_delta_util` 在 `SpreadOptimizer.cpp` 中也不被代码读取（skew 用 `contract_position_util`，`test_skew_dimensionality.cpp:155` 明确「projected 有效但非消费口径」） | **当前活消费仅 2 处且不改变手数/不撤单**：① `util >= 1.0` 软告警日志与计数（`FutuRiskMonitor.cpp:1574,1588`，可能打出软 WARN，无交易副作用）；② B1 非侧坏仅组合超宽时 `long_delta_util >= short_delta_util` 选优先调整侧比较（`FutuQuoterB1.cpp:89`）。**不建议为改公式单独做业务重构**；可在后续顺手清理中评估收敛 `force_*_obligation`/`block_add_*` 等只写不读字段（须先核查现有测试），不排入优先安全修复包 |
-| **B-3** | **【P1】GLFT `maxSpreadMult` 与 runaway 停报线重叠导致自停报**：`quoting/SpreadOptimizer.cpp:255` `pause_quoting` 含 `spread_mult >= max_spread_mult * pause_spread_mult_ratio`；`pauseSpreadMultRatio` 默认 `0.9`（`coordinator.yaml:165` 亦 `0.9`），而 `spread_mult` 本身 clamp 在 `[min_spread_mult, max_spread_mult]`（`:307–308`） | 报价宽度被放大到上限的 0.9 倍（默认 2.7 倍）时就自触发 `pause_quoting` 撤光停报，在 `[2.7, 3.0]` 区间形成自震/撤单离场（12-26 审计「确认缺陷」未修）。需将 runaway 检测放到加宽前 raw 值或解耦 `pause` 阈值与上限 |
-| **B-4** | **【P1】锁板/单边盘口 `preCheck` 早退残留存量单**：`core/StrategyCoordinator.cpp:1107–1119` `tc.bid_px<=0 或 tc.ask_px<=0` 分支只节流打日志并跳过报价循环，注释自承「存量单残留」；`_price_stale` 心跳在断流 timer 路径的主动停报兜底（阶段 2-5）未完整落地 | 开盘/跳空锁板无前置触板 tick 时，旧挂单挂在板价队列上不被撤。需在该早退分支先撤存量/侧并继续锚与盯市，补 timer 断流判 stale 门 |
+| ~~B-3~~（已修复并上线，见 §4-17） | 【原 P1】GLFT `maxSpreadMult` 与 runaway 停报线重叠导致自停报：已改为对未按 `maxSpreadMult` clamp 的原始需求乘子 `demand_mult` 判 `demand_mult > maxSpreadMult * max(1.0, pauseSpreadMultRatio)`；`computeBaseSpread` 单参返回值与 `pauseSpreadMultRatio` 存储值不变 | 已修复并上线。落入 `[2.7,3.0]` 正常保护加宽区间（含恰好 3.0）不再自停，真突破上限才停。注意有意行为变化对回测收益的影响见 E-3 与执行文档 §七 |
+| ~~B-4~~（已修复并上线，见 §4-17） | 【原 P1】锁板/单边盘口 `preCheck` 早退残留存量单与 `_price_stale` timer 兜底：已在 `preCheck` 非有限盘口与 `bid<=0/ask<=0` 分支早退前调本合约 `FutuQuoter::cancelAll`（只撤 MM 主槽与 scout，不碰 Router/closeout 平仓单），并在 `_price_stale` tick 分支与 `FutuRuntimeOps::onCloseoutTimer` 心跳做幂等 MM 补撤 | 已修复并上线。`_price_stale` 仅在 `onChannelReady` 置位、首个有效 mid tick 清除，不误伤清淡合约正常盘中静默 |
 | **B-5** | **【P2 低量级残余】今/昨仓本地估算桶未建，`RiskLiquidator` 偶发平昨无仓拒单（优选组已为 0）**：第三批（12-27）已修 `CloseoutExecutor` 游标异步拒单翻转与 STP 逃生，但本地今/昨持仓估算桶（原建议 `CloseBucketPlanner`）与装配 `coverMode` 缓存未建（全代码无 `CloseBucketPlanner`）。**最新 v2.1 实测（`/root/bt_v21` 各组 `run.out` 统计 `no enough available old position`）**：优选 B1（`bs15,pt1,W20`）各区间 `no_old_pos_err` **全为 0**，22 组里非零仅 4 组特定错配/原参数区间 —— `B1_orig_bs2p5_w10_w5`=**43**、同 tag `xw3`=**27**、`A_bs15_pt10_w10_w5`=**35**、`B1_bs15_pt10_w10_xw3`=**16**（均取自当前 v2.1 回测二进制实测，非 12-27 旧基线旧数字） | 本地无法精确区分今仓/昨仓可平量，多策略共享账户与柜台今昨校验错位时仍有无昨仓拒单损耗。需先写今昨估算桶方案并拍板（不读柜台错误码，只靠本地成交开平记账与拒单 `bool` 翻转） |
 | **B-6** | **【P2】策略四账本同步回调延迟队列（D-01 策略侧方案）未实施**：框架 `UftStraContext` 在 `registerOrder` 时即回放 `_pending_orphans`，早于策略侧 Quoter / `UnifiedOrderTracker` / `OrderRouter` / `FutuPortfolio` 在 `ctx->stra_*` 返回后的账本登记；策略侧回调深度 RAII 延迟队列代码中不存在（`callback_depth`/`_in_callback`/`defer_*` 等 grep 0 匹配） | 柜台同步回调先于策略内部账本登记到达时仍可能漏归属或错账（实盘异步回报下窗口小，但同步/仿真网关下存在）。需设计策略最外层入口延迟入队+出口排空机制，配同步重入 mock 单测 |
-| **B-7** | **【P2】zombie 撤单与温和重探仍用 `stra_cancel_all` 扫本 ctx 全量登记单**：`core/StrategyCoordinator.cpp:1792,1834` 调 `ctx->stra_cancel_all(orig_code)`。注：引擎自 2026-10-18 起已只撤本 ctx `_order_codes`（**已不株连其他策略**，且按登记原串比对 localid 撤单），但同 ctx 内非 MM 来源单仍会被扫 | 波及面比旧版小但非零。若拍板收窄，改为按 tracker zombie MM `localid` 定向 `stra_cancel`；需与 closeout/arb 同 ctx 订单隔离验证 |
-| **B-8** | **【P2·待立项前复核细项】12-26 路线图其余未见专项完成记录的条目**：taker 冷却按实际成交/在途驱动、`_forceFlatPass` 在途扣减含 grace 内 pending、受控人工恢复 IRREVERSIBLE 完整入口、信号 `valid` 全链真实传播与 Vol gap 清 `vol_tier`、非 anchor 随 anchor 跳价保护撤单、`CorrelationManager` 精简同品种跨期与 `_agg_dirty`/`smoothUpdateHedgeRatio` EMA、`BilateralQuoteStats` 全天/段内累加器分离、性能 C1 项（`bilateral_stats` 独立线程异步落盘 —— 当前 `appendBilateralLine` 仍在行情线程同步写文件、`FutuRiskMonitor` 3 个 `atomic_flag` 自旋锁开销） | **本次未逐行展开复核全部子项**，不保证其中个别小点已在其它批次顺带覆盖。立项时按 §1.1 逐条对照当前代码核实，剔除已修/误报项后再写方案 |
+| ~~B-7~~（已修复并上线，见 §4-17） | 【原 P2】zombie 撤单/重探 `stra_cancel_all` 波及同 ctx 非 MM 单：已新增非虚 `UnifiedOrderTracker::getZombieLocalIds` 与 `StrategyCoordinator::cancelZombieMMOrdersTargeted`，把**全部 3 处** zombie 撤单点（首次升级、maxHold 前重探、maxHold 后 30s 温和重探）改为逐个 `stra_cancel(zombie MM localid)`，`recordCancelRequest` 含 false 计尝试口径不变 | 已修复并上线。同 ctx 内非 zombie MM 单与 Router/closeout 平仓单不再被 zombie 重探扫到（专项隔离单测锁定） |
+| **B-8**（已逐条只读核查，本轮不改代码） | 8 个子项对照代码核实结论：taker 冷却现行语义已有 `FixTakerReduce` 测试锁定；`_forceFlatPass`（`RiskCoordinator.cpp:212`）在途/grace 扣减属强平数学；IRREVERSIBLE 人工恢复入口属风控恢复语义；信号 `valid`/`vol_tier` 属信号门禁行为；非 anchor 跳价撤单属报价行为；`CorrelationManager` 精简/EMA 改对冲比数值；`BilateralQuoteStats` 改统计口径；C1 `appendBilateralLine`（`StrategyCoordinator.cpp:100,2081,2105`）与 3 个 `atomic_flag`（`FutuRiskMonitor.h:825/826/831`）异步化需引入新线程 | **无一属于零风险小项**（均改变交易/风控/信号/统计数值语义或线程模型），按用户拍板「只挑零风险小项」原则本轮全部保持不动，留待专项方案评审 |
 
 ### C. 默认关闭模块开启前必修 / 显示与配置闭环小项
 
@@ -184,7 +171,7 @@ C++ 源码共 **134 个文件**（82 个头文件含 `LockFreeQueue.hpp` + 52 �
 |---|---|---|
 | **E-1** | **模式 A（原生 quote）仿真柜台实测未做**：模式 A 回测经 `UftMocker::stra_quote`（普通买卖单模拟，返回两个不同 localid）验证了状态机与撤补节奏，不代表实盘 Esunny 交易所原生 quote 撮合优先级与 `quoteInsert`/`quoteAction` 配对回报表现 | 上线 A 前**先在仿真柜台做专项实测**（且线上必须先有未上线的 `libWtUftCore` 双 localid 配对库）；未实测前线上建议保持 `B1` |
 | **E-2** | **ThetaGrid / toxicity 灰度推进链未推进**（旧 `TODO.md` 11 月未勾项中仍成立部分）：① `ThetaGrid` 未 live 灰度、`arb_close` 出厂 `enabled: false`，19.29 arb 批 B/批 C 优化未启动；② 转真实做市账户前向券商/交易所书面确认 `ec2612` MM 费率豁免（**P3 硬卡**）；③ maker 入场变体决策（信号级回放 taker 入场净期望 ≈ -4/笔为负）；④ 离线 `scripts/analyze_toxicity_markout.py` 已存在且含 mid 序列 `bisect`，但 step-2 分布/markout/重叠率分析报告未见产出评审，无法做 step-3 阈值数据化；⑤ shadow CSV 日期列/按日轮转归档与止损参数回测评估（11 月记录后无完成凭证） | 均属业务方向与数据执行决策。推进前先由用户确认 ThetaGrid 是否仍是当前主线；若保留则先跑 ④ 离线报告评审，再做费率确认与 maker 形态决策 |
-| **E-3** | **策略表现与残余敞口边界（已知业务风险，回测已证实）**：优选 B1 第 1 周盈利（+20.83 万）但跨周区间（周外 3 天）仍亏 -3.05 万；A 优选第 1 周 +10.06 万但周外 -16.51 万；窄宽 `W_max=10` 与错配参数负边缘未根除；存在净仓为 0 但多空各 1–2 手的**对锁残余**及偶发单腿过夜残余（如 A 周外曾有 5 手净空过夜次日平） | 上线后必须按报价占空比、库存 util 驻留、滑点、锁仓残余与 `side_pause`/`zombie`/`maxPosition` 时长灰度盯盘，不能只看单周回测收益决定直接全量上线 |
+| **E-3** | **策略表现与残余敞口边界（已知业务风险，B-3 修复后回测已重测）**：B-3 解耦自停报后，优选 B1（`15/1/20`, `pt=1`, retreat `3/5s`）第 1 周仍为 **+20.14 万**（v2.1 旧逻辑为 +20.83 万），第 1 天 `+12.65 万`；但**周外 3 天（`xw3`）由 -3.05 万扩大至 `-8.19 万`**（日度 `[-3.91, -3.80, -0.49]` 万）；A 优选第 1 周 `+9.31 万`、B2 第 1 周 `+7.70 万`；B-3 自停消除使宽加宽保护期持仓暴露时长增加，属有意修复带来的真实行为变化。回测残余总持仓 B1 w5 为 4 手、B2 w5 为 2 手，`no_old_pos_err=0`、`identity_err=0` | 线上已按拍板上 EC 优选参数（周外亏损风险已知悉），**上线后必须按报价占空比、库存 util 驻留、滑点、锁仓残余与 `side_pause`/`zombie`/`maxPosition` 时长灰度盯盘**；MA 保持原参数未套 15 跳 |
 
 ---
 
@@ -210,6 +197,11 @@ C++ 源码共 **134 个文件**（82 个头文件含 `LockFreeQueue.hpp` + 52 �
 
 ---
 
+16. **A-1~A-5 本地 commit 与非交易窗口整包上线、A-6 远端 staging 清理**：已于 2026-12-29 23:19–23:25 一次性完成（commit `05c0e95a`，5 件套整包切换、官方 `wt_restart.sh` 单次重启成功、UI 6 文件同源对齐并重启验证、两个旧 staging 目录清理；全部本地 commit **未 push**）。详细验收矩阵、回滚路径与回测对比见 `docs/design/EXEC_PLAN_A1_A6_B_GROUP_2026-12-29.md` §七。
+17. **B-1、B-3、B-4、B-7 四项上线前缺陷修复**：已在 commit `05c0e95a` 实施并上线。`TestUnits` **535/535**（基线 521 + 新增 14）、`TestUnitsCore` 52/52、`TestUnitsUft` 37/37、UI pytest 16/16、ops pytest 49/49 全绿；旧逻辑反向模拟下 15/16 目标用例失败（唯一两边通过的为纯平仓逃生红线保护用例），恢复后 `.so` sha256 与红测前逐字节一致。
+
+---
+
 ## 5. 构建、测试、回测与部署规程（现行有效）
 
 ### 5.1 构建纪律
@@ -224,7 +216,7 @@ C++ 源码共 **134 个文件**（82 个头文件含 `LockFreeQueue.hpp` + 52 �
 
 ### 5.2 测试基线与运行方式
 - 运行测试用独立 cwd、`stdin` 重定向 `< /dev/null`（非 TTY 不卡 `getchar`），设置 `LD_LIBRARY_PATH=<bin>:<bin>/WtUftRunner/futu`（构建产物自带 RPATH 通常亦可直接运行）：
-  - `TestUnits`：**521/521 全过**（无 `test_allday` 排除项；无 `TraderAdapter` 强 `T` 符号 —— 构建已自动跑 `CheckTestUnitsNoWtCoreSymbols.cmake`）。
+  - `TestUnits`：**535/535 全过**（v2.2 基线 521 + B 组新增 14 项；无 `test_allday` 排除项；无 `TraderAdapter` 强 `T` 符号 —— 构建已自动跑 `CheckTestUnitsNoWtCoreSymbols.cmake`）。
   - `TestUnitsCore`：**52/52 全过**。
   - `TestUnitsUft`：**37/37 全过**。
     - **已知既有偶发并发 flake（非 v2.0–v2.2 引入）**：`ReviewTraderAdapter.ConcurrentRejectStrictOrderExactlyOnceAcrossSinks` 在非 ASan Release 全量二进制多次连跑时有约 4%–15% 概率触发 glibc `malloc` 堆断言（rc=134）或 SIGSEGV（rc=139）。已用 25 次对照实测证明 v2.0 原版二进制同样崩（2/25）且位置完全相同；过滤单跑 `ReviewTraderAdapter.*` 及 ASan 下稳定通过。按红线未改 `WtUftCore` 业务实现/测试；若用户想根治须**单独授权排查 `WtUftCore` 并发测试与回报路径堆内存问题**，不得靠偷偷跳过该用例掩盖。
@@ -286,7 +278,7 @@ C++ 源码共 **134 个文件**（82 个头文件含 `LockFreeQueue.hpp` + 52 �
 | 2026-12-25 | 一-4（回放时钟统一）与一-5（首拍 `preclose` 播种）本地实现、二-2（`wt_restart.sh`）与二-3（7 键）上线；提交 `280cac95` 推送；**12-25 23:06 线上 5 件套整包切换至 `280cac95` 并一次官方重启成功**（当前线上策略基线） |
 | 2026-12-26 | UI 日亏锚三态与 3 轮布局升级上线（零重启，线上基于旧 `main.py` 补丁，仓库另保留 `ref_version` 版）；**V3 QuoteGate**（废 `HaltGate` 与影子位图）实施完成并提交 `8fdb528c`（已 commit、未上线） |
 | 2026-12-27 | 三报价内核 A/B1/B2 + Scout 首批重构 + **UFT 双 localid 报价配对**（改 `WtUftCore` 获用户当次授权，未 commit）；retreat 第二批；第三批强平/紧急减仓逃生链修复（游标异步拒单翻转、STP 纯平仓逃生）+ 多日回测；v2.0 三模式单层统一与统一 Retreat 硬检验（未 commit） |
-| 2026-12-28 ~ 29 | **v2.1**：P0 实盘乱序防漏接（4096 近期单路由保留环 + 单一 `onTrade`）、P1 死配置清理与 B1/B2 去重、A/B2 开放 scout、`requoteAfterFill` 退役（未 commit）；**v2.2**：`WtFutuCore` 134 个源码文件迁入 11 个业务子目录（12 个存放目录）、删 `ISignalCombiner.h` 死接口、归档过期报告、README §1 重写（未 commit） |
+| 2026-12-28 ~ 29 | **v2.1**（P0 乱序近期单路由保留环 + 统一 `onTrade`、死键清理、A/B2 scout 开放、`requoteAfterFill` 退役）与 **v2.2**（134 文件业务子目录重构、删 `ISignalCombiner`）；**用户拍板批次执行并上线**（本地 commit `cb60e3bf`/`f92f0ad4`/`1001548c`/`0b3b3357`/`05c0e95a`/docs commit，**均未 push**）：模板写 `baseSpread=15/pt=1/W_max=20`；上线前先修 **B-1/B-3/B-4/B-7**（B-8 核查非零风险不改）；23:12–08:20 安全窗口内一次性完成线上 5 件套整包（commit `05c0e95a`）+ 官方单次重启、线上 EC 优选 `15/1/20`+retreat `3/5000` 与 MA 原参数 `3` 保留且 `quoteMode=B1` 显式化、EC/MA `portfolio.maxDelta=20`、FutuConsole UI 6 文件同源同步与重启、两个废弃远端 staging 目录清理（`bak_*` 回滚备份保留）。**仍留用户线下**：SSH `passwd` 改密码、仿真保证金补足；`:8080` 保持 `0.0.0.0` |
 
 ### 7.3 关键参考文档与备份索引
 - **本文件精简前完整备份（含全部历史批次计划与 134 行新旧路径对照表）**：`docs/archive/AGENTS_FULL_BACKUP_PRE_SIMPLIFY_2026-12-29.md`（sha256 `f41bd51eb25d41e8d6f6bfe0728638dbfdae57a24ff9b24347504f895914dca3`）。
