@@ -1,8 +1,8 @@
 #include "gtest/gtest/gtest.h"
-#include "../WtFutuCore/FutuConfigLoader.h"
-#include "../WtFutuCore/FutuConfig.h"
-#include "../WtFutuCore/FutuHotParamManager.h"
-#include "../WtFutuCore/FutuConfigAudit.h"
+#include "../WtFutuCore/config/FutuConfigLoader.h"
+#include "../WtFutuCore/config/FutuConfig.h"
+#include "../WtFutuCore/config/FutuHotParamManager.h"
+#include "../WtFutuCore/config/FutuConfigAudit.h"
 #include "../WTSUtils/WTSCfgLoader.h"
 #include <cstdio>
 #include <fstream>
@@ -110,7 +110,7 @@ TEST(per_contract_quotes, UnitExplicitAndAliasKeys)
     std::string mixed = "anchorCode: CZCE.MA701\nisBacktest: true\nquoting:\n"
                         "  numLevels: 2\n  baseSpreadTicks: 5.0\n  base_spread: 8.0\n"
                         "  baseQtyLots: 6.0\n  baseQty: 11.0\n"
-                        "  scoutQty: 1.0\n  obligationMinQty: 10.0\n  obligationLevel: 0\n"
+                        "  scoutQty: 1.0\n  obligationMinQty: 5.0\n  obligationLevel: 0\n"
                         "contracts:\n  - code: CZCE.MA701\n";
     wtp::WTSVariant* cfg = parseY(mixed);
     ASSERT_NE(cfg, nullptr);
@@ -209,7 +209,7 @@ TEST(per_contract_quotes, ConfigAuditPerSourceClose)
     ConfigAudit::instance().reset();
 }
 
-#include "../WtFutuCore/FutuPortfolio.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
 
 // 2026-12-22 实盘事故回归: intraday 重启 pos_bod 在 membin 加载前被快照为 0, 把持仓全额市值当今日亏损强平
 TEST(per_contract_quotes, PosBodReanchorAfterMembinRestore)

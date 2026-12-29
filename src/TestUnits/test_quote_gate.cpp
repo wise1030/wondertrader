@@ -14,13 +14,13 @@
 #include <utility>
 #include <vector>
 
-#include "../WtFutuCore/QuoteGate.h"
-#include "../WtFutuCore/TradingState.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/RiskCoordinator.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
+#include "../WtFutuCore/quoting/QuoteGate.h"
+#include "../WtFutuCore/core/TradingState.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/risk/RiskCoordinator.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
 
 using namespace futu;
 

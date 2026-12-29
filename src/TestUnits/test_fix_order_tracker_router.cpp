@@ -7,18 +7,18 @@
 
 #include "gtest/gtest.h"
 
-#include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/FutuQuoter.h"
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/SpreadOptimizer.h"
-#include "../WtFutuCore/QuotePolicyChain.h"
-#include "../WtFutuCore/MarketMakingEnhancer.h"
-#include "../WtFutuCore/PerformanceMonitor.h"
-#include "../WtFutuCore/SpinLockGuard.h"
-#include "../WtFutuCore/HotLogGate.h"
-#include "../WtFutuCore/TradingState.h"
-#include "../WtFutuCore/OrderIdUtils.h"
-#include "../WtFutuCore/FutuTime.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
+#include "../WtFutuCore/quoting/FutuQuoter.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
+#include "../WtFutuCore/quoting/QuotePolicyChain.h"
+#include "../WtFutuCore/arb/MarketMakingEnhancer.h"
+#include "../WtFutuCore/monitor/PerformanceMonitor.h"
+#include "../WtFutuCore/infra/SpinLockGuard.h"
+#include "../WtFutuCore/infra/HotLogGate.h"
+#include "../WtFutuCore/core/TradingState.h"
+#include "../WtFutuCore/order/OrderIdUtils.h"
+#include "../WtFutuCore/infra/FutuTime.h"
 #include "../Includes/IUftStraCtx.h"
 
 #include <algorithm>
@@ -115,16 +115,25 @@ public:
     }
 
     std::pair<uint32_t, uint32_t> stra_quote(const char*,
-                                             double,
+                                             double bidPrice,
                                              double bidQty,
-                                             double,
+                                             double askPrice,
                                              double askQty,
                                              const char* = "") override
     {
         ++quote_calls;
         quote_bid_qtys.push_back(bidQty);
         quote_ask_qtys.push_back(askQty);
+        quote_bid_prices.push_back(bidPrice);
+        quote_ask_prices.push_back(askPrice);
         return quote_ids;
+    }
+
+    bool stra_cancel_quote(uint32_t localid) override
+    {
+        ++cancel_quote_calls;
+        cancel_quote_ids.push_back(localid);
+        return cancel_quote_return;
     }
 
     wtp::WTSCommodityInfo* stra_get_comminfo(const char*) override { return nullptr; }
@@ -171,6 +180,11 @@ public:
     std::vector<double> sell_prices;
     std::vector<double> quote_bid_qtys;
     std::vector<double> quote_ask_qtys;
+    std::vector<double> quote_bid_prices;
+    std::vector<double> quote_ask_prices;
+    std::vector<uint32_t> cancel_quote_ids;
+    int cancel_quote_calls = 0;
+    bool cancel_quote_return = true;
     std::vector<double> exit_long_qtys;
     std::vector<double> exit_short_qtys;
     std::vector<double> exit_long_prices;
@@ -185,15 +199,12 @@ QuoterConfig makeTestQuoterConfig(const std::string& code)
 {
     QuoterConfig cfg;
     cfg.code = code;
-    cfg.num_levels = 1;
     cfg.base_spread = 2.0;
-    cfg.level_step = 1.0;
     cfg.base_qty = 3.0;
-    cfg.level_qty_multiplier = 0.7;
     cfg.tick_size = 0.2;
     cfg.max_price_deviation = 500.0;
     cfg.price_protection = false;
-    cfg.obligation_level = 0;
+    cfg.quote_mode = QuoteMode::B2;
     cfg.obligation_min_qty = 1.0;
     cfg.min_valid_qty = 1.0;
     return cfg;
@@ -206,8 +217,8 @@ FutuQuoter::QuoteRequest makeTestQuoteRequest(uint64_t now = 1700000000000ULL, d
     req.l0_bid_price = mid - 0.4;
     req.l0_ask_price = mid + 0.4;
     req.now = now;
-    req.best_bid = 0.0;
-    req.best_ask = 0.0;
+    req.best_bid = mid - 0.4; // v2.0: 正常提供盘口 (与 A/B1 一致义务/准入门要求 best_bid>0 且 best_ask>best_bid)
+    req.best_ask = mid + 0.4;
     req.allow_bid = true;
     req.allow_ask = true;
     return req;
@@ -516,64 +527,78 @@ TEST(FixQuoterW1O, InvalidLocalIdsNeverOccupySlotsOrPoisonTracker)
     }
     EXPECT_TRUE(tracker.getZombieEscalations().empty());
 
-    // 双边接口路径: stra_quote 返回 {UINT_MAX, 1001} 只登记有效 ask 侧, 买侧槽位仍空可下拍重挂
+    // 模式 A (原生报价对) 路径: 同号 {L,L} 或含无效 ID 视为契约失败 fail-closed 不入槽并退避; 双腿独立 localid 才成对登记
+    // 注: 新拍板契约义务模式要求双边正常盘口 (best_bid>0 且 best_ask>best_bid) 才挂新报价, 此处显式提供 tick=0.2 的合法盘口
+    auto makeAReq = [](uint64_t now_ms) {
+        auto r = makeTestQuoteRequest(now_ms);
+        r.best_bid = r.mid - 0.2;
+        r.best_ask = r.mid + 0.2;
+        r.upper_limit = r.mid + 50.0;
+        r.lower_limit = r.mid - 50.0;
+        return r;
+    };
     UnifiedOrderTracker bTracker;
     FutuQuoter bQuoter;
     auto bcfg = makeTestQuoterConfig("SHFE.cu2608");
-    bcfg.use_bilateral_quote = true;
+    bcfg.quote_mode = QuoteMode::A;
+    bcfg.obligation_max_spread_ticks = 10.0;
+    bcfg.obligation_min_qty = 1.0;
+    bcfg.min_valid_qty = 1.0;
     bQuoter.init(bcfg);
     bQuoter.setOrderTracker(&bTracker);
     MockUftStraCtx bctx;
-    bctx.quote_ids = {UINT32_MAX, 1001};
-    EXPECT_EQ(bQuoter.refreshQuotes(&bctx, makeTestQuoteRequest(now)), 1u);
-    EXPECT_FALSE(bQuoter.isMyOrder(UINT32_MAX));
-    EXPECT_TRUE(bQuoter.isMyOrder(1001));
-    EXPECT_EQ(bTracker.getOrderCount(), 1u);
-    EXPECT_EQ(bTracker.getMMSellOrderIds("SHFE.cu2608").size(), 1u);
 
-    bctx.quote_ids = {1000, 0}; // 下拍买侧补挂成功, 卖侧 0 忽略 (旧 pending 1001 仍按 B+ 保留)
-    bQuoter.refreshQuotes(&bctx, makeTestQuoteRequest(now + 10, 100.8));
-    EXPECT_TRUE(bQuoter.isMyOrder(1000));
-    EXPECT_FALSE(bQuoter.isMyOrder(0));
+    bctx.quote_ids = {1001, 1001}; // 非法同号对
+    EXPECT_EQ(bQuoter.refreshQuotes(&bctx, makeAReq(now)), 0u);
+    EXPECT_EQ(bctx.quote_calls, 1);
+    EXPECT_EQ(bctx.buy_calls, 0) << "模式 A 绝不能退化成普通买卖单路径";
+    EXPECT_FALSE(bQuoter.isMyOrder(1001));
+    EXPECT_GT(bctx.cancel_quote_calls, 0) << "失败同号返回须尽力撤除可能的在场报价对";
+
+    bctx.quote_ids = {1000, UINT32_MAX}; // 部分无效 ID (处于 500ms 退避窗内)
+    bctx.cancel_quote_calls = 0;
+    EXPECT_EQ(bQuoter.refreshQuotes(&bctx, makeAReq(now + 100)), 0u) << "退避窗内不重试";
+    EXPECT_EQ(bctx.quote_calls, 1);
+
+    // 退避后双腿独立有效 localid 成对登记 (不进普通 tracker MM 池, 由 Quoter 自身识别)
+    bctx.quote_ids = {1003, 1004};
+    EXPECT_EQ(bQuoter.refreshQuotes(&bctx, makeAReq(now + 10000)), 2u);
+    EXPECT_EQ(bctx.quote_calls, 2);
+    EXPECT_TRUE(bQuoter.isMyOrder(1003));
+    EXPECT_TRUE(bQuoter.isMyOrder(1004));
+    EXPECT_EQ(bTracker.getOrderCount(), 0u) << "模式 A quote 腿不进普通 MM tracker 自动撤池";
+    EXPECT_EQ(bQuoter.getValidQuoteSnapshot().has_valid_bid, true);
 }
 
 TEST(FixQuoterW1O, IntegerQuantitiesMatchBetweenOrderAndTracker)
 {
+    // v2.0: B2 主报价单层、手数与 B1 同源 (满 base_qty, 无层乘数; 多层配置参数不再派生主梯手数)
     UnifiedOrderTracker tracker;
     FutuQuoter quoter;
     QuoterConfig cfg = makeTestQuoterConfig("SHFE.ao2609");
-    cfg.num_levels = 2;
-    cfg.obligation_level = 1;
-    cfg.base_qty = 3.3;    // 义务层 round(3.3) = 3
-    cfg.scout_qty = 1.6;   // scout 层 min(...) = 1.6 -> round = 2
-    cfg.level_qty_multiplier = 0.9;
+    cfg.quote_mode = QuoteMode::B2;
+    cfg.base_qty = 4.0;
+    cfg.scout_qty = 1.0;
     quoter.init(cfg);
     quoter.setOrderTracker(&tracker);
     MockUftStraCtx ctx;
 
-    EXPECT_EQ(quoter.refreshQuotes(&ctx, makeTestQuoteRequest(1700000000000ULL)), 4u); // L0 scout 双边 + L1 义务双边
-    ASSERT_EQ(ctx.buy_qtys.size(), 2u);
-    ASSERT_EQ(ctx.sell_qtys.size(), 2u);
-    EXPECT_DOUBLE_EQ(ctx.buy_qtys[0], 2.0) << "scout 1.6 应四舍五入为整数手 2";
-    EXPECT_DOUBLE_EQ(ctx.sell_qtys[0], 2.0);
-    EXPECT_DOUBLE_EQ(ctx.buy_qtys[1], 3.0) << "义务 base_qty 3.3 应整数化为 3";
-    EXPECT_DOUBLE_EQ(ctx.sell_qtys[1], 3.0);
+    EXPECT_EQ(quoter.refreshQuotes(&ctx, makeTestQuoteRequest(1700000000000ULL)), 2u) << "B2 单层主报价 1 买 + 1 卖";
+    ASSERT_EQ(ctx.buy_qtys.size(), 1u);
+    ASSERT_EQ(ctx.sell_qtys.size(), 1u);
+    EXPECT_DOUBLE_EQ(ctx.buy_qtys[0], 4.0);
+    EXPECT_DOUBLE_EQ(ctx.sell_qtys[0], 4.0);
 
-    // 逐单核对 tracker original_qty == 传给柜台同方向同层整数手数
     for (uint32_t id : tracker.getOrderIdsForContract("SHFE.ao2609")) {
         UnifiedOrderInfo oi;
         ASSERT_TRUE(tracker.getOrderInfoCopy(id, oi));
         EXPECT_DOUBLE_EQ(oi.qty, std::round(oi.qty));
         EXPECT_DOUBLE_EQ(oi.original_qty, oi.qty);
-        if (oi.level_index == 0)
-            EXPECT_DOUBLE_EQ(oi.original_qty, 2.0);
-        else if (oi.level_index == 1)
-            EXPECT_DOUBLE_EQ(oi.original_qty, 3.0);
-        else
-            FAIL() << "unexpected level_index " << oi.level_index;
+        EXPECT_EQ(oi.level_index, 0u) << "主腿 tracker level_index 为 0";
+        EXPECT_DOUBLE_EQ(oi.original_qty, 4.0);
     }
 
-    // qty<=0 不挂语义保留: block_add_long 清零 flexible L0 bid -> 不得被 round 下限 1 抬成 1
+    // v2.0: B2 手数与 B1 一样不受 block_add 清 0 (唯一区别为单腿价格/retreat 准入, block_add 是 flexible 旧信号)
     UnifiedOrderTracker t2;
     FutuQuoter q2;
     q2.init(cfg);
@@ -581,24 +606,46 @@ TEST(FixQuoterW1O, IntegerQuantitiesMatchBetweenOrderAndTracker)
     MockUftStraCtx c2;
     auto req = makeTestQuoteRequest(1700000001000ULL);
     req.strategy.block_add_long = true;
-    q2.refreshQuotes(&c2, req);
-    // L0 bid 被 block 不挂, L1 义务 bid 不受 block_add 影响仍挂 3.0; 卖侧两层各 2.0/3.0
+    req.strategy.long_delta_util = 0.9; // util 衰减同样不作用于 B2 手数 (与 B1 一致)
+    EXPECT_EQ(q2.refreshQuotes(&c2, req), 2u) << "B2 手数与 B1 一样, 不因 block_add/util 清减手数";
     ASSERT_EQ(c2.buy_qtys.size(), 1u);
-    EXPECT_DOUBLE_EQ(c2.buy_qtys[0], 3.0);
+    EXPECT_DOUBLE_EQ(c2.buy_qtys[0], 4.0);
 
-    // 义务层 base_qty 显式配 0 -> 保留不挂分支, 绝不抬到 1
-    UnifiedOrderTracker t3;
-    FutuQuoter q3;
-    auto zcfg = makeTestQuoterConfig("SHFE.rb2611");
-    zcfg.base_qty = 0.0;
-    zcfg.obligation_level = 0;
-    q3.init(zcfg);
-    q3.setOrderTracker(&t3);
-    MockUftStraCtx c3;
-    q3.refreshQuotes(&c3, makeTestQuoteRequest());
-    EXPECT_EQ(c3.buy_calls, 0);
-    EXPECT_EQ(c3.sell_calls, 0);
-    EXPECT_EQ(t3.getOrderCount(), 0u);
+    // B1 义务层整数手与满额保证: block_add 不清义务层手数 (保守风控甲下仅 allow=false 才停挂)
+    UnifiedOrderTracker b1t;
+    FutuQuoter b1q;
+    auto b1cfg = makeTestQuoterConfig("SHFE.rb2611");
+    b1cfg.quote_mode = QuoteMode::B1;
+    b1cfg.base_qty = 5.0;
+    b1cfg.obligation_min_qty = 3.0;
+    b1cfg.min_valid_qty = 3.0;
+    b1cfg.obligation_max_spread_ticks = 10.0;
+    b1q.init(b1cfg);
+    b1q.setOrderTracker(&b1t);
+    MockUftStraCtx bc;
+    auto breq = makeTestQuoteRequest(1700000002000ULL, 100.0);
+    breq.l0_bid_price = 99.6;
+    breq.l0_ask_price = 100.4;
+    breq.best_bid = 99.8;
+    breq.best_ask = 100.2;
+    breq.strategy.block_add_long = true;
+    EXPECT_EQ(b1q.refreshQuotes(&bc, breq), 2u) << "B1 义务对双边各挂一笔";
+    ASSERT_EQ(bc.buy_qtys.size(), 1u);
+    ASSERT_EQ(bc.sell_qtys.size(), 1u);
+    EXPECT_DOUBLE_EQ(bc.buy_qtys[0], 5.0) << "B1 义务手数不受 block_add_long 清零";
+    EXPECT_DOUBLE_EQ(bc.sell_qtys[0], 5.0);
+
+    // B1 下 allow_bid=false (风控抑制甲) 则该侧不挂新单
+    UnifiedOrderTracker t4;
+    FutuQuoter q4;
+    q4.init(b1cfg);
+    q4.setOrderTracker(&t4);
+    MockUftStraCtx c4;
+    auto r4 = breq;
+    r4.allow_bid = false;
+    EXPECT_EQ(q4.refreshQuotes(&c4, r4), 0u) << "allow_bid=false 风控抑制下 B1 不挂新单 (保守风控甲)";
+    EXPECT_EQ(c4.buy_calls, 0);
+    EXPECT_EQ(t4.getOrderCount(), 0u);
 }
 
 TEST(FixQuoterW1O, CancelMethodsPassValidNowKeepPendingAndCountOnlySuccess)
@@ -652,8 +699,8 @@ TEST(FixQuoterW1O, CancelMethodsPassValidNowKeepPendingAndCountOnlySuccess)
     ASSERT_TRUE(tracker.getOrderInfoCopy(sellIds[0], oi));
     EXPECT_FALSE(oi.isPendingCancel()) << "cancelSide(true) 不得撤卖单";
 
-    // cancelSideByDirection 供 STP hook 映射: true=撤买侧, false=撤卖侧
-    quoter.cancelSideByDirection(&ctx, false);
+    // cancelSide 方向映射: true=撤买侧, false=撤卖侧
+    quoter.cancelSide(&ctx, false);
     ASSERT_TRUE(tracker.getOrderInfoCopy(sellIds[0], oi));
     EXPECT_TRUE(oi.isPendingCancel());
 
@@ -969,17 +1016,17 @@ TEST(FixRouterW1O, ActiveCountGraceUsesSameClockDomain)
     EXPECT_EQ(router2.getActiveCountBySource(Source::CLOSEOUT, ts + 3000), 0u);
 }
 
-TEST(FixRouterW1O, StpCancelMmFirstTriggersHookCooldownAndRetriesAfterMmRemoved)
+TEST(FixRouterW1O, StpUrgentExitCancelsMmFirstThenSubmitsExitSameRoundWhenHookPresent)
 {
+    // 拍板修复强平逃生链 + 红线「纯平仓通道永不被 MM 门禁卡死」:
+    //   装了 mmHook 的完整策略链路, 紧急纯平仓源遇冲突时应当轮先撤 MM 再立即发纯平仓单, 不再 block 本轮空转 200ms。
     UnifiedOrderTracker tracker;
     UnifiedTrackerConfig tcfg;
     tcfg.stp_enabled = true;
     tracker.setConfig(tcfg);
 
     const std::string code = "SHFE.rb2610";
-    // 本方挂 MM bid @100 (另加一只不冲突的 MM bid @98 用于方向验证)
     tracker.trackMMOrder(8001, 0, code, 100.0, 5.0, 100.0, 1000, true);
-    tracker.trackMMOrder(8002, 0, code, 98.0, 5.0, 100.0, 1000, true);
 
     OrderRouter router;
     router.setOrderTracker(&tracker);
@@ -994,13 +1041,12 @@ TEST(FixRouterW1O, StpCancelMmFirstTriggersHookCooldownAndRetriesAfterMmRemoved)
         EXPECT_EQ(ccode, code);
         ++hookCalls;
         hookIsBidSide = isBidSide;
+        // 模拟生产 Quoter cancelSide: 同步把冲突 MM 单标 pendingCancel
+        tracker.tryMarkPendingCancel(8001, CancelReason::MANUAL, 1200);
 
-        // 在回调内跨线程获取 router 状态: 若 _lock 未释放会卡到超时 (2s 兜底 detach 防测试挂死)
         std::promise<bool> p;
         auto fut = p.get_future();
-        std::thread t([this_router = &router, &p]() {
-            p.set_value(this_router->totalActiveOrders() == 0);
-        });
+        std::thread t([this_router = &router, &p]() { p.set_value(this_router->totalActiveOrders() == 0); });
         if (fut.wait_for(std::chrono::milliseconds(2000)) == std::future_status::ready) {
             t.join();
             hookSawRouterLockFree = true;
@@ -1010,94 +1056,57 @@ TEST(FixRouterW1O, StpCancelMmFirstTriggersHookCooldownAndRetriesAfterMmRemoved)
         }
     });
 
-    // 1) RISK_REDUCE SELL @100 vs MM bid @100 -> 拦截 + 撤 bid 侧回调 + 200ms 冷却, 不发 stra_exit_long
     auto r1 = router.submitExitLong(&ctx, code.c_str(), 100.0, 2.0, true, Source::RISK_REDUCE);
-    EXPECT_TRUE(r1.self_trade_blocked);
-    EXPECT_EQ(r1.cooldown_ms, 200u);
-    EXPECT_TRUE(r1.localids.empty());
-    EXPECT_FALSE(r1.rejected);
-    EXPECT_EQ(ctx.exit_long_calls, 0);
-    ASSERT_EQ(hookCalls, 1);
-    EXPECT_TRUE(hookIsBidSide) << "SELL 冲突本方 MM bid, 应请求撤 bid 侧 MM 单 (isBidSide=true)";
-    EXPECT_TRUE(hookSawRouterLockFree) << "STP hook 必须在释放 router _lock 后调用";
-
-    // 模拟本方 MM bid 已撤掉 (8001 成交/撤终态 untrack; 注意 8002@98 低于卖价 100 本就不冲突)
-    tracker.untrackOrder(8001);
-    auto r2 = router.submitExitLong(&ctx, code.c_str(), 100.0, 2.0, true, Source::RISK_REDUCE);
-    EXPECT_FALSE(r2.self_trade_blocked);
-    EXPECT_EQ(r2.cooldown_ms, 0u);
-    ASSERT_EQ(r2.localids.size(), 1u);
-    EXPECT_EQ(r2.localids[0], 9001u);
+    EXPECT_FALSE(r1.self_trade_blocked) << "已撤 MM 后纯平仓应当轮立即发出, 不再 self_trade_blocked 卡平仓";
     EXPECT_EQ(ctx.exit_long_calls, 1);
-    EXPECT_TRUE(router.isOrderFromSource(9001, Source::RISK_REDUCE));
+    ASSERT_EQ(r1.localids.size(), 1u);
+    EXPECT_EQ(r1.localids[0], 9001u);
+    EXPECT_GE(hookCalls, 1);
+    EXPECT_TRUE(hookIsBidSide);
+    EXPECT_TRUE(hookSawRouterLockFree) << "撤 MM hook 必须仍在 router _lock 释放后调用";
 
-    // 2) submitBuy ARBITRAGE 非紧急源遇冲突只裸 blocked: cooldown=0, 不触发 hook
-    router.onOrderDone(9001);
-    tracker.trackMMOrder(8003, 0, code, 101.0, 5.0, 101.0, 2000, false); // MM ask @101
-    auto r3 = router.submitBuy(&ctx, code.c_str(), 101.0, 1.0, Source::ARBITRAGE);
-    EXPECT_TRUE(r3.self_trade_blocked);
-    EXPECT_EQ(r3.cooldown_ms, 0u);
-    EXPECT_EQ(hookCalls, 1);
-
-    // 3) CLOSEOUT submitBuy 紧急源遇 MM ask @101 -> hook 撤 ask 侧 (isBidSide=false) + cooldown 200
-    auto r4 = router.submitBuy(&ctx, code.c_str(), 101.0, 1.0, Source::CLOSEOUT);
-    EXPECT_TRUE(r4.self_trade_blocked);
-    EXPECT_EQ(r4.cooldown_ms, 200u);
-    EXPECT_EQ(hookCalls, 2);
-    EXPECT_FALSE(hookIsBidSide) << "BUY 冲突本方 MM ask, 应请求撤 ask 侧 MM 单 (isBidSide=false)";
+    // 未装 mmHook 的裸路由: 保留保守拦截兜底
+    UnifiedOrderTracker tracker2;
+    UnifiedTrackerConfig tc2; tc2.stp_enabled = true; tracker2.setConfig(tc2);
+    tracker2.trackMMOrder(8002, 0, code, 100.0, 5.0, 100.0, 1000, true);
+    OrderRouter bareRouter;
+    bareRouter.setOrderTracker(&tracker2);
+    MockUftStraCtx ctx2;
+    ctx2.exit_long_id = 9101;
+    auto rb = bareRouter.submitExitLong(&ctx2, code.c_str(), 100.0, 2.0, true, Source::RISK_REDUCE);
+    EXPECT_TRUE(rb.self_trade_blocked) << "无撤 MM 回调兜底时裸路由仍保持拦截不自成交";
+    EXPECT_EQ(ctx2.exit_long_calls, 0);
 }
 
-TEST(FixRouterW1O, StpUrgentReduceConservativelyBlocksPendingCancelMm)
+TEST(FixRouterW1O, StpUrgentReduceNeverBlockedByPendingCancelMm)
 {
+    // 拍板修复: pendingCancel (已发撤待确认) 的本方 MM 不再拦截紧急纯平仓单; 纯平仓通道不被撤单在途状态卡死。
     UnifiedOrderTracker tracker;
     UnifiedTrackerConfig tcfg;
     tcfg.stp_enabled = true;
     tracker.setConfig(tcfg);
     const std::string code = "SHFE.cu2603";
-    tracker.trackMMOrder(8101, 0, code, 100.0, 5.0, 100.0, 1000, true); // MM bid @100
+    tracker.trackMMOrder(8101, 0, code, 100.0, 5.0, 100.0, 1000, true);
     ASSERT_TRUE(tracker.tryMarkPendingCancel(8101, CancelReason::MANUAL, 1100));
 
     OrderRouter router;
     router.setOrderTracker(&tracker);
     MockUftStraCtx ctx;
-    ctx.sell_ids = {9201};
     ctx.exit_long_id = 9202;
-    int hookCalls = 0;
-    router.setMmCancelRequestHook([&](wtp::IUftStraCtx*, const std::string&, bool isBidSide) {
-        ++hookCalls;
-        EXPECT_TRUE(isBidSide);
-    });
+    ctx.sell_ids = {9201};
 
-    // 普通 ARBITRAGE SELL: 维持原口径, pendingCancel 不算冲突 -> 正常发出
     auto normal = router.submitSell(&ctx, code.c_str(), 100.0, 1.0, Source::ARBITRAGE);
     EXPECT_FALSE(normal.self_trade_blocked);
-    ASSERT_EQ(normal.localids.size(), 1u);
-    EXPECT_EQ(hookCalls, 0);
 
-    // RISK_REDUCE 减仓 SELL: 撤单未确认前 MM bid 仍活着 -> 视为潜在冲突拦截 (含 pendingCancel)
     auto urgent = router.submitExitLong(&ctx, code.c_str(), 100.0, 1.0, true, Source::RISK_REDUCE);
-    EXPECT_TRUE(urgent.self_trade_blocked);
-    EXPECT_EQ(urgent.cooldown_ms, 200u);
-    EXPECT_GE(hookCalls, 1);
-    EXPECT_EQ(ctx.exit_long_calls, 0);
-
-    // CLOSEOUT SELL 同样保守纳入 pendingCancel
-    auto closeout = router.submitExitLong(&ctx, code.c_str(), 100.0, 1.0, true, Source::CLOSEOUT);
-    EXPECT_TRUE(closeout.self_trade_blocked);
-    EXPECT_EQ(closeout.cooldown_ms, 200u);
-
-    // 待 MM 真正终态 untrack 后放行
-    tracker.untrackOrder(8101);
-    auto after = router.submitExitLong(&ctx, code.c_str(), 100.0, 1.0, true, Source::RISK_REDUCE);
-    EXPECT_FALSE(after.self_trade_blocked);
-    ASSERT_EQ(after.localids.size(), 1u);
-    EXPECT_EQ(after.localids[0], 9202u);
+    EXPECT_FALSE(urgent.self_trade_blocked) << "pendingCancel MM 不得拦截紧急纯平仓 RISK_REDUCE";
     EXPECT_EQ(ctx.exit_long_calls, 1);
-}
 
-//==============================================================================
-// 4. P-3 原子/日志门 / SpinLock TTAS / 状态恢复
-//==============================================================================
+    ctx.exit_long_id = 9203;
+    auto closeout = router.submitExitLong(&ctx, code.c_str(), 100.0, 1.0, true, Source::CLOSEOUT);
+    EXPECT_FALSE(closeout.self_trade_blocked) << "pendingCancel MM 不得拦截 CLOSEOUT 纯平仓";
+    EXPECT_EQ(ctx.exit_long_calls, 2);
+}
 
 TEST(FixPrimitivesW1O, HotLogGateTlsBatchCountsExactSingleThreadAndFlushAcrossThreads)
 {

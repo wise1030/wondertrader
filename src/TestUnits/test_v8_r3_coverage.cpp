@@ -8,7 +8,7 @@
  *   - TickTransactionInferer: tick 推断 + V8-R3 数值泄漏修复回归
  */
 #include "../WtFutuCore/arb/SpreadCalculator.h"
-#include "../WtFutuCore/TickTransactionInferer.h"
+#include "../WtFutuCore/signals/TickTransactionInferer.h"
 #include "gtest/gtest.h"
 
 #include <cmath>

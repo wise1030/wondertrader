@@ -2,7 +2,7 @@
  * \file SpreadRiskManager.cpp
  * \brief Spread Risk Manager Implementation
  */
-#include "SpreadRiskManager.h"
+#include "arb/SpreadRiskManager.h"
 #include <cmath>
 #include <algorithm>
 #include <chrono>

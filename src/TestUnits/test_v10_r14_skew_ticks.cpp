@@ -12,7 +12,7 @@
  *   driver>0(多头) → skew<0(整梯下移)
  *   穿越授权: |r_p|≥1.0 或 |r_c|≥1.0 → 上限 k_max; 否则 floor(half_spread) (贴 mid 为止)
  */
-#include "../WtFutuCore/SpreadOptimizer.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
 #include "gtest/gtest.h"
 
 using namespace futu;

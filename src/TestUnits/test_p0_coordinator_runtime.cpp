@@ -16,13 +16,13 @@
 #include <utility>
 #include <vector>
 
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/FutuQuoter.h"
-#include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/TradingState.h"
-#include "../WtFutuCore/ApplicationDeps.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/quoting/FutuQuoter.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/core/TradingState.h"
+#include "../WtFutuCore/core/ApplicationDeps.h"
 
 #include "../Includes/IUftStraCtx.h"
 #include "../Includes/WTSDataDef.hpp"
@@ -202,14 +202,12 @@ TEST(P0MainRouterQuoter, QuoterSelfCancelIdsMarkedAndHookCountsFalse)
     FutuQuoter quoter;
     QuoterConfig qc;
     qc.code = "CZCE.MA701";
-    qc.num_levels = 1;
     qc.base_spread = 2.0;
     qc.tick_size = 1.0;
     qc.base_qty = 5.0;
     qc.min_valid_qty = 1.0;
-    qc.obligation_level = 0;
     qc.price_protection = false;
-    qc.use_bilateral_quote = false;
+    qc.quote_mode = QuoteMode::B2;
     quoter.init(qc);
     quoter.setOrderTracker(&tracker);
 
@@ -272,7 +270,6 @@ TEST(P0MainCoordinator, TimerEntryRunsCancelMaintenanceWithoutTicks)
 
     CoordinatorConfig ccfg;
     ccfg.use_market_making = true;
-    ccfg.requote_after_fill_min_interval_ms = 500;
     coord.setConfig(ccfg);
 
     wtp::wt_hashmap<std::string, std::unique_ptr<FutuQuoter>> quoters;

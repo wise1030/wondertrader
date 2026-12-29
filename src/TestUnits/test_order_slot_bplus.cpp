@@ -16,9 +16,9 @@
  * 注: mocker 撤单必成功, 超时/重试/zombie 路径回测不可复现 — 本文件是唯一
  *     覆盖这些路径的测试 (配合实盘小流量验证)。
  */
-#include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuPortfolio.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
 #include "gtest/gtest.h"
 
 using namespace futu;

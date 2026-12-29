@@ -11,12 +11,12 @@
  * 驱动方式: 真 FutuRiskMonitor (recordOrders 灌单) + 真 FutuPortfolio +
  * 真 TradingState, 经 RiskCoordinator::checkRisk 每 tick 推进 replay 时钟。
  */
-#include "../WtFutuCore/RiskCoordinator.h"
-#include "../WtFutuCore/StrategyCoordinator.h" // TickContext 完整定义
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/TradingState.h"
-#include "../WtFutuCore/QuotePolicyChain.h"
+#include "../WtFutuCore/risk/RiskCoordinator.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h" // TickContext 完整定义
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/core/TradingState.h"
+#include "../WtFutuCore/quoting/QuotePolicyChain.h"
 #include "gtest/gtest.h"
 
 using namespace futu;

@@ -7,7 +7,7 @@
  *   C1 的"量纲随 half_spread 漂移"问题由构造消除 (skew 恒为整 tick 数);
  *   旧 delta_skew_threshold/factor/inventory_skew_gain 参数已删除。
  */
-#include "../WtFutuCore/SpreadOptimizer.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
 #include "gtest/gtest.h"
 
 #include <cmath>

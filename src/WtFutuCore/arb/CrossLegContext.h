@@ -26,7 +26,7 @@
 #include <string>
 #include <utility>
 
-#include "../FutuTime.h"
+#include "infra/FutuTime.h"
 
 namespace futu
 {

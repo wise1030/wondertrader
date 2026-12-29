@@ -16,8 +16,8 @@
 #include <vector>
 
 #include "../WTSUtils/WTSCfgLoader.h"
-#include "../WtFutuCore/FutuHotParamManager.h"
-#include "../WtFutuCore/FutuHotParamLive.h"
+#include "../WtFutuCore/config/FutuHotParamManager.h"
+#include "../WtFutuCore/config/FutuHotParamLive.h"
 #include "../WtFutuCore/arb/AsyncArbitrageExecutor.h"
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
 
@@ -76,7 +76,7 @@ TEST(FutuConfigContract, AuthorityConfigsContainAllExplicitKeys)
 	expectKeys(params->get("performance"), {"alertThrottleMs", "criticalThresholdNs"}, "config.yaml performance");
 	expectKeys(params->get("quoting"),
 	           {"levelQtyMultiplier", "obligationLevel", "scoutQty", "improveRetreatRatio", "maxPriceDeviation",
-	            "useBilateralQuote", "obligationMaxSpreadTicks"},
+	            "useBilateralQuote", "obligationMaxSpreadTicks", "quoteMode"},
 	           "config.yaml quoting");
 	expectKeys(params->get("closeout"),
 	           {"closeOnly", "drainTimeoutMs", "sweepThresholdMs", "sweepTicks", "depthRatioPassive", "depthRatioMid",

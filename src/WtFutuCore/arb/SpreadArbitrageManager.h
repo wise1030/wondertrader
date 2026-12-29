@@ -12,16 +12,16 @@
  */
 #pragma once
 
-#include "SpreadArbitrageTypes.h"
-#include "AsyncArbitrageExecutor.h" // F-core P1-4 阶段 2: asyncExecutor yaml 入口 (AsyncArbConfig)
-#include "SpreadCalculator.h"
-#include "SpreadRiskManager.h"
-#include "MeanReversionStrategy.h"
-#include "TrendFollowingStrategy.h"
-#include "PairsTradingStrategy.h"
-#include "StatisticalArbStrategy.h"
-#include "MarketMakingEnhancer.h"
-#include "CrossLegContext.h"
+#include "arb/SpreadArbitrageTypes.h"
+#include "arb/AsyncArbitrageExecutor.h" // F-core P1-4 阶段 2: asyncExecutor yaml 入口 (AsyncArbConfig)
+#include "arb/SpreadCalculator.h"
+#include "arb/SpreadRiskManager.h"
+#include "arb/strategies/MeanReversionStrategy.h"
+#include "arb/strategies/TrendFollowingStrategy.h"
+#include "arb/strategies/PairsTradingStrategy.h"
+#include "arb/strategies/StatisticalArbStrategy.h"
+#include "arb/MarketMakingEnhancer.h"
+#include "arb/CrossLegContext.h"
 #include "../../Includes/FasterDefs.h"
 #include <memory>
 #include <mutex>

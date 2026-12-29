@@ -10,7 +10,7 @@
  * 时钟：CSV ts_ms = epoch ms（本地 13:50–14:56 时段，由 localtime_r 与 mktime 互逆，不依赖机器时区）；
  * update 用 actiontime（HHMMSSmmm 本地），generateSignal 用 µs。
  */
-#include "../WtFutuCore/arb/ThetaGridStrategy.h"
+#include "../WtFutuCore/arb/strategies/ThetaGridStrategy.h"
 #include "../WtFutuCore/arb/SpreadArbitrageTypes.h"
 #include "../WtFutuCore/arb/CrossLegContext.h"
 #include <gtest/gtest.h>

@@ -18,18 +18,19 @@
 #include "../WtFutuCore/signals/LeadLagSignalSource.h"
 #include "../WtFutuCore/signals/SignalAggregator.h"
 #include "../WtFutuCore/signals/ICWeightTracker.h"
-#include "../WtFutuCore/TickTransactionInferer.h"
-#include "../WtFutuCore/PredictiveToxicity.h"
-#include "../WtFutuCore/ToxicFlowDetector.h"
-#include "../WtFutuCore/SelfTradeCalibrator.h"
+#include "../WtFutuCore/signals/TickTransactionInferer.h"
+#include "../WtFutuCore/toxicity/PredictiveToxicity.h"
+#include "../WtFutuCore/toxicity/ToxicFlowDetector.h"
+#include "../WtFutuCore/toxicity/SelfTradeCalibrator.h"
+#include "../WtFutuCore/quoting/QuoteMode.h"
 #include "../WtFutuCore/arb/CrossLegContext.h"
-#include "../WtFutuCore/arb/MeanReversionStrategy.h"
-#include "../WtFutuCore/arb/StatisticalArbStrategy.h"
-#include "../WtFutuCore/arb/TrendFollowingStrategy.h"
-#include "../WtFutuCore/arb/PairsTradingStrategy.h"
-#include "../WtFutuCore/arb/ThetaGridStrategy.h"
+#include "../WtFutuCore/arb/strategies/MeanReversionStrategy.h"
+#include "../WtFutuCore/arb/strategies/StatisticalArbStrategy.h"
+#include "../WtFutuCore/arb/strategies/TrendFollowingStrategy.h"
+#include "../WtFutuCore/arb/strategies/PairsTradingStrategy.h"
+#include "../WtFutuCore/arb/strategies/ThetaGridStrategy.h"
 #include "../WtFutuCore/arb/SpreadCalculator.h"
-#include "../WtFutuCore/FutuTime.h"
+#include "../WtFutuCore/infra/FutuTime.h"
 #include "../WTSUtils/WTSCfgLoader.h"
 #include "../Includes/WTSDataDef.hpp"
 
@@ -1063,8 +1064,6 @@ TEST(SelfTradePerCode, EcVsMaTickSizeRetreatAndAdverseMove)
     SelfTradeCalibrator cal;
     SelfTradeCalibratorConfig cfg;
     cfg.tick_size = 1.0; // 全局默认 1.0
-    cfg.retreat_ticks = 3.0;
-    cfg.retreat_cooldown_ms = 5000;
     cal.setConfig(cfg);
 
     cal.setContractTickSize("INE.ec2611", 0.5);
@@ -1078,19 +1077,26 @@ TEST(SelfTradePerCode, EcVsMaTickSizeRetreatAndAdverseMove)
     EXPECT_DOUBLE_EQ(cal.getContractTickSize("CZCE.MA601"), 1.0);
     EXPECT_DOUBLE_EQ(cal.getContractTickSize("CZCE.MA_fallback"), 1.0) << "未配置 code 回退默认 tick_size";
 
-    // 已在签名内的 getFillRetreat(code, current_time) 按 code 取 tick_size：EC 3 tick = 1.5 元，MA = 3 元
-    cal.recordFill("INE.ec2611", 100.0, 1.0, true, 100.0, 0.5, 100000);
-    cal.recordFill("INE.ec2611", 200.0, 1.0, false, 200.0, 0.5, 100000);
-    FillRetreat ec_r = cal.getFillRetreat("INE.ec2611", 101000);
-    ASSERT_TRUE(ec_r.bid_retreat_active);
-    ASSERT_TRUE(ec_r.ask_retreat_active);
-    EXPECT_DOUBLE_EQ(ec_r.bid_retreat_price, 98.5) << "EC 3 tick * 0.5 = 1.5 元，不得算成 3 元";
-    EXPECT_DOUBLE_EQ(ec_r.ask_retreat_price, 201.5);
+    // v2.0: retreat 硬边界由 Quoter/内钳按本合约 tick_size 计算 —— EC 3 tick*0.5=1.5 元, MA 3 tick*1=3 元
+    ObligationBandInput ec_in;
+    ec_in.tick_size = 0.5; ec_in.best_bid = 95.0; ec_in.best_ask = 105.0;
+    ec_in.lower_limit = 1.0; ec_in.upper_limit = 200.0;
+    ec_in.price_protection = false; ec_in.protect_ticks = -1.0;
+    ec_in.raw_bid = 100.0; ec_in.raw_ask = 200.0;
+    ec_in.bid_retreat_active = true; ec_in.bid_retreat_price = 100.0 - 3.0 * 0.5; // 98.5
+    ec_in.ask_retreat_active = true; ec_in.ask_retreat_price = 200.0 + 3.0 * 0.5; // 201.5 超出上界测试单独看买侧
+    ec_in.ask_retreat_active = false;
+    long long lo_t = 0, hi_t = 0; double out_p = 0.0;
+    ASSERT_TRUE(solveSingleLegBounds(ec_in, true, lo_t, hi_t, out_p));
+    EXPECT_DOUBLE_EQ(out_p, 98.5) << "EC 3 tick * 0.5 = 1.5 元退幅, 不得算成 3 元";
+    EXPECT_DOUBLE_EQ(static_cast<double>(hi_t) * 0.5, 98.5);
 
-    cal.recordFill("CZCE.MA601", 100.0, 1.0, true, 100.0, 1.0, 100000);
-    FillRetreat ma_r = cal.getFillRetreat("CZCE.MA601", 101000);
-    ASSERT_TRUE(ma_r.bid_retreat_active);
-    EXPECT_DOUBLE_EQ(ma_r.bid_retreat_price, 97.0) << "MA tick=1 保持 3 元";
+    ObligationBandInput ma_in = ec_in;
+    ma_in.tick_size = 1.0; ma_in.best_bid = 90.0; ma_in.best_ask = 105.0;
+    ma_in.raw_bid = 100.0;
+    ma_in.bid_retreat_price = 100.0 - 3.0 * 1.0; // 97.0
+    ASSERT_TRUE(solveSingleLegBounds(ma_in, true, lo_t, hi_t, out_p));
+    EXPECT_DOUBLE_EQ(out_p, 97.0) << "MA tick=1 退幅保持 3 元";
 
     // move_ticks 内部计算同样按 per-code tick_size：EC 跌 0.6 元 = 1.2 tick（逆向），MA 跌 0.6 元 = 0.6 tick（非逆向）
     SelfTradeCalibrator cal2;

@@ -12,8 +12,8 @@
  */
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
 #include "../WtFutuCore/arb/AsyncArbitrageExecutor.h"
-#include "../WtFutuCore/arb/PairsTradingStrategy.h"
-#include "../WtFutuCore/FutuPortfolio.h"
+#include "../WtFutuCore/arb/strategies/PairsTradingStrategy.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
 #include "../WtFutuCore/signals/ICWeightTracker.h"
 #include "gtest/gtest.h"
 

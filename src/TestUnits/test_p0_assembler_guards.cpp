@@ -16,11 +16,11 @@
 #include <vector>
 #include <unistd.h>
 
-#include "../WtFutuCore/UftFutuMmStrategy.h"
-#include "../WtFutuCore/FutuModuleAssembler.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuConfigAudit.h"
+#include "../WtFutuCore/core/UftFutuMmStrategy.h"
+#include "../WtFutuCore/core/FutuModuleAssembler.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/config/FutuConfigAudit.h"
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
 #include "../Includes/IUftStraCtx.h"
 #include "../Includes/WTSVariant.hpp"

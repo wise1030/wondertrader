@@ -4,25 +4,24 @@
  */
 #pragma once
 
-#include "../HotLogGate.h" // F-core P0-B: 热路径日志闸门
+#include "infra/HotLogGate.h" // F-core P0-B: 热路径日志闸门
 #include <string>
 #include <vector>
 #include <deque>
 #include <memory>
 #include <array>
 #include <unordered_map>
-#include "FutuConfig.h"
-#include "ISignalSource.h"
-#include "MarketDataContext.h"
-#include "VolatilitySignalSource.h"
-#include "OFISignalSource.h"
-#include "TradeFlowSignalSource.h"
-#include "BookImbalanceSignalSource.h"
-#include "MomentumSignalSource.h"
-#include "LeadLagSignalSource.h"
-#include "ICWeightTracker.h"
-#include "../FutuTime.h"
-#include "ISignalCombiner.h"  // B9: combiner + source registries
+#include "config/FutuConfig.h"
+#include "signals/ISignalSource.h"
+#include "signals/MarketDataContext.h"
+#include "signals/VolatilitySignalSource.h"
+#include "signals/OFISignalSource.h"
+#include "signals/TradeFlowSignalSource.h"
+#include "signals/BookImbalanceSignalSource.h"
+#include "signals/MomentumSignalSource.h"
+#include "signals/LeadLagSignalSource.h"
+#include "signals/ICWeightTracker.h"
+#include "infra/FutuTime.h"
 #include "../../WTSTools/WTSLogger.h"
 
 namespace futu
@@ -130,7 +129,8 @@ struct SignalAggregatorConfig
         if (model) {
             // type 严格校验
             std::string mtype = FutuConfig::readString(model, "type", "linear");
-            if (!SignalCombinerRegistry::instance().has(mtype)) {
+            // v2.2: combiner 实际融合在 computeAlpha 内联完成，仅支持 linear；直接字符串校验 (等价原内置单模型注册表 has 检查)
+            if (mtype != "linear") {
                 WTSLogger::error("SignalAggregator: unsupported model type: {} (registered: linear)", mtype);
                 c.valid = false;
                 return c;

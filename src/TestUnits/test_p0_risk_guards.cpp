@@ -27,17 +27,17 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/RiskLimitsConfig.h"
-#include "../WtFutuCore/SideFillBreaker.h"
-#include "../WtFutuCore/ToxicFlowDetector.h"
-#include "../WtFutuCore/RiskCoordinator.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/TradingState.h"
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/QuotePolicyChain.h"
-#include "../WtFutuCore/UnifiedOrderTracker.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/risk/RiskLimitsConfig.h"
+#include "../WtFutuCore/risk/SideFillBreaker.h"
+#include "../WtFutuCore/toxicity/ToxicFlowDetector.h"
+#include "../WtFutuCore/risk/RiskCoordinator.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/core/TradingState.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/quoting/QuotePolicyChain.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
 
 #include "../Includes/IUftStraCtx.h"
 #include "../Includes/WTSContractInfo.hpp"

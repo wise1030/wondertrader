@@ -12,7 +12,7 @@
  * (见 AGENTS.md R7-c 方案条目)。
  */
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
-#include "../WtFutuCore/arb/StatisticalArbStrategy.h"
+#include "../WtFutuCore/arb/strategies/StatisticalArbStrategy.h"
 #include "../WtFutuCore/arb/SpreadArbitrageTypes.h"
 #include "gtest/gtest/gtest.h"
 

@@ -6,7 +6,7 @@
 
 #include <gtest/gtest.h>
 
-#include "../WtFutuCore/HotLogGate.h"
+#include "../WtFutuCore/infra/HotLogGate.h"
 
 using namespace futu;
 

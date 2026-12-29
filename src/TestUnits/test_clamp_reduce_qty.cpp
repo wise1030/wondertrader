@@ -15,9 +15,9 @@
  *        - 被 rate_limited/self_trade_blocked/rejected 或返回无有效 localid (0/UINT_MAX) 时返回 0.0 不谎报手数。
  */
 
-#include "../WtFutuCore/RiskLiquidator.h"
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/OrderIdUtils.h"
+#include "../WtFutuCore/risk/RiskLiquidator.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/order/OrderIdUtils.h"
 #include "../Includes/IUftStraCtx.h"
 #include "gtest/gtest/gtest.h"
 

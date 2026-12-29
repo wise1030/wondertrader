@@ -8,7 +8,7 @@
 
 #include <gtest/gtest.h>
 
-#include "../WtFutuCore/FutuConfigAudit.h"
+#include "../WtFutuCore/config/FutuConfigAudit.h"
 #include "../WTSUtils/WTSCfgLoader.h"
 
 using namespace futu;

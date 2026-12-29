@@ -9,9 +9,9 @@
  * P0-4: createMarketDataContext 此前忽略参数 (tick_size 恒默认 0.2,
  *       EC 实际 0.5 -> depth_imbalance 系统性偏差 2.5 倍)。
  */
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuComponentFactory.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/FutuComponentFactory.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
 #include "../WtFutuCore/signals/MarketDataContext.h"
 #include "gtest/gtest.h"
 

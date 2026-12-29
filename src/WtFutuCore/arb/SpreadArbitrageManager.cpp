@@ -2,16 +2,16 @@
  * \file SpreadArbitrageManager.cpp
  * \brief Spread Arbitrage Manager Implementation
  */
-#include "SpreadArbitrageManager.h"
-#include "FutuPortfolio.h"
+#include "arb/SpreadArbitrageManager.h"
+#include "core/FutuPortfolio.h"
 #include "../../Includes/WTSDataDef.hpp"
 #include "../../Includes/WTSVariant.hpp"
 #include "../../WTSUtils/WTSCfgLoader.h"
 #include "../../WTSTools/WTSLogger.h"
-#include "SpinLockGuard.h"
+#include "infra/SpinLockGuard.h"
 #include "../../Share/TimeUtils.hpp"
-#include "../FutuTime.h"
-#include "ThetaGridStrategy.h"
+#include "infra/FutuTime.h"
+#include "arb/strategies/ThetaGridStrategy.h"
 #include <algorithm>
 #include <cmath>
 #include <chrono>

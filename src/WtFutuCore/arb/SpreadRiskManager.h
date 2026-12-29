@@ -13,7 +13,7 @@
  */
 #pragma once
 
-#include "SpreadArbitrageTypes.h"
+#include "arb/SpreadArbitrageTypes.h"
 #include "../../Share/RingBuffer.hpp"
 #include "../../Includes/FasterDefs.h"
 #include <memory>

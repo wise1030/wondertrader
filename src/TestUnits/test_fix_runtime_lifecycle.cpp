@@ -36,24 +36,24 @@
 #include <arpa/inet.h>
 #include <poll.h>
 
-#include "../WtFutuCore/UftFutuMmStrategy.h"
-#include "../WtFutuCore/FutuRuntimeOps.h"
-#include "../WtFutuCore/FutuModuleAssembler.h"
-#include "../WtFutuCore/FutuConfigLoader.h"
-#include "../WtFutuCore/FutuConfig.h"
-#include "../WtFutuCore/FutuConfigAudit.h"
-#include "../WtFutuCore/FutuEnginePort.h"
-#include "../WtFutuCore/FutuTime.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/FutuQuoter.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/PerformanceMonitor.h"
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/CloseoutExecutor.h"
-#include "../WtFutuCore/CloseoutOrchestrator.h"
-#include "../WtFutuCore/SelfTradeCalibrator.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
+#include "../WtFutuCore/core/UftFutuMmStrategy.h"
+#include "../WtFutuCore/core/FutuRuntimeOps.h"
+#include "../WtFutuCore/core/FutuModuleAssembler.h"
+#include "../WtFutuCore/config/FutuConfigLoader.h"
+#include "../WtFutuCore/config/FutuConfig.h"
+#include "../WtFutuCore/config/FutuConfigAudit.h"
+#include "../WtFutuCore/core/FutuEnginePort.h"
+#include "../WtFutuCore/infra/FutuTime.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/quoting/FutuQuoter.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
+#include "../WtFutuCore/monitor/PerformanceMonitor.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/closeout/CloseoutExecutor.h"
+#include "../WtFutuCore/closeout/CloseoutOrchestrator.h"
+#include "../WtFutuCore/toxicity/SelfTradeCalibrator.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
 #include "../WtFutuCore/arb/AsyncArbitrageExecutor.h"
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
 #include "../WtFutuCore/signals/SignalAggregator.h"
@@ -387,12 +387,11 @@ struct FutuMmLifecycleTestAccess
         auto q = std::make_unique<FutuQuoter>();
         QuoterConfig qc;
         qc.code = kTestCode;
-        qc.num_levels = 1;
         qc.base_spread = 2.0;
         qc.base_qty = 5.0;
         qc.tick_size = 1.0;
         qc.price_protection = false;
-        qc.obligation_level = 0;
+        qc.quote_mode = QuoteMode::B1;
         q->init(qc);
         q->setOrderTracker(s._order_tracker.get());
         s._quoters[kTestCode] = std::move(q);
@@ -701,6 +700,132 @@ TEST_F(W2SRuntimeLifecycle, ConfigPerfLatencyNegativeNoWrapAndReadDoubleNaN)
     cfg2->release();
 }
 
+TEST_F(W2SRuntimeLifecycle, LoaderQuoteModeExplicitAAllowedAndInvalidCombosRejected)
+{
+    // 1) 显式 quoteMode: A 且手数/带宽满足 -> loader 正常放行并解析为 QuoteMode::A
+    {
+        const std::string y = makeValidBaseConfigYaml(kTestCode, "", "",
+            "  baseQty: 5.0\n  useBilateralQuote: false\n  quoteMode: A\n  obligationMaxSpreadTicks: 10\n");
+        wtp::WTSVariant* cfg = parseYamlText(y);
+        ASSERT_NE(cfg, nullptr);
+        FutuMmConfig mm;
+        std::vector<ContractInfo> infos;
+        ASSERT_TRUE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_a")) << "显式 quoteMode: A 应被 loader 正常接受";
+        EXPECT_EQ(mm.quoting.quote_mode, QuoteMode::A);
+        cfg->release();
+    }
+    // 2) 缺省 quoteMode 键 -> 默认 B1 (无 legacy)
+    {
+        const std::string y = makeValidBaseConfigYaml(kTestCode);
+        wtp::WTSVariant* cfg = parseYamlText(y);
+        ASSERT_NE(cfg, nullptr);
+        FutuMmConfig mm;
+        std::vector<ContractInfo> infos;
+        ASSERT_TRUE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_def"));
+        EXPECT_EQ(mm.quoting.quote_mode, QuoteMode::B1);
+        cfg->release();
+    }
+    // 3) 非法 quoteMode 值 -> 拒绝
+    {
+        const std::string y = makeValidBaseConfigYaml(kTestCode, "", "", "  baseQty: 5.0\n  quoteMode: B3\n");
+        wtp::WTSVariant* cfg = parseYamlText(y);
+        ASSERT_NE(cfg, nullptr);
+        FutuMmConfig mm;
+        std::vector<ContractInfo> infos;
+        EXPECT_FALSE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_b3"));
+        cfg->release();
+    }
+    // 4) v2.1: A 与 B2 同样允许开启 scoutEnabled (默认仍 false); scout 子参数校验三模式统一
+    // 注: makeValidBaseConfigYaml 尾部固定带 scoutQty: 1.0, 需要自定义 scoutQty 时用 rfind 替换该行避免同键重复
+    auto makeScoutYaml = [](const std::string& qmode, bool on, const std::string& extra_q,
+                            const std::string& scout_qty_str = std::string()) {
+        std::string y = makeValidBaseConfigYaml(kTestCode, "", "",
+            "  baseQty: 5.0\n  quoteMode: " + qmode + "\n  scoutEnabled: " + std::string(on ? "true\n" : "false\n") + extra_q);
+        if (!scout_qty_str.empty()) {
+            const std::string tail_key = "  scoutQty: 1.0\n";
+            const size_t pos = y.rfind(tail_key);
+            EXPECT_NE(pos, std::string::npos);
+            y.replace(pos, tail_key.size(), "  scoutQty: " + scout_qty_str + "\n");
+        }
+        return y;
+    };
+    for (const char* qm : {"A", "B1", "B2"}) {
+        const std::string qmode(qm);
+        {
+            const std::string y = makeScoutYaml(qmode, true,
+                "  scoutOffsetTicks: 0.0\n  scoutMoveCancelTicks: 2.5\n  scoutCancelBudgetRatio: 0.5\n", "2");
+            wtp::WTSVariant* cfg = parseYamlText(y);
+            ASSERT_NE(cfg, nullptr);
+            FutuMmConfig mm;
+            std::vector<ContractInfo> infos;
+            ASSERT_TRUE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_scout_on")) << "quoteMode=" << qm << " 应允许开启 scout";
+            EXPECT_EQ(mm.quoting.quote_mode, qmode == "A" ? QuoteMode::A : (qmode == "B1" ? QuoteMode::B1 : QuoteMode::B2));
+            EXPECT_TRUE(mm.quoting.scout_enabled);
+            EXPECT_DOUBLE_EQ(mm.quoting.scout_qty, 2.0);
+            EXPECT_DOUBLE_EQ(mm.quoting.scout_offset_ticks, 0.0);
+            EXPECT_DOUBLE_EQ(mm.quoting.scout_move_cancel_ticks, 2.5);
+            EXPECT_DOUBLE_EQ(mm.quoting.scout_cancel_budget_ratio, 0.5);
+            cfg->release();
+        }
+        {
+            const std::string y = makeScoutYaml(qmode, true, "  scoutMoveCancelTicks: 0\n");
+            wtp::WTSVariant* cfg = parseYamlText(y);
+            ASSERT_NE(cfg, nullptr);
+            FutuMmConfig mm;
+            std::vector<ContractInfo> infos;
+            EXPECT_FALSE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_scout_bad_move")) << "quoteMode=" << qm;
+            cfg->release();
+        }
+        for (const std::string& bad_sq : {"6.0", "1.5", "0"}) {
+            const std::string y = makeScoutYaml(qmode, true, "", bad_sq);
+            wtp::WTSVariant* cfg = parseYamlText(y);
+            ASSERT_NE(cfg, nullptr);
+            FutuMmConfig mm;
+            std::vector<ContractInfo> infos;
+            EXPECT_FALSE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_scout_bad_qty"))
+                << "非法 scoutQty=" << bad_sq << " (>baseQty/非整数/<1) 应拒绝, quoteMode=" << qm;
+            cfg->release();
+        }
+        {
+            const std::string y = makeScoutYaml(qmode, false,
+                "  scoutOffsetTicks: 0.0\n  scoutCancelBudgetRatio: 0.5\n  scoutMoveCancelTicks: 3.0\n");
+            wtp::WTSVariant* cfg = parseYamlText(y);
+            ASSERT_NE(cfg, nullptr);
+            FutuMmConfig mm;
+            std::vector<ContractInfo> infos;
+            ASSERT_TRUE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_scout_off_subkeys"));
+            EXPECT_FALSE(mm.quoting.scout_enabled);
+            cfg->release();
+        }
+    }
+    // 4b) v2.1 退役死键不再触发拒绝加载 (含原超范围拒载的 obligTargetSpreadTicks=999 与历史 qtyDecayFactor:0.7)
+    {
+        const std::string y = makeValidBaseConfigYaml(kTestCode, "", "",
+            "  baseQty: 5.0\n  quoteMode: B1\n  qtyDecayFactor: 0.7\n  obligTargetSpreadTicks: 999\n"
+            "  scoutCancelOnFill: false\n  scoutEscalateMain: true\n");
+        wtp::WTSVariant* cfg = parseYamlText(y);
+        ASSERT_NE(cfg, nullptr);
+        FutuMmConfig mm;
+        std::vector<ContractInfo> infos;
+        ASSERT_TRUE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_retired_keys_no_reject"))
+            << "退役死键即使带历史非法值也不得再拒绝加载";
+        EXPECT_FALSE(mm.quoting.scout_enabled);
+        cfg->release();
+    }
+    // 5) A/B1 显式 obligationMinQty > baseQty -> 拒绝 (防单档凑不够考核深度)
+    {
+        // 注: makeValidBaseConfigYaml 尾部固定带 obligationMinQty: 5.0, 故这里令 baseQty=4.0 < 5.0 触发强校验 (避免同键重复)
+        const std::string y = makeValidBaseConfigYaml(kTestCode, "", "",
+            "  baseQty: 4.0\n  quoteMode: B1\n");
+        wtp::WTSVariant* cfg = parseYamlText(y);
+        ASSERT_NE(cfg, nullptr);
+        FutuMmConfig mm;
+        std::vector<ContractInfo> infos;
+        EXPECT_FALSE(FutuConfigLoader::load(cfg, mm, infos, "w2s_qm_qty_mismatch"));
+        cfg->release();
+    }
+}
+
 TEST_F(W2SRuntimeLifecycle, LoaderRejectsUseBilateralQuoteTrueEvenWithObligationZero)
 {
     // 漏口回归: 旧校验仅拒绝 useBilateralQuote=true && obligationLevel!=0,
@@ -890,8 +1015,8 @@ TEST_F(W2SRuntimeLifecycle, RejectThenLateCancelSingleCountNoCancelRateNoRequote
     // 柜台对同一拒单重复推送第二条伪 isCanceled 终态: 已消费伴生窗口仍须识别, 不补挂/不重复计速率
     s.on_order(&ctx, lid, kTestCode, true, 0, 5.0, 0.0, 99.0, true);
     EXPECT_FALSE(FutuMmLifecycleTestAccess::consumeReject(s, 424242u)) << "未拒过的普通 localid 不得误判为拒单伴生";
-    EXPECT_EQ(ctx.buy_calls, 0) << "拒单伴生不得触发 requoteAfterFill 补挂买单";
-    EXPECT_EQ(ctx.sell_calls, 0) << "拒单伴生不得触发 requoteAfterFill 补挂卖单";
+    EXPECT_EQ(ctx.buy_calls, 0) << "拒单伴生不得触发任何回报线程补挂买单";
+    EXPECT_EQ(ctx.sell_calls, 0) << "拒单伴生不得触发任何回报线程补挂卖单";
     EXPECT_TRUE(FutuMmLifecycleTestAccess::rm(s)->checkRateLimits()) << "撤单回报/伪撤绝不计入撤单速率窗口";
 
     // 确认无 CANCEL_TO_ACK 计时 (拒单伴生跳过)

@@ -9,7 +9,7 @@
  *   - window expiry resets the counter
  *   - pause auto-expires and does not accumulate during pause
  */
-#include "../WtFutuCore/SideFillBreaker.h"
+#include "../WtFutuCore/risk/SideFillBreaker.h"
 #include "gtest/gtest/gtest.h"
 
 using namespace futu;

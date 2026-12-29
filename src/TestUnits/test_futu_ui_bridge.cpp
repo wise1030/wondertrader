@@ -1,7 +1,7 @@
 #include "gtest/gtest.h"
-#include "../WtFutuCore/FutuUiBridge.h"
-#include "../WtFutuCore/MonitorBridge.h"
-#include "../WtFutuCore/FutuPortfolio.h"
+#include "../WtFutuCore/monitor/FutuUiBridge.h"
+#include "../WtFutuCore/monitor/MonitorBridge.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
 #include "../WtUftCore/WtHelper.h"
 #include <rapidjson/document.h>
 #include <sys/socket.h>
@@ -425,7 +425,7 @@ TEST(FutuUiBridgeTest, HotPathPublishCostBenchmark)
     b.stop();
 }
 
-#include "../WtFutuCore/FutuHotParamManager.h"
+#include "../WtFutuCore/config/FutuHotParamManager.h"
 
 TEST(FutuUiBridgeReviewFixes, BatchSourceTagsMatchSingleCallAndNoHeapStringSemantics)
 {

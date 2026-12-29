@@ -7,9 +7,9 @@
  * 主文件 = 运行时 (tick 扇出/信号生成/B-3 门/in_flight/B1/B5/B6)。
  * 零 API 变化, 纯搬运。
  */
-#include "SpreadArbitrageManager.h"
-#include "../FutuConfig.h"      // F-core P1-4 阶段 2: 读取走统一插桩点
-#include "../FutuConfigAudit.h" // F-core P1-4 阶段 2: spread_arbitrage.yaml 纳入审计
+#include "arb/SpreadArbitrageManager.h"
+#include "config/FutuConfig.h"      // F-core P1-4 阶段 2: 读取走统一插桩点
+#include "config/FutuConfigAudit.h" // F-core P1-4 阶段 2: spread_arbitrage.yaml 纳入审计
 #include "../../Includes/WTSVariant.hpp"
 #include "../../WTSUtils/WTSCfgLoader.h"
 #include "../../WTSTools/WTSLogger.h"

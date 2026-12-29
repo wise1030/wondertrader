@@ -6,9 +6,9 @@
 
 #include <gtest/gtest.h>
 
-#include "../WtFutuCore/FutuConfigMap.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/UftFutuMmStrategy.h"
+#include "../WtFutuCore/config/FutuConfigMap.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/core/UftFutuMmStrategy.h"
 
 using namespace futu;
 

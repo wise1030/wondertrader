@@ -11,10 +11,10 @@
  *           resetDaily 保留(默认) 或 auto_clear 清除
  *   - P2-3  Source::RISK_REDUCE 枚举就位且与既有值两两不同
  */
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/OrderTypes.h"
-#include "../WtFutuCore/SelfTradeCalibrator.h"
-#include "../WtFutuCore/PerformanceMonitor.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/order/OrderTypes.h"
+#include "../WtFutuCore/toxicity/SelfTradeCalibrator.h"
+#include "../WtFutuCore/monitor/PerformanceMonitor.h"
 #include "gtest/gtest.h"
 
 #include <atomic>
@@ -195,7 +195,7 @@ TEST(SourceEnum, RiskReduceDistinctValues)
 
 //==============================================================================
 // 收官①: SelfTradeCalibrator 跨线程收编 —— Td(recordFill/getCalibration) vs
-// Md(onTick/decayCalibration/getFillRetreat) 并发, map 结构插入+RingBuffer 读写
+// Md(onTick/decayCalibration) 并发, map 结构插入+RingBuffer 读写 (v2.0: retreat 状态已移至 Quoter)
 // 在无锁实现下是 UB; 收编后无崩溃且计数守恒。
 //==============================================================================
 
@@ -222,8 +222,6 @@ TEST(CalibratorClosing, ConcurrentFillTickNoCrash)
     std::thread md([&] {
         for (int i = 0; i < kIterations; ++i) {
             cal.onTick(code, 2800.0 + (i % 5), 1000 + i);
-            if (i % 3 == 0)
-                (void)cal.getFillRetreat(code, 1000 + i);
             if (i % 11 == 0)
                 cal.decayCalibration(code, 1000 + i, 30000);
         }
@@ -234,12 +232,9 @@ TEST(CalibratorClosing, ConcurrentFillTickNoCrash)
 
     // 计数守恒: 样本数 = 记录数减去 RingBuffer 容量淘汰与衰减剔除, 上限 128
     EXPECT_LE(cal.getSampleCount(code), 128u);
-    // retreat 状态查询不崩溃且返回合法结构
-    FillRetreat r = cal.getFillRetreat(code, 1000 + kIterations);
-    if (r.bid_retreat_active)
-        EXPECT_GT(r.bid_retreat_price, 0.0);
-    if (r.ask_retreat_active)
-        EXPECT_GT(r.ask_retreat_price, 0.0);
+    // 毒性校准接口仍正常可读
+    const CalibrationResult cr = cal.getCalibration(code);
+    EXPECT_TRUE(std::isfinite(cr.toxicity_level));
 }
 
 //==============================================================================

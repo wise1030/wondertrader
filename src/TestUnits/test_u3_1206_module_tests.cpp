@@ -5,18 +5,19 @@
 //   ② BilateralQuoteStats::onSessionStart 段起点复位 (U3-4 修复回归 ——
 //      原遗漏致每日首段 live 行 el/cov 恒 0, 义务考核覆盖率失真);
 //   ③ QuotePolicyChain 策略表驱动: RiskWidenPolicy 软/硬/复位语义、
-//      ColdStartPolicy 保守重算、FillRetreatPolicy tick_size 守卫+退价钳制。
+//      ColdStartPolicy 保守重算、ObligationBand retreat 硬边界与 tick_size 守卫 (v2.0)。
 //==============================================================================
 
 #include <gtest/gtest.h>
 
 #include "../Includes/WTSSessionInfo.hpp"
-#include "../WtFutuCore/SessionPhaseManager.h"
-#include "../WtFutuCore/BilateralQuoteStats.h"
-#include "../WtFutuCore/QuotePolicyChain.h"
-#include "../WtFutuCore/SelfTradeCalibrator.h"
-#include "../WtFutuCore/SpreadOptimizer.h"
-#include "../WtFutuCore/PerformanceMonitor.h"
+#include "../WtFutuCore/closeout/SessionPhaseManager.h"
+#include "../WtFutuCore/quoting/BilateralQuoteStats.h"
+#include "../WtFutuCore/quoting/QuotePolicyChain.h"
+#include "../WtFutuCore/quoting/QuoteMode.h"
+#include "../WtFutuCore/toxicity/SelfTradeCalibrator.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
+#include "../WtFutuCore/monitor/PerformanceMonitor.h"
 
 using namespace futu;
 using namespace wtp;
@@ -189,47 +190,32 @@ TEST(U3QuotePolicy, ColdStartConservativeRebuild)
 	EXPECT_DOUBLE_EQ(st2.l0_bid, 99.0);
 }
 
-// ③c FillRetreatPolicy: tick_size=0 守卫 (原唯一不守卫的除法) + 退价钳制
-TEST(U3QuotePolicy, FillRetreatGuardAndClamp)
+// ③c (v2.0): ObligationBand retreat 硬边界检验 (内钳不抬回 retreat 上限) + tick_size=0 守卫
+TEST(U3QuotePolicy, ObligationBandRetreatHardBoundAndTickGuard)
 {
-	SelfTradeCalibrator cal;
-	SelfTradeCalibratorConfig ccfg;
-	ccfg.tick_size = 1.0;
-	ccfg.retreat_ticks = 2.0;
-	ccfg.retreat_cooldown_ms = 3000;
-	cal.setConfig(ccfg);
+	ObligationBandInput in;
+	in.mid = 100.0; in.tick_size = 0.0; // tick_size=0 守卫: 不得崩溃/除零
+	in.best_bid = 99.0; in.best_ask = 101.0;
+	in.upper_limit = 130.0; in.lower_limit = 70.0;
+	in.max_spread_ticks = 10; in.protect_ticks = 1.0; in.price_protection = true;
+	in.raw_bid = 99.0; in.raw_ask = 101.0;
+	in.bid_retreat_active = true; in.bid_retreat_price = 98.0;
+	EXPECT_FALSE(computeObligationBand(in).valid) << "tick_size=0 必须安全拒绝";
 
-	// 买单成交 @100 → bid 退到 100-2×1=98
-	cal.recordFill("SHFE.ao2701", 100.0, 5.0, true, 100.0, 2.0, 1000);
+	in.tick_size = 1.0;
+	const ObligationBandResult r = computeObligationBand(in);
+	ASSERT_TRUE(r.valid);
+	EXPECT_LE(r.bid, 98.0 + 1e-9) << "retreat 硬检验: bid 不得高于 成交价-2跳 的退锚价";
+	EXPECT_GT(r.bid, 0.0);
 
-	FillRetreatPolicy pol;
-	QuotePolicyContext ctx;
-	ctx.code = "SHFE.ao2701";
-	ctx.timestamp = 2000; // 冷却期内
-	ctx.calibrator = &cal;
+	// retreat 与 W_max 冲突: 卖腿 retreat 下限抬到 112 (买 teenie 上限 100, 间距需 >10) -> pt_max=2 内装不下
+	in.bid_retreat_active = false;
+	in.ask_retreat_active = true; in.ask_retreat_price = 112.0;
+	EXPECT_FALSE(computeObligationBand(in).valid) << "retreat 硬边界导致装不进 W_max 时必须 invalid 触发暂停风控";
 
-	// tick_size=0: 不得崩溃/不得产生 NaN 报价 (原唯一不守卫的除法)
-	{
-		QuotePolicyContext bad = ctx;
-		bad.tick_size = 0.0;
-		QuoteState st;
-		st.l0_bid = 99.5;
-		st.l0_ask = 100.5;
-		pol.apply(bad, st);
-		EXPECT_TRUE(std::isfinite(st.l0_bid));
-		EXPECT_TRUE(std::isfinite(st.l0_ask));
-	}
-
-	// 正常钳制: l0_bid=99.5 > 退价 98 → 压到 98
-	{
-		QuotePolicyContext good = ctx;
-		good.tick_size = 1.0;
-		QuoteState st;
-		st.l0_bid = 99.5;
-		st.l0_ask = 100.5;
-		pol.apply(good, st);
-		EXPECT_LE(st.l0_bid, 98.0 + 1e-9) << "买后退价钳制: bid 不得高于 成交价-retreat_ticks";
-	}
+	// 对照: 关闭 retreat 硬边界后同一盘口同一 W_max 可正常报价
+	in.ask_retreat_active = false;
+	EXPECT_TRUE(computeObligationBand(in).valid);
 }
 
 // ④ U3.7-L2: P² 在线分位数精度 (替代 getSummary 锁内 7×16K 排序) ——
@@ -277,9 +263,9 @@ TEST(U3PerfOnlineQuantiles, P2AccuracyAndSummarySmoke)
 //   ⑩ U3.6 adverse 评估窗上限 [win/2, win]。
 //==============================================================================
 
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/RiskResumeHelper.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/risk/RiskResumeHelper.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
 
 // ⑦ U3.1: 恒等式三场景 + 退化路径
 TEST(U3DailyPnl, CloseBasisIdentity)
@@ -392,8 +378,6 @@ TEST(U3Calibrator, AdverseEvaluationWindowBound)
 	SelfTradeCalibratorConfig cfg;
 	cfg.tick_size = 1.0;
 	cfg.toxicity_window_ms = 1000;
-	cfg.retreat_ticks = 2.0;
-	cfg.retreat_cooldown_ms = 3000;
 	cal.setConfig(cfg);
 
 	cal.recordFill("SHFE.ao2701", 100.0, 5.0, true, 100.0, 2.0, 0);

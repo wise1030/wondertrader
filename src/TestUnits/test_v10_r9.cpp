@@ -17,8 +17,8 @@
  *   - checkRateLimits: 超限 false, 窗口修剪后恢复
  */
 #include <gtest/gtest.h>
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
 #include "../Includes/WTSSessionInfo.hpp"
 #include "../Share/TimeUtils.hpp"
 

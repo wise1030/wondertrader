@@ -14,14 +14,14 @@
  */
 #pragma once
 
-#include "../ApplicationDeps.h"  // 19.33: 统一聚合 (成员 _deps 为按值切片)
+#include "core/ApplicationDeps.h"  // 19.33: 统一聚合 (成员 _deps 为按值切片)
 #include <string>
 #include <vector>
 #include <unordered_map>
 #include <atomic>
 #include <cstdint>
 #include "../../Includes/FasterDefs.h"
-#include "SpinLockGuard.h"
+#include "infra/SpinLockGuard.h"
 
 namespace wtp
 {

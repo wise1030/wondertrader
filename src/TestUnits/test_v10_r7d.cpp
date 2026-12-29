@@ -10,7 +10,7 @@
  * 说明: Momentum/Volatility 守卫与 OFI 同模式 (共享 kSignalGapGuardMs);
  * coordinator.resetSession 信号栈接线无独立接缝, 由编译+v5 冒烟覆盖。
  */
-#include "../WtFutuCore/TickTransactionInferer.h"
+#include "../WtFutuCore/signals/TickTransactionInferer.h"
 #include "../WtFutuCore/signals/MarketDataContext.h"
 #include "../WtFutuCore/signals/OFISignalSource.h"
 #include "../WtFutuCore/signals/TradeFlowSignalSource.h"

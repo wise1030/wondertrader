@@ -10,14 +10,14 @@
  *   - R3  PerformanceAnalyzer 时钟统一后 30s 低流动性强制过期生效
  *   - R4  TscClock invariant 探测 + 校准
  */
-#include "../WtFutuCore/FutuConfig.h"
-#include "../WtFutuCore/FutuConfigLoader.h"
-#include "../WtFutuCore/TscClock.h"
-#include "../WtFutuCore/PerformanceAnalyzer.h"
+#include "../WtFutuCore/config/FutuConfig.h"
+#include "../WtFutuCore/config/FutuConfigLoader.h"
+#include "../WtFutuCore/monitor/TscClock.h"
+#include "../WtFutuCore/monitor/PerformanceAnalyzer.h"
 #include "../WtFutuCore/signals/MarketDataContext.h"
 #include "../WtFutuCore/signals/MomentumSignalSource.h"
 #include "../WtFutuCore/arb/SpreadCalculator.h"
-#include "../WtFutuCore/arb/StatisticalArbStrategy.h"
+#include "../WtFutuCore/arb/strategies/StatisticalArbStrategy.h"
 #include "../WTSUtils/WTSCfgLoader.h"
 #include "gtest/gtest.h"
 

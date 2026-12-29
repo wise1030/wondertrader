@@ -9,8 +9,8 @@
  *      (10-22 09:02 开盘洪峰固定间隔误升 ZOMBIE 回归)
  *   B3 getZombieOrderIds — 长闩锁升级诊断的单号清单
  */
-#include "../WtFutuCore/ZombieLatchPolicy.h"
-#include "../WtFutuCore/UnifiedOrderTracker.h"
+#include "../WtFutuCore/risk/ZombieLatchPolicy.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
 #include "gtest/gtest.h"
 
 using namespace futu;

@@ -12,7 +12,7 @@
  *   - ERROR 态可被 tryResumeFrom(ERROR) 精确恢复 (CAS 防跨态闪烁)
  *   - RISK_HALTED 进入受限守卫不受影响
  */
-#include "../WtFutuCore/TradingState.h"
+#include "../WtFutuCore/core/TradingState.h"
 #include "gtest/gtest/gtest.h"
 
 using namespace futu;

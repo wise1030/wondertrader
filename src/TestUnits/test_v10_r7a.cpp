@@ -12,8 +12,8 @@
  * configbt_v5 冒烟 (见 AGENTS.md R7-a 方案条目)。
  */
 #include "../WtFutuCore/arb/SpreadRiskManager.h"
-#include "../WtFutuCore/RiskLiquidator.h"
-#include "../WtFutuCore/FutuConfig.h"
+#include "../WtFutuCore/risk/RiskLiquidator.h"
+#include "../WtFutuCore/config/FutuConfig.h"
 #include "../WTSUtils/WTSCfgLoader.h"
 #include "gtest/gtest/gtest.h"
 

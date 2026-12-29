@@ -14,9 +14,9 @@
  *     仅 pCtx->contract_realized_delta_util 生效 (C2: 已实现口径, 不含 pending 投影);
  *     util≥1.0 授权穿越 half_spread
  */
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/SpreadOptimizer.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
 #include "gtest/gtest/gtest.h"
 
 using namespace futu;

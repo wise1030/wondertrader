@@ -12,16 +12,16 @@
  *  - 桥双口令（view token + admin_auth controlToken）、cmd_seq 关联 ack、每连接 3 批/秒限流、
  *    未开启 param_control 或空 controlToken 时 fail-closed 只读。
  */
-#include "../WtFutuCore/FutuHotParamLive.h"
-#include "../WtFutuCore/FutuHotParamManager.h"
-#include "../WtFutuCore/FutuUiBridge.h"
-#include "../WtFutuCore/UftFutuMmStrategy.h" // FutuMmConfig / ContractInfo 完整定义
-#include "../WtFutuCore/FutuQuoter.h"
-#include "../WtFutuCore/SpreadOptimizer.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/FutuPortfolio.h"
+#include "../WtFutuCore/config/FutuHotParamLive.h"
+#include "../WtFutuCore/config/FutuHotParamManager.h"
+#include "../WtFutuCore/monitor/FutuUiBridge.h"
+#include "../WtFutuCore/core/UftFutuMmStrategy.h" // FutuMmConfig / ContractInfo 完整定义
+#include "../WtFutuCore/quoting/FutuQuoter.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
 #include "../WtFutuCore/signals/SignalAggregator.h"
-#include "../WtFutuCore/FutuConfig.h"
+#include "../WtFutuCore/config/FutuConfig.h"
 
 #include "gtest/gtest.h"
 
@@ -136,7 +136,6 @@ struct LiveRig
 
             QuoterConfig qc;
             qc.code = cs[i];
-            qc.num_levels = 3;
             qc.base_spread = 3.0;
             qc.base_qty = 10.0;
             qc.tick_size = 1.0;

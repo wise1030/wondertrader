@@ -7,7 +7,7 @@
 
 #include <gtest/gtest.h>
 
-#include "../WtFutuCore/UftFutuMmStrategy.h"
+#include "../WtFutuCore/core/UftFutuMmStrategy.h"
 
 using namespace futu;
 

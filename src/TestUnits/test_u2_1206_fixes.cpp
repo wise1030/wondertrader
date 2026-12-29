@@ -13,8 +13,8 @@
 #include <thread>
 #include <vector>
 
-#include "../WtFutuCore/QuotePolicyChain.h"
-#include "../WtFutuCore/RealizedToxicity.h"
+#include "../WtFutuCore/quoting/QuotePolicyChain.h"
+#include "../WtFutuCore/toxicity/RealizedToxicity.h"
 
 using namespace futu;
 
@@ -162,9 +162,9 @@ TEST(U2RealizedToxicity, ConcurrentCalibrationAndAnalyze)
 //   ⑥ TickTransactionInferer 容量满覆盖路径对称扣减 (原绕过 prune 扣减 → 单调漂移)。
 //==============================================================================
 
-#include "../WtFutuCore/SpreadOptimizer.h"
-#include "../WtFutuCore/PredictiveToxicity.h"
-#include "../WtFutuCore/TickTransactionInferer.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
+#include "../WtFutuCore/toxicity/PredictiveToxicity.h"
+#include "../WtFutuCore/signals/TickTransactionInferer.h"
 
 // ④a fromVariant 边界校验: 0 值被钳到安全默认
 TEST(U3SpreadOptimizer, FromVariantClampsZeroValues)

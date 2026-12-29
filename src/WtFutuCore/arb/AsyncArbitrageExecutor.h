@@ -19,11 +19,11 @@
  */
 #pragma once
 
-#include "LockFreeQueue.hpp"
-#include "SpreadArbitrageTypes.h"
-#include "SelfTradePrevention.h"
+#include "infra/LockFreeQueue.hpp"
+#include "arb/SpreadArbitrageTypes.h"
+#include "order/SelfTradePrevention.h"
 #include "../../Includes/FasterDefs.h"
-#include "../SpinLockGuard.h"
+#include "infra/SpinLockGuard.h"
 
 #include <thread>
 #include <atomic>

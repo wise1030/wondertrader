@@ -18,7 +18,7 @@
 #include <gtest/gtest.h>
 #include "../WtFutuCore/arb/SpreadRiskManager.h"
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
-#include "../WtFutuCore/arb/MeanReversionStrategy.h"
+#include "../WtFutuCore/arb/strategies/MeanReversionStrategy.h"
 
 namespace
 {

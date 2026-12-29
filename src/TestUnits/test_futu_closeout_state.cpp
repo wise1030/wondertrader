@@ -9,7 +9,7 @@
 
 #include <gtest/gtest.h>
 
-#include "../WtFutuCore/FutuRiskMonitor.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
 
 using namespace futu;
 

@@ -4,16 +4,16 @@
  */
 #include "gtest/gtest.h"
 
-#include "../WtFutuCore/FutuHotParamManager.h"
-#include "../WtFutuCore/FutuHotParamLive.h"
-#include "../WtFutuCore/FutuUiBridge.h"
-#include "../WtFutuCore/FutuConfig.h"
-#include "../WtFutuCore/FutuTime.h"
-#include "../WtFutuCore/UftFutuMmStrategy.h" // FutuMmConfig / ContractInfo 完整定义
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/FutuQuoter.h"
-#include "../WtFutuCore/SpreadOptimizer.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
+#include "../WtFutuCore/config/FutuHotParamManager.h"
+#include "../WtFutuCore/config/FutuHotParamLive.h"
+#include "../WtFutuCore/monitor/FutuUiBridge.h"
+#include "../WtFutuCore/config/FutuConfig.h"
+#include "../WtFutuCore/infra/FutuTime.h"
+#include "../WtFutuCore/core/UftFutuMmStrategy.h" // FutuMmConfig / ContractInfo 完整定义
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/quoting/FutuQuoter.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
 #include "../WtFutuCore/signals/SignalAggregator.h"
 
 #include <rapidjson/document.h>
@@ -141,7 +141,6 @@ struct HotRig
 
             QuoterConfig qc;
             qc.code = ci.code;
-            qc.num_levels = 3;
             qc.base_spread = 3.0;
             qc.base_qty = 10.0;
             qc.tick_size = 1.0;

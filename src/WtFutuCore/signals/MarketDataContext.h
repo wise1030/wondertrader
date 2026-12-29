@@ -23,7 +23,7 @@
 #include "../../Includes/FasterDefs.h"
 #include "../../Includes/WTSMarcos.h"
 #include "../../WTSTools/WTSLogger.h"
-#include "TickTransactionInferer.h"
+#include "signals/TickTransactionInferer.h"
 
 NS_WTP_BEGIN
 class WTSTickData;

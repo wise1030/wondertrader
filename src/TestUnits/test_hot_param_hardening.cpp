@@ -4,9 +4,9 @@
  *
  * 原 yaml 文件解析/漂移摘要测试随旧 yaml watcher 方案删除；当前边界与交叉校验全部由 live 执行器复用。
  */
-#include "../WtFutuCore/FutuHotParamManager.h"
-#include "../WtFutuCore/FutuHotParamLive.h"
-#include "../WtFutuCore/FutuConfig.h"
+#include "../WtFutuCore/config/FutuHotParamManager.h"
+#include "../WtFutuCore/config/FutuHotParamLive.h"
+#include "../WtFutuCore/config/FutuConfig.h"
 #include "gtest/gtest.h"
 
 #include <limits>
@@ -138,10 +138,13 @@ TEST(HotParamCrossCheck, DetectsWeightSumDrift)
 TEST(HotParamCrossCheck, DetectsInsufficientSideDepth)
 {
     auto in = makeDefaultInput();
-    in.base_qty = 4.0; // depth = scout(1) + 4 = 5 < obligationMinQty(10)
+    in.base_qty = 4.0; // v2.1 单层主手数口径: main depth = round(base_qty) = 4 < obligationMinQty(10)
+    in.num_levels = 5;              // 废弃层数/层乘数/scout 不再虚增主腿深度
+    in.level_qty_multiplier = 0.95;
+    in.scout_qty = 5.0;
     auto issues = FutuHotParamManager::crossCheckIssues(in);
     ASSERT_EQ(issues.size(), 1u);
-    EXPECT_NE(issues[0].find("full-side depth"), std::string::npos);
+    EXPECT_NE(issues[0].find("single-leg main depth"), std::string::npos);
 }
 
 TEST(HotParamCrossCheck, DetectsSoftLimitAboveHardCap)

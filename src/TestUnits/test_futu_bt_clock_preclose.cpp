@@ -28,16 +28,16 @@
 #include "../Includes/IUftStraCtx.h"
 #include "../Includes/WTSDataDef.hpp"
 #include "../Share/TimeUtils.hpp"
-#include "../WtFutuCore/CloseoutExecutor.h"
-#include "../WtFutuCore/CloseoutOrchestrator.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/FutuQuoter.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuTime.h"
-#include "../WtFutuCore/RiskCoordinator.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/UftFutuMmStrategy.h"
+#include "../WtFutuCore/closeout/CloseoutExecutor.h"
+#include "../WtFutuCore/closeout/CloseoutOrchestrator.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/quoting/FutuQuoter.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/infra/FutuTime.h"
+#include "../WtFutuCore/risk/RiskCoordinator.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
+#include "../WtFutuCore/core/UftFutuMmStrategy.h"
 
 namespace futu
 {
@@ -53,8 +53,8 @@ struct FutuBtClockTestAccess
     }
     static void seedQuoterSlotMiss(FutuQuoter& q, uint32_t localid)
     {
-        q._bid_levels[0].order_ids.push_back(localid);
-        q._order_id_to_level[localid] = {0, true};
+        q._ob_bid_level.order_ids.push_back(localid);
+        q._order_id_to_level[localid] = {FutuQuoter::OrderLevelInfo::KIND_B2_LEVEL, 0, true};
     }
     static uint64_t quoterMissSince(FutuQuoter& q, uint32_t localid)
     {
@@ -195,11 +195,10 @@ QuoterConfig minimalQuoterCfg(const std::string& code)
 {
     QuoterConfig cfg;
     cfg.code = code;
-    cfg.num_levels = 1;
     cfg.base_spread = 2.0;
-    cfg.level_step = 1.0;
     cfg.base_qty = 3.0;
     cfg.tick_size = 1.0;
+    cfg.quote_mode = QuoteMode::B2;
     return cfg;
 }
 

@@ -1,7 +1,7 @@
 // src/WtFutuCore/VolatilitySignalSource.cpp
-#include "VolatilitySignalSource.h"
-#include "MarketDataContext.h"
-#include "FutuConfig.h"
+#include "signals/VolatilitySignalSource.h"
+#include "signals/MarketDataContext.h"
+#include "config/FutuConfig.h"
 #include "../../WTSTools/WTSLogger.h"
 #include <algorithm>
 

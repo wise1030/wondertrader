@@ -11,8 +11,8 @@
  */
 #pragma once
 
-#include "ISignalSource.h"
-#include "MarketDataContext.h"
+#include "signals/ISignalSource.h"
+#include "signals/MarketDataContext.h"
 #include <cmath>
 #include <algorithm>
 

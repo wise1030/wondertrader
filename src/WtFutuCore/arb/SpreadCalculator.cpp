@@ -11,7 +11,7 @@
  *       but RingBuffer's operator[] maps logical indices to physical indices.
  *       Using SIMD on RingBuffer causes boundary violations and crashes.
  */
-#include "SpreadCalculator.h"
+#include "arb/SpreadCalculator.h"
 #include "../../WTSTools/WTSLogger.h"
 #include <algorithm>
 #include <cmath>

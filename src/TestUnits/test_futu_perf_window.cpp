@@ -10,7 +10,7 @@
 #include <gtest/gtest.h>
 #include <string>
 
-#include "../WtFutuCore/PerformanceMonitor.h"
+#include "../WtFutuCore/monitor/PerformanceMonitor.h"
 
 using namespace futu;
 

@@ -1,7 +1,7 @@
 // src/WtFutuCore/VolatilitySignalSource.h
 #pragma once
 
-#include "ISignalSource.h"
+#include "signals/ISignalSource.h"
 #include "../../Share/RingBuffer.hpp"
 #include "../../Includes/WTSVariant.hpp"
 #include <cmath>

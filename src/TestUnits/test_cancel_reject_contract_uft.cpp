@@ -1380,3 +1380,178 @@ TEST(ReviewTraderAdapter, InsertRetNegAfterSyncCallbacksReturnsRealLocalidAndKee
 	comm->release();
 	cInfo->release();
 }
+
+
+namespace
+{
+	struct UftQuotePairMockApi : public F2MockApi
+	{
+		int quoteInsertCalls = 0;
+		int quoteActionCalls = 0;
+		int orderActionCalls = 0;
+		int insertResult = 0;
+		int eidSeq = 0;
+		std::string bidTag, askTag, quoteEid, lastCancelEid, lastCancelCode, lastCancelExchg;
+		double lastBidQty = 0.0, lastAskQty = 0.0;
+
+		bool makeEntrustID(char* buffer, int length) override
+		{
+			if (!buffer || length <= 0)
+				return false;
+			snprintf(buffer, static_cast<size_t>(length), "QREF%06d", ++eidSeq);
+			return true;
+		}
+
+		int orderAction(WTSEntrustAction* a) override
+		{
+			++orderActionCalls;
+			return F2MockApi::orderAction(a);
+		}
+
+		int quoteInsert(WTSEntrust* b, WTSEntrust* a) override
+		{
+			++quoteInsertCalls;
+			if (!b || !a)
+				return -1;
+			bidTag = b->getUserTag();
+			askTag = a->getUserTag();
+			quoteEid = b->getEntrustID();
+			lastBidQty = b->getVolume();
+			lastAskQty = a->getVolume();
+			return insertResult;
+		}
+
+		int quoteAction(WTSEntrustAction* act) override
+		{
+			++quoteActionCalls;
+			if (act) {
+				lastCancelEid = act->getEntrustID();
+				lastCancelCode = act->getCode();
+				lastCancelExchg = act->getExchg();
+			}
+			return 0;
+		}
+	};
+
+	struct UftQuoteSink : public ITrdNotifySink
+	{
+		std::vector<uint32_t> order_lids;
+		void on_trade(uint32_t, const char*, bool, uint32_t, double, double) override {}
+		void on_order(uint32_t localid, const char*, bool, uint32_t, double, double, double, bool) override
+		{
+			order_lids.push_back(localid);
+		}
+		void on_entrust(uint32_t, const char*, bool, const char*) override {}
+		void on_channel_ready(uint32_t) override {}
+		void on_channel_lost() override {}
+	};
+
+	static void pushUftQuoteLeg(TraderAdapter& adapter, WTSContractInfo* cInfo, const std::string& tag,
+		WTSOrderState st, bool longDir, double qty, double traded, const char* oid)
+	{
+		WTSOrderInfo* o = WTSOrderInfo::create();
+		o->setContractInfo(cInfo);
+		o->setCode(cInfo->getCode());
+		o->setExchange(cInfo->getExchg());
+		o->setUserTag(tag.c_str());
+		o->setOrderID(oid);
+		o->setOrderFlag(WOF_QUOTE);
+		o->setDirection(longDir ? WDT_LONG : WDT_SHORT);
+		o->setOffsetType(WOT_OPEN);
+		o->setPriceType(WPT_LIMITPRICE);
+		o->setPrice(longDir ? 3990.0 : 4010.0);
+		o->setVolume(qty);
+		o->setVolTraded(traded);
+		o->setVolLeft(qty - traded);
+		o->setOrderState(st);
+		adapter.onPushOrder(o);
+		o->release();
+	}
+}
+
+TEST(UftQuotePairContract, DistinctLegIdsAndCancelWorksAfterSiblingLegTerminal)
+{
+	WTSCommodityInfo* comm = WTSCommodityInfo::create(PID, PID, EXCHG, "SD0930", "TPL");
+	comm->setCategory(CC_Future); comm->setTradingMode(TM_Both); comm->setVolScale(1);
+	WTSContractInfo* cInfo = WTSContractInfo::create(CODE, CODE, EXCHG, PID);
+	cInfo->setCommInfo(comm);
+	MockBaseDataMgr bd(cInfo);
+	UftQuotePairMockApi api;
+	UftQuoteSink sink;
+	TraderAdapter adapter;
+	ASSERT_TRUE(adapter.initExt(CHANNEL_ID, &api, &bd, nullptr));
+	adapter.addSink(&sink);
+	ASSERT_TRUE(adapter.run());
+	adapter.onLoginResult(true, "ok", 20261224);
+	adapter.onRspPosition(nullptr);
+	adapter.onRspOrders(nullptr);
+	adapter.onRspTrades(nullptr);
+	adapter.onRspAccount(nullptr);
+
+	const std::pair<uint32_t, uint32_t> ids = adapter.quote(EXPECTED_STDCODE, 3990.0, 5.0, 4010.0, 5.0);
+	ASSERT_GT(ids.first, 0u);
+	ASSERT_GT(ids.second, 0u);
+	EXPECT_NE(ids.first, ids.second) << "买卖腿必须分配两个不同 localid";
+	EXPECT_NE(api.bidTag, api.askTag) << "买卖腿必须有各自不同的 UserTag (供回报 parseLocalIdFromTag 区分)";
+	EXPECT_FALSE(api.quoteEid.empty());
+	EXPECT_DOUBLE_EQ(10.0, adapter.getUndoneQty(EXPECTED_STDCODE)) << "双腿各 5 手分别预留 -> 合计未完成 10 手";
+
+	pushUftQuoteLeg(adapter, cInfo, api.bidTag, WOS_NotTraded_Queuing, true, 5.0, 0.0, "Q100#B");
+	pushUftQuoteLeg(adapter, cInfo, api.askTag, WOS_NotTraded_Queuing, false, 5.0, 0.0, "Q100#S");
+	ASSERT_EQ(sink.order_lids.size(), 2u);
+	EXPECT_EQ(sink.order_lids[0], ids.first);
+	EXPECT_EQ(sink.order_lids[1], ids.second);
+
+	// 买腿全成终态 -> 从 _orders 移除; 此时整对撤单仍须通过配对表发出 quoteAction
+	pushUftQuoteLeg(adapter, cInfo, api.bidTag, WOS_AllTraded, true, 5.0, 5.0, "Q100#B");
+	const int beforeQ = api.quoteActionCalls;
+	EXPECT_TRUE(adapter.cancelQuote(ids.first));
+	EXPECT_EQ(api.quoteActionCalls, beforeQ + 1) << "买腿终态后撤报价对必须仍能发出 quoteAction";
+	EXPECT_EQ(api.lastCancelEid, api.quoteEid);
+	EXPECT_EQ(api.orderActionCalls, 0);
+
+	// 普通 cancel 落在 quote 腿 localid 上也路由到 cancelQuote (绝不走 orderAction)
+	EXPECT_TRUE(adapter.cancel(ids.second));
+	EXPECT_EQ(api.orderActionCalls, 0);
+	EXPECT_EQ(api.quoteActionCalls, beforeQ + 2);
+
+	// cancelAll 对同一配对只发一次整对撤单
+	const int beforeAllQ = api.quoteActionCalls;
+	const auto cancelled = adapter.cancelAll(EXPECTED_STDCODE);
+	EXPECT_EQ(api.quoteActionCalls, beforeAllQ + 1) << "cancelAll 对一对双边 quote 只撤一次";
+	EXPECT_EQ(cancelled.size(), 1u);
+	EXPECT_EQ(api.orderActionCalls, 0);
+
+	// 卖腿也终态后配对清理 -> 后续 cancelQuote 幂等 false
+	pushUftQuoteLeg(adapter, cInfo, api.askTag, WOS_Canceled, false, 5.0, 0.0, "Q100#S");
+	const int afterTerminalQ = api.quoteActionCalls;
+	EXPECT_FALSE(adapter.cancelQuote(ids.first));
+	EXPECT_EQ(api.quoteActionCalls, afterTerminalQ);
+	adapter.release();
+}
+
+TEST(UftQuotePairContract, LocalInsertFailureReturnsZeroPairAndRollsBackBothLegUndone)
+{
+	WTSCommodityInfo* comm = WTSCommodityInfo::create(PID, PID, EXCHG, "SD0930", "TPL");
+	comm->setCategory(CC_Future); comm->setTradingMode(TM_Both); comm->setVolScale(1);
+	WTSContractInfo* cInfo = WTSContractInfo::create(CODE, CODE, EXCHG, PID);
+	cInfo->setCommInfo(comm);
+	MockBaseDataMgr bd(cInfo);
+	UftQuotePairMockApi api;
+	TraderAdapter adapter;
+	ASSERT_TRUE(adapter.initExt(CHANNEL_ID, &api, &bd, nullptr));
+	ASSERT_TRUE(adapter.run());
+
+	api.insertResult = -1;
+	const auto ids = adapter.quote(EXPECTED_STDCODE, 3990.0, 7.0, 4010.0, 7.0);
+	EXPECT_EQ(ids.first, 0u);
+	EXPECT_EQ(ids.second, 0u);
+	EXPECT_DOUBLE_EQ(0.0, adapter.getUndoneQty(EXPECTED_STDCODE)) << "同步拒发回滚后双腿 undone 预留必须归零";
+
+	api.insertResult = 0;
+	const auto ids2 = adapter.quote(EXPECTED_STDCODE, 3990.0, 7.0, 4010.0, 7.0);
+	EXPECT_NE(ids2.first, 0u);
+	EXPECT_NE(ids2.first, ids2.second);
+	EXPECT_DOUBLE_EQ(api.lastBidQty, api.lastAskQty);
+	adapter.release();
+}

@@ -20,21 +20,21 @@
 #include <unordered_map>
 #include <vector>
 
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/RiskCoordinator.h"
-#include "../WtFutuCore/RiskLiquidator.h"
-#include "../WtFutuCore/RiskResumeHelper.h"
-#include "../WtFutuCore/CloseoutExecutor.h"
-#include "../WtFutuCore/CloseoutOrchestrator.h"
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/OrderIdUtils.h"
-#include "../WtFutuCore/FutuTime.h"
-#include "../WtFutuCore/QuotePolicyChain.h"
-#include "../WtFutuCore/TradingState.h"
-#include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/SideFillBreaker.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/risk/RiskCoordinator.h"
+#include "../WtFutuCore/risk/RiskLiquidator.h"
+#include "../WtFutuCore/risk/RiskResumeHelper.h"
+#include "../WtFutuCore/closeout/CloseoutExecutor.h"
+#include "../WtFutuCore/closeout/CloseoutOrchestrator.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/order/OrderIdUtils.h"
+#include "../WtFutuCore/infra/FutuTime.h"
+#include "../WtFutuCore/quoting/QuotePolicyChain.h"
+#include "../WtFutuCore/core/TradingState.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
+#include "../WtFutuCore/risk/SideFillBreaker.h"
 #include "../WtFutuCore/arb/SpreadArbitrageManager.h"
 #include "../WtFutuCore/arb/SpreadRiskManager.h"
 #include "../WtFutuCore/arb/AsyncArbitrageExecutor.h"
@@ -680,21 +680,57 @@ TEST(FixCloseoutInflight, CoverTodayAlternatesIsTodayOnFailureAndNeverOpens)
     ci->setCoverMode(wtp::CM_CoverToday);
     r.ctx.comms["INE.ec2701"] = ci;
 
-    // 前两次返回无效 id (模拟平昨不足/平今不足被拒), 第三次有效
+    // 前两次返回无效 id, 第三次有效 (拍板修复: 初值改为今仓优先 isToday=true, 失败后切到 false)
     r.ctx.exit_id_script = {0u, UINT32_MAX, 7777u};
     r.runStart("INE.ec2701");
     ASSERT_GE(r.ctx.exit_calls.size(), 1u);
-    EXPECT_FALSE(r.ctx.exit_calls[0].isToday); // 初始 isToday=false (WOT_CLOSE)
+    EXPECT_TRUE(r.ctx.exit_calls[0].isToday) << "初值今仓优先 isToday=true";
 
     r.fake_ms += 300;
     r.ex.run(&r.ctx, makeSnap(true));
     ASSERT_GE(r.ctx.exit_calls.size(), 2u);
-    EXPECT_TRUE(r.ctx.exit_calls[1].isToday); // 失败后 CoverToday 切换 isToday=true 交替尝试
+    EXPECT_FALSE(r.ctx.exit_calls[1].isToday) << "同步失败后切换游标到平昨 isToday=false";
 
     r.fake_ms += 300;
     r.ex.run(&r.ctx, makeSnap(true));
     EXPECT_EQ(r.ctx.buy_calls, 0); // 永不回退 WOT_OPEN / stra_buy
     EXPECT_EQ(r.ctx.sell_calls, 0);
+    ci->release();
+}
+
+//
+TEST(FixCloseoutInflight, CoverTodayAsyncRejectFlipsCursorOnceAndDedupCompanionOrder)
+{
+    CloseRig r;
+    r.addLeg("INE.ec2701", 6.0, 3390.0, 3392.0, 3391.0);
+    wtp::WTSCommodityInfo* ci = wtp::WTSCommodityInfo::create("ec", "EC", "INE", "FD0900", "EC");
+    ASSERT_NE(ci, nullptr);
+    ci->setCoverMode(wtp::CM_CoverToday);
+    r.ctx.comms["INE.ec2701"] = ci;
+
+    r.ctx.exit_id_script = {9101u, 9102u, 9103u};
+    r.runStart("INE.ec2701");
+    ASSERT_GE(r.ctx.exit_calls.size(), 1u);
+    EXPECT_TRUE(r.ctx.exit_calls[0].isToday) << "第 1 笔今仓优先 isToday=true";
+
+    // 异步拒单 + 伴生伪撤双通知: 只翻转一次游标 (变 false), 不被第二次通知翻回 true
+    r.router.onOrderDone(9101u);
+    r.ex.notifyOrderTerminal(9101u, 0.0, true, /*isReject=*/true);
+    r.ex.notifyOrderTerminal(9101u, 6.0, true, /*isReject=*/true);
+
+    r.fake_ms += 5000;
+    r.ex.run(&r.ctx, makeSnap(true));
+    ASSERT_GE(r.ctx.exit_calls.size(), 2u);
+    EXPECT_FALSE(r.ctx.exit_calls[1].isToday) << "异步拒单翻游标为平昨, 且双通知去重不会翻回今仓";
+
+    // 普通非拒单终态撤 (FAK 未成交自动撤 isReject=false) 不翻转游标
+    r.router.onOrderDone(9102u);
+    r.ex.notifyOrderTerminal(9102u, 6.0, true, /*isReject=*/false);
+    r.fake_ms += 5000;
+    r.ex.run(&r.ctx, makeSnap(true));
+    ASSERT_GE(r.ctx.exit_calls.size(), 3u);
+    EXPECT_FALSE(r.ctx.exit_calls[2].isToday) << "普通 FAK 未成交撤单不翻今/昨游标";
+
     ci->release();
 }
 

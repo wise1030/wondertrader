@@ -16,7 +16,7 @@
  *   - 同 tick 双源同触发时 TOXICITY 后入胜出, 市场恢复分支不互翻 TOXICITY
  *   - RISK_HALTED 守卫: HALT 态拒绝 TOXICITY 进入
  */
-#include "../WtFutuCore/TradingState.h"
+#include "../WtFutuCore/core/TradingState.h"
 #include "gtest/gtest/gtest.h"
 
 using namespace futu;

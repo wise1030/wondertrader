@@ -2,6 +2,7 @@
  * \file test_fix_coordinator_guards.cpp
  * \brief Wave 2-C StrategyCoordinator 协调主链 / 休市与补挂硬门 / 撤单维护解耦 / 停报相位不变量 回归测试
  *
+ * v2.1: requoteAfterFill 已退役, 全部补挂/门禁断言统一走行情报价入口 processQuoting (直接调用或 feed tick);
  * 全部时钟注入确定可控 (setWallClockForTest / setSteadyClockForTest / setRequoteClockForTest + 显式业务 ms),
  * 不真睡、不依赖真实墙钟或外网; 老版 gtest 不使用 GTEST_SKIP。
  * 注意 handleCancelReject 保持两参签名 (供 S 两参调用点链接)。
@@ -22,20 +23,20 @@
 #include <utility>
 #include <vector>
 
-#include "../WtFutuCore/StrategyCoordinator.h"
-#include "../WtFutuCore/FutuPortfolio.h"
-#include "../WtFutuCore/UnifiedOrderTracker.h"
-#include "../WtFutuCore/FutuRiskMonitor.h"
-#include "../WtFutuCore/OrderRouter.h"
-#include "../WtFutuCore/FutuQuoter.h"
-#include "../WtFutuCore/SpreadOptimizer.h"
-#include "../WtFutuCore/CloseoutOrchestrator.h"
-#include "../WtFutuCore/PerformanceMonitor.h"
-#include "../WtFutuCore/ToxicFlowDetector.h"
-#include "../WtFutuCore/FutuTime.h"
-#include "../WtFutuCore/EventDispatcher.h"
-#include "../WtFutuCore/TradingState.h"
-#include "../WtFutuCore/OrderIdUtils.h"
+#include "../WtFutuCore/core/StrategyCoordinator.h"
+#include "../WtFutuCore/core/FutuPortfolio.h"
+#include "../WtFutuCore/order/UnifiedOrderTracker.h"
+#include "../WtFutuCore/risk/FutuRiskMonitor.h"
+#include "../WtFutuCore/order/OrderRouter.h"
+#include "../WtFutuCore/quoting/FutuQuoter.h"
+#include "../WtFutuCore/quoting/SpreadOptimizer.h"
+#include "../WtFutuCore/closeout/CloseoutOrchestrator.h"
+#include "../WtFutuCore/monitor/PerformanceMonitor.h"
+#include "../WtFutuCore/toxicity/ToxicFlowDetector.h"
+#include "../WtFutuCore/infra/FutuTime.h"
+#include "../WtFutuCore/infra/EventDispatcher.h"
+#include "../WtFutuCore/core/TradingState.h"
+#include "../WtFutuCore/order/OrderIdUtils.h"
 #include "../WtFutuCore/signals/MarketDataContext.h"
 #include "../WtFutuCore/signals/SignalAggregator.h"
 
@@ -293,7 +294,6 @@ struct CoordRig
         cfg.night_minutes_before = 5;
         cfg.closeout_flatten_position = true;
         cfg.section_break_seconds_before = break_sec;
-        cfg.requote_after_fill_min_interval_ms = 500;
         cfg.cold_start_confidence = 0.1;
         cfg.perf_enabled = true;
         cfg.bilateral_stats_log_interval_sec = 0; // 测试不写 bilateral 周期统计
@@ -323,18 +323,14 @@ struct CoordRig
 
             QuoterConfig qc;
             qc.code = code;
-            qc.num_levels = 1;
             qc.base_spread = 4.0;
             qc.tick_size = 1.0;
             qc.base_qty = 10.0;
-            qc.level_step = 1.0;
-            qc.level_qty_multiplier = 0.7;
             qc.price_protection = true;
             qc.protect_ticks = 1.0;
             qc.max_price_deviation = 50.0;
-            qc.use_bilateral_quote = false;
-            qc.min_valid_qty = 1.0;
-            qc.obligation_level = 0;
+            qc.quote_mode = QuoteMode::B1;
+            qc.min_valid_qty = 5.0;
             qc.obligation_min_qty = 5.0;
 
             auto q = std::make_unique<FutuQuoter>();
@@ -581,6 +577,23 @@ TickContext makeDirectQuoteContext(CoordRig& r, const std::string& code, wtp::WT
     return tc;
 }
 
+// 通过唯一报价入口 processQuoting 直接驱动一拍报价 (显式同步 ctx/RM/router 回放时钟与墙钟)
+bool quoteOnceViaProcessQuoting(CoordRig& r, const std::string& code, uint32_t actiontime,
+                                double bid = 999.0, double ask = 1001.0)
+{
+    wtp::WTSTickData* t = makeTick(code, actiontime, bid, ask);
+    const uint64_t rms = futu::replayMsFromTick(t);
+    r.syncCtxTimeFromActiontime(actiontime);
+    r.rm.setCurrentTime(rms);
+    r.coord.setExchangeTime(rms);
+    r.router.setNowMs(rms);
+    r.seq_replay_ms = rms;
+    TickContext tc = makeDirectQuoteContext(r, code, t, 0.5 * (bid + ask));
+    const bool ok = r.coord.processQuoting(&r.ctx, tc, t);
+    t->release();
+    return ok;
+}
+
 uint32_t hhmmssmmmFromDayMs(uint64_t ms)
 {
     const uint64_t h = ms / 3600000ULL; ms %= 3600000ULL;
@@ -631,16 +644,12 @@ TEST(W2C_SECTION_BREAK, SecBefore10EntryThenRequoteAndTicksPlaceZeroOrders)
     EXPECT_TRUE(r.coord.isSectionBreakActive());
     EXPECT_EQ(r.perf.getEarlyExitCount(5), early5_before + 1);
 
-    // 连续注入多笔撤终态/成交触发的 requoteAfterFill (from_fill=true 与 false) 以及后续 break tick
-    uint32_t ms_of_min = 52;
+    // break 期间连续推进 tick + 直接调用 processQuoting 也绝不挂新单
     for (int i = 0; i < 8; ++i) {
         r.setWall(1129, 52 + i);
-        r.requote_wall_ms += 300; // requote 节流窗口也放行, 证明是休市硬门拦截而非节流拦截
-        const uint64_t biz = r.seq_replay_ms + 1000ULL * (i + 1);
-        EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, biz, true));
-        EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, biz, false));
-        r.feed(code, 112900000 + (52 + i) * 1000u, 999.0, 1001.0);
-        (void)ms_of_min;
+        const uint32_t at = static_cast<uint32_t>(112900000 + (52 + i) * 1000u);
+        EXPECT_FALSE(quoteOnceViaProcessQuoting(r, code, at, 999.0, 1001.0));
+        r.feed(code, at, 999.0, 1001.0);
         EXPECT_TRUE(r.coord.isSectionBreakActive());
     }
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy0);
@@ -675,8 +684,8 @@ void runBreakEntryBoundaryScenario(uint32_t break_sec, uint32_t enter_mmss_hhmm,
     const int buy0 = r.ctx.totalBuyCalls();
     const int sell0 = r.ctx.totalSellCalls();
     for (int i = 0; i < 3; ++i) {
-        r.requote_wall_ms += 500;
-        EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 1000ULL * (i + 1), true));
+        r.setWall(enter_mmss_hhmm, enter_sec + i + 1);
+        EXPECT_FALSE(quoteOnceViaProcessQuoting(r, code, enter_action + 1000u * (i + 1), 999.0, 1001.0));
         r.feed(code, enter_action + 1000u * (i + 1), 999.0, 1001.0);
     }
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy0);
@@ -791,7 +800,7 @@ TEST(W2C_SECTION_BREAK, FeedGap112945To113002WithLaggedCtxTimeNeverPenetrates)
     }
 }
 
-TEST(W2C_SECTION_BREAK, RequoteBlockedInsideBreakEvenBeforeNextTickAndSessionResetClearsFlag)
+TEST(W2C_SECTION_BREAK, ProcessQuotingBlockedInsideBreakEvenBeforeNextTickAndSessionResetClearsFlag)
 {
     CoordRig r({"SHFE.ao2609"}, makeDaySess(false), 30);
     const std::string code = "SHFE.ao2609";
@@ -800,24 +809,21 @@ TEST(W2C_SECTION_BREAK, RequoteBlockedInsideBreakEvenBeforeNextTickAndSessionRes
     r.feed(code, 112840000, 999.0, 1001.0);
     ASSERT_FALSE(r.coord.isSectionBreakActive());
 
-    // 正向对照: 11:28:50 非休市非 break, 槽位清空后 requoteAfterFill 确实能补挂出单 (证明夹具可补挂, 非恒假测试)
+    // 正向对照: 11:28:50 非休市非 break, 槽位清空后 processQuoting 正常挂出 (证明夹具可挂, 非恒假测试)
     ackCancelAllSlots(r, code);
     r.setWall(1128, 50);
-    r.requote_wall_ms += 1000;
     const int buy_pos_before = r.ctx.totalBuyCalls();
-    EXPECT_TRUE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 10000, true));
+    EXPECT_TRUE(quoteOnceViaProcessQuoting(r, code, 112850000, 999.0, 1001.0));
     EXPECT_GT(r.ctx.totalBuyCalls(), buy_pos_before);
 
-    // 11:29:35 (距 11:30 仅 25s < 30s): 尚无新 tick 到达, TdSpi 回调触发 requoteAfterFill ——
-    // isInSectionBreakNow 按当前墙钟实时判 break, 不依赖 _section_break_active 已被某笔 tick 置位!
+    // 11:29:35 (距 11:30 仅 25s < 30s): 即便 _section_break_active 尚未被 tick 置位,
+    // processQuoting 入口 isInSectionBreakNow 按当前墙钟实时判 break 同样拦截!
     ackCancelAllSlots(r, code);
     r.setWall(1129, 35);
     EXPECT_FALSE(r.coord.isSectionBreakActive()); // 首笔 break tick 尚未到达
-    r.requote_wall_ms += 100000;                  // 节流窗口早已过
     const int buy_b_before = r.ctx.totalBuyCalls();
     const int sell_b_before = r.ctx.totalSellCalls();
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 30000, true));
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 30000, false));
+    EXPECT_FALSE(quoteOnceViaProcessQuoting(r, code, 112935000, 999.0, 1001.0));
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy_b_before);
     EXPECT_EQ(r.ctx.totalSellCalls(), sell_b_before);
 
@@ -830,10 +836,10 @@ TEST(W2C_SECTION_BREAK, RequoteBlockedInsideBreakEvenBeforeNextTickAndSessionRes
 }
 
 //==============================================================================
-// 2. CORE-01 requoteAfterFill closeout 硬门 (含 COMPLETED 到复位窗口)
+// 2. CORE-01 processQuoting closeout 硬门 (含 COMPLETED 到复位窗口)
 //==============================================================================
 
-TEST(W2C_REQUOTE_GATES, CloseoutActiveAndCompletedBlockRequoteUntilIdle)
+TEST(W2C_REQUOTE_GATES, ProcessQuotingCloseoutActiveAndCompletedBlockUntilIdle)
 {
     CoordRig r({"SHFE.ao2609"}, makeDaySess(false), 10);
     const std::string code = "SHFE.ao2609";
@@ -842,38 +848,35 @@ TEST(W2C_REQUOTE_GATES, CloseoutActiveAndCompletedBlockRequoteUntilIdle)
     r.feed(code, 100000000, 999.0, 1001.0);
     ackCancelAllSlots(r, code);
 
-    // 正向对照: closeout IDLE 时 requoteAfterFill 可正常补挂
-    r.requote_wall_ms += 10000;
-    EXPECT_TRUE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 1000, true));
+    // 正向对照: closeout IDLE 时 processQuoting 正常挂出
+    EXPECT_TRUE(quoteOnceViaProcessQuoting(r, code, 100001000, 999.0, 1001.0));
     ackCancelAllSlots(r, code);
 
-    // 活跃平仓态 (DRAINING): isCloseoutActivelyFlattening=true, isCloseoutActiveForMmPause=true
+    // 活跃平仓态 (DRAINING): isCloseoutActiveForMmPause=true
     r.rm.markCloseoutTriggered(0);
     r.rm.markCloseoutDraining(0);
     EXPECT_TRUE(r.rm.isCloseoutActivelyFlattening());
     EXPECT_TRUE(r.rm.isCloseoutActiveForMmPause());
     int buy0 = r.ctx.totalBuyCalls(), sell0 = r.ctx.totalSellCalls();
-    r.requote_wall_ms += 10000;
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 2000, true));
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 2000, false));
+    EXPECT_FALSE(quoteOnceViaProcessQuoting(r, code, 100002000, 999.0, 1001.0));
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy0);
     EXPECT_EQ(r.ctx.totalSellCalls(), sell0);
 
-    // COMPLETED 状态: isCloseoutActivelyFlattening=false 但 isCloseoutActiveForMmPause=true (非 IDLE 暂停窗口)
+    // COMPLETED 状态: isCloseoutActivelyFlattening=false 但 isCloseoutActiveForMmPause=true
     r.rm.markCloseoutCompleted(0);
     EXPECT_FALSE(r.rm.isCloseoutActivelyFlattening());
     EXPECT_TRUE(r.rm.isCloseoutActiveForMmPause());
-    r.ts.exitToQuoting(); // 即使 trading_state 已翻回 QUOTING, 非 IDLE closeout 门仍拦截 MM 补挂
-    r.requote_wall_ms += 10000;
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 3000, true));
+    r.ts.exitToQuoting(); // 即使 trading_state 已翻回 QUOTING, 非 IDLE closeout 门仍拦截 MM 报价
+    EXPECT_FALSE(quoteOnceViaProcessQuoting(r, code, 100003000, 999.0, 1001.0));
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy0);
     EXPECT_EQ(r.ctx.totalSellCalls(), sell0);
 
-    // 复位回 IDLE 后补挂恢复 (证明拦截来自 closeout 门而非永久卡死)
+    // 复位回 IDLE 后下一拍 processQuoting 恢复报价 (证明拦截来自 closeout 门而非永久卡死)
     r.rm.resetCloseout(false);
     EXPECT_FALSE(r.rm.isCloseoutActiveForMmPause());
-    r.requote_wall_ms += 10000;
-    EXPECT_TRUE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 4000, true));
+    ackCancelAllSlots(r, code);
+    EXPECT_TRUE(quoteOnceViaProcessQuoting(r, code, 100004000, 999.0, 1001.0));
+    EXPECT_GT(r.ctx.totalBuyCalls(), buy0);
 }
 
 //==============================================================================
@@ -1656,7 +1659,6 @@ TEST(W2C_PAUSE_PHASES, MarketPausePerCodeSetSurvivesSiblingNormalTickAndCancelsO
     for (int i = 0; i < 4; ++i, ms += 500) {
         const double mid = (i % 2 == 0) ? 1000.0 : 1020.0;
         feedAtDayMs(r, codeA, ms, mid - 1.0, mid + 1.0);
-        EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, codeA, r.seq_replay_ms + 1000ULL * (i + 1), true));
     }
     EXPECT_EQ(r.ctx.buyCallsFor(codeA), buy_a0);
     EXPECT_EQ(r.ctx.sellCallsFor(codeA), sell_a0);
@@ -1873,10 +1875,9 @@ TEST(W2C_CLOSEOUT_RESUME, NightCloseoutCompletedHoldsAt2305AndResumesOnlyAtNextD
     EXPECT_EQ(r.rm.getCloseoutSub(), CloseoutSub::COMPLETED) << "23:05 夜盘 closeout 被错误提前 reset";
     EXPECT_EQ(r.ts.phase.load(), MmPhase::CLOSEOUT) << "23:05 收盘点后 _trading_state 被错误恢复为 QUOTING";
 
-    r.requote_wall_ms += 100000;
     ackCancelAllSlots(r, code);
     const int buy0 = r.ctx.totalBuyCalls();
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 5000, true));
+    EXPECT_FALSE(quoteOnceViaProcessQuoting(r, code, 230505000, 999.0, 1001.0));
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy0);
 
     // 次日 09:00 白盘开盘窗 → reset + exitToQuoting + 恢复报价流水线
@@ -1888,17 +1889,13 @@ TEST(W2C_CLOSEOUT_RESUME, NightCloseoutCompletedHoldsAt2305AndResumesOnlyAtNextD
 }
 
 //==============================================================================
-// 11. §7.4 P-8 / §6.7-1 requoteAfterFill 节流额度不空耗与只读预检短路
+// 11. v2.1: B+ 槽位防叠单 (未终态清槽绝不叠新单) 与撤成清槽后下一拍 processQuoting 立即恢复
 //==============================================================================
 
-TEST(W2C_REQUOTE_THROTTLE, SlotsOccupiedNoPlacementDoesNotBurnWindowAndCommitOnlyOnOrdersPlaced)
+TEST(W2CSlotGuard, PendingSlotsBlockStackingAndReleaseNextTickRestoresImmediately)
 {
     const std::string code = "SHFE.ao2609";
     CoordRig r({code}, makeDaySess(false), 10);
-
-    CoordinatorConfig cfg = r.coord.getConfig();
-    cfg.requote_after_fill_min_interval_ms = 500;
-    r.coord.setConfig(cfg);
 
     r.setWall(1000, 0);
     r.feed(code, 100000000, 999.0, 1001.0);
@@ -1907,8 +1904,7 @@ TEST(W2C_REQUOTE_THROTTLE, SlotsOccupiedNoPlacementDoesNotBurnWindowAndCommitOnl
     ASSERT_GT(r.ctx.totalBuyCalls(), 0);
     ASSERT_GT(r.ctx.totalSellCalls(), 0);
 
-    // 让全部槽位处于 B+ pending_cancel 且槽内 order_ids 非空, 同时 level.qty 重算为 0 (快照无效 → 会进入 refreshQuotes):
-    // 1) cancelAll 标记 pending (B+ 保留 order_ids 至终态 on_order); 2) 发非终态 onOrder 触发 recomputeLevelQty 排除 pending
+    // 让全部槽位处于 B+ pending_cancel 且槽内 order_ids 非空, 同时实时非 pending 量重算为 0
     q->cancelAll(&r.ctx);
     uint32_t first_bid = 0, first_ask = 0;
     for (const auto& po : r.ctx.placed) {
@@ -1925,51 +1921,22 @@ TEST(W2C_REQUOTE_THROTTLE, SlotsOccupiedNoPlacementDoesNotBurnWindowAndCommitOnl
     ASSERT_FALSE(snap_before.has_valid_bid && snap_before.has_valid_ask) << "测试前提: pending 槽有效深度已不满足义务";
     ASSERT_TRUE(q->isMyOrder(first_bid)) << "测试前提: B+ pending 槽位 order_ids 仍占住未释放";
 
-    const uint64_t W0 = 1'800'000'000'000ULL;
-    r.requote_wall_ms = W0;
-    EXPECT_EQ(r.coord.getLastRequoteMsForTest(code), 0u);
+    // B+ 槽位未释放期间, 无论多少次 processQuoting 都绝不叠挂新单
+    const int buy_occ = r.ctx.totalBuyCalls();
+    const int sell_occ = r.ctx.totalSellCalls();
+    (void)quoteOnceViaProcessQuoting(r, code, 100001000, 999.0, 1001.0);
+    (void)quoteOnceViaProcessQuoting(r, code, 100001050, 999.0, 1001.0);
+    EXPECT_EQ(r.ctx.totalBuyCalls(), buy_occ) << "B+ pending 槽位未清空前不得叠挂新买单";
+    EXPECT_EQ(r.ctx.totalSellCalls(), sell_occ) << "B+ pending 槽位未清空前不得叠挂新卖单";
+    EXPECT_TRUE(q->isMyOrder(first_bid));
 
-    // 第一次: 槽位被 B+ pending 占满, refreshQuotes 挂不出新单 (orders_placed=0) → 不消耗节流窗口
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 1000, true));
-    EXPECT_EQ(r.coord.getLastRequoteMsForTest(code), 0u) << "未挂出新单却提前写了 _last_requote_ms (空耗节流窗口)";
-
-    // 连续密集事件回调也不空耗
-    r.requote_wall_ms = W0 + 50;
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 1050, true));
-    EXPECT_EQ(r.coord.getLastRequoteMsForTest(code), 0u);
-
-    // 仅过 50ms (远未到 500ms 窗口) 槽位一旦释放立即能补挂成功 —— 无需再等 500ms!
+    // 撤成终态到达清槽后, 下一拍 processQuoting 立即恢复挂出 (无 requoteAfterFill 500ms 节流残留)
     ackCancelAllSlots(r, code);
-    EXPECT_TRUE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 1100, true))
-        << "先前挂不出单的调用白烧了节流额度, 槽位释放后仍被 500ms 窗口拦住";
-    const uint64_t committed = W0 + 50;
-    EXPECT_EQ(r.coord.getLastRequoteMsForTest(code), committed) << "成功挂出新单后应 commit 当前节流墙钟";
-
-    // 正常挂出后的窗口内 (last + 499ms) 再次触发: 只读短路直接 return false, 不写 _last_requote_ms, 不发新单
-    ackCancelAllSlots(r, code);
-    r.requote_wall_ms = committed + 499;
-    const int buy_t0 = r.ctx.totalBuyCalls();
-    const int sell_t0 = r.ctx.totalSellCalls();
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 2000, true));
-    EXPECT_EQ(r.ctx.totalBuyCalls(), buy_t0);
-    EXPECT_EQ(r.ctx.totalSellCalls(), sell_t0);
-    EXPECT_EQ(r.coord.getLastRequoteMsForTest(code), committed) << "只读预检短路修改了 _last_requote_ms";
-
-    // 到达窗口右边界 (last + 500ms): 放行且成功挂出后再 commit
-    r.requote_wall_ms = committed + 500;
-    EXPECT_TRUE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 3000, true));
-    EXPECT_EQ(r.coord.getLastRequoteMsForTest(code), committed + 500);
+    EXPECT_FALSE(q->isMyOrder(first_bid));
+    quoteOnceViaProcessQuoting(r, code, 100001100, 999.0, 1001.0);
+    EXPECT_GT(r.ctx.totalBuyCalls(), buy_occ) << "撤成清槽后下一拍 processQuoting 应立即恢复挂买";
+    EXPECT_GT(r.ctx.totalSellCalls(), sell_occ) << "撤成清槽后下一拍 processQuoting 应立即恢复挂卖";
 }
-
-
-
-
-
-
-
-
-
-
 
 //==============================================================================
 // 12. V3 终稿门禁纯化: 唯一 evaluateQuoteGate 行为、4 处明示差异与防自锁回归
@@ -2046,7 +2013,7 @@ static std::vector<uint32_t> keepLiveBidOnly(CoordRig& r, const std::string& cod
     return live_bids;
 }
 
-TEST(QuoteGateV3, RequoteAfterFillCancelsExistingQuotesOnMaxPositionHaltQuoting)
+TEST(QuoteGateV3, ProcessQuotingCancelsExistingQuotesOnMaxPositionHaltQuoting)
 {
     const std::string code = "SHFE.ao2609";
     CoordRig r({code}, makeDaySess(false), 10);
@@ -2070,20 +2037,19 @@ TEST(QuoteGateV3, RequoteAfterFillCancelsExistingQuotesOnMaxPositionHaltQuoting)
     std::vector<int> cancel_before;
     for (uint32_t id : bids) cancel_before.push_back(r.ctx.cancelCountFor(id));
 
-    const bool ok = r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 10000, true);
-    EXPECT_FALSE(ok);
+    quoteOnceViaProcessQuoting(r, code, 100005000, 999.0, 1001.0);
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy0);
     EXPECT_EQ(r.ctx.totalSellCalls(), sell0);
-    // 明示差异②a: 事件补挂遇到 maxPosition halt_quoting 除 return false 外立即撤存量 MM 单
+    // maxPosition halt_quoting 在行情报价入口同样立即撤存量 MM 单且不发新单
     int canceled_cnt = 0;
     for (size_t i = 0; i < bids.size(); ++i) {
         if (r.ctx.cancelCountFor(bids[i]) > cancel_before[i])
             ++canceled_cnt;
     }
-    EXPECT_GT(canceled_cnt, 0) << "maxPosition halt_quoting 事件补挂分支未对存量 MM 单执行 cancelAll";
+    EXPECT_GT(canceled_cnt, 0) << "maxPosition halt_quoting 报价分支未对存量 MM 单执行 cancelAll";
 }
 
-TEST(QuoteGateV3, RequoteAfterFillCancelsExistingQuotesOnSideFillBreakerPause)
+TEST(QuoteGateV3, ProcessQuotingCancelsExistingQuotesOnSideFillBreakerPause)
 {
     const std::string code = "SHFE.ao2609";
     CoordRig r({code}, makeDaySess(false), 10);
@@ -2109,8 +2075,7 @@ TEST(QuoteGateV3, RequoteAfterFillCancelsExistingQuotesOnSideFillBreakerPause)
     const int buy0 = r.ctx.totalBuyCalls();
     const int sell0 = r.ctx.totalSellCalls();
 
-    const bool ok = r.coord.requoteAfterFill(&r.ctx, code, t_fill + 10, true);
-    EXPECT_FALSE(ok);
+    quoteOnceViaProcessQuoting(r, code, 100005000, 999.0, 1001.0);
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy0);
     EXPECT_EQ(r.ctx.totalSellCalls(), sell0);
     int canceled_cnt = 0;
@@ -2118,7 +2083,7 @@ TEST(QuoteGateV3, RequoteAfterFillCancelsExistingQuotesOnSideFillBreakerPause)
         if (r.ctx.cancelCountFor(id) >= 1)
             ++canceled_cnt;
     }
-    EXPECT_GT(canceled_cnt, 0) << "side_pause 事件补挂分支未对存量 MM 单执行 cancelAll";
+    EXPECT_GT(canceled_cnt, 0) << "side_pause 报价分支未对存量 MM 单执行 cancelAll";
 }
 
 TEST(QuoteGateV3, MarketPauseOnADoesNotDisableStaleMaintenanceOnHealthyB)
@@ -2171,7 +2136,7 @@ TEST(QuoteGateV3, MarketPauseOnADoesNotDisableStaleMaintenanceOnHealthyB)
         << "健康 B 的 STALE 撤单被兄弟 A 的全局 MARKET qphase 镜像株连关闭";
 }
 
-TEST(QuoteGateV3, PauseQuotingCodesNeverEntersEntryGatePreventingSelfLock)
+TEST(QuoteGateV3, SpreadOptimizerPauseQuotingRecoversOnNextProcessQuotingWithoutSelfLock)
 {
     const std::string code = "SHFE.ao2609";
     CoordRig r({code}, makeDaySess(false), 10);
@@ -2192,17 +2157,16 @@ TEST(QuoteGateV3, PauseQuotingCodesNeverEntersEntryGatePreventingSelfLock)
     TickContext tc2 = makeDirectQuoteContext(r, code, t2, 1000.0);
     const bool paused_ok = r.coord.processQuoting(&r.ctx, tc2, t2);
     t2->release();
-    EXPECT_FALSE(paused_ok) << "测试前提: SpreadOptimizer pause_quoting=true 已触发并写入 _pause_quoting_codes";
+    EXPECT_FALSE(paused_ok) << "测试前提: SpreadOptimizer pause_quoting=true 已触发并撤单停报当拍";
 
-    // 事件补挂仍受 _pause_quoting_codes 原位拦截 (即使槽位已清空也不补挂)
+    // pause_quoting 持续期间: 即便撤成清槽后再次调用 processQuoting 也继续停报不补挂
     ackCancelAllSlots(r, code);
-    r.requote_wall_ms += 100000;
     r.setWall(1000, 2);
     const int buy_paused = r.ctx.totalBuyCalls();
-    EXPECT_FALSE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 5000, true));
+    EXPECT_FALSE(quoteOnceViaProcessQuoting(r, code, 100001500, 999.0, 1001.0));
     EXPECT_EQ(r.ctx.totalBuyCalls(), buy_paused);
 
-    // 核心防自锁断言: _pause_quoting_codes 绝不在 tick 入口 gate 内, 下一拍 gate 仍放行 SpreadOptimizer 重算!
+    // 核心防自锁断言: SpreadOptimizer pause_quoting 不进 evaluateQuoteGate, pause 解除后下一拍重算即恢复
     EXPECT_TRUE(r.coord.evaluateQuoteGate(code).can_quote);
     gp.pause_spread_mult_ratio = saved_ratio;
     r.spreadOpt(code)->setParams(gp);
@@ -2212,13 +2176,8 @@ TEST(QuoteGateV3, PauseQuotingCodesNeverEntersEntryGatePreventingSelfLock)
     TickContext tc3 = makeDirectQuoteContext(r, code, t3, 1000.0);
     const bool recovered_ok = r.coord.processQuoting(&r.ctx, tc3, t3);
     t3->release();
-    EXPECT_TRUE(recovered_ok) << "_pause_quoting_codes 泄漏进 tick 入口 gate 导致自锁永久停报!";
+    EXPECT_TRUE(recovered_ok) << "SpreadOptimizer pause 恢复后 processQuoting 应正常重算";
     EXPECT_GT(r.ctx.totalBuyCalls(), buy_paused) << "恢复后 processQuoting 未重新挂出 MM 单";
-
-    // 确认 :1637 erase 已执行, 事件补挂不再被 _pause_quoting_codes 拦
-    ackCancelAllSlots(r, code);
-    r.requote_wall_ms += 100000;
-    EXPECT_TRUE(r.coord.requoteAfterFill(&r.ctx, code, r.seq_replay_ms + 20000, true));
 }
 
 TEST(QuoteGateV3, QuotingPausedEntersGateAndExitPathsRemainUnblockedUnderFullHalt)
