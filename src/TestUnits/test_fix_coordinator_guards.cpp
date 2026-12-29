@@ -987,15 +987,14 @@ TEST(W2C_CANCEL_MAINT, ZombieHaltReleasedDuringHaltAndRouterEscalationRuns)
     r.feed(code, 100000000, 999.0, 1001.0);
     const uint64_t t0 = r.seq_replay_ms;
 
-    // 1) 触发一笔 MM zombie 升级: setZombieHalt 与 stra_cancel_all(下单原码 ci.code) 都执行
+    // 1) 触发一笔 MM zombie 升级 (B-7 起): setZombieHalt 执行，撤单改为定向 stra_cancel(zlid)，不再调 stra_cancel_all
     const uint32_t zlid = driveOneZombieEscalation(r, code, t0 + 1000);
     EXPECT_TRUE(r.rm.isZombieHalted(code));
     UnifiedOrderInfo oi;
     ASSERT_TRUE(r.tracker.getOrderInfoCopy(zlid, oi));
     EXPECT_TRUE(oi.isZombie());
-    ASSERT_GT(r.ctx.cancel_all_calls, 0);
-    EXPECT_EQ(r.ctx.cancel_all_args.back(), code) << "stra_cancel_all 必须传下单登记原串, 不改写/不传空串";
-    EXPECT_FALSE(r.ctx.cancel_all_args.back().empty());
+    EXPECT_EQ(r.ctx.cancel_all_calls, 0) << "B-7: zombie 升级不得再调 stra_cancel_all 扫同 ctx 全量单";
+    EXPECT_GE(r.ctx.cancelCountFor(zlid), 2) << "B-7: 重试 #1 与 zombie 定向撤单均应直接 stra_cancel 到该 zombie localid";
 
     // 2) zombie 单迟到终态终于清账 (tracker untrack + quoter 槽清理), 但策略处于 RISK_HALTED 早退态
     r.tracker.untrackOrder(zlid);
@@ -1123,14 +1122,14 @@ TEST(W2C_ZOMBIE_PERSISTENT, GentleReprobeEvery30sAndAlertOnEnterThenEvery60s)
     const uint64_t st_arm = r.steady_ms;
     const uint32_t zlid = driveOneZombieEscalation(r, code, t0 + 1000);
     ASSERT_TRUE(r.rm.isZombieHalted(code));
-    const int ca_after_escalate = r.ctx.cancel_all_calls;
+    ASSERT_EQ(r.ctx.cancel_all_calls, 0);
+    const int cz_after_escalate = r.ctx.cancelCountFor(zlid);
 
-    // 阶段 1: held_total 未达 maxHold (5s) — 按 reprobeMs (1s) 正常重探, 不发 ZOMBIE_PERSISTENT
-    r.steady_ms = st_arm + 1000; // 注意 driveOneZombieEscalation 内部第二次 processAutoCancel 把 it->second 置为 arm 时的 now_steady
-    // 直接对齐当前 latch 计时基准: 先推进到 st_arm + 2000 (>1s reprobe 间隔)
+    // 阶段 1: held_total 未达 maxHold (5s) — 按 reprobeMs (1s) 正常重探, 不发 ZOMBIE_PERSISTENT (B-7 定向 stra_cancel)
     r.steady_ms = st_arm + 2000;
     r.feed(code, 100003000, 999.0, 1001.0);
-    EXPECT_GT(r.ctx.cancel_all_calls, ca_after_escalate) << "maxHold 前正常 reprobe 失效";
+    EXPECT_GT(r.ctx.cancelCountFor(zlid), cz_after_escalate) << "maxHold 前正常 reprobe 失效";
+    EXPECT_EQ(r.ctx.cancel_all_calls, 0);
     for (const auto& a : alerts)
         EXPECT_NE(a.first, "ZOMBIE_PERSISTENT");
 
@@ -1148,22 +1147,24 @@ TEST(W2C_ZOMBIE_PERSISTENT, GentleReprobeEvery30sAndAlertOnEnterThenEvery60s)
         }
     }
     EXPECT_EQ(persistent_alerts_1, 1) << "首次进入 maxHold 持续态应发一次 ZOMBIE_PERSISTENT 告警";
-    const int ca_at_cap = r.ctx.cancel_all_calls;
+    const int cz_at_cap = r.ctx.cancelCountFor(zlid);
 
     // 阶段 3: 进入 capped 后仅过 20s (<30s 温和重探间隔, <60s 告警间隔) — 不重复告警也不重探风暴
     r.steady_ms += 20000;
     r.feed(code, 100031000, 999.0, 1001.0);
-    EXPECT_EQ(r.ctx.cancel_all_calls, ca_at_cap) << "capped 态 30s 内不应出现重探风暴";
+    EXPECT_EQ(r.ctx.cancelCountFor(zlid), cz_at_cap) << "capped 态 30s 内不应出现重探风暴";
+    EXPECT_EQ(r.ctx.cancel_all_calls, 0);
     int pc_cnt = 0;
     for (const auto& a : alerts)
         if (a.first == "ZOMBIE_PERSISTENT") ++pc_cnt;
     EXPECT_EQ(pc_cnt, 1);
 
-    // 阶段 4: 再过 10s (距 capped 累计 30s) → 温和重探触发一次 stra_cancel_all, 告警尚未到 60s 不重复
+    // 阶段 4: 再过 10s (距 capped 累计 30s) → 温和重探对该 zombie localid 定向 stra_cancel, 告警尚未到 60s 不重复
     r.steady_ms += 10000;
     r.feed(code, 100041000, 999.0, 1001.0);
-    EXPECT_GT(r.ctx.cancel_all_calls, ca_at_cap) << "超过 maxHold 后未按 30s 间隔温和重探 (旧实现永久停探!)";
-    const int ca_after_reprobe1 = r.ctx.cancel_all_calls;
+    EXPECT_GT(r.ctx.cancelCountFor(zlid), cz_at_cap) << "超过 maxHold 后未按 30s 间隔温和重探 (旧实现永久停探!)";
+    EXPECT_EQ(r.ctx.cancel_all_calls, 0);
+    const int cz_after_reprobe1 = r.ctx.cancelCountFor(zlid);
     pc_cnt = 0;
     for (const auto& a : alerts)
         if (a.first == "ZOMBIE_PERSISTENT") ++pc_cnt;
@@ -1172,7 +1173,8 @@ TEST(W2C_ZOMBIE_PERSISTENT, GentleReprobeEvery30sAndAlertOnEnterThenEvery60s)
     // 阶段 5: 再过 30s (距上次告警累计 60s) → 再次温和重探 + 第 2 次 ZOMBIE_PERSISTENT 告警
     r.steady_ms += 30000;
     r.feed(code, 100071000, 999.0, 1001.0);
-    EXPECT_GT(r.ctx.cancel_all_calls, ca_after_reprobe1) << "capped 态 30s 周期温和重探未持续运行";
+    EXPECT_GT(r.ctx.cancelCountFor(zlid), cz_after_reprobe1) << "capped 态 30s 周期温和重探未持续运行";
+    EXPECT_EQ(r.ctx.cancel_all_calls, 0);
     pc_cnt = 0;
     for (const auto& a : alerts)
         if (a.first == "ZOMBIE_PERSISTENT") ++pc_cnt;
@@ -1365,10 +1367,10 @@ TEST(W2C_QUOTING_INVARIANTS, PauseQuotingResultCancelsExistingAndSkipsNewOrders)
     ASSERT_GT(r.ctx.totalBuyCalls(), 0);
     ASSERT_GT(r.ctx.totalSellCalls(), 0);
 
-    // 构造 SpreadOptimizer pause_quoting=true (runaway 比例条件: spread_mult >= max_spread_mult * ratio)
-    // 同时 shouldPause() 为 false (盘口平稳无 EXTREME 波动), 确保是消费 res.pause_quoting 本身
+    // 构造 SpreadOptimizer pause_quoting=true (B-3 起 runaway = 未封顶需求乘子 > max_spread_mult * max(1, ratio))
+    // 令 max_spread_mult=0.5 (< 正常需求乘子 1.0)，同时 shouldPause() 为 false，确保是消费 runaway pause 本身
     GLFTParams gp = r.spreadOpt(code)->getParams();
-    gp.pause_spread_mult_ratio = 0.1; // max_spread_mult=4 → 阈值 0.4, spread_mult(>=1) 恒 >= 0.4 → pause_quoting=true
+    gp.max_spread_mult = 0.5;
     r.spreadOpt(code)->setParams(gp);
 
     const int buy0 = r.ctx.totalBuyCalls();
@@ -2147,10 +2149,10 @@ TEST(QuoteGateV3, SpreadOptimizerPauseQuotingRecoversOnNextProcessQuotingWithout
     ASSERT_TRUE(r.coord.processQuoting(&r.ctx, tc1, t1));
     t1->release();
 
-    // 迫使 SpreadOptimizer 输出 pause_quoting=true (spread_mult 恒 >= max*ratio)
+    // 迫使 SpreadOptimizer 输出 runaway pause_quoting=true (B-3: 未封顶需求乘子 > max_spread_mult)
     GLFTParams gp = r.spreadOpt(code)->getParams();
-    const double saved_ratio = gp.pause_spread_mult_ratio;
-    gp.pause_spread_mult_ratio = 0.0001;
+    const double saved_max_mult = gp.max_spread_mult;
+    gp.max_spread_mult = 0.5; // 低于正常基础需求乘子 1.0 → 真实超上限 runaway
     r.spreadOpt(code)->setParams(gp);
 
     wtp::WTSTickData* t2 = makeTick(code, 100001000, 999.0, 1001.0);
@@ -2168,7 +2170,7 @@ TEST(QuoteGateV3, SpreadOptimizerPauseQuotingRecoversOnNextProcessQuotingWithout
 
     // 核心防自锁断言: SpreadOptimizer pause_quoting 不进 evaluateQuoteGate, pause 解除后下一拍重算即恢复
     EXPECT_TRUE(r.coord.evaluateQuoteGate(code).can_quote);
-    gp.pause_spread_mult_ratio = saved_ratio;
+    gp.max_spread_mult = saved_max_mult;
     r.spreadOpt(code)->setParams(gp);
 
     r.setWall(1000, 3);

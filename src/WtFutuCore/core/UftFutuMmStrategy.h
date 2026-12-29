@@ -373,6 +373,10 @@ public:
     bool testIsTradingHalted() const;
     /// 观测: 报价门禁 (TradingState.qphase 驱动)
     bool testCanQuote() const;
+    /// B-4 测试钩子 (非虚, 零虚表变化, 生产零调用): 设置/读取价格过期标志与访问内部 MM quoter 容器
+    void testSetPriceStaleForTest(bool v) { _price_stale.store(v, std::memory_order_release); }
+    bool testIsPriceStaleForTest() const { return _price_stale.load(std::memory_order_acquire); }
+    wtp::wt_hashmap<std::string, std::unique_ptr<FutuQuoter>>& testQuotersForTest() { return _quoters; }
 
 private:
     //==========================================================================

@@ -19,7 +19,7 @@
 > 3. 仓内模板写 `baseSpread=15.0, protectTicks=1.0, obligationMaxSpreadTicks=20`；线上 B 组后窗口中 **EC 用优选全套（含 `retreatTicks=3/5000`）、MA 保持现有报价与 retreat 参数不变**（均显式 `quoteMode: "B1"`）；EC 因先修 B-1 P0 保持原套利开启，MA 保持原关闭。
 > 4. 线上 EC/MA `portfolio.maxDelta` 改 `20`（`< maxPosition=24`），`baseQty` 保持 `10`，`maxConsecutiveSameSide=5` 不动；仿真保证金由用户线下补足。
 > 5. SSH 密码由用户本人线下 `passwd` 修改（密钥免密已实测可用）；`:8080` 保持现状；A-6 远端清理绝不碰 `WtRunnerFutu/bak_*` 回滚备份。
-> 进度跟踪：A-1（本地 3 个 commit，不 push）→ A-3 模板改参 → A-4/A-5/A-6 本地脚本与副本演练 → B 组代码修复与全量构建测试回测 → 检查安全非交易窗口执行线上切换。
+> 进度跟踪（2026-12-29 更新）：A-1（3 个本地 commit `cb60e3bf`/`f92f0ad4`/`1001548c`，未 push）✅ → A-3 模板 `15/1/20` 与 `CONFIG.md` 已改并验证、本地 commit `0b3b3357`（未 push）✅ → A-4 补丁脚本本地 dry-run/apply/幂等演练通过、A-5 配套 6 文件集（含 `futu_ui_client.py` 与仓库版 `start_ui.sh`）pytest 16/16 与字段同步通过、A-6 清理脚本就绪（脚本在 `/root/go_live_prep/`，未碰线上）✅ → **B-1/B-3/B-4/B-7 代码已实施、B-8 只读核查完成（8 项均非零风险小项，不改代码），正在 ext4 全量构建/测试/旧逻辑反向验证/多区间回测** → B 组全绿后本地 commit（不 push）并在安全非交易窗口一次性执行线上切换。
 
 ---
 

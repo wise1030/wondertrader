@@ -11,6 +11,8 @@
 #include "order/UnifiedOrderTracker.h"
 #include "order/SelfTradePrevention.h"
 #include "core/FutuPortfolio.h"
+#include "core/TradingState.h"
+#include "infra/FutuTime.h"
 #include "risk/FutuRiskMonitor.h"
 #include "../../Includes/IUftStraCtx.h"
 #include "../../Includes/WTSDataDef.hpp"
@@ -30,18 +32,21 @@ void ArbExecutionBridge::onTick(wtp::IUftStraCtx* ctx, const char* stdCode, wtp:
         _now_ms.store(now_ms, std::memory_order_relaxed);  // 19.35: 经参数下发, 不再重复转换
     }
 
-    if (!_deps.async_arb || !_deps.use_spread_arbitrage)
+    if (!_deps.async_arb)
         return;
 
     // closeout 活跃平仓期暂停套利 — 新开仓会让 closeout drain (getOrderCount>0) 永不完成,
     // 且 arb 单会被强平单反向成交.
-    // V8-A12: 旧条件 isCloseoutTriggered 覆盖 COMPLETED/FAILED 直至下一 session,
-    // 期间 pushTick/processPendingOrders/processOrphanLegs 全部冻结 — closeout 失败
-    // 回退时裸腿对冲与 in_flight 清理停摆, 敞口持续暴露。改为仅在活跃平仓状态
-    // (DRAINING/ASSESSING/EXECUTING) 暂停; COMPLETED(已平) / FAILED(放弃) 后恢复
-    // 处理, 孤儿腿对冲可重新保护残余敞口, 新信号仍受自身 B-3/风控闸门约束。
-    if (_deps.risk_monitor && _deps.risk_monitor->isCloseoutFlattening())
+    // V8-A12: 仅在活跃平仓状态 (DRAINING/ASSESSING/EXECUTING) 暂停孤儿腿/推送;
+    // COMPLETED/FAILED 后恢复孤儿腿对冲保护残余敞口。
+    // B-1: 早退前必须先清排异步订单队列并释放 in_flight（开仓一律丢弃，closeout flattening 期平仓请求也丢弃交 closeout 统一处理），
+    // 杜绝原早退 return 导致队列冻结积压、窗口结束后一次性重放陈旧请求。
+    const bool closing_flatten = (_deps.risk_monitor && _deps.risk_monitor->isCloseoutFlattening());
+    if (!_deps.use_spread_arbitrage || closing_flatten) {
+        drainOrdersUnlocked(ctx, now_ms, /*allow_open=*/false, /*allow_close=*/!closing_flatten,
+                            /*session_gate_enabled=*/false);
         return;
+    }
 
     // ============================================================
     // 主线程：快速推送 tick 数据到异步队列（~50ns，非阻塞）
@@ -112,7 +117,242 @@ void ArbExecutionBridge::onTick(wtp::IUftStraCtx* ctx, const char* stdCode, wtp:
     // ============================================================
     // 主线程：处理异步执行器返回的订单请求（执行订单）
     // ============================================================
-    _deps.async_arb->processPendingOrders([this, ctx](const ArbOrderRequest& order) {
+    // B-1: 开仓受 enabled + phase(QUOTING)/qphase(NORMAL) + 严格交易时段 + 队列驻留年龄硬门；
+    // 非 flattening 下纯平仓 (is_close) 不受风控相位与年龄门禁卡死（逃生红线）。
+    const bool allow_open =
+        _deps.async_arb->isEnabled() && _deps.trading_state &&
+        _deps.trading_state->phase.load(std::memory_order_acquire) == MmPhase::QUOTING &&
+        _deps.trading_state->qphase.load(std::memory_order_acquire) == QuotingPhase::NORMAL;
+    drainOrdersUnlocked(ctx, now_ms, allow_open, /*allow_close=*/true, /*session_gate_enabled=*/true);
+
+    // ============================================================
+    // 主线程：处理orphan leg自动对冲
+    // ============================================================
+    _deps.async_arb->processOrphanLegs(
+        // V8-A2: 返回受理状态供 executor 有限重试; 定价只取 leg2 盘口快照
+        // (旧 fallback 用 leg1 成交价下 leg2 单, 价格口径错误)
+        // 19.30-A1: 受理成功后登记进成交核验簿记 — 受理≠成交,
+        // 完成判据 = 对冲单实际成交量累计 (onTradeFill 经 _hedge_fill_index 核验)
+        [this, ctx](const std::string& pair_id, const std::string& code, bool is_buy, double qty, bool urgent) -> bool {
+            RecursiveSpinGuard _g(_lock); // 簿记与 onTradeFill(TdSpi) 共享, 收编 _lock
+            // 从Portfolio获取对手价（对冲方向用对手价确保成交）
+            double hedge_price = 0;
+            if (_deps.portfolio) {
+                ContractState cs_buf;
+                const ContractState* cs = _deps.portfolio->getContractSnapshot(code, cs_buf) ? &cs_buf : nullptr;
+                if (cs) {
+                    // 对冲方向: is_buy → 用ask1买入, !is_buy → 用bid1卖出
+                    if (is_buy && cs->ask1 > 0)
+                        hedge_price = cs->ask1;
+                    else if (!is_buy && cs->bid1 > 0)
+                        hedge_price = cs->bid1;
+                }
+            }
+
+            // urgent时加1个tick确保成交（模拟市价）
+            if (urgent) {
+                double tick = 0;
+                for (const auto& ci : *_deps.contract_infos) {
+                    if (ci.code == code) {
+                        tick = ci.tick_size;
+                        break;
+                    }
+                }
+                if (tick > 0) {
+                    hedge_price = is_buy ? hedge_price + tick : hedge_price - tick;
+                }
+            }
+
+            // 价格保护: hedge_price必须>0
+            if (hedge_price <= 0) {
+                WTSLogger::warn("OrphanLeg hedge DEFER: {} no valid quote yet, will retry", code);
+                return false;
+            }
+
+            // 通过OrderRouter下单（Source::HEDGING）
+            if (_deps.order_router) {
+                OrderSubmitResult result;
+                if (is_buy) {
+                    result = _deps.order_router->submitBuy(ctx, code.c_str(), hedge_price, qty, Source::HEDGING);
+                } else {
+                    result = _deps.order_router->submitSell(ctx, code.c_str(), hedge_price, qty, Source::HEDGING);
+                }
+
+                if (!result.localids.empty()) {
+                    WTSLogger::info("OrphanLeg HEDGE {} {} {}@{} via OrderRouter{}",
+                                    is_buy ? "BUY" : "SELL",
+                                    code,
+                                    qty,
+                                    hedge_price,
+                                    urgent ? " [URGENT]" : "");
+                }
+                if (result.rejected) {
+                    WTSLogger::warn("OrphanLeg hedge rejected - invalid price: {}", code);
+                }
+                if (result.rate_limited) {
+                    WTSLogger::warn("OrphanLeg hedge rate limited: {}", code);
+                }
+                if (result.self_trade_blocked) {
+                    WTSLogger::warn("OrphanLeg hedge self-trade blocked: {}", code);
+                }
+                // V8-A2: 拒绝/限流/自成交拦截/未受理 → false 触发 executor 重试
+                if (result.rejected || result.rate_limited || result.self_trade_blocked || result.localids.empty())
+                    return false;
+
+                // 19.30-A1: 受理成功 → 登记成交核验簿记 (完成判据=实际成交,
+                // 残余由 30s stale 兜底 + MM 库存吸收)
+                {
+                    auto& st = _arb_hedge_on_fill[pair_id];
+                    if (st.original_qty <= 0 || qty > st.original_qty)
+                        st.original_qty = qty;
+                    st.hedged_qty += qty;
+                    if (st.created_time_ms == 0)
+                        st.created_time_ms = nowMs() > 0 ? nowMs() : TimeUtils::getLocalTimeNow();
+                    noteHedgeOrderLocked(pair_id, result.localids);
+                }
+            } else {
+                // V8-R6/P2-5: 删除 ctx 直调 fallback —— 该分支产生完全绕过
+                // Router/Tracker 的裸单(无来源标记/无在途统计/无自成交检查),
+                // 且 validateDeps 已保证 order_router 非空, 此分支不可达。
+                // 保留即地雷: 未来依赖变更后产生账本外订单。fail-fast + 触发重试。
+                WTSLogger::error("OrphanLeg hedge DROPPED: order_router null (unreachable, "
+                                 "deps validation guarantees non-null) — code={} qty={}",
+                                 code,
+                                 qty);
+                return false;
+            }
+
+            // 记录到风险监控
+            if (_deps.risk_monitor) {
+                _deps.risk_monitor->recordOrder();
+            }
+            return true;
+        },
+        // 传入当前组合delta_ratio，用于动态调整对冲超时
+        [this]() -> double {
+            if (!_deps.portfolio)
+                return 0.0;
+            return _deps.portfolio->getRawPortfolioDeltaUtilization(); // abs(total_delta)/max_delta (原始口径, 单一定义)
+        }());
+
+    // ============================================================
+    // in_flight timeout 清理: 撤掉超时 pair 的未成交套利挂单
+    // 防止: leg1 成交 + leg2 挂单超时 → in_flight 清零 → 新信号发出
+    //       但 leg2 仍在场上 → 可能重复建仓
+    // ============================================================
+    if (_deps.arb_manager && _deps.order_router) {
+        // V10-P2-10: timed_out 携带通道标记, cancelByPair 按通道过滤 ——
+        // open 超时清理不再误撤同 pair 在飞的 close 止损单 (双通道并发场景)
+        std::vector<std::pair<std::string, bool>> timed_out;
+        if (_deps.arb_manager->popTimedOutPairs(timed_out)) {
+            for (const auto& [pair_id, is_close] : timed_out) {
+                WTSLogger::warn("Arb in_flight timeout cleanup: pair={}, channel={}, canceling pending arb orders",
+                                pair_id,
+                                is_close ? "close" : "open");
+                _deps.order_router->cancelByPair(ctx, pair_id, is_close ? 2 : 1); // A7 + V10-P2-10
+            }
+        }
+
+        // B5: 过冲 pair 撤单 (sign-flip 触发, 与超时清理同模式轮询; 恒为 close 通道)
+        std::vector<std::string> overshoot;
+        if (_deps.arb_manager->popOvershootPairs(overshoot)) {
+            for (const auto& pair_id : overshoot) {
+                WTSLogger::error("Arb OVERSHOOT cleanup: pair={}, canceling pending arb orders", pair_id);
+                _deps.order_router->cancelByPair(ctx, pair_id, 2); // V10-P2-10: close 通道
+            }
+        }
+    }
+}
+
+void ArbExecutionBridge::drainQueueOnly(wtp::IUftStraCtx* ctx, uint64_t now_ms)
+{
+    RecursiveSpinGuard _g(_lock);
+    _now_ms.store(now_ms, std::memory_order_relaxed);
+    if (!_deps.async_arb)
+        return;
+    // 外层 closeout/小节休市/启动中止/开关关闭跳过窗口：开仓与平仓 arb 请求均不入交易所（由对应主流程接管），
+    // 全部弹空并释放 in_flight，杜绝恢复后重放。
+    drainOrdersUnlocked(ctx, now_ms, /*allow_open=*/false, /*allow_close=*/false, /*session_gate_enabled=*/false);
+}
+
+void ArbExecutionBridge::drainOrdersUnlocked(wtp::IUftStraCtx* ctx, uint64_t now_ms, bool allow_open, bool allow_close,
+                                             bool session_gate_enabled)
+{
+    RecursiveSpinGuard _g(_lock);
+    if (!_deps.async_arb)
+        return;
+
+    _deps.async_arb->processPendingOrders(
+        [this, ctx, allow_open, allow_close, session_gate_enabled](const ArbOrderRequest& order) {
+            const std::string code_str(order.code.c_str());
+            const std::string pair_str(order.pair_id.c_str());
+            bool pass = true;
+            const char* drop_reason = "";
+            uint64_t age_ms = 0;
+
+            if (order.is_close) {
+                // 纯平仓逃生：仅在 allow_close=false（活跃 closeout flattening 或外层跳过窗口）时清队丢弃
+                if (!allow_close) {
+                    pass = false;
+                    drop_reason = "close_suppressed_in_flatten_window";
+                }
+            } else {
+                if (!allow_open) {
+                    pass = false;
+                    drop_reason = "open_blocked_by_phase_or_disabled";
+                } else if (session_gate_enabled && _deps.arb_order_session_allowed &&
+                           !_deps.arb_order_session_allowed(ctx, code_str)) {
+                    pass = false;
+                    drop_reason = "non_trading_session";
+                } else {
+                    const uint64_t now_age_ms = _deps.async_arb->orderAgeNowMs();
+                    const uint64_t max_age = _max_order_age_ms.load(std::memory_order_relaxed);
+                    if (now_age_ms >= order.enqueue_ms) {
+                        age_ms = now_age_ms - order.enqueue_ms;
+                    } else {
+                        // 时钟异常回拨：开仓 fail-closed 拦截
+                        pass = false;
+                        drop_reason = "order_age_clock_regressed";
+                    }
+                    if (pass && max_age > 0 && age_ms > max_age) {
+                        pass = false;
+                        drop_reason = "stale_queue_residency_age";
+                    }
+                }
+            }
+
+            if (!pass) {
+                _gate_dropped_orders.fetch_add(1, std::memory_order_relaxed);
+                // 释放 B-3 in_flight（幂等，按 open/close 通道精确释放，防恢复后通道被永久占死）
+                if (_deps.arb_manager && !pair_str.empty())
+                    _deps.arb_manager->onArbSignalDropped(pair_str, order.is_close);
+
+                // 防裸腿：若同 pair 对侧开仓腿已在 Router 在途（例如两腿分拍到达或仅一腿时段受限），
+                // 撤掉该 pair 的 open 通道在途单并挂残腿防护（只碰 Source::ARBITRAGE open 族，绝不碰 MM/closeout）。
+                if (!order.is_close && _deps.order_router && !pair_str.empty()) {
+                    const size_t n_cancelled_open = _deps.order_router->cancelByPair(ctx, pair_str, 1);
+                    if (n_cancelled_open > 0)
+                        markLegRejected(pair_str, order.qty, code_str);
+                }
+
+                const uint64_t st_now = steadyNowMs();
+                uint64_t last_log = _last_gate_drop_log_steady_ms.load(std::memory_order_relaxed);
+                if (st_now >= last_log && st_now - last_log >= 1000 &&
+                    _last_gate_drop_log_steady_ms.compare_exchange_weak(last_log, st_now, std::memory_order_relaxed)) {
+                    WTSLogger::warn("AsyncArb queue GATE DROP (reason={}): pair={} code={} is_close={} price={} qty={} age_ms={} "
+                                    "(total_dropped={})",
+                                    drop_reason, pair_str, code_str, order.is_close, order.price, order.qty, age_ms,
+                                    _gate_dropped_orders.load(std::memory_order_relaxed));
+                }
+                return;
+            }
+
+            executeOrderRequestUnlocked(ctx, order);
+        });
+}
+
+void ArbExecutionBridge::executeOrderRequestUnlocked(wtp::IUftStraCtx* ctx, const ArbOrderRequest& order)
+{
         // ==========================================================
         // 【核心风控与防死循环】 检查是否有挂单，并防止同价位无限撤单替换
         // ==========================================================
@@ -308,145 +548,6 @@ void ArbExecutionBridge::onTick(wtp::IUftStraCtx* ctx, const char* stdCode, wtp:
         if (_deps.risk_monitor) {
             _deps.risk_monitor->recordOrder();
         }
-    });
-
-    // ============================================================
-    // 主线程：处理orphan leg自动对冲
-    // ============================================================
-    _deps.async_arb->processOrphanLegs(
-        // V8-A2: 返回受理状态供 executor 有限重试; 定价只取 leg2 盘口快照
-        // (旧 fallback 用 leg1 成交价下 leg2 单, 价格口径错误)
-        // 19.30-A1: 受理成功后登记进成交核验簿记 — 受理≠成交,
-        // 完成判据 = 对冲单实际成交量累计 (onTradeFill 经 _hedge_fill_index 核验)
-        [this, ctx](const std::string& pair_id, const std::string& code, bool is_buy, double qty, bool urgent) -> bool {
-            RecursiveSpinGuard _g(_lock); // 簿记与 onTradeFill(TdSpi) 共享, 收编 _lock
-            // 从Portfolio获取对手价（对冲方向用对手价确保成交）
-            double hedge_price = 0;
-            if (_deps.portfolio) {
-                ContractState cs_buf;
-                const ContractState* cs = _deps.portfolio->getContractSnapshot(code, cs_buf) ? &cs_buf : nullptr;
-                if (cs) {
-                    // 对冲方向: is_buy → 用ask1买入, !is_buy → 用bid1卖出
-                    if (is_buy && cs->ask1 > 0)
-                        hedge_price = cs->ask1;
-                    else if (!is_buy && cs->bid1 > 0)
-                        hedge_price = cs->bid1;
-                }
-            }
-
-            // urgent时加1个tick确保成交（模拟市价）
-            if (urgent) {
-                double tick = 0;
-                for (const auto& ci : *_deps.contract_infos) {
-                    if (ci.code == code) {
-                        tick = ci.tick_size;
-                        break;
-                    }
-                }
-                if (tick > 0) {
-                    hedge_price = is_buy ? hedge_price + tick : hedge_price - tick;
-                }
-            }
-
-            // 价格保护: hedge_price必须>0
-            if (hedge_price <= 0) {
-                WTSLogger::warn("OrphanLeg hedge DEFER: {} no valid quote yet, will retry", code);
-                return false;
-            }
-
-            // 通过OrderRouter下单（Source::HEDGING）
-            if (_deps.order_router) {
-                OrderSubmitResult result;
-                if (is_buy) {
-                    result = _deps.order_router->submitBuy(ctx, code.c_str(), hedge_price, qty, Source::HEDGING);
-                } else {
-                    result = _deps.order_router->submitSell(ctx, code.c_str(), hedge_price, qty, Source::HEDGING);
-                }
-
-                if (!result.localids.empty()) {
-                    WTSLogger::info("OrphanLeg HEDGE {} {} {}@{} via OrderRouter{}",
-                                    is_buy ? "BUY" : "SELL",
-                                    code,
-                                    qty,
-                                    hedge_price,
-                                    urgent ? " [URGENT]" : "");
-                }
-                if (result.rejected) {
-                    WTSLogger::warn("OrphanLeg hedge rejected - invalid price: {}", code);
-                }
-                if (result.rate_limited) {
-                    WTSLogger::warn("OrphanLeg hedge rate limited: {}", code);
-                }
-                if (result.self_trade_blocked) {
-                    WTSLogger::warn("OrphanLeg hedge self-trade blocked: {}", code);
-                }
-                // V8-A2: 拒绝/限流/自成交拦截/未受理 → false 触发 executor 重试
-                if (result.rejected || result.rate_limited || result.self_trade_blocked || result.localids.empty())
-                    return false;
-
-                // 19.30-A1: 受理成功 → 登记成交核验簿记 (完成判据=实际成交,
-                // 残余由 30s stale 兜底 + MM 库存吸收)
-                {
-                    auto& st = _arb_hedge_on_fill[pair_id];
-                    if (st.original_qty <= 0 || qty > st.original_qty)
-                        st.original_qty = qty;
-                    st.hedged_qty += qty;
-                    if (st.created_time_ms == 0)
-                        st.created_time_ms = nowMs() > 0 ? nowMs() : TimeUtils::getLocalTimeNow();
-                    noteHedgeOrderLocked(pair_id, result.localids);
-                }
-            } else {
-                // V8-R6/P2-5: 删除 ctx 直调 fallback —— 该分支产生完全绕过
-                // Router/Tracker 的裸单(无来源标记/无在途统计/无自成交检查),
-                // 且 validateDeps 已保证 order_router 非空, 此分支不可达。
-                // 保留即地雷: 未来依赖变更后产生账本外订单。fail-fast + 触发重试。
-                WTSLogger::error("OrphanLeg hedge DROPPED: order_router null (unreachable, "
-                                 "deps validation guarantees non-null) — code={} qty={}",
-                                 code,
-                                 qty);
-                return false;
-            }
-
-            // 记录到风险监控
-            if (_deps.risk_monitor) {
-                _deps.risk_monitor->recordOrder();
-            }
-            return true;
-        },
-        // 传入当前组合delta_ratio，用于动态调整对冲超时
-        [this]() -> double {
-            if (!_deps.portfolio)
-                return 0.0;
-            return _deps.portfolio->getRawPortfolioDeltaUtilization(); // abs(total_delta)/max_delta (原始口径, 单一定义)
-        }());
-
-    // ============================================================
-    // in_flight timeout 清理: 撤掉超时 pair 的未成交套利挂单
-    // 防止: leg1 成交 + leg2 挂单超时 → in_flight 清零 → 新信号发出
-    //       但 leg2 仍在场上 → 可能重复建仓
-    // ============================================================
-    if (_deps.arb_manager && _deps.order_router) {
-        // V10-P2-10: timed_out 携带通道标记, cancelByPair 按通道过滤 ——
-        // open 超时清理不再误撤同 pair 在飞的 close 止损单 (双通道并发场景)
-        std::vector<std::pair<std::string, bool>> timed_out;
-        if (_deps.arb_manager->popTimedOutPairs(timed_out)) {
-            for (const auto& [pair_id, is_close] : timed_out) {
-                WTSLogger::warn("Arb in_flight timeout cleanup: pair={}, channel={}, canceling pending arb orders",
-                                pair_id,
-                                is_close ? "close" : "open");
-                _deps.order_router->cancelByPair(ctx, pair_id, is_close ? 2 : 1); // A7 + V10-P2-10
-            }
-        }
-
-        // B5: 过冲 pair 撤单 (sign-flip 触发, 与超时清理同模式轮询; 恒为 close 通道)
-        std::vector<std::string> overshoot;
-        if (_deps.arb_manager->popOvershootPairs(overshoot)) {
-            for (const auto& pair_id : overshoot) {
-                WTSLogger::error("Arb OVERSHOOT cleanup: pair={}, canceling pending arb orders", pair_id);
-                _deps.order_router->cancelByPair(ctx, pair_id, 2); // V10-P2-10: close 通道
-            }
-        }
-    }
 }
 
 void ArbExecutionBridge::onTradeFill(

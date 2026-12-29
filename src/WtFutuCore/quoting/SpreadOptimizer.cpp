@@ -43,7 +43,8 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
     //==========================================================================
     // 1. Base Spread with GLFT Enhancement
     //==========================================================================
-    result.base_spread = computeBaseSpread(ctx);
+    double raw_base_spread = 0.0;
+    result.base_spread = computeBaseSpread(ctx, &raw_base_spread);
 
     //==========================================================================
     // 2. Spread Multiplier (统一管理所有非 delta 风险的 spread 扩大)
@@ -251,8 +252,20 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
     result.spread_mult = (params.base_spread > 0) ? (result.base_spread / params.base_spread) : 1.0;
     if (!std::isfinite(result.spread_mult))
         result.spread_mult = 1.0;
-    result.pause_quoting = result.pause_quoting || ctx.shouldPause() ||
-                           (result.spread_mult >= params.max_spread_mult * params.pause_spread_mult_ratio);
+    // B-3 修复 (2026-12-29): runaway 判定与 [min,max] clamp 解耦 —— 对未按 max_spread_mult 封顶的
+    // 原始总需求乘子判定，避免正常保护性加宽落入 [0.9*max, max]（默认 [2.7,3.0]）区间即自停报离场。
+    // pauseSpreadMultRatio 键保留读取兼容（存储值不改，readback/审计不变）；有效比例清洗为 >=1.0，
+    // 即需求乘子突破 max_spread_mult*有效ratio 才算 runaway。
+    const double runaway_ratio =
+        (std::isfinite(params.pause_spread_mult_ratio) && params.pause_spread_mult_ratio > 1.0)
+            ? params.pause_spread_mult_ratio
+            : 1.0;
+    const double demand_mult = (params.base_spread > 0.0 && std::isfinite(raw_base_spread))
+                                   ? ((raw_base_spread / params.base_spread) * spread_mult)
+                                   : result.spread_mult;
+    const bool runaway_pause =
+        !std::isfinite(demand_mult) || (demand_mult > params.max_spread_mult * runaway_ratio);
+    result.pause_quoting = result.pause_quoting || ctx.shouldPause() || runaway_pause;
 
     //==========================================================================
     // 10. Debug Log
@@ -281,7 +294,7 @@ GLFTResult SpreadOptimizer::computeOptimalQuote(double midPrice,
     return result;
 }
 
-double SpreadOptimizer::computeBaseSpread(const SignalContext& ctx) const
+double SpreadOptimizer::computeBaseSpread(const SignalContext& ctx, double* raw_unclamped_out) const
 {
     const GLFTParams params = snapshotParams(); // F20
     // 分母守卫: 正常配置值不变, 0/负/NaN 直灌时回退默认分母防 inf/NaN
@@ -315,6 +328,8 @@ double SpreadOptimizer::computeBaseSpread(const SignalContext& ctx) const
         std::swap(lo, hi);
     if (!std::isfinite(spread))
         spread = lo;
+    if (raw_unclamped_out)
+        *raw_unclamped_out = spread;
     return std::clamp(spread, lo, hi);
 }
 

@@ -841,6 +841,11 @@ void FutuModuleAssembler::assemble(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx)
         deps.stp = _stp.get();
         deps.contract_infos = &_contract_infos;
         deps.use_spread_arbitrage = _config.modules.use_spread_arbitrage;
+        // B-1: 开仓交易时段/小节休市硬门（纯只读时段判定；纯平仓与对冲逃生不受本门拦截）
+        deps.arb_order_session_allowed = [sp = &s](wtp::IUftStraCtx* c, const std::string& code) -> bool {
+            return sp->_coordinator && !sp->_coordinator->isSectionBreakActive() &&
+                   sp->_coordinator->isOrderSubmissionAllowed(c, code.c_str());
+        };
         _arb_bridge.setDeps(deps);
     } else {
         WTSLogger::info("AsyncArbitrageExecutor: disabled");

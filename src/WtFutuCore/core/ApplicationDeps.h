@@ -104,6 +104,10 @@ struct ApplicationDeps
     /// 全撤 MM + 撤 router 非 closeout 单 + async_arb->setEnabled(false) + halt。
     /// 不允许在 arb 线程回调里直接多步裸写策略状态。
     std::function<void(wtp::IUftStraCtx*, const std::string& reason)> arb_emergency_handler;
+    /// B-1: 套利开仓交易时段门禁（assembler 接线到 StrategyCoordinator::isOrderSubmissionAllowed
+    /// 且非小节休市；返回 true 才允许 arb 新开仓腿发出，仅拦开仓不拦纯平仓逃生）。
+    /// 裸单测未注入时 bridge 不按本 hook 拦截（仍受相位/年龄/enabled 门禁约束）。
+    std::function<bool(wtp::IUftStraCtx*, const std::string&)> arb_order_session_allowed;
 
     // ---- 策略层恢复状态直通挂钩 (原子指针, Md 单写者线程) ----
     std::atomic<uint64_t>* quoting_paused_since = nullptr;

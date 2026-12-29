@@ -594,6 +594,9 @@ public:
     /// §20.8-B3: 长闩锁升级诊断 — 指定合约当前挂起的 zombie 单号清单 (锁内拷贝)。
     std::vector<std::string> getZombieOrderIds(const std::string& code) const;
 
+    /// B-7: 指定合约当前存活的 MM zombie 单 localid (uint32_t, 供定向 stra_cancel；非虚接口不改虚表)。
+    std::vector<uint32_t> getZombieLocalIds(const std::string& code) const;
+
     /// B+: 通道恢复锚点 - 清空 zombie 集合 (untrack 所有 IS_ZOMBIE 单, 清升级去重表)。
     /// 撤不掉的残留交引擎侧持仓对账 (登录 queryOrders/queryPosition 重建)。
     /// B+ 修复(P1-2): 返回被 untrack 的 zombie 订单 id -- 调用方需 (a) 引擎侧补发

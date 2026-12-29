@@ -64,49 +64,46 @@
 
 ---
 
-## 四、阶段 3：B 组修复实施设计（B-1、B-3、B-4、B-7 + B-8 核查）
+## 四、阶段 3：B 组修复实施定稿方案（B-1、B-3、B-4、B-7 + B-8 只读核查）
 
-### B-1（P0）：异步套利队列风控相位/交易时段/年龄硬门禁 + 防队列积压重放
-- **改动文件**：`arb/ArbExecutionBridge.h/.cpp`、`arb/AsyncArbitrageExecutor.h/.cpp`、`core/ApplicationDeps.h`、`core/StrategyCoordinator.cpp`（或装配处接线）、`core/UftFutuMmStrategy.cpp`（仅必要时调整调用条件，优先保持外层调用不动让队列每拍清排）。
-- **单点收口原理**：全仓 `processPendingOrders`（`_order_queue` 唯一消费函数）只由 `ArbExecutionBridge` 调用（已 grep 核实）。因此把队列消费门禁收敛在 `ArbExecutionBridge` 内即可封死全部异步队列发单；而 closeout/taker/强平走 `CloseoutExecutor`/`RiskCoordinator`/`RiskLiquidator` 独立直通链，**绝不经过该队列，逃生链零影响**。
-- **具体规则**：
-  1. 抽出私有方法 `uint32_t drainPendingOrdersUnlocked(wtp::IUftStraCtx* ctx, bool allow_open, bool allow_close)` 统一弹空队列：
-     - 当 `!order.is_close`（开仓/普通套利请求）：只有 `allow_open == true` 才走原发单逻辑（同价去重、`OrderRouter::submitBuy/Sell`、pair tag 登记等原逻辑完整保留）；`allow_open == false` 时**丢弃不发单**并调用 `_deps.arb_manager->onArbSignalDropped(order.pair_id, false)` 释放 `in_flight`/防双发状态，累计 `_arb_gate_dropped_orders` 并限频日志。
-     - 当 `order.is_close`（平仓请求）：在 `allow_close == true` 时走原平仓安全逻辑（`live_pos` 方向不匹配即丢弃释放、过冲 clamp、FAK 对手价替换、`submitBuy/Sell`）；`allow_close == false` 时（如 closeout flattening 期间维持原「不发新套利单」语义）**丢弃但调 `onArbSignalDropped` 释放 `in_flight`** 防恢复后陈旧平仓单重放（残余裸腿由既有 orphan 对冲链接管）。
-     - **每次消费都把 `_order_queue` 当前积存全部弹空**，绝不留在队列里等下个窗口重放。
-  2. `allow_open` 计算条件（全部满足才放行开仓，任一不满足即拦截并清队）：
-     - `_deps.use_spread_arbitrage == true` 且 `_deps.async_arb` 非空、`_deps.order_router` 非空、`_deps.arb_manager` 配置启用（`_deps.arb_manager->getConfig().enabled` 若接口可得，先核实接口签名）；
-     - `_deps.trading_state` 非空且 **`_deps.trading_state->qphase == QuotingPhase::NORMAL` 且 `phase == MmPhase::QUOTING`**（fail-closed：未注入或风控 HALT/ERROR/TOXICITY/MARKET/CLOSEOUT 相位一律拦开仓）；
-     - 交易时段允许：经 `ApplicationDeps` 新增非虚 `std::function<bool(wtp::IUftStraCtx*, const std::string&)> arb_open_allowed` 回调注入（装配层/`StrategyCoordinator` 接线到 `StrategyCoordinator::isOrderSubmissionAllowed(ctx, code)` 纯只读判定）；若裸单测夹具未注入该回调，默认回退到相位门判定（避免破坏旧裸夹具单测，生产装配必注入并由集成测试断言）；
-     - 年龄门：请求入队时间戳 `order.enqueue_ms`（在 `ArbOrderRequest` 新增 `uint64_t enqueue_ms` 字段，`trivially_copyable` static_assert 保持成立；不影响任何 `order.timestamp` 旧字段语义）—— 由 `AsyncArbitrageExecutor` 通过统一的时钟函数 `orderAgeNowMs()` 写入，默认 `futu::steadyNowMs()`（实盘单调域），回测/单测经非虚 `setOrderAgeClock(std::function<uint64_t()>)` 注入同一时钟给生产者和消费者，**生产者写入与 bridge 比较两侧严格同域**；阈值 `max_order_age_ms`（默认 3000ms，可 setter 配置供测试），`now_age_ms - order.enqueue_ms > max_order_age_ms`（或时钟回拨异常 `now < enqueue`）视为超龄拦截开仓。
-  3. `allow_close` 规则（纯平仓逃生红线）：非 closeout flattening 下 **`allow_close` 恒 true**（即使风控 `RISK_HALTED` 或开仓超龄，平仓请求也不被风控相位门禁卡死，仍走原持仓方向安全检查），只有 `isCloseoutFlattening()` 活跃平仓窗口按原语义不发 arb 单并清队释放 `in_flight`。
-  4. 外层 `UftFutuMmStrategy::on_tick` 的 `_arb_bridge.onTick` 调用条件**保持原样不改**（原本在 `RISK_HALTED` 时也会调 bridge，正好保证队列每 tick 被清排，恢复后绝不重放陈旧开仓单！）；`isCloseoutFlattening()` 分支在早退前**先调用一次 `drainPendingOrdersUnlocked(ctx, false, false)` 清排并释放 `in_flight`**，防 flattening 期间队列冻结积压、closeout 结束后一次性重放陈旧开仓单。
+> 阶段 A 已完成：A-1 三个本地 commit（`cb60e3bf`、`f92f0ad4`、`1001548c`，未 push）→ A-3 模板 `baseSpread=15.0/protectTicks=1.0/obligationMaxSpreadTicks=20` 写入并验证（契约测试 37/37 过，整段模板 `quoting` 两次回测 sha 一致、净盈亏 +259,432.40 勾稽误差 0，与矩阵仅覆盖 3 键的 +20.83 万差异源于模板 `baseQty=10/obligationMinQty=10/stickyThreshold=2` 等其它键不同于回测底稿），本地 commit `0b3b3357`（未 push）→ A-4 补丁脚本本地 dry-run/apply/二次幂等演练通过（精确 8 个叶子键，`coordinator_ma.yaml` 字节不变）→ A-5 确认须配套同步 6 文件（`main.py`、`futu_ui_client.py`、`web/` 三件套、修线上错配的 `start_ui.sh` 为仓库版），隔离 pytest 16/16、`check_fields_sync.py` OK → A-6 清理脚本白名单 dry-run 就绪。
+
+以下为按源码逐行核对后的 **B 组定稿实施规格**（已获用户在 B 组范围拍板授权实施）：
+
+### B-1（P0）：异步套利队列风控相位 / `enabled` / 交易时段 / 年龄硬门禁 + 外层跳过清队
+- **改动文件**：`arb/AsyncArbitrageExecutor.h/.cpp`、`arb/ArbExecutionBridge.h/.cpp`、`core/ApplicationDeps.h`、`core/FutuModuleAssembler.cpp`、`core/UftFutuMmStrategy.cpp`。
+- **同域单调年龄时钟**：
+  - `ArbOrderRequest` 末尾新增 `uint64_t enqueue_ms`（保持 `trivially_copyable`），不动 `order.timestamp` 原字段。
+  - `AsyncArbitrageExecutor::orderAgeNowMs()` 默认返回 `futu::steadyNowMs()`（CLOCK_MONOTONIC，不受 NTP 回拨与回测 replay 午休跳变影响——队列驻留是真实耗时属性）；`setOrderAgeClockForTest` 注入可控时钟供单测。生产者（`enqueueOrderRequest` 按值盖章、`executeSignal` 两腿同一 `enq_ms` 盖章）与消费者（bridge）都调 `orderAgeNowMs()`，**严格同域**。
+- **生产装配**：`FutuModuleAssembler` 在 `_arb_bridge.setDeps(deps)` 前注入 `deps.arb_order_session_allowed`：`sp->_coordinator && !isSectionBreakActive() && isOrderSubmissionAllowed(c, code)`。裸单测未注入该 hook 时回退不检查本 hook（仍受相位/enabled/年龄门约束）。
+- **统一消费/清排收口**：`ArbExecutionBridge::drainOrdersUnlocked(ctx, now_ms, allow_open, allow_close, session_gate_enabled)` 调用 `_deps.async_arb->processPendingOrders`，**每次把队列全部弹空**，回调开头做门禁判定：
+  - **开仓 (`!is_close`)** 必须同时满足：`allow_open`（`use_spread_arbitrage && !closing_flatten && async_arb->isEnabled() && trading_state != null && phase==QUOTING && qphase==NORMAL`）、`session_gate_enabled` 下 `arb_order_session_allowed` 为 true、年龄未超上限（`now_age >= enqueue_ms` 且 `now_age - enqueue_ms <= max_order_age_ms`，默认 3000ms，setter 供测试配置；时钟回拨 fail-closed 拦截）。
+  - **纯平仓 (`is_close`) 逃生红线**：只要 `allow_close == true`（非 closeout 活跃 flattening 的主流程路径恒 true）就**不受 `qphase` 风控相位、不受年龄门禁、不受时段 hook 拦截**，继续走原 `live_pos` 方向校验/过冲 clamp/FAK 对手价/`OrderRouter` 平仓提交；仅 `closing_flatten` 或外层 closeout/休市/启动中止 `drainQueueOnly` 窗口 `allow_close=false` 时丢弃并释放 `close_in_flight`。
+  - **拦截丢弃时**：累加 `_gate_dropped_orders`；若 `_deps.arb_manager` 非空且 `pair_id` 非空调 `onArbSignalDropped(pair_id, order.is_close)` 幂等释放对应通道 `in_flight`；对开仓请求若 `_deps.order_router` 中同 pair 有已在途 `open` 族套利单（`cancelByPair(ctx, pair_str, 1)` 返回值 `>0`）则撤该 pair open 在途并 `markLegRejected` 防裸腿；丢弃日志 1s 限频。绝不输出 `stra_cancel_all`。
+  - 放行的请求进入 `executeOrderRequestUnlocked`——原 `processPendingOrders` lambda 函数体**逐字搬迁**（同价去重、FAK 对手价、OrderRouter 下单、失败反撤、pair tag/tracker 登记、限流/STP 处理全不变）。
+- **主流程顺序与外层跳过**：
+  - `onTick` 保持原执行顺序：`pushTick`（在 `!use_spread_arbitrage || closing_flatten` 早退检查之后）→ 持仓回填 → 残腿过期清理 → MM 快照同步 → 新门禁 `drainOrdersUnlocked` → `processOrphanLegs`（孤儿腿对冲属减仓逃生，**绝不因风控 qphase 拦截**）→ `in_flight` 超时与过冲撤单清理。
+  - 当 `!use_spread_arbitrage || closing_flatten` 早退前先调 `drainOrdersUnlocked(allow_open=false, allow_close=!closing_flatten, session_gate_enabled=false)` 清队再 return。
+  - `UftFutuMmStrategy::on_tick` 第 6 步外层 `if` 保持原条件调 `_arb_bridge.onTick`，新增 `else` 分支调 `_arb_bridge.drainQueueOnly(ctx, now_ms)`（`allow_open=false, allow_close=false` 清队并释放 `in_flight`），保证 closeout/小节休市/启动中止期间队列不冻结、恢复后零重放。
 
 ### B-3（P1）：GLFT `maxSpreadMult` 与 runaway 停报解耦
-- **代码事实**：`computeBaseSpread`（`SpreadOptimizer.cpp:285–319`）已在内部把基础宽度 `clamp` 到 `[base*min_mult, base*max_mult]`，随后 `computeOptimalQuote:106` 又乘了低置信保护 `_smoothed_spread_mult`（未再 clamp），`:251` 算 `spread_mult = result.base_spread / params.base_spread` 并在 `:255` 以 `spread_mult >= max_spread_mult * pause_spread_mult_ratio`（默认 `0.9`）判 runaway 停报。
-- **修法**：
-  - `computeBaseSpread` 增加可选输出参数（默认参数 `double* unclamped_out = nullptr`，非虚内部方法兼容旧调用）输出**未按 `max_spread_mult` clamp 的原始基础宽度 `spread`**（`lo/hi` 非有限与 `NaN` 守卫与原来一致）；
-  - 在 `computeOptimalQuote` 计算 `unclamped_total_mult = (params.base_spread > 0 ? (unclamped_base_spread / params.base_spread) * spread_mult : spread_mult)`（真实未封顶总需求乘子）；
-  - runaway 阈值：有效比例 `const double ratio = (std::isfinite(params.pause_spread_mult_ratio) && params.pause_spread_mult_ratio >= 1.0) ? params.pause_spread_mult_ratio : 1.0;`（**存储参数值不改**，不影响 readback/热参自检），runaway 触发条件为 `unclamped_total_mult >= params.max_spread_mult * ratio`（默认 0.9 归一为 1.0，即只有**未封顶需求乘子突破 `max_spread_mult` 上限**才判 runaway 停报；正常需求在 `[0, max]` 内哪怕 clamp 到接近 `max` 也不自停；显式配 `ratio > 1.0` 则按更大缓冲倍数）；
-  - 更新 `pauseSpreadMultRatio` 注释（`SpreadOptimizer.h` 与 `coordinator.yaml` 注释说明：仅作为 `>=1.0` 相对上限的 runaway 倍数，`<1` 兼容清洗为 `1.0`）。
-- **测试同步**：修改原靠 `ratio=0.0001` 强制触发 pause 的测试（`test_fix_coordinator_guards.cpp` `SpreadOptimizerPauseQuotingRecoversOnNextProcessQuotingWithoutSelfLock`），改为通过构造超上限的 `volatility`/低置信度或设置较小合法 `max_spread_mult` 使 `unclamped_total_mult` 真实超过 `max_spread_mult` 来触发 runaway pause（保持原三断言：当拍撤单停报、pause 持续期间清槽也不补挂、解除后下一拍 `processQuoting` 恢复挂出）；并新增单元测试断言「当 `spread_mult` 被 clamp 到 `max` 附近但未超上限时不再误触 runaway pause」「`ratio > 1.0` 自定义缓冲生效」。
+- `SpreadOptimizer::computeBaseSpread(const SignalContext& ctx, double* raw_unclamped_out = nullptr) const`：新增默认 `nullptr` 可选出参，写出 `lo/hi` clamp 前（非有限已回退 `lo` 后）的原始基础宽度 `spread`；返回值仍走原 `std::clamp(spread, lo, hi)`，单参调用数值逐比特不变。
+- `computeOptimalQuote`：`demand_mult = (params.base_spread > 0 && isfinite(raw_base_spread)) ? (raw_base_spread / params.base_spread) * spread_mult : result.spread_mult`（含低置信度 `_smoothed_spread_mult` 后的真实未封顶总需求倍数）；`runaway_ratio = (isfinite(pause_spread_mult_ratio) && pause_spread_mult_ratio > 1.0) ? pause_spread_mult_ratio : 1.0`（存储参数不改，readback/契约不动）；`runaway_pause = !isfinite(demand_mult) || (demand_mult > params.max_spread_mult * runaway_ratio)`。
+- 效果：默认参数下需求乘子在 `[0, maxSpreadMult]`（含 `[2.7, 3.0]` 正常高宽保护区间与恰好 `3.0`）内**不再自停**；仅真实未封顶需求突破 `maxSpreadMult` 才 runaway 停报；显式配 `ratio>1.0` 按更大缓冲生效。`coordinator.yaml` 仅改注释、保留 `pauseSpreadMultRatio: 0.9` 键，`CONFIG.md` 同步说明。
 
-### B-4（P1）：锁板/单边盘口早退撤 MM 存量与 `_price_stale` 心跳补撤（不误伤清淡合约正常无 tick）
-- **改动文件**：`core/StrategyCoordinator.cpp`（`preCheck` 或 `processTick` 早退点）、`core/UftFutuMmStrategy.cpp`（timer 维护补撤）。
-- **修法（严格只撤 MM 报价单，绝不碰逃生平仓单、绝不误伤清淡合约盘中正常无 tick）**：
-  1. **锁板/单边盘口 `bid<=0 || ask<=0` 分支**：在 `preCheck` 返回 `false` 前，通过 `_quoters` 查找 `tc.code` 对应 `FutuQuoter`（`preCheck` 时 `tc.quoter` 尚未赋值，直接查 `_quoters` map）执行 `quoter->cancelAll(ctx)` 并 `quoter->recordRiskExemptSample(...)`（`cancelAll` 幂等且 tracker `tryMarkPendingCancel` 去重，不会重复刷物理撤单请求；只撤 `_ob_*`/`_scout_*`/A 原生对，**不碰 `OrderRouter`/`CloseoutExecutor` 的任何平仓或套利单**）；同时 `sampleBilateral` 不污染正常 inv。非有限盘口分支保持原逻辑（数据损坏单不当作盘口状态依据，或同样仅 MM 撤单保护 —— 对非有限 NaN/Inf tick 同样在返回前撤该合约 MM 存量单更安全且不影响逃生单，一并处理）。
-  2. **`_price_stale` 分支与 timer 心跳**：`UftFutuMmStrategy` 的 `handleCoordinatorTick` 在 `if (!_coordinator || _price_stale)` 分支中，当 `_price_stale` 为 true 时对 `_quoters` 执行 `cancelAll(ctx)` 撤掉通道恢复后价格未就绪窗口可能残留的旧 MM 报价单；并在现有 timer 维护检查点（`closeoutTimerLoop` 调用维护的回调/函数中，非阻塞 `try_lock` `_cb_mtx` 原则不变）对 `_price_stale == true` 的时段幂等补做一次 MM `cancelAll`（去重保证只撤残余未确认单，不会误伤正常盘中无 tick 的清淡合约，因为 `_price_stale` 仅在 `onChannelReady` 置位、正常有效 tick 即清）。
-- **单测**：构造锁板 tick（`bid=0, ask>0` 或反之）验证 MM 主槽与 scout 单收到撤单、`OrderRouter` 中非 MM 单收到 0 次撤单；恢复双边盘口后下一拍正常恢复报价；`_price_stale=true` 分支验证 MM 单被撤、平仓单不受影响。
+### B-4（P1）：锁板/单边盘口早退与 `_price_stale` 撤 MM 存量（不碰平仓逃生单）
+- `StrategyCoordinator::preCheck`：非有限 tick（`!isfinite(bid)||!isfinite(ask)`）与单边/锁板分支（`bid<=0 || ask<=0`）在 `return false` 前，对 `_quoters` 中 `tc.code` 对应 `FutuQuoter` 调 `cancelAll(ctx)`。`cancelAll` 只撤本 Quoter 的 A 原生对或 B1/B2 主槽 + scout 槽（内部 `tryMarkPendingCancel` 去重幂等、经 `_cancel_req_hook` 计撤单请求），**不触碰 `OrderRouter`/`CloseoutExecutor` 的任何平仓或对冲单**。
+- `UftFutuMmStrategy::handleCoordinatorTick` 的 `if (!_coordinator || _price_stale)`：统一在 return 前对所有 `_quoters` 调 `cancelAll(ctx)`（`_coordinator` 为空时仍保留原 `RISK_HALTED` 设置与 FAIL-SAFE 日志）。
+- timer 断流兜底 `FutuRuntimeOps::onCloseoutTimer`：在入口处若 `s._price_stale.load()` 为 true，先对所有 `s._quoters` 幂等 `cancelAll(ctx)`（调用方 `closeoutTimerLoop` 已 `try_lock` 持有 `_cb_mtx`，锁序单向不变）。`s._price_stale` 仅在 `onChannelReady` 置位、首个有效 mid tick 在 `handleMarketDataUpdate` 清除，**正常清淡合约盘中无 tick 不会误置 stale 撤单**。
 
-### B-7（P2）：zombie 撤单与温和重探收窄为 MM localid 定向撤
-- **代码依据**：全 `WtFutuCore` 中 `UnifiedOrderTracker::trackMMOrder` 生产唯一调用点是 `FutuQuoter`（MM 主槽与 scout 槽），即 `_order_tracker` 里全是 MM 单池；closeout/arb 非 MM 单不经 `trackMMOrder`。
-- **修法**：在 `core/StrategyCoordinator.cpp` `processAutoCancel` 中，将 `:1792`（zombie 首次升级兜底撤单）与 `:1834`（超 `maxHold` 30s 温和重探）的 `ctx->stra_cancel_all(orig_code)` 替换为：从 `_order_tracker->getOrderIdsForContract(zcode)`（或 `action` 对应 zombie 合约）筛选 tracker 中仍存在且非终态的订单 ID，逐个 `orderApiCall([&]{ return ctx->stra_cancel(lid); })` 并对每次尝试 `recordCancelRequest()`；删除不再使用的 `resolveOrderCodeForCancelAll` 若零调用（或保留若别处引用，先 grep）。撤单强度覆盖该合约全部 MM 在途单，同时**保证同 ctx 内 `OrderRouter` 管理的非 MM 单（arb/closeout）0 次被 zombie 重探扫到**（zombie 本身的追踪重试与升级状态机逻辑不动）。
-- **单测**：构造 tracker 内 MM 单 + router/非 tracker 同合约单，触发首次 zombie 与 `maxHold` 温和重探，断言 MM 单收到撤单请求、非 MM 单 0 次被撤，且 `recordCancelRequest` 计数与撤单尝试一致。
+### B-7（P2）：zombie 撤单与重探收窄为 zombie MM localid 定向撤
+- `UnifiedOrderTracker` 新增**非虚**方法 `std::vector<uint32_t> getZombieLocalIds(const std::string& code) const`：锁内遍历 `_zombie_slots`，筛 `order.isActive() && order.isZombie() && order.isMMOrder() && order.code == code`，返回 `order.order_id`（不改虚表）。
+- `StrategyCoordinator` 将私有 `resolveOrderCodeForCancelAll` 替换为私有非虚 `uint32_t cancelZombieMMOrdersTargeted(wtp::IUftStraCtx* ctx, const std::string& code)`：取 `getZombieLocalIds(code)`，对每个有效 `lid` 调 `orderApiCall([&]{ return ctx->stra_cancel(lid); })`，每次尝试**无论 true/false** 均调 `_risk_monitor->recordCancelRequest()`（与既有撤单请求计数口径一致），返回尝试次数。
+- 替换 `processCancelMaintenance` 中**全部 3 处** `stra_cancel_all(orig_code)`：首次升级兜底（原 `:1792`）、超 `maxHold` 30s 温和重探（原 `:1834`）与封顶前 `zombie_latch_reprobe_ms` 正常重探（原 `:1866`，同属 zombie 重探缺口一并收口）。状态机、闩锁计时 `it->second` 更新、`alive_zombies` 释放与告警节流节奏全部保持不变。
 
-### B-8（只读核查，不夹带行为大改）
-- 对 B-8 列出的候选逐条 grep 当前代码核实状态（taker 冷却驱动、`_forceFlatPass` 在途 grace、信号 `valid` 传播、Vol `vol_tier`、`bilateral_stats` 写盘位置等）。**只修「已证实的纯计数/死代码笔误且修改零行为语义风险」的小项**（若需要改风控阈值语义、冷却语义或引入新线程，一律归入下轮方案不夹带本批），并在 `AGENTS.md` 与汇报中列出逐条核查结论表。
-
----
+### B-8（只读核查，不改代码）
+逐条对照当前代码核实：① taker 冷却（已有 `FixTakerReduce.PureExitAndShortCooldownOnBlockedNot30s` 等锁定现行语义，改动属风险冷却参数语义变更）；② `RiskCoordinator::_forceFlatPass`（`RiskCoordinator.cpp:212`）在途扣减/grace（属强平扣减数学，非零风险文案修正）；③ IRREVERSIBLE 受控人工恢复入口（属风控恢复语义）；④ 信号 `valid` 传播与 Vol gap `vol_tier`（属信号/门禁行为）；⑤ 非 anchor 随 anchor 跳价保护撤单（报价行为）；⑥ `CorrelationManager` 同品种跨期精简与 `smoothUpdateHedgeRatio` EMA（对冲比数值行为）；⑦ `BilateralQuoteStats` 全天/段内累加器分离（统计口径）；⑧ C1 性能（`appendBilateralLine` 位于 `StrategyCoordinator.cpp:100` 仍由 `:2081/2105` 同步调用、`FutuRiskMonitor.h:825/826/831` 3 个 `atomic_flag` 自旋锁——异步落盘需新建线程属架构改动）。
+**结论：8 个子项均涉及交易/风控/信号/统计数值语义或引入新线程，无符合「零风险小项」标准者，本批一律不改代码**，如实登记核查结论留待后续专项评审。
 
 ## 五、构建、测试与回测验收门禁（上线前全部必须通过）
 

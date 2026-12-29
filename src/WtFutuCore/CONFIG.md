@@ -416,7 +416,7 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
 | depthSensitivity | 0.5 | 0.5 | 深度敏感度。热参可覆盖 |
 | depthSensitivityScale / depthNormalization / noDepthSpreadMult | 0.2/100/1.5 | 同左 | 深度项辅助参数 |
 | volScale / volPercentileScale | 5.0/50.0 | 同左 | φσ² 缩放/分位归一分母 |
-| pauseSpreadMultRatio | 0.9 | 0.9 | spread_mult≥max×此值→暂停报价(SpreadOptimizer.cpp:217)；V10-R10 起 toxicitySpreadFactor/toxicityMinScore 键已删除 |
+| pauseSpreadMultRatio | 0.9 | 0.9 | B-3 起 runaway 停报余量比例：对未按 maxSpreadMult 封顶的需求乘子判定且有效值取 max(1.0, 本值)，即默认仅需求乘子突破 maxSpreadMult(3.0) 才停报，正常落入 [2.7,3.0] 上限区间不再自停；V10-R10 起 toxicitySpreadFactor/toxicityMinScore 键已删除 |
 | skewCrossMaxTicks | 3.0 | 3.0 | 授权（\|r_p\|/\|r_c\|≥1.0）减仓侧穿越 mid 的最大 tick（须<obligationMaxSpreadTicks） |
 | portfolioSkewWeight / contractSkewWeight | 0.5/1.0 | 同左 | 双驱动权重 w_p/w_c（R14 保留；S1 后输入=total_delta_skew 纯化口径/contract_position_util 纯手数） |
 

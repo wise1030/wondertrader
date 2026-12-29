@@ -621,6 +621,11 @@ void AsyncArbitrageExecutor::executeSignal(const SpreadSignal& signal)
     order2.order_flag = order_flag;
     order2.is_close = is_close;
 
+    // B-1: 两腿统一盖入队单调时钟戳（同一时钟源、同一时刻），供 bridge 队列驻留年龄门禁判定
+    const uint64_t enq_ms = orderAgeNowMs();
+    order1.enqueue_ms = enq_ms;
+    order2.enqueue_ms = enq_ms;
+
     // 原子提交：先检查队列是否有足够空间放两腿
     const size_t needed_slots = 2;
     const size_t available = _order_queue->capacity() - _order_queue->size();

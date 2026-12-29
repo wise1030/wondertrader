@@ -32,6 +32,7 @@ class WTSTickData;
 namespace futu
 {
 
+struct ArbOrderRequest;
 
 class ArbExecutionBridge
 {
@@ -67,6 +68,16 @@ public:
 
     /// session_begin 复位
     void resetSession();
+
+    /// B-1: 外层跳过套利主流程（closeout 阶段/小节休市/启动中止/开关关闭）时调用：
+    /// 清空异步订单队列并释放 in_flight，绝不在恢复窗口重放陈旧请求。
+    void drainQueueOnly(wtp::IUftStraCtx* ctx, uint64_t now_ms);
+
+    /// B-1: 队列驻留年龄上限（ms，默认 3000）；测试可注入特定阈值。传 0 关闭年龄门（仅限测试）。
+    void setMaxOrderAgeMs(uint64_t ms) { _max_order_age_ms.store(ms, std::memory_order_relaxed); }
+    uint64_t maxOrderAgeMs() const { return _max_order_age_ms.load(std::memory_order_relaxed); }
+    /// B-1: 被队列门禁丢弃并清排（未发单）的请求累计数（观测/测试钩子）
+    uint64_t gateDroppedOrders() const { return _gate_dropped_orders.load(std::memory_order_relaxed); }
 
 private:
     ApplicationDeps _deps;  // 19.33: 按值切片 (消费点 _deps.xxx 零改动)
@@ -107,6 +118,18 @@ private:
 
     /// V10-P2-11: 统一时间读取 (relaxed load; 0=尚未收到首 tick)
     inline uint64_t nowMs() const { return _now_ms.load(std::memory_order_relaxed); }
+
+    /// B-1: 统一按门禁消费/清排异步订单队列（本函数内部把队列全部弹出，绝不跨拍留存）。
+    /// allow_open=false 时丢弃全部开仓腿并释放 in_flight；allow_close=false 时丢弃平仓请求并释放 close_in_flight
+    /// （仅用于 closeout 活跃平仓/休市跳过窗口）。allow_close=true 时纯平仓不受风控相位与年龄门禁卡死。
+    void drainOrdersUnlocked(wtp::IUftStraCtx* ctx, uint64_t now_ms, bool allow_open, bool allow_close,
+                             bool session_gate_enabled);
+    /// 原 onTick processPendingOrders 回调执行体（同价去重/OrderRouter 下单/pair tag/拒单反撤，逐字保留）
+    void executeOrderRequestUnlocked(wtp::IUftStraCtx* ctx, const ArbOrderRequest& order);
+
+    std::atomic<uint64_t> _max_order_age_ms{3000};          ///< B-1: 开仓请求最大队列驻留年龄 ms
+    std::atomic<uint64_t> _gate_dropped_orders{0};          ///< B-1: 门禁丢弃计数
+    std::atomic<uint64_t> _last_gate_drop_log_steady_ms{0}; ///< B-1: 丢弃告警 1s 限频
 };
 
 } // namespace futu

@@ -379,7 +379,9 @@ private:
     bool isInSectionBreakNow(wtp::IUftStraCtx* ctx, const std::string& code, uint32_t actiontime) const;
     uint64_t maintSteadyNowMs() const;
     uint64_t requoteWallNowMs() const;
-    std::string resolveOrderCodeForCancelAll(const std::string& code) const;
+    /// B-7: 对指定合约 tracker 内存活的 MM zombie 单逐个定向 stra_cancel(localid)（不扫同 ctx 非 MM 单）。
+    /// 每次撤单尝试（含返回 false）调用一次 recordCancelRequest 保持撤单压力计数口径一致。返回尝试次数。
+    uint32_t cancelZombieMMOrdersTargeted(wtp::IUftStraCtx* ctx, const std::string& code);
     // P0: processTick 所有返回路径的 RAII 收尾 (早退也结窗/输出 KPI 摘要; t2q 样本只在正常完成时记录)
     void finishProcessTickPerf(uint64_t start_steady_ns, bool completed_normally,
                                ProcessingResult& result, uint64_t tsc_tick0);

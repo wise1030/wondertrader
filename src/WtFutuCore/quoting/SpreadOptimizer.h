@@ -58,7 +58,7 @@ struct GLFTParams
     double no_depth_spread_mult;    ///< 无深度数据时 spread 倍数 (default 1.5)
     double depth_sensitivity_scale; ///< depth_sensitivity 缩放因子 (default 0.2)
 
-    double pause_spread_mult_ratio; ///< spread_mult 暂停阈值比例 (default 0.9)
+    double pause_spread_mult_ratio; ///< runaway 停报余量比例 (default 0.9; B-3 起有效值清洗为 >=1.0，对未封顶需求乘子相对 max_spread_mult 判定)
     double delta_skew_power;        ///< R14 γ: driver 幂次 (default 1.0; 线性+取整=隐式分档, 可配置)
     double vol_percentile_scale; ///< 波动率百分位归一化分母 (default 50.0)
 
@@ -274,7 +274,9 @@ public:
                                    const PortfolioContext* pCtx) const;
 
     // Internal Logic (exposed for testing/secondary use)
-    double computeBaseSpread(const SignalContext& ctx) const;
+    /// B-3: raw_unclamped_out 非空时额外返回未按 [min_spread_mult, max_spread_mult] 封顶前的原始基础宽度（用于 runaway 判定）；
+    /// 返回值本身仍保持原 [lo, hi] clamp 口径不变。
+    double computeBaseSpread(const SignalContext& ctx, double* raw_unclamped_out = nullptr) const;
     // R14(2026-09-07): tick 量化 skew —— 加权符号驱动(纯函数, 无纲) + 滞环整档量化
     /// driver = w_p·sign(r_p)·|r_p|^γ + w_c·sign(r_c)·|r_c|^γ  (对冲腿符号相抵语义保留)
     double computeDeltaSkewDriver(double portfolio_delta_signed, double contract_util_signed) const;

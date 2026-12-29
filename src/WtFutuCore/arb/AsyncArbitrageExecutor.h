@@ -24,6 +24,7 @@
 #include "order/SelfTradePrevention.h"
 #include "../../Includes/FasterDefs.h"
 #include "infra/SpinLockGuard.h"
+#include "infra/FutuTime.h"
 
 #include <thread>
 #include <atomic>
@@ -110,8 +111,10 @@ struct ArbOrderRequest
     uint32_t request_id; ///< Unique request ID
     int order_flag;      ///< OrderFlag: 0=GFD 1=FAK 2=FOK (C0 execution_policy)
     bool is_close;       ///< 平仓单标记 (B3 主线程精判 + 对手价替换用)
+    uint64_t enqueue_ms; ///< B-1: 入队单调时钟 ms (orderAgeNowMs 域, 队列驻留年龄门禁专用; 与 timestamp 业务时间解耦)
 
-    ArbOrderRequest() : is_buy(true), price(0), qty(0), timestamp(0), request_id(0), order_flag(0), is_close(false) {}
+    ArbOrderRequest() : is_buy(true), price(0), qty(0), timestamp(0), request_id(0), order_flag(0), is_close(false),
+                        enqueue_ms(0) {}
 };
 static_assert(std::is_trivially_copyable_v<ArbOrderRequest>, "ArbOrderRequest must be trivially copyable for SPSC queue");
 
@@ -271,7 +274,23 @@ public:
                   uint32_t wall_hms = 0, uint32_t wall_date = 0);
 
     /// 非虚公开辅助 (装配/测试接缝): 向主线程待执行订单队列投递一条 ArbOrderRequest
-    bool enqueueOrderRequest(const ArbOrderRequest& req) { return _order_queue->tryPush(req); }
+    /// B-1: 入队时统一盖单调年龄时钟戳，与 bridge 侧年龄比较严格同一时钟源
+    bool enqueueOrderRequest(ArbOrderRequest req)
+    {
+        req.enqueue_ms = orderAgeNowMs();
+        return _order_queue->tryPush(req);
+    }
+
+    /// B-1: 队列驻留年龄时钟（默认 CLOCK_MONOTONIC steadyNowMs，不受 NTP 回拨与回测 replay 跳变影响）。
+    /// 生产者写 enqueue_ms 与 ArbExecutionBridge 年龄门比较均调用本方法，严格同域。
+    uint64_t orderAgeNowMs() const
+    {
+        if (_order_age_clock_for_test)
+            return _order_age_clock_for_test();
+        return steadyNowMs();
+    }
+    /// 测试专用：注入可控单调时钟（须在单线程测试环境于 enqueue 前设置）。
+    void setOrderAgeClockForTest(std::function<uint64_t()> fn) { _order_age_clock_for_test = std::move(fn); }
 
     /// Get pending orders (called from main thread)
     /// @param callback Function to call for each order
@@ -375,6 +394,7 @@ public:
 
 private:
     std::atomic<uint64_t> _replay_now_us{0}; ///< V8-R4/A5: 0=未注入(首帧前), 兜底墙钟
+    std::function<uint64_t()> _order_age_clock_for_test; ///< B-1: 单测注入年龄时钟（默认空=steadyNowMs）
     //==========================================================================
     // Arb Thread
     //==========================================================================

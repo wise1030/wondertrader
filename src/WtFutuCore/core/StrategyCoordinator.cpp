@@ -1101,20 +1101,29 @@ bool StrategyCoordinator::preCheck(wtp::IUftStraCtx* ctx, TickContext& tc, wtp::
                             tc.ask_px,
                             _nan_tick_cnt);
         }
+        // B-4: 盘口非有限值不可作为报价依据，先撤本合约 MM 存量挂单（幂等、只撤 MM），不影响纯平仓/对冲逃生单
+        if (_quoters) {
+            auto qit = _quoters->find(tc.code);
+            if (qit != _quoters->end() && qit->second)
+                qit->second->cancelAll(ctx);
+        }
         return false;
     }
 
     if (tc.bid_px <= 0 || tc.ask_px <= 0) {
-        // 锁板单边盘口: 报价循环跳过, L0 触板撤单不会执行 -> 存量单残留。
-        // 已知边角: 开盘/跳空即锁板时无前置触板 tick, 残留单挂板价队列,
-        // 开板回落时可能被逆选择成交。此处仅告警 (严格撤单需 Quoter 级 cancelAll 入口)。
-        // 注: tc.upper/lower_limit 与 tc.tick_size 在本分支之后才填充,
-        //     直接读 tick, 且用精确比较 (成交价不可能越过板价)。
+        // 锁板单边盘口: 报价循环跳过, L0 触板撤单不会执行。
+        // B-4: 早退前先撤本合约 MM 存量挂单（含 scout；FutuQuoter::cancelAll 幂等去重），
+        // 消除开盘/跳空即锁板无前置触板 tick 时旧价挂单残留被逆选择的窗口；纯平仓/对冲单不在 Quoter 槽内不受影响。
+        if (_quoters) {
+            auto qit = _quoters->find(tc.code);
+            if (qit != _quoters->end() && qit->second)
+                qit->second->cancelAll(ctx);
+        }
         double ul = tick->upperlimit(), ll = tick->lowerlimit();
         if (tc.last_px > 0 && ((ul > 0 && tc.last_px >= ul) || (ll > 0 && tc.last_px <= ll))) {
             if ((++_limit_skip_cnt & 0xFF) == 1) { // 每 256 次打一条,避免日志洪水
                 WTSLogger::warn("StrategyCoordinator: {} one-sided book at limit (last={} ul={} ll={}), "
-                                "quote cycle skipped, residual orders may remain (cnt={})",
+                                "MM residual cancelled and quote cycle skipped (cnt={})",
                                 tc.code, tc.last_px, ul, ll, _limit_skip_cnt);
             }
         }
@@ -1696,19 +1705,23 @@ int64_t StrategyCoordinator::runFreshQuoteCore(wtp::IUftStraCtx* ctx, TickContex
 // Stage 6: Process Auto-cancel
 //==========================================================================
 
-std::string StrategyCoordinator::resolveOrderCodeForCancelAll(const std::string& code) const
+uint32_t StrategyCoordinator::cancelZombieMMOrdersTargeted(wtp::IUftStraCtx* ctx, const std::string& code)
 {
-    // CORE-14 / D1-02: stra_cancel_all 传下单登记的 ci.code 原串 (即 quoter->_cfg.code = tracker order.code),
-    // 不做 stdCodeToFullCode 改写 —— live UftStraContext::stra_cancel_all 按 _order_codes[localid] == stdCode
-    // 精确匹配 (原串来自 stra_buy/sell 入参), 回测 mocker 同理; 且绝不传空串 "" (mocker "" 非全撤、live "" 全 ctx 全撤)。
-    if (code.empty())
-        return std::string();
-    if (_quoters) {
-        auto it = _quoters->find(code);
-        if (it != _quoters->end() && it->second)
-            return it->second->config().code;
+    // B-7: zombie 撤单与重探只针对 tracker 中该合约存活的 MM zombie localid 逐个 stra_cancel，
+    // 不再用 stra_cancel_all(code) 扫本 ctx 同合约的全部登记单（防误撤同合约 OrderRouter/closeout 平仓单）。
+    if (!ctx || !_order_tracker || code.empty())
+        return 0;
+    const std::vector<uint32_t> lids = _order_tracker->getZombieLocalIds(code);
+    uint32_t attempts = 0;
+    for (uint32_t lid : lids) {
+        if (lid == 0 || lid == UINT32_MAX)
+            continue;
+        orderApiCall([&] { return ctx->stra_cancel(lid); });
+        if (_risk_monitor)
+            _risk_monitor->recordCancelRequest(); // 请求尝试（含 false）均计入撤单请求压力（保持既有口径）
+        ++attempts;
     }
-    return code;
+    return attempts;
 }
 
 void StrategyCoordinator::processCancelMaintenance(wtp::IUftStraCtx* ctx, uint64_t now_ms,
@@ -1775,11 +1788,10 @@ void StrategyCoordinator::processCancelMaintenance(wtp::IUftStraCtx* ctx, uint64
         const auto& alive_ref = _order_tracker->getAliveZombieContracts();
         std::vector<std::string> alive_zombies(alive_ref.begin(), alive_ref.end());
 
-        // B+: zombie 升级处置 — 告警 + 该合约 halt 闩锁 + stra_cancel_all(下单原码) 兜底
+        // B+ 修复 + B-7: zombie 升级处置 — 告警 + 该合约 halt 闩锁 + 定向 zombie MM localid 撤单兜底
         for (const auto& zcode : zcodes) {
-            const std::string orig_code = resolveOrderCodeForCancelAll(zcode);
-            WTSLogger::error("[RISK] {} ZOMBIE: cancel retries exhausted -> halt contract quoting + engine stra_cancel_all({})",
-                             zcode, orig_code);
+            WTSLogger::error("[RISK] {} ZOMBIE: cancel retries exhausted -> halt contract quoting + targeted stra_cancel(zombie MM lids)",
+                             zcode);
             // §20.8-B1: 新闩锁段判定在 setZombieHalt 之前取样 (同段续期保持单调原点)
             const bool was_halted = (_risk_monitor != nullptr && _risk_monitor->isZombieHalted(zcode));
             if (_risk_monitor)
@@ -1788,11 +1800,7 @@ void StrategyCoordinator::processCancelMaintenance(wtp::IUftStraCtx* ctx, uint64
             if (!was_halted)
                 _zombie_persist_alert_ms.erase(zcode); // 新闩锁段重置持续告警计时
             _zombie_latch_policy.arm(zcode, was_halted, now_steady);
-            if (!orig_code.empty()) {
-                orderApiCall([&] { return ctx->stra_cancel_all(orig_code.c_str()); });
-                if (_risk_monitor)
-                    _risk_monitor->recordCancelRequest();
-            }
+            cancelZombieMMOrdersTargeted(ctx, zcode);
         }
 
         // B+ 修复(P2-3) + CORE-07: zombie 闩锁释放逻辑在维护函数中始终执行 (不因 break/halt/closeout 早退停摆)。
@@ -1827,14 +1835,9 @@ void StrategyCoordinator::processCancelMaintenance(wtp::IUftStraCtx* ctx, uint64
                                          held_total);
                     }
                     if (still_alive_zombie && held_reprobe >= ZOMBIE_GENTLE_REPROBE_MS) {
-                        const std::string orig_code = resolveOrderCodeForCancelAll(code);
-                        if (!orig_code.empty()) {
-                            WTSLogger::warn("[RISK] {} zombie latch PERSISTENT held={}ms -> gentle reprobe stra_cancel_all({})",
-                                            code, held_total, orig_code);
-                            orderApiCall([&] { return ctx->stra_cancel_all(orig_code.c_str()); });
-                            if (_risk_monitor)
-                                _risk_monitor->recordCancelRequest();
-                        }
+                        WTSLogger::warn("[RISK] {} zombie latch PERSISTENT held={}ms -> gentle reprobe targeted stra_cancel(zombie MM lids)",
+                                        code, held_total);
+                        cancelZombieMMOrdersTargeted(ctx, code);
                         it->second = now_steady;
                     }
                     const auto ait = _zombie_persist_alert_ms.find(code);
@@ -1859,14 +1862,9 @@ void StrategyCoordinator::processCancelMaintenance(wtp::IUftStraCtx* ctx, uint64
                     }
                 } else if (_cfg.modules.zombie_latch_reprobe_ms > 0 &&
                            held_reprobe >= (uint64_t)_cfg.modules.zombie_latch_reprobe_ms) {
-                    const std::string orig_code = resolveOrderCodeForCancelAll(code);
-                    WTSLogger::warn("[RISK] {} zombie latch holding {}ms -> re-probe stra_cancel_all({})",
-                                    code, held_total, orig_code);
-                    if (!orig_code.empty()) {
-                        orderApiCall([&] { return ctx->stra_cancel_all(orig_code.c_str()); });
-                        if (_risk_monitor)
-                            _risk_monitor->recordCancelRequest();
-                    }
+                    WTSLogger::warn("[RISK] {} zombie latch holding {}ms -> re-probe targeted stra_cancel(zombie MM lids)",
+                                    code, held_total);
+                    cancelZombieMMOrdersTargeted(ctx, code);
                     it->second = now_steady;
                 }
 

@@ -404,6 +404,15 @@ void FutuRuntimeOps::onCloseoutTimer(UftFutuMmStrategy& s, wtp::IUftStraCtx* ctx
 {
     if (!ctx || s._shutting_down.load(std::memory_order_acquire))
         return;
+    // B-4: timer 断流兜底 —— 通道 ready 后价格仍 stale（尚无有效 mid tick 恢复）期间，
+    // 在 timer 心跳路径幂等补撤全部 MM 存量报价，防断流窗口残留挂单挂在旧价上。
+    // 调用方（closeoutTimerLoop）已通过 try_lock 持有 _cb_mtx；只撤 MM，不碰平仓/对冲逃生单。
+    if (s._price_stale.load(std::memory_order_acquire)) {
+        for (auto& kv : s._quoters) {
+            if (kv.second)
+                kv.second->cancelAll(ctx);
+        }
+    }
     // 统一走当前墙钟 epoch ms (~1.79e12) 并委托 StrategyCoordinator::onCloseoutTimer:
     // 先执行 processCancelMaintenance (非报价 1s steady 节拍超时重撤 / Router 守护 / zombie 释放与重探),
     // 再由 coordinator 推进 closeout_orch.onTimer 与消费恢复信号 —— 修复原直接调 _closeout_orch.onTimer

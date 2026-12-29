@@ -381,6 +381,18 @@ std::vector<std::string> UnifiedOrderTracker::getZombieOrderIds(const std::strin
     return ids;
 }
 
+std::vector<uint32_t> UnifiedOrderTracker::getZombieLocalIds(const std::string& code) const
+{
+    RecursiveSpinGuard _g(_lock);
+    std::vector<uint32_t> ids;
+    for (uint32_t i : _zombie_slots) {
+        const UnifiedOrderInfo& order = _orders[i];
+        if (order.isActive() && order.isZombie() && order.isMMOrder() && order.code == code)
+            ids.push_back(order.order_id);
+    }
+    return ids;
+}
+
 //==============================================================================
 // Auto-Cancel Check
 //==============================================================================

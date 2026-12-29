@@ -162,7 +162,7 @@ coordinator:
       noDepthSpreadMult: 1.5       # 无深度时价差乘子
       volScale: 5.0                # 波动率缩放
       volPercentileScale: 50.0     # 波动率分位缩放
-      pauseSpreadMultRatio: 0.9    # 暂停时价差乘子比率 (V10-R10: toxicitySpreadFactor 键已删除)
+      pauseSpreadMultRatio: 0.9    # runaway 停报余量比例 (B-3 起对未封顶需求乘子判定且有效值>=1.0: 仅突破 maxSpreadMult 才停, 不再 0.9*max 自停)
       # R14(2026-09-07) tick 量化 skew: driver = w_p·sign(r_p)·|r_p|^γ + w_c·sign(r_c)·|r_c|^γ
       # (符号加权求和, 对冲腿自动相抵); k = round(skewTickMax×driver) + 滞环;
       # driver>0(多头) → skew<0(整梯下移: bid 拉远防堆积, ask 压向 mid 减仓)

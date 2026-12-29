@@ -1276,7 +1276,11 @@ void UftFutuMmStrategy::handleCoordinatorTick(IUftStraCtx* ctx, const char* stdC
         if (!_coordinator) {
             WTSLogger::error("UftFutuMmStrategy[{}] Coordinator is null, triggering FAIL-SAFE!", id());
             _trading_state.setQuotingPhase(QuotingPhase::RISK_HALTED);
-            for (auto& [code, quoter] : _quoters)
+        }
+        // B-4: _price_stale=true（通道恢复后尚未收到有效 mid tick）同样撤掉全部 MM 存量报价；
+        // cancelAll 幂等去重，只撤本 Quoter 的 MM 主报价与 scout，绝不触碰 Router/closeout 平仓逃生单。
+        for (auto& [code, quoter] : _quoters) {
+            if (quoter)
                 quoter->cancelAll(ctx);
         }
         return;
@@ -1445,6 +1449,9 @@ void UftFutuMmStrategy::on_tick(IUftStraCtx* ctx, const char* stdCode, WTSTickDa
         _spread_arb_manager && _config.modules.use_spread_arbitrage && _trading_state.phase != MmPhase::CLOSEOUT &&
         !(_coordinator && _coordinator->isSectionBreakActive())) {
         _arb_bridge.onTick(ctx, stdCode, tick, now_ms);
+    } else {
+        // B-1: 外层跳过窗口绝不冻结套利队列 —— 每拍清排并释放 in_flight，防恢复窗口重放陈旧开仓单。
+        _arb_bridge.drainQueueOnly(ctx, now_ms);
     }
 
     _tick_count++;
