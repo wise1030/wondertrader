@@ -16,8 +16,8 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CPP_LIVE = os.path.abspath(os.path.join(HERE, "..", "..", "FutuHotParamLive.cpp"))
-CPP_BRIDGE = os.path.abspath(os.path.join(HERE, "..", "..", "FutuUiBridge.cpp"))
+CPP_LIVE = os.path.abspath(os.path.join(HERE, "..", "..", "config", "FutuHotParamLive.cpp"))
+CPP_BRIDGE = os.path.abspath(os.path.join(HERE, "..", "..", "monitor", "FutuUiBridge.cpp"))
 APP_JS = os.path.join(HERE, "web", "app.js")
 
 # (载荷名, 来源键) -> 必须同时存在于 C++ 输出与前端引用（C++ 仅检查发出的键集合）

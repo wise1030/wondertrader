@@ -66,8 +66,13 @@ ENDIF()
 SET(LIBRARY_OUTPUT_PATH ${CMAKE_BINARY_DIR}/build_${PLATFORM}/${CMAKE_BUILD_TYPE}/bin/WtUftRunner/futu)
 
 # Add all source files (CONFIGURE_DEPENDS: 增删 .cpp/.h 自动触发 cmake 重配, 防删文件后旧缓存漏编)
-file(GLOB SRCS CONFIGURE_DEPENDS *.cpp arb/*.cpp signals/*.cpp)
-file(GLOB HDRS CONFIGURE_DEPENDS *.h arb/*.h signals/*.h)
+# v2.2: 业务子目录分组 GLOB (显式枚举业务目录, 不用 GLOB_RECURSE 防吸入杂目录; include 目录保持原有模块根即可)
+file(GLOB SRCS CONFIGURE_DEPENDS
+    core/*.cpp config/*.cpp quoting/*.cpp signals/*.cpp toxicity/*.cpp
+    arb/*.cpp arb/strategies/*.cpp order/*.cpp risk/*.cpp closeout/*.cpp monitor/*.cpp infra/*.cpp)
+file(GLOB HDRS CONFIGURE_DEPENDS
+    core/*.h config/*.h quoting/*.h signals/*.h toxicity/*.h
+    arb/*.h arb/strategies/*.h order/*.h risk/*.h closeout/*.h monitor/*.h infra/*.h infra/*.hpp)
 
 # ============================================================================
 # Include directories

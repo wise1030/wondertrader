@@ -47,10 +47,8 @@ coordinator:
   # --- 12-06 U5-B3: PerformanceAnalyzer 强信号阈值 (原工厂硬编码 0.3 忽略 config) ---
   analyzerStrongAlphaThreshold: 0.3  # alpha_accuracy/alpha_pnl_per_trade 指标的强信号判定阈值
 
-  # --- v7.1 成交后立即重挂 (做市义务: 单边成交侵蚀深度->撤剩余单重新挂单) ---
-  requoteAfterFillMinIntervalMs: 500   # 每合约成交重挂最小间隔(ms, 0=禁用)
-                                       #   2026-08-25 应急: 200->500 降报单量 (membin 容量崩溃缓解,
-                                       #   框架容量守卫补丁落地后可调回)
+  # --- v2.1: requoteAfterFillMinIntervalMs 已随事件补挂 requoteAfterFill 一并退役 (白名单兼容历史 yaml) ---
+  # 报价重算与重挂唯一入口 = 行情线程下一 tick processQuoting; 成交回报线程只写主 retreat 锚 + 整对撤剩余。
 
   # --- v7.1 session 休息段 (每节收盘前 N 分钟撤单+暂停报价/套利; 最后一节归 closeout) ---
   sectionBreakSecondsBefore: 10        # 每节收盘前 N 秒撤单停报 (0=禁用, 默认10s); EC(FD0900) 作用于 10:15/11:30
@@ -174,15 +172,15 @@ coordinator:
       contractSkewWeight: 1.0      # 单合约偏斜权重
 
     # --- 自成交校准器 ---
-    # A4(2026-08-24②) 命名辨析: 本节 retreatTicks(成交后退价重挂) 与 config.yaml
-    #   quoting.improveRetreatRatio(顶单黏性的改善侧容忍倍数) 是【两个无关机制】, 勿混调。
+    # retreatTicks / retreatCooldownMs 是主 Quoter 统一 retreat 硬业务检验参数 (装配层直读本节点注入 Quoter;
+    # SelfTradeCalibrator 类本身只消费下方毒性校准窗口参数, 不消费 retreat*; improveRetreatRatio 仅为热参镜像遗留不生效)。
     selfTradeCalibrator:
       toxicityWindowMs: 5000
       adverseThreshold: 0.6
       minSamples: 5                # 最小样本数
       moveThresholdTicks: 1.0      # 价格移动阈值 (ticks)
-      retreatTicks: 3              # 退让 ticks（成交后按最后一笔成交价 ± N tick 重挂）
-      retreatCooldownMs: 5000      # 退让冷却 (ms)，到期清除最近成交记录
+      retreatTicks: 3              # 主 retreat 退幅 (ticks): 主腿买成交写买上限=成交价-N*tick, 卖成交写卖下限=成交价+N*tick
+      retreatCooldownMs: 5000      # 主 retreat 冷却期 (ms), 超 T 自动清空不再检验 (0=禁用 retreat 检验)
 
     # --- 自成交防护 ---
     selfTradePrevention:

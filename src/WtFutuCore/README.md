@@ -8,7 +8,7 @@ WtFutuCore 是运行于 WonderTrader UFT 引擎之上的**期货做市 + 内存�
 做市与套利统一组合盈亏是设计口径。
 
 - 策略层只依赖 `Includes/` 公开接口；对引擎的全部直接依赖收敛于 `FutuEnginePort` 一个入口。
-- 本文档只描述**当前生效**的项目状态；历史过程记录见 `AGENTS.md`，配置逐键说明见 `CONFIG.md`，
+- 本文档只描述**当前生效**的项目状态；历史过程完整原文见 `docs/archive/AGENTS_FULL_BACKUP_PRE_SIMPLIFY_2026-12-29.md`（里程碑速查见 `AGENTS.md` §7），配置逐键说明见 `CONFIG.md`，
   **部署运维手册见 [`../../docs/FUTU_OPS_MANUAL.md`](../../docs/FUTU_OPS_MANUAL.md)**（运维脚本见仓库 `scripts/deployment/`）。
 - 当前已知未上线项（P0，用户裁定暂缓）：启动清扫旧挂单、优雅停机撤单、`POSITION-DRIFT` 账实漂移实时告警、账户层平仓量封顶。
   运维期间严禁盘中随意重启遗留挂单（应急清场用 `scripts/deployment/esunny_cleanup/`）。
@@ -17,50 +17,28 @@ WtFutuCore 是运行于 WonderTrader UFT 引擎之上的**期货做市 + 内存�
 
 ## 1. 目录结构
 
+v2.2 起 C++ 源码按业务域分入 11 个子目录存放（模块根目录不再平铺业务源码）；历史文档/记录中提及的旧根路径按 `AGENTS.md` §2.1 目录文件名速查表映射（134 行逐文件对照见上述归档备份）。
+
 ```
 src/WtFutuCore/
-├── UftFutuMmStrategy.h/.cpp      # 策略壳：框架回调入口、装配、事件转发
-├── StrategyCoordinator.h/.cpp    # 单 tick 流水线（Stage 0~7）与报价编排
-├── FutuModuleAssembler.h/.cpp    # 组件装配与依赖注入（ApplicationDeps）
-├── FutuComponentFactory.*        # 模块工厂
-├── FutuConfigLoader.*            # 主配置解析 + 校验
-├── FutuConfigAudit.*             # 配置键级审计（按源独立关闭 Source.closed，源名按策略唯一化）
-├── FutuConfigMap.*               # 主配置→CoordinatorConfig 唯一映射
-├── FutuConfig.* / FutuConfigValidator.* / FutuConfigAudit.*
-├── FutuQuoter.*                  # 三层报价执行器（Obligation/Flexible/Bilateral）
-├── QuotePolicyChain.h            # 报价决策链（六策略对象，固定顺序即优先级）
-├── SpreadOptimizer.*             # GLFT 报价数学：skew/加宽/整档量化
-├── SignalAggregator.h            # 信号聚合（六源 + IC 权重 + regime）
-├── ToxicFlowDetector.*           # VPIN/毒性检测（单层"检测即双边暂停"）
-├── MarketDataContext.*           # 盘口/逐笔上下文
-├── UnifiedOrderTracker.*         # 订单槽状态机（撤单确认才清槽，zombie 升级）
-├── OrderRouter.*                 # 统一下单路由（来源标记 MM/ARB/HEDGE/CLOSEOUT/RISK_REDUCE）
-├── FutuRiskMonitor.*             # 风控闸门群（持仓/频率/日亏/断连/closeout 子态）
-├── RiskCoordinator.*             # 风控统一入口 + taker 减仓
-├── RiskLiquidator.*              # 强平执行
-├── TradingState.h                # 分层状态机（phase/qphase/方向软禁）
-├── QuoteGate.h                   # 单一纯只读报价门禁（QuoteBlockReason / QuoteGateResult）
-├── FutuPortfolio.*               # 持仓/Delta 账本（引擎影子簿对账）
-├── CloseoutOrchestrator.*        # 收盘触发/驱动（含原 Trigger 职责）
-├── CloseoutExecutor.*            # 收盘渐进执行
-├── FutuRuntimeOps.*              # 订单/成交/通道事件处理
-├── SessionPhaseManager.*         # 交易时段/小节/收盘窗口判定
-├── FutuHotParamLive.*            # 热参纯 POD 状态/命令/回执、24 键规格表与 JSON 快照编解码
-├── FutuHotParamManager.*         # 热参 live 内核（统一执行器 + 组件回读校验 + 后台原子快照持久化）
-├── PerformanceMonitor.*          # 延迟 ring + 窗口化统计 + KPI 行
-├── PerformanceAnalyzer.*         # 成交后分析
-├── ZombieLatchPolicy.h           # zombie 闩锁计时（steady 时钟，新段重置）
-├── HotLogGate.h                  # 热路径日志 1/N 采样闸门
-├── FutuTime.h                    # tick→replay 时间转换单一来源
-├── FutuEnginePort.*              # 引擎依赖唯一入口（EventNotifier 解析/告警）
-├── SelfTradePrevention.* / SelfTradeCalibrator.*
-├── CorrelationManager.* / EventDispatcher.h / BilateralQuoteStats.h
-├── arb/                          # 套利子系统（见 §5.4）
-├── signals/                      # 信号源（OFI/Momentum/Volatility/LeadLag/BookImbalance/TradeFlow + ICWeightTracker）
-├── config/                       # 配置权威源（见 §7）
-├── docs/                         # 项目文档：TODO.md（活跃清单）、review/（个案复核）、archive/（历史存档）
-└── CONFIG.md / AGENTS.md / README.md
+├── core/           (17)  # 策略壳 UftFutuMmStrategy、tick 编排 StrategyCoordinator、FutuRuntimeOps、装配/工厂/依赖、引擎端口、持仓账本 FutuPortfolio、TradingState
+├── config/         (13 C++ + 4 yaml)  # 配置解析/映射/审计/校验、热参引擎 FutuHotParam*（与 config.yaml 等 4 个权威 yaml 同目录，yaml 路径不变）
+├── quoting/        (13)  # FutuQuoter 门面 + B1/B2/NativeA/Scout 内核、QuoteMode 内钳、GLFT SpreadOptimizer、报价决策链/门禁/双边统计
+├── signals/        (14)  # 盘口上下文 MarketDataContext、五路 Alpha 信号源、SignalAggregator、IC 权重、逐笔推断 TickTransactionInferer
+├── toxicity/       (9)   # 毒性门面 ToxicFlowDetector、预测/已实现毒性、自成交校准 SelfTradeCalibrator、毒性输入 DTO AlphaTypes
+├── arb/            (17)  # 套利核心管理/初始化、执行桥与异步执行器、价差计算/风控、相关性 CorrelationManager、观测增强 MarketMakingEnhancer
+│   └── strategies/ (11)  # ISpreadStrategy 接口与注册表 + mean_reversion/trend_following/pairs_trading/statistical_arb/theta_grid 五策略实现
+├── order/          (10)  # 订单槽状态机 UnifiedOrderTracker、统一下单路由 OrderRouter 与窄接口 IOrderSink、STP、下单 API 守卫与 ID 工具
+├── risk/           (9)   # 风控监控 FutuRiskMonitor、RiskCoordinator（taker 减仓/风控相位）、强平/恢复/限频配置/同侧熔断/僵尸闩锁
+├── closeout/       (6)   # 收盘减仓 CloseoutOrchestrator/CloseoutExecutor 与交易时段相位 SessionPhaseManager
+├── monitor/        (9)   # 延迟性能 PerformanceMonitor/Analyzer、MonSvr MonitorBridge、UI FutuUiBridge、TscClock
+├── infra/          (6)   # SpinLockGuard、LockFreeQueue、FutuTime、HotLogGate、TdSpiOffload(SPSC 日志队列类型)、EventDispatcher(C10 预留骨架)
+├── ui/futu-ui/           # FutuConsole UI（middleware Python / web 前端 / presets 说明 / check_fields_sync.py 自检脚本），路径层级固定勿动
+├── config/*.yaml         # 权威配置模板（config.yaml / coordinator.yaml / spread_arbitrage.yaml / config_demo_prod.yaml）
+└── docs/                 # design / review / archive 文档子目录
 ```
+
+报价内核模式：A（原生 quote 义务）/ B1（普通单做市义务，默认）/ B2（自由做市可挂单边）互斥三模式，主报价全部单对；scout 为可选独立探测插件（A/B1/B2 均可选开启，默认全关闭）。
 
 ## 2. 总体架构
 

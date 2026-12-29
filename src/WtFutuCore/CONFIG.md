@@ -12,7 +12,7 @@
 > **2026-09-19 更新（P1-4 配置单一来源，历史里程碑）**：新增 §9「配置审计与单一来源」；
 > 当时静态配置文件源（config / coordinator / spread_arbitrage，另加早期 hotparams 文件源）`read_missing` 与 `unknown` 归零；
 > **现行审计源只含静态配置文件源**（`config.yaml@<sid>`、coordinator 实际路径、启用套利时的 `spread_arbitrage.yaml[<路径>]` 等；热参覆盖键走 live 内核与 JSON 快照，不纳入旧 yaml 文件热更审计，源数随启用策略/套利文件数变化，不写死），见 §9。
-> 键所有权表见 `AGENTS.md §19.12`；`logging.*`、`performance.alertThrottleMs`、`zombieLatch.maxHoldMs`、`spread_arbitrage.asyncExecutor.*` 已收录。
+> 键所有权与逐键说明以本文件为现行来源（历史 `AGENTS.md §19.12` 键表见 `docs/archive/AGENTS_FULL_BACKUP_PRE_SIMPLIFY_2026-12-29.md`）；`logging.*`、`performance.alertThrottleMs`、`zombieLatch.maxHoldMs`、`spread_arbitrage.asyncExecutor.*` 已收录。
 >
 > **2026-12-22 参数体系治理更新（本轮已上线）**：
 > - **报价参数四层优先级**（`baseSpread`/`baseQty` 字段级独立）：per-合约热参键 > per-合约静态 `contracts[].baseSpread/baseQty` > 全局热参 `base_spread/base_qty` > 全局静态 `quoting.baseSpread/baseQty`（详见 §4.4）。
@@ -121,7 +121,7 @@ P1-4(2026-09-19) 增补：
 | 键 | 类型 | 回测(v5/_ec_5d) / 生产(src) | 缺省 | 校验 | 说明 |
 |---|---|---|---|---|---|
 | anchorCode | string | 回测 SHFE.ao.ao2609 / **生产 SHFE.ag2608** | "" | E2/E3 error | 锚定合约（lead-lag 的 lead、closeout 时刻来源）；必须出现在 contracts |
-| isBacktest | bool | 回测 true / **生产 false** | **false** | — | 回测开关。**缺失时 live-only 补挂在回调栈发单→mocker 迭代器失效死循环**（AGENTS §4） |
+| isBacktest | bool | 回测 true / **生产 false** | **false** | — | 回测开关。**缺失时装配层不会注入回放时钟域而按实盘 wall/steady 时钟与实盘持久化路径运行，导致回测不确定性/误写实盘状态文件**（见 `AGENTS.md` §2.5 与 §5.3） |
 | coordinatorConfig | string | ./coordinator.yaml | "coordinator.yaml" | — | 模块开关/参数唯一权威文件路径（:35） |
 | spreadArbitrageConfig | string | ./spread_arbitrage.yaml | 同名缺省 | — | 套利配置路径（:36） |
 | baseParamsFile | string | (未配) | ""（不配则不合并） | 文件加载失败拒绝启动 | **公共默认参数模板文件路径**（2026-12-22 新增）。启动时若存在该键，C++ 层用 `WTSCfgLoader::load_from_file` 读取外部 yaml，并与本策略 `params` 递归合并：**同名对象递归合并，数组/标量由本策略覆盖公共模板，同名键只写入一次**（不依赖内置 yamlcpp 不支持的 `<<:` 合并锚点）。相对路径相对进程工作目录解析，生产建议绝对路径。读取后记入 `baseParamsFile` 审计键 |
@@ -163,22 +163,21 @@ P1-4(2026-09-19) 增补：
 
 | 键 | 类型 | 回测(v5) / **生产(src)** | 缺省 | 校验 | 说明 |
 |---|---|---|---|---|---|
-| numLevels | uint32 | 回测 1 / **生产 2** | 1 | E6 [1,10] | 报价层数 |
+| quoteMode | string | B1 | B1 | A/B1/B2 大小写精确 | **v2.1 三主模式唯一选择键**（无 legacy/多层混排）：A=原生 quote 对义务；B1=普通单做市义务（缺省）；B2=自由做市可挂单边。三模式手数/retreat/价格同源，B2 唯一区别为单腿独立准入无 W_max 成对联考 |
+| scoutEnabled / scoutOffsetTicks / scoutMoveCancelTicks / scoutCancelBudgetRatio | bool/double | false / 1.0 / 2.0 / 0.6 | 同左 | 开启时 scoutQty 整数 `[1,baseQty]`、offset>=0、move>0、0<budget<=1 | **可选 scout 插件（v2.1 起 A/B1/B2 均可开启，默认全 false）**。scout 成交快撤剩余 scout 并**强制连带整对撤主做市剩余**（A 走 `stra_cancel_quote`），不写主 retreat 锚；子参数无条件 `read` 记账，`scoutEnabled:false` 配子键也不产生 unknown |
+| ~~numLevels~~ | uint32 | 镜像保留 | 1 | loader 保留 [1,10] 校验 | **v2.1 主 Quoter 已删 `QuoterConfig.num_levels` 字段不消费**；仅为 24 槽热参历史镜像兼容保留读取（主报价恒单对） |
 | baseSpread | double | 回测 2.5 / **生产按策略** | 2.0 | `param_spec` **[0.5,20]** ticks | 全局基础价差(ticks)。支持别名 `baseSpreadTicks`/`base_spread`。被热参覆盖时的完整优先级见 §4.4（per-合约热参 > per-合约静态 > 全局热参 > 本键） |
 | baseQty | double | 回测 3.0 / **生产 10.0** | 5.0 | `param_spec` `(0,100]` 手 | 全局基础报单量(手)。支持别名 `baseQtyLots`/`base_qty`。优先级同上 |
-| levelQtyMultiplier | double | 0.5 | 0.7 | W4 [0.1,1.0] | 层量衰减系数（旧键名 quoting.qtyDecay 已删）。热参 level_qty_multiplier 可覆盖 |
-| levelStep | double | 1.0 | 1.0 | E7 (0,100] ticks | 层间价距 |
-| stickyThreshold | double | 回测 1.5 / **生产 2.0** | 1.0 | W5 (0,10] ticks | **顶单黏性专用**（B1 收窄语义）：价格改善 ≥ improve_retreat_ratio×sticky 才重挂。热参可覆盖 |
-| improveRetreatRatio | double | 2.0 | 2.0 | — | 改善侧容忍倍数（与 selfTradeCalibrator.retreatTicks 是**两个无关机制**） |
+| ~~levelQtyMultiplier~~ / ~~levelStep~~ / ~~stickyThreshold~~ / ~~improveRetreatRatio~~ | double | 镜像保留 | 0.7 / 1.0 / 1.0 / 2.0 | 保留 loader 既有读取 | **v2.1 主 Quoter 已删对应 4 个 `QuoterConfig` 字段与 `updateStickyParams`，不消费**；仅为 24 槽热参固定数组与 UI 契约兼容保留 `FutuMmConfig` 镜像（`Quoter` 只热更 `base_spread`/`base_qty`/`protect_ticks`/`max_price_deviation`） |
 | maxPriceDeviation | double | 20.0 | 20.0 | W6 [0,100] ticks | 最大价格偏离（超限撤旧不挂新）。热参可覆盖 |
 | useBilateralQuote | bool | false | false | E9 与 obligationLevel≠0 互斥 | 路径 A 双边报价接口（当前禁用，启用需专项验证——B+ 复核遗留） |
 | priceProtection | bool | true | true | — | 价格保护总开关（protect_ticks 关闭应走此开关而非配 0） |
 | protectTicks | double | 1.0 | 1.0 | — | 保护带宽度(ticks)：报价不得进入对手价×带内。热参可覆盖（下界 0.5） |
-| qtyDecayFactor | double | 回测 3.0 / **src 样例 2.0** | 2.0 | — | qty 衰减软风控因子（R12 2026-09-04 远程生产已切 0.7，用户裁决 F1；非 src 取值） |
+| ~~qtyDecayFactor~~ / ~~obligTargetSpreadTicks~~ / ~~scoutCancelOnFill~~ / ~~scoutEscalateMain~~ | — | **v2.1 已彻底删读取** | — | **白名单豁免** | **已废止死键/假开关**（v2.1 代码零读取，字段全删）：历史/线上 yaml 残留（含线上历史 `qtyDecayFactor: 0.7`）由 `quoting.*` 白名单豁免保证 `unknown=0`、不拒启动、**绝不假生效**。主手数统一满 `baseQty` 不衰减；scout 成交恒连带撤主单；内钳无软目标宽度参数 |
 | obligationMinQty | double | 回测 3 / **生产 10.0** | 10.0 | E12 >0; W2 <scoutQty | 义务总深度阈值(手)：同侧总挂量低于此值强制补义务层 |
 | obligationMaxSpreadTicks | double | 10 | 10.0 | — | 义务层最大带宽(ticks)（须>skewCrossMaxTicks） |
-| obligationLevel | uint32 | 回测 (未配) / **生产 1** | 0 | E8 <numLevels | scout 多层义务层序号：level<此值为自由探测层(scoutQty)，==为义务层(baseQty)，之后 flexible 衰减层 |
-| scoutQty | double | (未配)/_ec_5d=1.0 | 1.0 | W1 ≤baseQty | scout 层单量(手)；scout 成交=逆向信号→撤同侧义务层 |
+| ~~obligationLevel~~ | uint32 | 镜像保留 | 0 | 仅记账 | 旧混排义务层序号已忽略（loader 告警提示已废弃，模式只看 `quoteMode`）；保留 `read` 记账避免 unknown |
+| scoutQty | double | (未配)/1.0 | 1.0 | 开启时整数 [1,baseQty] | scout 插件固定手数（仅 `scoutEnabled:true` 时使用，不衰减） |
 
 #### portfolio 节
 
@@ -293,7 +292,7 @@ R15-a 规程：禁止整文件覆盖，单键热更/sed。见 §1）。
 
 **当前自检方法（可复用，任何配置改动后建议重跑）**
 1. 复制 `src/WtFutuCore/config/config.yaml` 到临时目录，**仅把 `isBacktest` 改为 `true`**
-   （AGENTS §4 铁律：回测必须显式 true，否则 live-only 补挂在回调栈发单 → mocker 迭代器失效死循环）；
+   （见 `AGENTS.md` §5.3 回测纪律：回测必须显式 `isBacktest: true` 并 `useAsyncArbThread: false` 以启用纯回放时钟与同步线程模型）；
 2. 把 `coordinatorConfig` / `spreadArbitrageConfig` 指向 `src/WtFutuCore/config/` 的另两个文件
    （**不需要、也不要再放 `hotparams.yaml`**；回测只读静态配置、不读 JSON 快照）；
 3. 用 `WtBtRunner` 跑一段极短回放（初始化即完成全部校验，无需真实行情）；
@@ -339,7 +338,7 @@ R15-a 规程：禁止整文件覆盖，单键热更/sed。见 §1）。
 | takerReduceThreshold | double | 1.0 | 1.3 | 启动 | util=\|净头寸\|/maxPosition 超此值→taker 减仓；0=禁用(:321)。R8-c(3a) 起示例/生产=1.0 |
 | takerReduceTargetUtil | double | 0.8 | 0.8 | 启动 | 减仓目标利用率(:322) |
 | takerReduceCooldownMs | uint32 | 30000 | 30000 | 启动 | 每合约限频 ms(:323) |
-| requoteAfterFillMinIntervalMs | uint32 | 500 | 500 | 启动 | 成交后重挂最小间隔 ms；0=禁用；2026-08-26 应急 500（代码构造缺省 200） |
+| ~~requoteAfterFillMinIntervalMs~~ | uint32 | **v2.1 已删读取** | — | 白名单 `requoteAfterFillMinIntervalMs` | **随 `requoteAfterFill` 一并退役**：事件补挂入口已删除，所有报价重算/重挂唯一收敛到行情线程下一 tick `processQuoting`；成交回报线程只写主 retreat 锚 + 整对撤，撤成回报只做清理。历史 coordinator.yaml 残留键由白名单豁免 `unknown=0` |
 | sectionBreakSecondsBefore | uint32 | 10 | 10 | 启动 | 每节收盘前 N 秒撤单停报（旧分钟键×60 兼容 :331-335） |
 | bilateralStatsLogIntervalSec | uint32 | 300 | 300 | 启动 | 双边统计周期输出间隔 s；0=禁用(:338) |
 | bilateralStatsLogDir | string | ./Logs | ./Logs | 启动 | 双边统计持久化目录（相对 CWD） |
@@ -500,8 +499,7 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
 |---|---|---|---|---|
 | base_spread | config.quoting.baseSpread（未覆盖时） | config.quoting.baseSpread | `param_spec` [0.5,20] | GLFTParams + FutuQuoter（受 §4.4 四层优先级约束） |
 | base_qty | 10.0 | quoting.baseQty | `param_spec` (0,100] | FutuQuoter（受 §4.4 四层优先级约束） |
-| level_qty_multiplier | 0.7 | quoting.levelQtyMultiplier | [0,1000]（宽松，warn走复查） | FutuQuoter |
-| level_step | 1.0 | quoting.levelStep | [1e-6,100] | FutuQuoter |
+| ~~level_qty_multiplier~~ / ~~level_step~~ | 0.7 / 1.0 | 镜像保留 | 同原规格 | **仅 FutuMmConfig 镜像**（v2.1 `QuoterConfig` 已删字段，Quoter 零消费；24 槽表不动） |
 | max_delta | 30 | portfolio.maxDelta | [1e-6,1e8] | Portfolio.portfolio_max_delta + Coordinator（`risk_tier=1`） |
 | **contract_max_delta** | 30 | anchor 合约 ci.max_delta（B2） | [1e-6,1e8] | Portfolio.setContractMaxDelta **全部合约**（差异化需重启；`risk_tier=1`） |
 | alpha_sensitivity | 2.0 | coordinator.pipeline | [0,1000] | Coordinator.setAlphaSensitivity |
@@ -669,6 +667,7 @@ presence 即启用：`signals.<name>` 存在才启用该信号源。
 | env.slippage | 主配置(env) | 仅 cta/sel mocker 用，UFT 忽略 |
 | ~~`delta_skew_threshold` / `delta_skew_factor`~~ | 非注册热参键（静态配置白名单兼容历史残留） | **已删除，不在 `hotLiveSpecs()` / `paramNames()` 注册表**：热更命令若传此二键会因未注册拒收；JSON 快照 `fixed` 若残留未注册键在恢复解码时跳过并记 warning（`FutuHotParamLive.cpp:571-574`），不会生效。代码静态审计白名单保留 `delta_skew_*` 仅用于兼容含历史注释残留的静态 yaml |
 | `contracts[].alias` | 主配置 | **说明性键**：人工可读别名（ao2611/ao2612），代码无消费点（白名单） |
+| `quoting.qtyDecayFactor` / `quoting.obligTargetSpreadTicks` / `quoting.scoutCancelOnFill` / `quoting.scoutEscalateMain` / 根级 `requoteAfterFillMinIntervalMs` | 主配置 quoting / coordinator 根 | **v2.1 退役死键（白名单）**：代码读取与字段已彻底删除（含 `obligTargetSpreadTicks` 超范围拒载校验），线上旧 yaml 残留不触发 unknown 也不生效 |
 | `quoting.maxObligationSpread` / `obligationOnlyL0` / `qtyDecay`；`risk.frequency.flattenThreshold` / `pauseThreshold` | 历史 BT 配置（configbt_v5 旧版 / _ec_5d 系） | **归档死键**：代码已删（config.yaml:112 注释：旧 obligationOnlyL0/alwaysObligation 已从代码移除）；现行键为 `obligationMaxSpreadTicks` / `positionBreach*` / `sameSide*`（白名单） |
 | `spread_arbitrage.arb_close.*` | spread_arbitrage.yaml | **未启用特性的子键**：`arb_close.enabled:false` ⇒ 子键暂无消费（白名单；启用后其键会被正常读取，不受白名单影响） |
 | `spread_arbitrage.statistical.pairsTrading(.entryZThreshold)` | spread_arbitrage.yaml | **休眠子策略**：当前 primaryStrategy=mean_reversion ⇒ pairsTrading 子块不被读取（白名单，同上） |

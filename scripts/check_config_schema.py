@@ -41,7 +41,7 @@ def extract_source_keys():
     }
 
     # FutuConfigLoader.cpp - config.yaml 顶层及嵌套键
-    loader = SRC_DIR / "FutuConfigLoader.cpp"
+    loader = SRC_DIR / "config" / "FutuConfigLoader.cpp"
     if loader.exists():
         content = loader.read_text(encoding="utf-8")
         # 提取字符串字面量作为候选键
@@ -49,7 +49,7 @@ def extract_source_keys():
             keys["config"].add(m.group(1))
 
     # StrategyCoordinator.cpp - coordinator.yaml 键
-    coord = SRC_DIR / "StrategyCoordinator.cpp"
+    coord = SRC_DIR / "core" / "StrategyCoordinator.cpp"
     if coord.exists():
         content = coord.read_text(encoding="utf-8")
         for m in re.finditer(r'"([a-zA-Z_][a-zA-Z0-9_]*)"', content):
