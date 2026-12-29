@@ -91,15 +91,16 @@ strategies:
         quoting:
           # v2.1: 主报价全部单对 (无多层混排), A/B1/B2 手数/retreat/价格同源, 唯一区别为 B2 单腿独立准入可挂单边
           quoteMode: B1              # 报价主模式: A(原生quote义务, 需网关UFT配对支持) | B1(普通单做市义务, 缺省) | B2(自由做市可挂单边)
-          baseSpread: 2.0            # 基础全宽 (tick 数; 用于 SpreadOptimizer 定价核心 + Quoter 退化兜底)
+          # 注: 上方 baseSpread/protectTicks/W_max=15/1/20 为用户拍板写入的优选值 (回测证据口径来自 EC: 第 1 周优选 +20.83 万, 周外 -3.05 万; 模板合约为 ag 示例, 线上 MA 1 tick 盘口不套用 15 跳)
+          baseSpread: 15.0           # 基础全宽 (tick 数; 拍板优选写入 15.0; 用于 SpreadOptimizer 定价核心 + Quoter 退化兜底)
           baseQty: 10.0              # 主报价每边手数 (A/B1/B2 统一满手数, 不做 util/qtyDecay 手数衰减)
           maxPriceDeviation: 20.0    # 最大价格偏差 (tick, B2 价格验证用)
           useBilateralQuote: false   # 已废弃兼容键: 必须保持 false, 原生 quote 请显式 quoteMode: A
           priceProtection: true      # teenie 开关 (true=启用 protectTicks 近端改善上限; false=仅硬防穿/涨跌停/retreat 约束)
-          protectTicks: 1.0          # pt_base: teenie 允许比盘口改善的最大 tick 数
+          protectTicks: 1.0          # pt_base: teenie 改善上限 (优选 1.0); 允许比盘口改善的最大 tick 数
                                      # 宽盘口合约(远月/低流动)若全宽约束紧可适度调大; A/B1 在内钳 pt_max 内最小放宽, 绝不放宽 retreat
           obligationMinQty: 10.0     # 主腿有效深度阈值 min_valid_qty (A/B1 同时要求 baseQty >= obligationMinQty)
-          obligationMaxSpreadTicks: 10 # W_max: A/B1 双边全宽上限与保有考核上限 (B2 仅作非对称护栏基准, 不成对联考)
+          obligationMaxSpreadTicks: 20 # W_max: A/B1 双边全宽上限与保有考核上限 (拍板优选写入 20; B2 不成对联考)
           # ---- 可选 scout 探测插件 (v2.1 起 A/B1/B2 均可开启, 默认全关闭) ----
           scoutEnabled: false        # scout 开关; scout 成交立即快撤剩余 scout 并强制连带整对撤主做市剩余单 (不写主 retreat 锚)
           scoutQty: 1.0              # scout 固定手数 (整数 [1, baseQty], 不衰减)

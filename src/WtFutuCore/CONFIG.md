@@ -166,7 +166,7 @@ P1-4(2026-09-19) 增补：
 | quoteMode | string | B1 | B1 | A/B1/B2 大小写精确 | **v2.1 三主模式唯一选择键**（无 legacy/多层混排）：A=原生 quote 对义务；B1=普通单做市义务（缺省）；B2=自由做市可挂单边。三模式手数/retreat/价格同源，B2 唯一区别为单腿独立准入无 W_max 成对联考 |
 | scoutEnabled / scoutOffsetTicks / scoutMoveCancelTicks / scoutCancelBudgetRatio | bool/double | false / 1.0 / 2.0 / 0.6 | 同左 | 开启时 scoutQty 整数 `[1,baseQty]`、offset>=0、move>0、0<budget<=1 | **可选 scout 插件（v2.1 起 A/B1/B2 均可开启，默认全 false）**。scout 成交快撤剩余 scout 并**强制连带整对撤主做市剩余**（A 走 `stra_cancel_quote`），不写主 retreat 锚；子参数无条件 `read` 记账，`scoutEnabled:false` 配子键也不产生 unknown |
 | ~~numLevels~~ | uint32 | 镜像保留 | 1 | loader 保留 [1,10] 校验 | **v2.1 主 Quoter 已删 `QuoterConfig.num_levels` 字段不消费**；仅为 24 槽热参历史镜像兼容保留读取（主报价恒单对） |
-| baseSpread | double | 回测 2.5 / **生产按策略** | 2.0 | `param_spec` **[0.5,20]** ticks | 全局基础价差(ticks)。支持别名 `baseSpreadTicks`/`base_spread`。被热参覆盖时的完整优先级见 §4.4（per-合约热参 > per-合约静态 > 全局热参 > 本键） |
+| baseSpread | double | 回测 2.5 / **src 模板 15.0（拍板优选）** | 2.0 | `param_spec` **[0.5,20]** ticks | 全局基础价差(ticks)。支持别名 `baseSpreadTicks`/`base_spread`。被热参覆盖时的完整优先级见 §4.4（per-合约热参 > per-合约静态 > 全局热参 > 本键）。注：15.0/20 优选组合的回测证据来自 EC 口径（第 1 周 +20.83 万、周外 -3.05 万），MA 等 1 tick 盘口品种线上不照搬 15 跳 |
 | baseQty | double | 回测 3.0 / **生产 10.0** | 5.0 | `param_spec` `(0,100]` 手 | 全局基础报单量(手)。支持别名 `baseQtyLots`/`base_qty`。优先级同上 |
 | ~~levelQtyMultiplier~~ / ~~levelStep~~ / ~~stickyThreshold~~ / ~~improveRetreatRatio~~ | double | 镜像保留 | 0.7 / 1.0 / 1.0 / 2.0 | 保留 loader 既有读取 | **v2.1 主 Quoter 已删对应 4 个 `QuoterConfig` 字段与 `updateStickyParams`，不消费**；仅为 24 槽热参固定数组与 UI 契约兼容保留 `FutuMmConfig` 镜像（`Quoter` 只热更 `base_spread`/`base_qty`/`protect_ticks`/`max_price_deviation`） |
 | maxPriceDeviation | double | 20.0 | 20.0 | W6 [0,100] ticks | 最大价格偏离（超限撤旧不挂新）。热参可覆盖 |
@@ -175,7 +175,7 @@ P1-4(2026-09-19) 增补：
 | protectTicks | double | 1.0 | 1.0 | — | 保护带宽度(ticks)：报价不得进入对手价×带内。热参可覆盖（下界 0.5） |
 | ~~qtyDecayFactor~~ / ~~obligTargetSpreadTicks~~ / ~~scoutCancelOnFill~~ / ~~scoutEscalateMain~~ | — | **v2.1 已彻底删读取** | — | **白名单豁免** | **已废止死键/假开关**（v2.1 代码零读取，字段全删）：历史/线上 yaml 残留（含线上历史 `qtyDecayFactor: 0.7`）由 `quoting.*` 白名单豁免保证 `unknown=0`、不拒启动、**绝不假生效**。主手数统一满 `baseQty` 不衰减；scout 成交恒连带撤主单；内钳无软目标宽度参数 |
 | obligationMinQty | double | 回测 3 / **生产 10.0** | 10.0 | E12 >0; W2 <scoutQty | 义务总深度阈值(手)：同侧总挂量低于此值强制补义务层 |
-| obligationMaxSpreadTicks | double | 10 | 10.0 | — | 义务层最大带宽(ticks)（须>skewCrossMaxTicks） |
+| obligationMaxSpreadTicks | double | **src 模板 20** | 10.0 | — | 双边全宽上限 W_max (ticks)：A/B1 成对宽度硬上限，B2 不做成对联考；v2.1 拍板优选组合中为 20（代码缺省仍为 10.0） |
 | ~~obligationLevel~~ | uint32 | 镜像保留 | 0 | 仅记账 | 旧混排义务层序号已忽略（loader 告警提示已废弃，模式只看 `quoteMode`）；保留 `read` 记账避免 unknown |
 | scoutQty | double | (未配)/1.0 | 1.0 | 开启时整数 [1,baseQty] | scout 插件固定手数（仅 `scoutEnabled:true` 时使用，不衰减） |
 
