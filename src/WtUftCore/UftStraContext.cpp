@@ -1740,25 +1740,28 @@ void UftStraContext::load_local_data()
 std::pair<uint32_t, uint32_t> UftStraContext::stra_quote(const char* stdCode, double bidPrice, double bidQty,
 									 double askPrice, double askQty, const char* userTag)
 {
-	// 双边报价：原生 quoteInsert (CTP ReqQuoteInsert)
-	// 返回 {localId, localId}
+	// 双边报价：原生 quoteInsert (CTP ReqQuoteInsert / Esunny ReqOfferInsertNew)
+	// 双腿独立 localid: 返回 {bidLocalId, askLocalId} (失败 {0,0})
+	(void)userTag;
 	if (!_trader)
 		return {0, 0};
 
-	uint32_t localId = _trader->quote(stdCode, bidPrice, bidQty, askPrice, askQty);
-	if (localId == 0 || localId == UINT_MAX)
+	const std::pair<uint32_t, uint32_t> ids = _trader->quote(stdCode, bidPrice, bidQty, askPrice, askQty);
+	if (ids.first == 0 || ids.second == 0 || ids.first == ids.second ||
+		ids.first == UINT_MAX || ids.second == UINT_MAX)
 	{
-		log_error("Quote failed: {} BID {}@{} ASK {}@{}", stdCode, bidQty, bidPrice, askQty, askPrice);
+		log_error("Quote failed: {} BID {}@{} ASK {}@{} (ids={},{})", stdCode, bidQty, bidPrice, askQty, askPrice, ids.first, ids.second);
 		return {0, 0};
 	}
-	registerOrder(localId, stdCode);
 
-	log_info("Quote placed: {} BID {}@{} ASK {}@{} (local_id={})",
-		stdCode, bidQty, bidPrice, askQty, askPrice, localId);
+	// 双腿分别登记归属: 保证 is_my_order、本地持仓归属与 early callback 暂存重放按腿独立工作
+	registerOrder(ids.first, stdCode);
+	registerOrder(ids.second, stdCode);
 
-	// 保持 pair 签名兼容: 两个元素返同一个 localId
-	// FutuQuoter caller 只关心非零, 不区分 bid/ask
-	return {localId, localId};
+	log_info("Quote placed: {} BID {}@{} ASK {}@{} (local_ids={},{})",
+		stdCode, bidQty, bidPrice, askQty, askPrice, ids.first, ids.second);
+
+	return ids;
 }
 
 bool UftStraContext::stra_cancel_quote(uint32_t localid)

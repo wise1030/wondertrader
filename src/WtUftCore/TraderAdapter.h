@@ -21,6 +21,7 @@
 #include "TradeIdDedup.h"
 #include <mutex>
 #include <deque>
+#include <utility>
 
 NS_WTP_BEGIN
 class WTSVariant;
@@ -147,7 +148,7 @@ private:
 		const char* orderCode, bool orderIsLong, uint32_t orderOffset, double orderTotalQty, double orderLeftQty, double orderPrice, bool orderCanceled);
 	void drainRejectQueue();
 	std::string normalizeOrderKey(const char* stdCode);	//统一 normKey (与 doEntrust 预留键一致)
-	uint32_t doQuoteEntrust(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* stdCodeKey = nullptr);
+	std::pair<uint32_t, uint32_t> doQuoteEntrust(WTSEntrust* bidEntrust, WTSEntrust* askEntrust, const char* stdCodeKey = nullptr);
 	bool	doCancel(WTSOrderInfo* ordInfo);
 
 	inline void	printPosition(const char* stdCode, const PosItem& pItem);
@@ -265,13 +266,13 @@ public:
 	 *	@askPrice	卖价
 	 *	@askQty		卖量
 	 *	@flag		下单标志, 0=normal
-	 *	@return		本地单号 localid (0=失败)
+	 *	@return		双腿本地单号对 {bidLocalId, askLocalId} (失败 {0,0}, 两腿独立 localid)
 	 *
 	 *	实现走 ITraderApi::quoteInsert 抽象, 由 broker 适配层映射到具体协议
-	 *	(CTP -> ReqQuoteInsert; XTP/盈透同理). TraderAdapter 不感知 broker 类型.
+	 *	(CTP -> ReqQuoteInsert; Esunny -> ReqOfferInsertNew). TraderAdapter 不感知 broker 类型.
 	 */
-	uint32_t quote(const char* stdCode, double bidPrice, double bidQty,
-				   double askPrice, double askQty, int flag = 0);
+	std::pair<uint32_t, uint32_t> quote(const char* stdCode, double bidPrice, double bidQty,
+									   double askPrice, double askQty, int flag = 0);
 
 	/*
 	 *	撤销做市报价 (走 ITraderApi::quoteAction 抽象)
@@ -379,6 +380,31 @@ private:
 	// F2: 按 localid 精确未完成台账 (在 _mtx_pos 保护下与 _undone_qty 一起原子增减)
 	// value = {stdCodeKey, remaining_qty}; 剩余清零即删条目 -> 后续迟到伪撤/重复终态/Z1 重推扣减恒为 0
 	wt_hashmap<uint32_t, std::pair<std::string, double>> _undone_by_lid;
+
+	// 原生 quote 双腿配对跟踪 (仅限 quote 专用路径; 两腿各自独立 localid/UserTag, 共享 quoteEntrustID 一次 quoteAction 撤整对)
+	// 锁纪律: _mtx_quotes 临界区只做纯 map 读写, 绝不在持锁期间触碰 _orders 或调用外部 API, 也不与 _mtx_orders 嵌套。
+	struct UftQuotePairRec
+	{
+		uint32_t pairKey = 0;       // = bidLocalId
+		uint32_t bidLocalId = 0;
+		uint32_t askLocalId = 0;
+		std::string stdCode;        // 规范化 fullCode (供 cancelAll 按合约匹配)
+		std::string code;           // native code (供 action 构造)
+		std::string exchg;          // exchange id
+		std::string quoteEntrustID; // 报价对共享 entrustID (插件 quoteAction 按此查私有报价状态)
+		bool bidTerminal = false;
+		bool askTerminal = false;
+	};
+	mutable std::mutex _mtx_quotes;
+	wt_hashmap<uint32_t, UftQuotePairRec> _quote_pairs_by_key;
+	wt_hashmap<uint32_t, uint32_t> _quote_pair_key_by_lid;
+	std::atomic<size_t> _quote_tracked_lids_cnt{0};
+
+	// 纯叶子锁内查询: 返回 true 时回填 pairKey (不碰 _orders)
+	bool lookupQuotePairKey(uint32_t localid, uint32_t& pairKeyOut) const;
+	// onPushOrder 回报驱动腿终态标记; 双腿均终态时清理配对映射防泄漏 (普通单未命中映射直接 no-op)
+	void updateQuotePairLegTerminal(uint32_t localid, bool terminal);
+	void eraseQuotePairLocked(uint32_t pairKey);
 
 	// F2: 拒单 on_entrust(false) 按 localid 恰好一次记忆 (替代旧「合约 undone==0」伪去重)
 	mutable SpinMutex _mtx_reject;
